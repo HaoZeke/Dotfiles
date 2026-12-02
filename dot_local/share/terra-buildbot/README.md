@@ -1,4 +1,4 @@
-# Terra buildbot (chezmoi)
+# Terra buildbot
 
 Hostname: **rgam5terra** only.
 
@@ -6,3 +6,36 @@ Safe: hzlinux profile, profile.d caches, optional borg system timer units (no pa
 sshd hardening drop-ins, nix.conf fragment.
 
 Secrets: `~/.config/borgmatic/config.yaml` via **nimvault** (passphrase via `pass`, not git).
+
+## Storage
+
+- Push source, build definitions, and reproducibility manifests to their GitHub
+  repositories. Keep canonical checkouts under `~/Git/Github`. Put additional
+  checkouts under `~/wt/<repo>/<branch>` using Git worktrees.
+- Publish model and dataset releases to their Hugging Face repositories. Send
+  private archives to B2 when the project needs off-host retention and has
+  budget for it. Verify the revision or object and record its checksum before
+  approving removal of the local copy.
+- Keep corpus inputs and working indexes on Terra when storage costs require
+  it. Record the owner, local path, source revision, and rebuild or recovery
+  instructions in the owning project's manifest. Treat
+  `~/scratch/lexical-delta` as retained corpus storage. Keep local-only data in a
+  dedicated corpus directory outside the build and disposable scratch trees.
+- Place disposable work under `~/var/scratch/<YYYY-MM>/<slug>`. Use standard
+  output names such as `target`, `build`, and `.venv` inside the checkout.
+  Put the purpose of an additional checkout in its branch name.
+
+## Reclaiming space
+
+The hourly `rg-space-sweep.timer` runs the build-host sweep below 250 GiB free.
+It applies a 14-day age check to project build trees. Inspect its activity with
+`journalctl --user -u rg-space-sweep.service` and use
+`rg-space-sweep clean --dry-run --min-age-days 14 all` for a candidate list.
+
+Review queued and running Slurm jobs and their inputs before approving manual
+cleanup. A queued job can depend on a path with no open files. Review working
+copies for unpublished commits and local changes, and confirm the remote
+revision or object before retiring a checkout or archive. Show the concrete
+paths, obtain approval, and use `rtrash` for manual removals. Check actual free
+space with `df -h "$HOME"` because snapshots and shared extents can retain
+blocks.
