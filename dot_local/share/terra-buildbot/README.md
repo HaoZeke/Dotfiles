@@ -19,15 +19,15 @@ Secrets: `~/.config/borgmatic/config.yaml` via **nimvault** (passphrase via `pas
 - Keep corpus inputs and working indexes on Terra when storage costs require
   it. Record the owner, local path, source revision, and rebuild or recovery
   instructions in the owning project's manifest. Treat
-  `~/scratch/lexical-delta` as retained corpus storage. Keep local-only data in a
-  dedicated corpus directory outside the build and disposable scratch trees.
+  `~/scratch/lexical-delta` as retained corpus storage. Put new local-only
+  corpus data under `~/corpus/<project>`, outside disposable scratch.
 - Place disposable work under `~/var/scratch/<YYYY-MM>/<slug>`. Use standard
   output names such as `target`, `build`, and `.venv` inside the checkout.
   Put the purpose of an additional checkout in its branch name.
 
 ## Reclaiming space
 
-The hourly `rg-space-sweep.timer` runs the build-host sweep below 250 GiB free.
+The hourly `rg-space-sweep.timer` logs a cleanup preview below 250 GiB free.
 It applies a 14-day age check to project build trees. Inspect its activity with
 `journalctl --user -u rg-space-sweep.service` and use
 `rg-space-sweep clean --dry-run --min-age-days 14 all` for a candidate list.

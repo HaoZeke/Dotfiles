@@ -2726,6 +2726,25 @@ fn mode_requires_candidate_scan(mode: Mode) -> bool {
     !matches!(mode, Mode::Snapshots | Mode::AutoClean)
 }
 
+fn print_cleanup_preview(home: &Path, entries: &[Candidate], options: &Options) -> Result<(), String> {
+    let sized = size_entries(entries)?;
+    if options.output_format == OutputFormat::Json {
+        return print_report_json(home, &sized, options.limit, Some(true));
+    }
+    print_report(home, &sized, options.limit);
+    println!();
+    println!("Dry run");
+    for entry in &sized {
+        println!(
+            "would remove {}  {:<6}  {}",
+            format_bytes(entry.size),
+            entry.category.label(),
+            display_path(home, &entry.path)
+        );
+    }
+    Ok(())
+}
+
 fn run_local_auto_clean(options: &Options) -> Result<(), String> {
     let home = home_dir()?;
     let free = free_bytes_for(&home)?;
@@ -2751,6 +2770,9 @@ fn run_local_auto_clean(options: &Options) -> Result<(), String> {
             options.min_free_gb
         );
         return Ok(());
+    }
+    if options.dry_run {
+        return print_cleanup_preview(&home, &entries, options);
     }
     println!(
         "free={} below threshold={} GB; cleaning",
@@ -2819,25 +2841,7 @@ fn run_local_mode(options: &Options) -> Result<(), String> {
                 }
                 Mode::Clean => {
                     if options.dry_run {
-                        let sized = size_entries(&entries)?;
-                        match options.output_format {
-                            OutputFormat::Text => {
-                                print_report(&home, &sized, options.limit);
-                                println!();
-                                println!("Dry run");
-                                for entry in &sized {
-                                    println!(
-                                        "would remove {}  {:<6}  {}",
-                                        format_bytes(entry.size),
-                                        entry.category.label(),
-                                        display_path(&home, &entry.path)
-                                    );
-                                }
-                            }
-                            OutputFormat::Json => {
-                                print_report_json(&home, &sized, options.limit, Some(true))?
-                            }
-                        }
+                        print_cleanup_preview(&home, &entries, options)?;
                     } else {
                         // Skip du entirely for destructive clean — only existence + safety matter.
                         clean_entries(&home, &entries, options.yes, options.min_age_days)?;
