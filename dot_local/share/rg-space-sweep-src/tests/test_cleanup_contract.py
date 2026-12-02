@@ -277,6 +277,18 @@ exec /usr/bin/mktemp "$@"
         self.assertTrue(build.exists())
         self.assertEqual(self.calls(), [])
 
+    def test_auto_clean_dry_run_reports_without_reclaiming(self):
+        build = self.meson()
+        result = subprocess.run(
+            [str(BINARY), "auto-clean", "--dry-run", "--min-free-gb", "9999999",
+             "--min-age-days", "0", "all"],
+            env=self.env, text=True, capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("would remove", result.stdout)
+        self.assertTrue(build.exists())
+        self.assertEqual(self.calls(), [])
+
     def test_yes_is_required(self):
         build = self.meson()
         for remote in (False, True):
