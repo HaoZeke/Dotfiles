@@ -39,3 +39,10 @@ revision or object before retiring a checkout or archive. Show the concrete
 paths, obtain approval, and use `rtrash` for manual removals. Check actual free
 space with `df -h "$HOME"` because snapshots and shared extents can retain
 blocks.
+
+`/var/lib/builds/tmp` is disposable scratch with a seven-day tmpfiles policy.
+Keep job inputs, corpus data, and release evidence in their project locations.
+The legacy `hz-prune-weekly.timer` recursively purges old directories under
+`/var/lib/builds` without checking Slurm. Retire that timer on Terra with
+`sudo systemctl disable --now hz-prune-weekly.timer`. Package cache retention
+has its own `paccache.timer`.
