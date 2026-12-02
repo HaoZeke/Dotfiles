@@ -253,6 +253,22 @@ class CleanupContract(unittest.TestCase):
         self.assertTrue(build.exists())
         self.assertEqual([call["command"] for call in self.calls()], ["put"])
 
+    def test_read_only_parent_does_not_block_other_local_reclamation(self):
+        blocked = self.meson("a-read-only/build")
+        writable = self.meson("z-writable/build")
+        self.write_program("mktemp", """#!/bin/sh
+case "$3" in
+  */a-read-only) echo 'Permission denied' >&2; exit 1 ;;
+esac
+exec /usr/bin/mktemp "$@"
+""")
+        result = self.launch("clean")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Permission denied", result.stderr)
+        self.assertTrue(blocked.exists())
+        self.assertFalse(writable.exists())
+        self.assertEqual([call["command"] for call in self.calls()], ["put", "empty"])
+
     def test_dry_run_never_invokes_rtrash(self):
         build = self.meson()
         for remote in (False, True):

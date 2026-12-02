@@ -1225,6 +1225,8 @@ fn append_prune_group(args: &mut Vec<OsString>, home: &Path, extra_prune_names: 
         home.join(".gradle"),
         home.join(".m2"),
         home.join(".npm"),
+        home.join("corpus"),
+        home.join("scratch/lexical-delta"),
         // Large non-code trees under .local/share when we scan that root.
         home.join(".local/share/Steam"),
         home.join(".local/share/flatpak"),
@@ -1608,7 +1610,7 @@ fn resolve_rtrash(home: &Path) -> Result<PathBuf, String> {
 
 /// A fresh private trash root owns exactly this operation's entries. A
 /// pinned purge cannot reach a pre-existing home or volume trash entry.
-fn reclaim_artifact(path: &Path, rtrash: &Path) -> Result<(), String> {
+fn reclaim_artifact(path: &Path, rtrash: &Path) -> Result<bool, String> {
     let parent = path.parent().ok_or("artifact has no parent")?;
     #[cfg(unix)]
     if fs::metadata(path).map_err(|e| e.to_string())?.dev()
@@ -1624,7 +1626,12 @@ fn reclaim_artifact(path: &Path, rtrash: &Path) -> Result<(), String> {
         .output()
         .map_err(|e| format!("create isolated trash: {e}"))?;
     if !created.status.success() {
-        return Err("cannot create isolated trash".into());
+        eprintln!(
+            "skipping {}: cannot create isolated trash: {}",
+            path.display(),
+            String::from_utf8_lossy(&created.stderr).trim()
+        );
+        return Ok(false);
     }
     let scope = PathBuf::from(
         String::from_utf8(created.stdout)
@@ -1686,7 +1693,7 @@ fn reclaim_artifact(path: &Path, rtrash: &Path) -> Result<(), String> {
         format_bytes(after),
         i128::from(after) - i128::from(before)
     );
-    Ok(())
+    Ok(true)
 }
 
 fn collapse_native_descendants(mut candidates: Vec<Candidate>) -> Vec<Candidate> {
@@ -2296,6 +2303,10 @@ fn clean_entries(
         }
     }
 
+    if ready.is_empty() && skipped > 0 {
+        return Err(format!("all {skipped} cleanup candidate(s) failed safety checks"));
+    }
+
     for entry in ready {
         if !safe_to_remove(home, entry) {
             skipped += 1;
@@ -2315,7 +2326,9 @@ fn clean_entries(
             entry.category.label(),
             display_path(home, &entry.path)
         );
-        reclaim_artifact(&entry.path, &rtrash)?;
+        if !reclaim_artifact(&entry.path, &rtrash)? {
+            skipped += 1;
+        }
     }
 
     if skipped > 0 {
