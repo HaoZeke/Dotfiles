@@ -102,7 +102,7 @@ class CleanupContract(unittest.TestCase):
         prefix = ["set -euo pipefail", f"HOME_DIR={shlex_quote(str(self.home))}",
                   f"ROOTS=({shlex_quote(str(self.home / 'wt'))})", "PRUNE_PATHS=()",
                   "EXCLUDE_PATHS=(" + " ".join(shlex_quote(str(path)) for path in exclude) + ")",
-                  "CATEGORIES='rust python tox pixi venv js go java native'", f"MODE={mode}",
+                  "CATEGORIES='rust python tox pixi venv js go java native scratch'", f"MODE={mode}",
                   "OUTPUT_FORMAT=json", f"DRY_RUN={int(dry_run)}", f"YES={int(yes)}", "LIMIT=50", f"MIN_AGE_DAYS={age}"]
         return subprocess.run(["/bin/bash"], input="\n".join(prefix) + "\n" + REMOTE_SCRIPT,
                               env=self.env, text=True, capture_output=True)

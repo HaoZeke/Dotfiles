@@ -30,6 +30,13 @@ their directory names. Meson requires `meson-private/coredata.dat` and
 Nested candidates are counted once. Project scans include `~/wt`,
 `~/var/scratch`, and `~/build` as well as the source checkout roots.
 
+`scratch` is the dated month directories under `~/var/scratch`. A child of
+`~/var/scratch/YYYY-MM` is reclaimable once that month is over, unless the
+child itself was touched this month or anything inside it is newer than the
+start of this month. The current month is never a candidate. Those copies
+stay eligible when they contain a Git checkout. `all` includes `scratch`;
+`default` does not.
+
 Cleanup verifies the recorded source/build relationship, refuses a build tree
 that contains its source, and checks Git tracking. Tracked files, nested
 repositories, broken worktree metadata, and unreadable metadata prevent

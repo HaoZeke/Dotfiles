@@ -1,0 +1,690 @@
+#!/usr/bin/env python3
+"""rg-system-health-guard: continuous fan, thermal, power, load, PSI, and storage watchdog.
+
+Managed by chezmoi (dot_local/bin/executable_rg-system-health-guard).
+
+Modes:
+  status [--json]   Print live telemetry, storage spike delta, and active alerts (read-only).
+  check  [--json]   Sample telemetry, update state, auto-mitigate boost/slice/sweep when needed,
+                    and emit deduplicated journal + desktop notifications on threshold breaches.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+GiB = float(1024**3)
+MiB = float(1024**2)
+
+# Thresholds
+CPU_WARM_C = 82.0
+CPU_CRIT_C = 90.0
+NVME_WARN_C = 72.0
+FAN_HIGH_RPM = 4500
+FAN_CRIT_RPM = 5100
+LOAD_ELEVATED = 8.0
+MEM_AVAIL_WARN_GIB = 3.0
+STORAGE_SWEEP_FREE_GIB = 40.0
+STORAGE_WARN_FREE_GIB = 22.0
+STORAGE_CRIT_FREE_GIB = 12.0
+STORAGE_DROP_WINDOW_S = 600.0
+STORAGE_DROP_ALERT_GIB = 3.0
+ALERT_COOLDOWN_S = 900.0
+SWEEP_COOLDOWN_S = 1800.0
+HEAVY_DU_CACHE_S = 1800.0
+
+
+def runtime_state_dir() -> Path:
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    base = Path(xdg) if xdg else Path(f"/run/user/{os.getuid()}")
+    out = base / "rg-health-guard"
+    out.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return out
+
+
+def read_text(path: str | Path) -> str | None:
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+
+
+def read_cpu_temp_c() -> float | None:
+    best: float | None = None
+    for zdir in sorted(glob.glob("/sys/class/thermal/thermal_zone*")):
+        ztype = read_text(Path(zdir) / "type") or ""
+        raw = read_text(Path(zdir) / "temp")
+        if raw is None:
+            continue
+        try:
+            c = int(raw) / 1000.0
+        except ValueError:
+            continue
+        if ztype in ("x86_pkg_temp", "TCPU", "B0D4"):
+            best = c if best is None else max(best, c)
+    if best is not None:
+        return round(best, 1)
+    ibm = read_text("/proc/acpi/ibm/thermal")
+    if ibm and "temperatures:" in ibm:
+        parts = ibm.split(":", 1)[1].split()
+        if parts:
+            try:
+                return float(parts[0])
+            except ValueError:
+                pass
+    return None
+
+
+def read_nvme_temp_c() -> float | None:
+    best: float | None = None
+    for hw in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        if (read_text(Path(hw) / "name") or "") != "nvme":
+            continue
+        raw = read_text(Path(hw) / "temp1_input")
+        if raw is None:
+            continue
+        try:
+            c = int(raw) / 1000.0
+            best = c if best is None else max(best, c)
+        except ValueError:
+            continue
+    return round(best, 1) if best is not None else None
+
+
+def read_fans_rpm() -> list[int]:
+    rpms: list[int] = []
+    for hw in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        if (read_text(Path(hw) / "name") or "") != "thinkpad":
+            continue
+        for fpath in sorted(glob.glob(f"{hw}/fan*_input")):
+            raw = read_text(fpath)
+            if raw and raw.isdigit():
+                rpms.append(int(raw))
+    if not rpms:
+        ibm = read_text("/proc/acpi/ibm/fan") or ""
+        for line in ibm.splitlines():
+            if line.startswith("speed:"):
+                val = line.split(":", 1)[1].strip()
+                if val.isdigit():
+                    rpms.append(int(val))
+    return rpms
+
+
+def read_rapl_uj() -> int | None:
+    for p in (
+        "/sys/class/powercap/intel-rapl:0/energy_uj",
+        "/sys/devices/virtual/powercap/intel-rapl/intel-rapl:0/energy_uj",
+    ):
+        raw = read_text(p)
+        if raw and raw.isdigit():
+            return int(raw)
+    return None
+
+
+def read_power_policy() -> dict[str, Any]:
+    platform = (
+        read_text("/sys/firmware/acpi/platform_profile")
+        or read_text("/sys/devices/platform/thinkpad_acpi/platform_profile")
+        or "unknown"
+    )
+    active_prof = (
+        read_text(Path.home() / ".config/rg-x1gen11/active-profile") or "unknown"
+    )
+    gov = (
+        read_text("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+        or "unknown"
+    )
+    epp = (
+        read_text(
+            "/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference"
+        )
+        or "unknown"
+    )
+    hwp_boost = read_text(
+        "/sys/devices/system/cpu/intel_pstate/hwp_dynamic_boost"
+    )
+    no_turbo = read_text("/sys/devices/system/cpu/intel_pstate/no_turbo")
+    max_khz = read_text(
+        "/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq"
+    )
+    ac_online = read_text("/sys/class/power_supply/AC/online")
+    bat_cap = read_text("/sys/class/power_supply/BAT0/capacity")
+    return {
+        "platform_profile": platform,
+        "rg_profile": active_prof,
+        "governor": gov,
+        "epp": epp,
+        "hwp_dynamic_boost": int(hwp_boost) if hwp_boost and hwp_boost.isdigit() else None,
+        "turbo_enabled": (no_turbo == "0") if no_turbo in ("0", "1") else None,
+        "scaling_max_mhz": round(int(max_khz) / 1000) if max_khz and max_khz.isdigit() else None,
+        "ac_online": (ac_online == "1") if ac_online in ("0", "1") else None,
+        "battery_pct": int(bat_cap) if bat_cap and bat_cap.isdigit() else None,
+    }
+
+
+def read_load_and_psi() -> dict[str, Any]:
+    la = (read_text("/proc/loadavg") or "0 0 0").split()
+    load1, load5, load15 = (float(la[0]), float(la[1]), float(la[2]))
+    psi: dict[str, dict[str, float]] = {}
+    for kind in ("cpu", "memory", "io"):
+        text = read_text(f"/proc/pressure/{kind}") or ""
+        entry: dict[str, float] = {}
+        for line in text.splitlines():
+            parts = line.split()
+            if not parts:
+                continue
+            tag = parts[0]
+            for kv in parts[1:]:
+                if kv.startswith("avg10="):
+                    try:
+                        entry[f"{tag}_avg10"] = float(kv.split("=", 1)[1])
+                    except ValueError:
+                        pass
+        psi[kind] = entry
+
+    mem: dict[str, int] = {}
+    for line in (read_text("/proc/meminfo") or "").splitlines():
+        if ":" not in line:
+            continue
+        k, rest = line.split(":", 1)
+        toks = rest.strip().split()
+        if toks and toks[0].isdigit():
+            mem[k] = int(toks[0]) * 1024
+
+    return {
+        "load1": round(load1, 2),
+        "load5": round(load5, 2),
+        "load15": round(load15, 2),
+        "mem_avail_gib": round(mem.get("MemAvailable", 0) / GiB, 2),
+        "mem_total_gib": round(mem.get("MemTotal", 0) / GiB, 2),
+        "swap_free_gib": round(mem.get("SwapFree", 0) / GiB, 2),
+        "swap_total_gib": round(mem.get("SwapTotal", 0) / GiB, 2),
+        "psi": psi,
+    }
+
+
+def read_storage(prev_state: dict[str, Any], now: float) -> dict[str, Any]:
+    root_u = shutil.disk_usage("/")
+    boot_u = shutil.disk_usage("/boot") if Path("/boot").is_mount() else None
+    free_gib = root_u.free / GiB
+    used_pct = (root_u.used / root_u.total) * 100.0 if root_u.total else 0.0
+
+    # Cached du of known high-churn directories (refreshed every 30 min or on big drop)
+    cached = prev_state.get("dir_sizes_gib", {})
+    cached_at = float(prev_state.get("dir_sizes_at", 0.0))
+
+    samples: list[dict[str, float]] = list(prev_state.get("free_samples", []))
+    window_samples = [
+        s for s in samples if now - float(s.get("ts", 0.0)) <= STORAGE_DROP_WINDOW_S
+    ]
+    max_recent_free = max(
+        [float(s["free_gib"]) for s in window_samples] + [free_gib]
+    )
+    drop_10m_gib = round(max_recent_free - free_gib, 2)
+
+    if (now - cached_at >= HEAVY_DU_CACHE_S) or (drop_10m_gib >= 1.5) or not cached:
+        targets = {
+            "grok_sessions": Path.home() / ".grok/sessions",
+            "grok_worktrees": Path.home() / ".grok/worktrees",
+            "var_migrations": Path.home() / "var/migrations",
+            "var_scratch": Path.home() / "var/scratch",
+            "worktrees_wt": Path.home() / "wt",
+            "coredumps": Path("/var/lib/systemd/coredump"),
+        }
+        fresh: dict[str, float] = {}
+        for label, path in targets.items():
+            if not path.exists():
+                fresh[label] = 0.0
+                continue
+            try:
+                proc = subprocess.run(
+                    ["/usr/bin/du", "-xsB1", str(path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                first = (proc.stdout.strip().split() or ["0"])[0]
+                fresh[label] = round(int(first) / GiB, 2) if first.isdigit() else 0.0
+            except (subprocess.SubprocessError, OSError, ValueError):
+                fresh[label] = cached.get(label, 0.0)
+        cached = fresh
+        cached_at = now
+
+    return {
+        "root_total_gib": round(root_u.total / GiB, 2),
+        "root_used_gib": round(root_u.used / GiB, 2),
+        "root_free_gib": round(free_gib, 2),
+        "root_used_pct": round(used_pct, 1),
+        "boot_free_mib": round(boot_u.free / MiB, 1) if boot_u else None,
+        "drop_10m_gib": drop_10m_gib,
+        "hotspots_gib": cached,
+        "_dir_sizes_at": cached_at,
+    }
+
+
+def unit_active(unit: str, user: bool = False) -> str:
+    cmd = ["systemctl"] + (["--user"] if user else []) + ["is-active", unit]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=4, check=False)
+        return proc.stdout.strip() or "unknown"
+    except (subprocess.SubprocessError, OSError):
+        return "unknown"
+
+
+def failed_units(user: bool = False) -> list[str]:
+    cmd = (
+        ["systemctl"]
+        + (["--user"] if user else [])
+        + ["--failed", "--no-legend", "--plain", "--no-pager"]
+    )
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=4, check=False)
+        out: list[str] = []
+        for line in proc.stdout.splitlines():
+            toks = line.split()
+            if toks:
+                out.append(toks[0])
+        return out
+    except (subprocess.SubprocessError, OSError):
+        return []
+
+
+def has_active_build_lease() -> bool:
+    try:
+        proc = subprocess.run(
+            ["pgrep", "-f", "rg-x1gen11-profile run"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        return proc.returncode == 0 and bool(proc.stdout.strip())
+    except (subprocess.SubprocessError, OSError):
+        return False
+
+
+def log_and_notify(
+    key: str,
+    urgency: str,
+    title: str,
+    body: str,
+    alerts_sent: dict[str, float],
+    now: float,
+) -> bool:
+    try:
+        subprocess.run(
+            ["systemd-cat", "-t", "rg-health-guard", "-p", "warning" if urgency != "critical" else "err"],
+            input=f"[{key}] {title}: {body}\n",
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except (subprocess.SubprocessError, OSError):
+        pass
+
+    last = float(alerts_sent.get(key, 0.0))
+    if now - last < ALERT_COOLDOWN_S:
+        return False
+    alerts_sent[key] = now
+    notify = shutil.which("notify-send")
+    if notify:
+        try:
+            subprocess.run(
+                [notify, "-a", "rg-health-guard", "-u", urgency, title, body],
+                timeout=4,
+                check=False,
+            )
+        except (subprocess.SubprocessError, OSError):
+            pass
+    return True
+
+
+def step_down_to_cool_profile() -> tuple[bool, str]:
+    root_helper = "/usr/local/sbin/rg-x1gen11-profile-root"
+    user_helper = str(Path.home() / ".local/bin/rg-x1gen11-profile")
+    notes: list[str] = []
+    ok = False
+    if Path(root_helper).is_file():
+        r1 = subprocess.run(
+            ["sudo", "-n", root_helper, "memory-pressure"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if r1.returncode == 0:
+            ok = True
+            notes.append("root:memory-pressure")
+        else:
+            notes.append(f"root-rc={r1.returncode}")
+    if Path(user_helper).is_file():
+        r2 = subprocess.run(
+            [user_helper, "apply-user", "memory-pressure"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if r2.returncode == 0:
+            ok = True
+            notes.append("user:memory-pressure")
+    return ok, ",".join(notes)
+
+
+def load_state(path: Path) -> dict[str, Any]:
+    raw = read_text(path)
+    if not raw:
+        return {}
+    try:
+        val = json.loads(raw)
+        return val if isinstance(val, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def save_state(path: Path, state: dict[str, Any]) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def collect_snapshot(prev: dict[str, Any], now: float) -> dict[str, Any]:
+    cpu_c = read_cpu_temp_c()
+    nvme_c = read_nvme_temp_c()
+    fans = read_fans_rpm()
+    max_fan = max(fans) if fans else 0
+    rapl_uj = read_rapl_uj()
+    watts: float | None = None
+    prev_uj = prev.get("rapl_uj")
+    prev_ts = prev.get("ts")
+    if (
+        rapl_uj is not None
+        and isinstance(prev_uj, int)
+        and isinstance(prev_ts, (int, float))
+        and 0.5 < (now - float(prev_ts)) <= 600.0
+        and rapl_uj >= prev_uj
+    ):
+        watts = round(((rapl_uj - prev_uj) / 1_000_000.0) / (now - float(prev_ts)), 2)
+
+    power = read_power_policy()
+    load_psi = read_load_and_psi()
+    storage = read_storage(prev, now)
+    services = {
+        "oomd": unit_active("oomd.service"),
+        "systemd_oomd": unit_active("systemd-oomd.service"),
+        "tlp": unit_active("tlp.service"),
+        "mesh": unit_active("tailscale-leidarljos.service", user=True),
+        "failed_system": failed_units(user=False),
+        "failed_user": failed_units(user=True),
+    }
+
+    return {
+        "ts": round(now, 2),
+        "thermal": {
+            "cpu_c": cpu_c,
+            "nvme_c": nvme_c,
+            "fans_rpm": fans,
+            "max_fan_rpm": max_fan,
+            "pkg_watts": watts,
+            "_rapl_uj": rapl_uj,
+        },
+        "power": power,
+        "load": load_psi,
+        "storage": storage,
+        "services": services,
+    }
+
+
+def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -> tuple[list[str], list[str], dict[str, Any]]:
+    now = float(snap["ts"])
+    warnings: list[str] = []
+    actions: list[str] = []
+    alerts_sent: dict[str, float] = dict(prev.get("alerts_sent", {}))
+    hot_streak = int(prev.get("hot_streak", 0))
+    last_sweep = float(prev.get("last_sweep_at", 0.0))
+
+    cpu_c = snap["thermal"]["cpu_c"]
+    nvme_c = snap["thermal"]["nvme_c"]
+    max_fan = snap["thermal"]["max_fan_rpm"]
+    load1 = snap["load"]["load1"]
+    mem_avail = snap["load"]["mem_avail_gib"]
+    free_gib = snap["storage"]["root_free_gib"]
+    drop_10m = snap["storage"]["drop_10m_gib"]
+    rg_prof = snap["power"]["rg_profile"]
+    hwp_boost = snap["power"]["hwp_dynamic_boost"]
+
+    # 1. Thermal & fan noise check + automatic step-down off stuck boost profiles
+    is_hot_or_loud = (
+        (cpu_c is not None and cpu_c >= CPU_WARM_C)
+        or (max_fan >= FAN_HIGH_RPM)
+        or (max_fan >= 4000 and load1 >= LOAD_ELEVATED)
+    )
+    hot_streak = (hot_streak + 1) if is_hot_or_loud else 0
+
+    if cpu_c is not None and cpu_c >= CPU_CRIT_C:
+        warnings.append(f"CPU critical temp {cpu_c}C (fan {max_fan} RPM)")
+    elif is_hot_or_loud:
+        warnings.append(f"elevated thermal/fan: CPU {cpu_c}C, fan {max_fan} RPM, load1 {load1}")
+
+    if nvme_c is not None and nvme_c >= NVME_WARN_C:
+        warnings.append(f"NVMe temp {nvme_c}C >= {NVME_WARN_C}C")
+
+    boost_stuck = rg_prof in ("build-heavy", "focus") or hwp_boost == 1
+    if mutate and boost_stuck and not has_active_build_lease():
+        urgent = (cpu_c is not None and cpu_c >= CPU_CRIT_C) or (max_fan >= FAN_CRIT_RPM)
+        if urgent or hot_streak >= 2 or (rg_prof == "build-heavy" and max_fan >= 3800):
+            ok, detail = step_down_to_cool_profile()
+            if ok:
+                actions.append(f"stepped profile down to memory-pressure ({detail})")
+                log_and_notify(
+                    "thermal-stepdown",
+                    "normal",
+                    "Thermal/Fan Guard stepped down boost",
+                    f"CPU {cpu_c}C, fan {max_fan} RPM, load {load1} -> memory-pressure",
+                    alerts_sent,
+                    now,
+                )
+
+    if mutate and cpu_c is not None and cpu_c >= CPU_CRIT_C:
+        log_and_notify(
+            "cpu-crit",
+            "critical",
+            f"CPU temperature {cpu_c}C",
+            f"Fan {max_fan} RPM, load {load1}",
+            alerts_sent,
+            now,
+        )
+
+    # 2. Load / agent slice containment / OOM protection
+    if mutate and (load1 >= 4.0 or mem_avail < 8.0):
+        classify = Path.home() / ".local/bin/rg-agent-slice-classify"
+        if classify.is_file():
+            try:
+                subprocess.run([str(classify)], capture_output=True, timeout=8, check=False)
+                actions.append("classified stray agent processes into agent.slice")
+            except (subprocess.SubprocessError, OSError):
+                pass
+
+    if mem_avail < MEM_AVAIL_WARN_GIB:
+        warnings.append(f"low MemAvailable: {mem_avail} GiB")
+        if mutate:
+            log_and_notify(
+                "mem-low",
+                "critical",
+                f"Low memory: {mem_avail} GiB free",
+                f"Load {load1}, SwapFree {snap['load']['swap_free_gib']} GiB",
+                alerts_sent,
+                now,
+            )
+
+    for svc in ("oomd", "systemd_oomd", "tlp"):
+        if snap["services"][svc] != "active":
+            warnings.append(f"{svc} is {snap['services'][svc]}")
+            if mutate:
+                log_and_notify(
+                    f"svc-{svc}",
+                    "critical",
+                    f"Protection daemon {svc} inactive",
+                    f"State: {snap['services'][svc]}",
+                    alerts_sent,
+                    now,
+                )
+
+    if snap["services"]["failed_system"] or snap["services"]["failed_user"]:
+        warnings.append(
+            f"failed units: sys={snap['services']['failed_system']} user={snap['services']['failed_user']}"
+        )
+
+    # 3. Storage threshold & sudden growth spike check
+    if drop_10m >= STORAGE_DROP_ALERT_GIB:
+        top = sorted(
+            snap["storage"]["hotspots_gib"].items(), key=lambda kv: kv[1], reverse=True
+        )[:3]
+        top_str = ", ".join(f"{k}={v}G" for k, v in top)
+        warnings.append(f"sudden storage spike: -{drop_10m} GiB in <=10m ({top_str})")
+        if mutate:
+            log_and_notify(
+                "storage-spike",
+                "critical",
+                f"Storage dropped {drop_10m} GiB in 10 min",
+                f"Free: {free_gib} GiB ({snap['storage']['root_used_pct']}% used). Top: {top_str}",
+                alerts_sent,
+                now,
+            )
+
+    if free_gib < STORAGE_CRIT_FREE_GIB:
+        warnings.append(f"CRITICAL low disk free: {free_gib} GiB ({snap['storage']['root_used_pct']}%)")
+        if mutate:
+            log_and_notify(
+                "storage-crit",
+                "critical",
+                f"Disk critically full: {free_gib} GiB free",
+                f"Root {snap['storage']['root_used_pct']}% full",
+                alerts_sent,
+                now,
+            )
+    elif free_gib < STORAGE_WARN_FREE_GIB:
+        warnings.append(
+            f"low disk free: {free_gib} GiB ({snap['storage']['root_used_pct']}% used)"
+        )
+        if mutate:
+            top = sorted(
+                snap["storage"]["hotspots_gib"].items(), key=lambda kv: kv[1], reverse=True
+            )[:3]
+            top_str = ", ".join(f"{k}={v}G" for k, v in top)
+            log_and_notify(
+                "storage-warn",
+                "normal",
+                f"Disk space low: {free_gib} GiB free ({snap['storage']['root_used_pct']}%)",
+                f"Largest tracked trees: {top_str}",
+                alerts_sent,
+                now,
+            )
+
+    if mutate and free_gib < STORAGE_SWEEP_FREE_GIB and (now - last_sweep >= SWEEP_COOLDOWN_S):
+        try:
+            subprocess.run(
+                ["systemctl", "--user", "start", "--no-block", "rg-space-sweep.service"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            last_sweep = now
+            actions.append("triggered rg-space-sweep.service (--no-block)")
+        except (subprocess.SubprocessError, OSError):
+            pass
+
+    samples: list[dict[str, float]] = [
+        s
+        for s in prev.get("free_samples", [])
+        if now - float(s.get("ts", 0.0)) <= 3600.0
+    ]
+    samples.append({"ts": round(now, 2), "free_gib": snap["storage"]["root_free_gib"]})
+
+    next_state = {
+        "ts": snap["ts"],
+        "rapl_uj": snap["thermal"]["_rapl_uj"],
+        "hot_streak": hot_streak,
+        "last_sweep_at": last_sweep,
+        "alerts_sent": alerts_sent,
+        "free_samples": samples[-60:],
+        "dir_sizes_gib": snap["storage"]["hotspots_gib"],
+        "dir_sizes_at": snap["storage"]["_dir_sizes_at"],
+        "last_warnings": warnings,
+        "last_actions": actions,
+    }
+    return warnings, actions, next_state
+
+
+def format_human(snap: dict[str, Any], warnings: list[str], actions: list[str]) -> str:
+    t = snap["thermal"]
+    p = snap["power"]
+    l = snap["load"]
+    s = snap["storage"]
+    svc = snap["services"]
+    watts_s = f"{t['pkg_watts']}W" if t["pkg_watts"] is not None else "n/a"
+    fans_s = "/".join(str(r) for r in t["fans_rpm"]) + " RPM" if t["fans_rpm"] else "0 RPM"
+    hotspots = ", ".join(
+        f"{k}={v}G"
+        for k, v in sorted(s["hotspots_gib"].items(), key=lambda kv: kv[1], reverse=True)
+        if v >= 0.25
+    )
+    lines = [
+        f"thermal : CPU {t['cpu_c']}C | NVMe {t['nvme_c']}C | fans {fans_s} | pkg {watts_s}",
+        f"power   : rg_profile={p['rg_profile']} | acpi={p['platform_profile']} | epp={p['epp']} | hwp_boost={p['hwp_dynamic_boost']} | max={p['scaling_max_mhz']}MHz",
+        f"load    : {l['load1']} / {l['load5']} / {l['load15']} | MemAvail {l['mem_avail_gib']}/{l['mem_total_gib']} GiB | SwapFree {l['swap_free_gib']}/{l['swap_total_gib']} GiB | PSI cpu={l['psi']['cpu'].get('some_avg10', 0)}% mem={l['psi']['memory'].get('some_avg10', 0)}% io={l['psi']['io'].get('some_avg10', 0)}%",
+        f"storage : / {s['root_free_gib']} GiB free of {s['root_total_gib']} GiB ({s['root_used_pct']}% used, 10m delta -{s['drop_10m_gib']} GiB) | /boot {s['boot_free_mib']} MiB free",
+        f"hotspots: {hotspots or 'none'}",
+        f"daemons : oomd={svc['oomd']} systemd-oomd={svc['systemd_oomd']} tlp={svc['tlp']} mesh={svc['mesh']}",
+    ]
+    if actions:
+        lines.append("actions : " + "; ".join(actions))
+    if warnings:
+        lines.append("warnings: " + "; ".join(warnings))
+    else:
+        lines.append("status  : healthy")
+    return "\n".join(lines)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Laptop thermal, fan, load, and storage watchdog")
+    parser.add_argument("cmd", nargs="?", default="status", choices=("status", "check"))
+    parser.add_argument("--json", action="store_true", help="Emit JSON output")
+    args = parser.parse_args()
+
+    sdir = runtime_state_dir()
+    spath = sdir / "state.json"
+    prev = load_state(spath)
+    now = time.time()
+    snap = collect_snapshot(prev, now)
+    mutate = args.cmd == "check"
+    warnings, actions, next_state = evaluate_and_act(snap, prev, mutate=mutate)
+    if mutate or not spath.exists():
+        save_state(spath, next_state)
+
+    clean_snap = json.loads(json.dumps(snap))
+    clean_snap["thermal"].pop("_rapl_uj", None)
+    clean_snap["storage"].pop("_dir_sizes_at", None)
+    clean_snap["warnings"] = warnings
+    clean_snap["actions"] = actions
+
+    if args.json:
+        print(json.dumps(clean_snap, indent=2, sort_keys=True))
+    else:
+        print(format_human(clean_snap, warnings, actions))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

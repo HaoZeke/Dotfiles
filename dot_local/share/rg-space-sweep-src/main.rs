@@ -102,6 +102,8 @@ enum Category {
     Java,
     /// Generated out-of-source Meson and CMake build trees.
     Native,
+    /// Direct children of a past `$HOME/var/scratch/YYYY-MM` directory.
+    Scratch,
 }
 
 impl Category {
@@ -116,6 +118,7 @@ impl Category {
             Self::Go => "go",
             Self::Java => "java",
             Self::Native => "native",
+            Self::Scratch => "scratch",
         }
     }
 
@@ -132,6 +135,7 @@ impl Category {
                 Self::Go,
                 Self::Java,
                 Self::Native,
+                Self::Scratch,
             ]),
             "rust" => Ok(vec![Self::Rust]),
             "python" => Ok(vec![Self::Python]),
@@ -142,6 +146,7 @@ impl Category {
             "go" => Ok(vec![Self::Go]),
             "java" => Ok(vec![Self::Java]),
             "native" => Ok(vec![Self::Native]),
+            "scratch" => Ok(vec![Self::Scratch]),
             other => Err(format!("unknown category: {other}")),
         }
     }
@@ -363,7 +368,7 @@ fn ensure_script_parent(path: &Path) -> Result<(), String> {
 
 fn usage() -> &'static str {
     "\
-usage: rg-space-sweep [--target local|NAME] [--target-config PATH] [--json] [report|clean|auto-clean|snapshots|pressure] [--dry-run] [--yes] [--aggressive] [--limit N] [--min-free-gb N] [--min-age-days N] [--script-path PATH] [default|all|rust|python|pixi|tox|venv|js|go|java|native]
+usage: rg-space-sweep [--target local|NAME] [--target-config PATH] [--json] [report|clean|auto-clean|snapshots|pressure] [--dry-run] [--yes] [--aggressive] [--limit N] [--min-free-gb N] [--min-age-days N] [--script-path PATH] [default|all|rust|python|pixi|tox|venv|js|go|java|native|scratch]
        rg-space-sweep target list|show NAME|check NAME [--json] [--target-config PATH]
 
 report
@@ -396,7 +401,13 @@ default
     rust python tox
 
 all
-    default + pixi + venv + js + go + java + native"
+    default + pixi + venv + js + go + java + native + scratch
+
+scratch
+    Each child of $HOME/var/scratch/YYYY-MM when that month is already over.
+    The current month is never a candidate. A child touched this month stays,
+    including one that still sits inside an older month directory. Scratch
+    copies stay eligible when they contain a Git checkout."
 }
 
 fn parse_args() -> Result<Options, String> {
@@ -1662,7 +1673,12 @@ fn reclaim_artifact(path: &Path, rtrash: &Path) -> Result<bool, String> {
         .output()
         .map_err(|e| format!("rtrash put failed: {e}"))?;
     if !put.status.success() {
-        return Err(format!("rtrash put failed; retained {}", scope.display()));
+        eprintln!(
+            "skipping {}: rtrash put failed; retained {}",
+            path.display(),
+            scope.display()
+        );
+        return Ok(false);
     }
     let purge = Command::new(rtrash)
         .args(["empty", "--plain", "--trash-dir"])
@@ -1671,7 +1687,12 @@ fn reclaim_artifact(path: &Path, rtrash: &Path) -> Result<bool, String> {
         .output()
         .map_err(|e| format!("rtrash scoped purge failed: {e}"))?;
     if !purge.status.success() {
-        return Err(format!("rtrash purge failed; retained {}", scope.display()));
+        eprintln!(
+            "skipping {}: rtrash purge failed; retained {}",
+            path.display(),
+            scope.display()
+        );
+        return Ok(false);
     }
     // Only empty control directories created by this operation are removed.
     // Unexpected contents remain available for inspection rather than being
@@ -1753,7 +1774,7 @@ fn fixed_paths_for(home: &Path, category: Category) -> Vec<PathBuf> {
             home.join(".local/share/hatch"),
         ],
         Category::Pixi => vec![home.join(".cache/rattler/cache")],
-        Category::Tox | Category::Venv | Category::Native => Vec::new(),
+        Category::Tox | Category::Venv | Category::Native | Category::Scratch => Vec::new(),
         Category::Js => vec![home.join(".npm")],
         Category::Go => vec![home.join(".cache/go-build"), home.join(".cache/go-mod")],
         Category::Java => vec![home.join(".gradle/caches"), home.join(".m2/repository")],
@@ -1818,6 +1839,167 @@ fn is_stale(path: &Path, days: u64, now: u64) -> bool {
         // An unreadable tree is not a tree we should be deleting unattended.
         Err(_) => false,
     }
+}
+
+fn local_year_month(secs: i64) -> Option<(i32, u8)> {
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let stamp = secs;
+    if unsafe { libc::localtime_r(&stamp, &mut tm) }.is_null() {
+        return None;
+    }
+    let month = tm.tm_mon + 1;
+    if !(1..=12).contains(&month) {
+        return None;
+    }
+    Some((tm.tm_year + 1900, month as u8))
+}
+
+fn start_of_local_month(secs: i64) -> Option<i64> {
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let stamp = secs;
+    if unsafe { libc::localtime_r(&stamp, &mut tm) }.is_null() {
+        return None;
+    }
+    tm.tm_mday = 1;
+    tm.tm_hour = 0;
+    tm.tm_min = 0;
+    tm.tm_sec = 0;
+    tm.tm_isdst = -1;
+    let start = unsafe { libc::mktime(&mut tm) };
+    if start < 0 {
+        None
+    } else {
+        Some(start)
+    }
+}
+
+/// `YYYY-MM` with a real month. Anything else is not a scratch month.
+fn parse_year_month(name: &str) -> Option<(i32, u8)> {
+    let (year, month) = name.split_once('-')?;
+    if year.len() != 4
+        || month.len() != 2
+        || !year.bytes().all(|byte| byte.is_ascii_digit())
+        || !month.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let year: i32 = year.parse().ok()?;
+    let month: u8 = month.parse().ok()?;
+    if !(1..=12).contains(&month) {
+        None
+    } else {
+        Some((year, month))
+    }
+}
+
+fn is_earlier_month(month: (i32, u8), now: (i32, u8)) -> bool {
+    month < now
+}
+
+fn entry_year_month(path: &Path) -> Option<(i32, u8)> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    let secs = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    local_year_month(secs as i64)
+}
+
+/// True when nothing under `path` is newer than `cutoff` seconds.
+fn unchanged_since(path: &Path, cutoff: u64) -> bool {
+    let args = vec![
+        path.as_os_str().to_os_string(),
+        OsString::from("-xdev"),
+        OsString::from("-newermt"),
+        OsString::from(format!("@{cutoff}")),
+        OsString::from("-print"),
+        OsString::from("-quit"),
+    ];
+    match Command::new(FIND_BIN).args(&args).output() {
+        Ok(output) => output.status.success() && output.stdout.is_empty(),
+        Err(_) => false,
+    }
+}
+
+/// A direct child of `$HOME/var/scratch/YYYY-MM` for a month that is over.
+fn scratch_child_is_eligible(home: &Path, path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Some(month_name) = parent.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let Some(month) = parse_year_month(month_name) else {
+        return false;
+    };
+    if parent.parent() != Some(home.join("var/scratch").as_path()) {
+        return false;
+    }
+    let Some(now) = now_unix().and_then(|secs| local_year_month(secs as i64)) else {
+        return false;
+    };
+    is_earlier_month(month, now)
+}
+
+/// Children of past scratch months. The month directory itself stays, and so
+/// does anything whose own timestamp is already in the current month.
+fn collect_dated_scratch(
+    home: &Path,
+    seen: &mut BTreeSet<PathBuf>,
+) -> Result<Vec<Candidate>, String> {
+    let root = home.join("var/scratch");
+    if !root.is_dir() {
+        return Ok(Vec::new());
+    }
+    let now = local_year_month(now_unix().ok_or("cannot read the clock")? as i64)
+        .ok_or("cannot read the local month")?;
+    let mut found = Vec::new();
+    let months = fs::read_dir(&root).map_err(|err| format!("read {}: {err}", root.display()))?;
+    for month in months.flatten() {
+        let Some(name) = month.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(year_month) = parse_year_month(&name) else {
+            continue;
+        };
+        if !is_earlier_month(year_month, now) {
+            continue;
+        }
+        let month_path = month.path();
+        let Ok(meta) = fs::symlink_metadata(&month_path) else {
+            continue;
+        };
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(children) = fs::read_dir(&month_path) else {
+            continue;
+        };
+        for child in children.flatten() {
+            let path = child.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let Some(touched) = entry_year_month(&path) else {
+                continue;
+            };
+            if !is_earlier_month(touched, now) || !seen.insert(path.clone()) {
+                continue;
+            }
+            found.push(Candidate {
+                category: Category::Scratch,
+                path,
+                age_gated: true,
+            });
+        }
+    }
+    Ok(found)
 }
 
 /// Drop candidates touched within `days` days. Zero is a no-op.
@@ -1964,6 +2146,10 @@ fn collect_candidates(home: &Path, categories: &[Category]) -> Result<Vec<Candid
                 }
             }
         }
+    }
+
+    if categories.contains(&Category::Scratch) {
+        entries.extend(collect_dated_scratch(home, &mut seen)?);
     }
 
     // JS node_modules/.cache under project roots only.
@@ -2265,6 +2451,7 @@ fn safe_to_remove(home: &Path, entry: &Candidate) -> bool {
                 || entry.path.ends_with(Path::new(".m2/repository"))
         }
         Category::Native => validate_native_build(&entry.path).is_ok(),
+        Category::Scratch => scratch_child_is_eligible(home, &entry.path),
     }
 }
 
@@ -2307,6 +2494,8 @@ fn clean_entries(
         return Err(format!("all {skipped} cleanup candidate(s) failed safety checks"));
     }
 
+    let mut reclaimed = 0usize;
+    let mut reclaim_failed = 0usize;
     for entry in ready {
         if !safe_to_remove(home, entry) {
             skipped += 1;
@@ -2326,13 +2515,21 @@ fn clean_entries(
             entry.category.label(),
             display_path(home, &entry.path)
         );
-        if !reclaim_artifact(&entry.path, &rtrash)? {
+        if reclaim_artifact(&entry.path, &rtrash)? {
+            reclaimed += 1;
+        } else {
             skipped += 1;
+            reclaim_failed += 1;
         }
     }
 
     if skipped > 0 {
         eprintln!("{skipped} artifact(s) skipped");
+    }
+    if reclaim_failed > 0 && reclaimed == 0 {
+        return Err(format!(
+            "{reclaim_failed} artifact(s) could not be reclaimed"
+        ));
     }
     Ok(())
 }
@@ -2345,7 +2542,18 @@ fn clean_entries(
 /// dependencies by design and are always re-fetchable, so the repository
 /// check does not apply to them.
 fn check_entry(entry: &Candidate, min_age_days: u64, again: bool) -> Result<(), String> {
-    if entry.age_gated {
+    if entry.category == Category::Scratch {
+        let now = now_unix().ok_or("cannot establish cleanup age")?;
+        let start = start_of_local_month(now as i64).ok_or("cannot establish the current month")?;
+        if !unchanged_since(&entry.path, start as u64) {
+            return Err(format!(
+                "scratch entry was touched this month: {}",
+                entry.path.display()
+            ));
+        }
+    }
+    // Dated scratch is a copy by construction, Git checkout included.
+    if entry.age_gated && entry.category != Category::Scratch {
         verify_untracked_artifact(&entry.path)?;
     }
     verify_artifact_not_open(&entry.path)?;
@@ -3052,6 +3260,7 @@ mod tests {
                 Category::Go,
                 Category::Java,
                 Category::Native,
+                Category::Scratch,
             ]
         );
     }
@@ -3454,5 +3663,83 @@ mod tests {
             age_gated: true,
         }];
         assert_eq!(filter_by_age(candidates, 0).len(), 1);
+    }
+
+    #[test]
+    fn scratch_month_names_reject_the_current_month_and_junk() {
+        assert_eq!(parse_year_month("2026-11"), Some((2026, 11)));
+        assert_eq!(parse_year_month("2026-13"), None);
+        assert_eq!(parse_year_month("scratch"), None);
+        assert!(is_earlier_month((2026, 11), (2026, 12)));
+        assert!(!is_earlier_month((2026, 12), (2026, 12)));
+        let all = Category::expand("all").expect("all expands");
+        assert!(all.contains(&Category::Scratch));
+        assert!(!Category::expand("default").unwrap().contains(&Category::Scratch));
+    }
+
+    #[test]
+    fn dated_scratch_keeps_this_month_and_fresh_children() {
+        let home = std::env::temp_dir().join(format!(
+            "rg-space-sweep-scratch-{}-{}",
+            std::process::id(),
+            now_unix().expect("clock")
+        ));
+        let _ = fs::remove_dir_all(&home);
+        let now = local_year_month(now_unix().expect("clock") as i64).expect("month");
+        let current = format!("{:04}-{:02}", now.0, now.1);
+        let past = if now.1 == 1 {
+            format!("{:04}-12", now.0 - 1)
+        } else {
+            format!("{:04}-{:02}", now.0, now.1 - 1)
+        };
+        let old = home.join("var/scratch").join(&past).join("old-build");
+        let fresh = home.join("var/scratch").join(&past).join("fresh");
+        let live = home.join("var/scratch").join(&current).join("live");
+        fs::create_dir_all(&old).expect("old scratch");
+        fs::write(old.join("a"), b"a").expect("old file");
+        fs::create_dir_all(&fresh).expect("fresh scratch");
+        fs::create_dir_all(&live).expect("current scratch");
+        let old_secs = now_unix().expect("clock") as i64 - 40 * 86_400;
+        let c_path = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(
+            old.as_os_str(),
+        ))
+        .expect("path");
+        let times = [
+            libc::timeval {
+                tv_sec: old_secs,
+                tv_usec: 0,
+            },
+            libc::timeval {
+                tv_sec: old_secs,
+                tv_usec: 0,
+            },
+        ];
+        assert_eq!(unsafe { libc::utimes(c_path.as_ptr(), times.as_ptr()) }, 0);
+
+        let mut seen = BTreeSet::new();
+        let found = collect_dated_scratch(&home, &mut seen).expect("collect scratch");
+        let names: Vec<_> = found
+            .iter()
+            .map(|candidate| {
+                candidate
+                    .path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(names, vec!["old-build".to_string()]);
+        assert!(scratch_child_is_eligible(&home, &old));
+        // A fresh child of a past month is a legal path; collection drops it
+        // because its own timestamp is in the current month.
+        assert!(scratch_child_is_eligible(&home, &fresh));
+        assert!(!scratch_child_is_eligible(&home, &live));
+        assert!(!scratch_child_is_eligible(
+            &home,
+            &home.join("var/scratch").join(&past)
+        ));
+
+        let _ = fs::remove_dir_all(&home);
     }
 }

@@ -182,21 +182,82 @@ for path in /proc/acpi/ibm/thermal /proc/acpi/ibm/fan; do
     fi
 done
 
+resolve_baseline_file() {
+    local candidate script_dir
+    script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+    if [[ -n ${RG_TLP_BASELINE:-} && -r ${RG_TLP_BASELINE} ]]; then
+        printf '%s\n' "$RG_TLP_BASELINE"
+        return 0
+    fi
+    for candidate in "$script_dir/rg-tlp-baseline" "$script_dir/executable_rg-tlp-baseline" "$(command -v rg-tlp-baseline 2>/dev/null || true)"; do
+        [[ -n $candidate && -x $candidate ]] || continue
+        if out=$("$candidate" --path 2>/dev/null) && [[ -r $out ]]; then
+            printf '%s\n' "$out"
+            return 0
+        fi
+    done
+    for candidate in \
+        "$HOME/.local/share/rgx1gen11/tlp-00-base.conf" \
+        "$script_dir/../share/rgx1gen11/tlp-00-base.conf" \
+        "$script_dir/../../dot_local/share/rgx1gen11/tlp-00-base.conf"; do
+        [[ -r $candidate ]] || continue
+        printf '%s\n' "$candidate"
+        return 0
+    done
+    return 1
+}
+
+baseline_key_value() {
+    local file=$1 key=$2 line value found=0
+    while IFS= read -r line; do
+        line=${line%%#*}
+        if [[ $line =~ ^[[:space:]]*$key[[:space:]]*=[[:space:]]*([^[:space:]]+) ]]; then
+            value=${BASH_REMATCH[1]}
+            found=1
+        fi
+    done <"$file"
+    (( found == 1 )) || return 1
+    printf '%s\n' "$value"
+}
+
+check_tlp_config_unset() {
+    local key=$1 live
+    if live=$(tlp_config_value "$key"); then
+        printf '%s=%s\n' "$key" "$live"
+        fail "TLP $key live=$live expected=<unset>"
+    else
+        printf '%s=<unset>\n' "$key"
+        pass "TLP $key stays unset as required by daily baseline"
+    fi
+}
+
 printf '\n== TLP profile config ==\n'
-check_tlp_config_key CPU_SCALING_GOVERNOR_ON_AC powersave
-check_tlp_config_key CPU_SCALING_GOVERNOR_ON_BAT powersave
-check_tlp_config_key CPU_ENERGY_PERF_POLICY_ON_AC power
-check_tlp_config_key CPU_ENERGY_PERF_POLICY_ON_BAT power
-check_tlp_config_key CPU_MAX_PERF_ON_AC 70
-check_tlp_config_key CPU_MAX_PERF_ON_BAT 60
-check_tlp_config_key CPU_SCALING_MAX_FREQ_ON_AC 1200000
-check_tlp_config_key CPU_SCALING_MAX_FREQ_ON_BAT 1000000
-check_tlp_config_key CPU_BOOST_ON_AC 0
-check_tlp_config_key CPU_BOOST_ON_BAT 0
-check_tlp_config_key CPU_HWP_DYN_BOOST_ON_AC 0
-check_tlp_config_key CPU_HWP_DYN_BOOST_ON_BAT 0
-check_tlp_config_key PLATFORM_PROFILE_ON_AC low-power
-check_tlp_config_key PLATFORM_PROFILE_ON_BAT low-power
+if baseline_file=$(resolve_baseline_file); then
+    printf 'baseline: %s\n' "$baseline_file"
+    for key in \
+        CPU_SCALING_GOVERNOR_ON_AC \
+        CPU_SCALING_GOVERNOR_ON_BAT \
+        CPU_ENERGY_PERF_POLICY_ON_AC \
+        CPU_ENERGY_PERF_POLICY_ON_BAT \
+        CPU_MAX_PERF_ON_AC \
+        CPU_MAX_PERF_ON_BAT \
+        CPU_SCALING_MAX_FREQ_ON_AC \
+        CPU_SCALING_MAX_FREQ_ON_BAT \
+        CPU_BOOST_ON_AC \
+        CPU_BOOST_ON_BAT \
+        CPU_HWP_DYN_BOOST_ON_AC \
+        CPU_HWP_DYN_BOOST_ON_BAT \
+        PLATFORM_PROFILE_ON_AC \
+        PLATFORM_PROFILE_ON_BAT; do
+        if expected=$(baseline_key_value "$baseline_file" "$key"); then
+            check_tlp_config_key "$key" "$expected"
+        elif [[ $key == CPU_SCALING_MAX_FREQ_ON_AC ]]; then
+            check_tlp_config_unset "$key"
+        fi
+    done
+else
+    fail "canonical TLP baseline file not found via rg-tlp-baseline"
+fi
 
 printf '\n== service ownership ==\n'
 tlp_active=$(systemctl_state is-active tlp.service || true)

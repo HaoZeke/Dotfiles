@@ -187,7 +187,7 @@ candidate_is_stale() {
   [[ "$days" =~ ^[0-9]+$ ]] || return 1
   [[ "$days" == "0" ]] && return 0
   name="${path##*/}"
-  if [[ "$category" != native ]]; then
+  if [[ "$category" != native && "$category" != scratch ]]; then
     case "$name" in
       target|target-nomount|.venv|.tox|.pytest_cache|.mypy_cache|.ruff_cache|.hypothesis) ;;
       .cache) [[ "${path%/*}" == */node_modules ]] || return 0 ;;
@@ -299,6 +299,23 @@ filter_candidates() {
   mv -- "$output" "$CANDIDATES"
 }
 
+add_dated_scratch() {
+  local root="$HOME_DIR/var/scratch" month name child now_ym touched
+  [[ -d "$root" && ! -L "$root" ]] || return 0
+  now_ym="$(date +%Y-%m)" || return 0
+  for month in "$root"/*; do
+    [[ -d "$month" && ! -L "$month" ]] || continue
+    name="${month##*/}"
+    [[ "$name" =~ ^[0-9]{4}-(0[1-9]|1[0-2])$ && "$name" < "$now_ym" ]] || continue
+    while IFS= read -r -d '' child; do
+      [[ -e "$child" && ! -L "$child" ]] || continue
+      touched="$(date -d "@$(stat -c %Y "$child")" +%Y-%m)" || continue
+      [[ "$touched" < "$now_ym" ]] || continue
+      add_candidate scratch "$child"
+    done < <(find "$month" -mindepth 1 -maxdepth 1 ! -type l -print0)
+  done
+}
+
 add_fixed() {
   local category="$1"
   shift
@@ -351,6 +368,9 @@ collect_candidates() {
         ;;
       native)
         need_native=1
+        ;;
+      scratch)
+        add_dated_scratch
         ;;
       *)
         echo "unknown category in remote script: $category" >&2
@@ -572,10 +592,31 @@ safe_to_remove() {
     native)
       validate_native_build "$path"
       ;;
+    scratch)
+      local month now_ym
+      [[ -e "$path" && ! -L "$path" ]] || return 1
+      parent="$(dirname "$path")"
+      month="$(basename "$parent")"
+      now_ym="$(date +%Y-%m)"
+      [[ "$(dirname "$parent")" == "$HOME_DIR/var/scratch" ]] || return 1
+      [[ "$month" =~ ^[0-9]{4}-(0[1-9]|1[0-2])$ && "$month" < "$now_ym" ]]
+      ;;
     *)
       return 1
       ;;
   esac
+}
+
+# Git checkouts inside dated scratch are copies. Skip the tracking refusal
+# that protects a build directory which still holds source.
+cleanup_checks() {
+  local category="$1" path="$2"
+  if [[ "$category" == scratch ]]; then
+    verify_artifact_not_open "$path" && verify_artifact_mounts "$path" && candidate_is_stale "$path" "$category"
+  else
+    verify_untracked_artifact "$path" && verify_artifact_not_open "$path" &&
+      verify_artifact_mounts "$path" && candidate_is_stale "$path" "$category"
+  fi
 }
 
 clean_paths() {
@@ -594,16 +635,15 @@ clean_paths() {
       echo "refusing to remove unexpected path: $path" >&2
       exit 65
     fi
-    verify_untracked_artifact "$path" && verify_artifact_not_open "$path" &&
-      verify_artifact_mounts "$path" && candidate_is_stale "$path" "$category" || {
+    cleanup_checks "$category" "$path" || {
       echo "refusing active, tracked, recent, or unverified artifact: $path" >&2; exit 65;
     }
   done < "$SORTED"
 
+  local failed=0 removed=0
   while IFS=$'\t' read -r size category path; do
     [[ -n "${path:-}" ]] || continue
-    safe_to_remove "$category" "$path" && verify_untracked_artifact "$path" &&
-      verify_artifact_not_open "$path" && verify_artifact_mounts "$path" && candidate_is_stale "$path" "$category" || {
+    safe_to_remove "$category" "$path" && cleanup_checks "$category" "$path" || {
         echo "artifact changed before cleanup: $path" >&2; exit 65;
       }
     label="$(format_bytes "$size")"
@@ -621,15 +661,27 @@ clean_paths() {
     [[ -z "$(find "$scope" -mindepth 1 -print -quit)" ]] || exit 65
     # This fresh private scope contains only this operation's entries.
     # A failed put retains its partial scope and never requests a purge.
-    "$rtrash" put --trash-dir "$scope" --json -rf -- "$path" >/dev/null || exit 65
-    "$rtrash" empty --plain --trash-dir "$scope" --json >/dev/null || exit 65
+    if ! "$rtrash" put --trash-dir "$scope" --json -rf -- "$path" >/dev/null; then
+      echo "rtrash put failed; retained $scope" >&2
+      failed=1
+      continue
+    fi
+    if ! "$rtrash" empty --plain --trash-dir "$scope" --json >/dev/null; then
+      echo "rtrash purge failed; retained $scope" >&2
+      failed=1
+      continue
+    fi
     # Empty control directories belong to this operation; unexpected
     # contents stay in place rather than entering a wider removal pass.
     rmdir -- "$scope/files" "$scope/info" "$scope" 2>/dev/null || true
     after="$(df -B1 --output=avail "$parent" | awk 'NR==2 {print $1}')"
     [[ "$after" =~ ^[0-9]+$ ]] || exit 65
     printf 'post-clean free=%s (%s bytes observed change)\n' "$(format_bytes "$after")" "$((after-before))"
+    removed=$((removed + 1))
   done < "$SORTED"
+  if (( failed > 0 && removed == 0 )); then
+    exit 65
+  fi
 }
 
 pressure_text() {
