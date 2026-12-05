@@ -73,8 +73,8 @@ fi
 # A launcher symlinked out of a checkout binds the file, not the repository.
 dry="$(RG_AGENT_SANDBOX_DRY_RUN=1 sbx_run -- true)"
 for link in "$HOME/.local/bin"/*; do
-    [ -L "$link" ] || continue
-    t="$(readlink -f -- "$link")"
+    [ -L "$link" ] && [ -e "$link" ] || continue
+    t="$(readlink -f -- "$link")" || continue
     d="$(dirname -- "$t")"
     while [ "$d" != "$HOME" ] && [ "$d" != / ]; do
         if [ -e "$d/.git" ]; then
@@ -102,8 +102,8 @@ esac
 # bound along with the venv.
 venv_tool=""
 for link in "$HOME/.local/bin"/*; do
-    [ -L "$link" ] || continue
-    t="$(readlink -f -- "$link")"
+    [ -L "$link" ] && [ -e "$link" ] || continue
+    t="$(readlink -f -- "$link")" || continue
     [ -e "$(dirname -- "$t")/../pyvenv.cfg" ] && { venv_tool="$link"; break; }
 done
 if [ -n "$venv_tool" ]; then
@@ -160,11 +160,11 @@ for _ in range(4):
 ' "$echo_port" &
 echo_pid=$!
 sleep 0.3
-out="$(RG_AGENT_SANDBOX_DOOR_PORT="$echo_port" sbx_run --net door -- python3 -I -c "$doorprobe" "$echo_port" 2>&1 || true)"
+out="$(TMPDIR="$work" RG_AGENT_SANDBOX_DOOR_PORT="$echo_port" sbx_run --net door -- python3 -I -c "$doorprobe" "$echo_port" 2>&1 || true)"
 kill "$echo_pid" 2>/dev/null || true
 case "$out" in *"door Eping"*) pass "door: loopback port reaches the host door" ;; *) bad "door: $out" ;; esac
 case "$out" in *"direct closed"*) pass "door: no other route" ;; *) bad "door: direct route ($out)" ;; esac
-leftover="$( (ls -d "${TMPDIR:-/tmp}"/rg-agent-sandbox-door.* 2>/dev/null || true) | wc -l)"
+leftover="$( (ls -d "$work"/rg-agent-sandbox-door.* 2>/dev/null || true) | wc -l)"
 [ "$leftover" -eq 0 ] && pass "door: bridge directory removed" || bad "door: $leftover bridge directories left"
 
 # The git gates come along: the shim is first on PATH and the shared hooks

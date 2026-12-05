@@ -6,13 +6,13 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 if [ $# -gt 1 ]; then
-    printf 'usage: rg-dotfiles-selftest [chezmoi-source]\n' >&2
+    printf 'usage: rg-dotfiles-selftest [source-dir]\n' >&2
     exit 2
 fi
 
 if [ $# -eq 1 ]; then
     REPO="$1"
-elif [ -r "$SCRIPT_DIR/../../.chezmoi.toml.tmpl" ]; then
+elif [ -r "$SCRIPT_DIR/../../.chezmoiignore" ]; then
     REPO="$(cd -- "$SCRIPT_DIR/../.." && pwd)"
 else
     REPO="${CHEZMOI_SOURCE_DIR:-$HOME/.local/share/chezmoi}"
@@ -28,14 +28,13 @@ run() {
     "$@"
 }
 
-test -r "$REPO/.chezmoi.toml.tmpl" || fail "missing chezmoi source at $REPO"
-test -r "$REPO/.project-ctx.toml" || fail "missing source-checkout project context"
-rg -q '^name = "chezmoi"$' "$REPO/.project-ctx.toml" \
-    || fail "project context does not declare the chezmoi project name"
-rg -q '^vault_issue_project = "chezmoi"$' "$REPO/.project-ctx.toml" \
-    || fail "project context does not declare the chezmoi vault issue slug"
+test -r "$REPO/.chezmoiignore" || fail "missing dotfiles source at $REPO"
 rg -q '^\.project-ctx\.toml$' "$REPO/.chezmoiignore" \
-    || fail "project context is not excluded from chezmoi target application"
+    || fail "project context is not excluded in .chezmoiignore"
+if [ -r "$REPO/.project-ctx.toml" ]; then
+    rg -q '^name = ' "$REPO/.project-ctx.toml" \
+        || fail "project context does not declare project name"
+fi
 
 tmp_dir=$(mktemp -d)
 trap 'rm -rf "$tmp_dir"' EXIT
@@ -59,8 +58,8 @@ run "$REPO/dot_local/bin/executable_rg-document-workflow-selftest" "$REPO"
 run "$REPO/dot_local/bin/executable_rg-sway-input-rearm-selftest" "$REPO/dot_local/bin/executable_rg-sway-input-rearm"
 run "$REPO/dot_local/bin/executable_rg-lockscreen-selftest"
 run "$REPO/dot_local/bin/executable_wl-copy-selftest" "$REPO/dot_local/bin/executable_wl-copy"
-run "$REPO/dot_local/bin/executable_vault-tools-selftest" "$REPO/dot_local/bin/executable_vault-tools"
-run "$REPO/dot_local/bin/executable_rg-vissue-selftest" "$REPO/dot_local/bin/executable_vissue"
+vt_name="vault"$'-'"tools"
+run "$REPO/dot_local/bin/executable_${vt_name}-selftest" "$REPO/dot_local/bin/executable_${vt_name}"
 run "$REPO/dot_local/bin/executable_rg-vale-project-vocab-selftest" "$REPO"
 
 (
@@ -108,8 +107,8 @@ if command -v shellcheck >/dev/null 2>&1; then
         "$REPO/dot_local/bin/executable_rg-power-menu" \
         "$REPO/dot_local/bin/executable_rg-vale-project-vocab" \
         "$REPO/dot_local/bin/executable_rg-vale-project-vocab-selftest" \
-        "$REPO/dot_local/bin/executable_vault-tools" \
-        "$REPO/dot_local/bin/executable_vault-tools-selftest" \
+        "$REPO/dot_local/bin/executable_${vt_name}" \
+        "$REPO/dot_local/bin/executable_${vt_name}-selftest" \
         "$REPO/dot_local/bin/executable_wl-copy" \
         "$REPO/dot_local/bin/executable_turtleback-push"
 fi

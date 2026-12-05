@@ -4,7 +4,7 @@
 set -euo pipefail
 
 if [ $# -gt 1 ]; then
-    printf 'usage: rg-sway-launcher-selftest [chezmoi-source]\n' >&2
+    printf 'usage: rg-sway-launcher-selftest [source-dir]\n' >&2
     exit 2
 fi
 
@@ -22,11 +22,13 @@ fail() {
 sway_launcher="$REPO/.chezmoiscripts/run_onchange_linux_sway_launcher.sh.tmpl"
 rgsurflat_system="$REPO/.chezmoiscripts/run_onchange_linux_rgsurflat_system.sh.tmpl"
 sway_config="$REPO/dot_config/sway/config.tmpl"
-enpass_desktop="$REPO/dot_local/share/applications/enpass-wayland.desktop"
+enpass_desktop="$REPO/dot_local/share/applications/enpass-wayland.desktop.tmpl"
+enpass_wrapper="$REPO/dot_local/bin/executable_rg-enpass"
 test -r "$sway_launcher" || fail "missing managed sway launcher installer"
 test -r "$rgsurflat_system" || fail "missing rgSURFLat system provisioning script"
 test -r "$sway_config" || fail "missing managed sway config"
 test -r "$enpass_desktop" || fail "missing managed Enpass desktop entry"
+test -r "$enpass_wrapper" || fail "missing managed rg-enpass wrapper"
 rg -q '/usr/local/bin/start-sway' "$sway_launcher" \
     || fail "sway launcher installer does not manage /usr/local/bin/start-sway"
 if rg -n 'WLR_RENDERER=pixman' "$sway_launcher"; then
@@ -47,8 +49,8 @@ fi
 if rg -n 'DISPLAY=:[0-9]+' "$enpass_desktop"; then
     fail "Enpass desktop entry pins a stale X display name"
 fi
-rg -q 'Exec=env QT_QPA_PLATFORM=xcb QT_SCALE_FACTOR=1.5 enpass' "$enpass_desktop" \
-    || fail "Enpass desktop entry does not force xcb without hard-coded display names"
+rg -q 'Exec=env QT_QPA_PLATFORM=xcb QT_SCALE_FACTOR=1.5 .*/rg-enpass' "$enpass_desktop" \
+    || fail "Enpass desktop entry does not force xcb via rg-enpass without hard-coded display names"
 rg -q 'for group in render video' "$sway_launcher" \
     || fail "sway launcher installer does not ensure GPU access groups"
 
