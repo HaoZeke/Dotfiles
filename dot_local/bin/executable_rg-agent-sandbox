@@ -12,7 +12,7 @@
 # unreadable, it does not exist.
 #
 #   rg-agent-sandbox [--allow PATH]... [--env NAME]... [--net isolated|door|none|share]
-#                    [--workdir DIR] -- COMMAND [ARGS...]
+#                    [--no-seat-home] [--workdir DIR] -- COMMAND [ARGS...]
 #
 # The working directory is bound read-write. Everything else defaults to out.
 #
@@ -30,6 +30,11 @@
 #
 # The environment is cleared. A short list of names crosses (terminal,
 # locale, proxy, and the agents' own settings); --env NAME passes one more.
+#
+# --no-seat-home skips ~/.grok ~/.pi ~/.hermes and places the jail in
+# campaign.slice (8G RAM, 1G swap). That slice is a kill target. The farm
+# slice is not. Campaign runs must pass it and set GROK_HOME to a dedicated
+# tree, or the personal worktrees leak into the jail.
 #
 # A working directory or --allow path is refused when it is the home directory
 # or /, an ancestor of a protected path, or inside one: ssh and gpg keys, the
@@ -53,6 +58,7 @@ extra_env=()
 net_mode="isolated"
 workdir="$PWD"
 door_port="${RG_AGENT_SANDBOX_DOOR_PORT:-11081}"
+seat_home=1
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -66,6 +72,10 @@ while [ $# -gt 0 ]; do
             [[ "$2" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "--env takes a variable name, not $2"
             extra_env+=("$2")
             shift 2
+            ;;
+        --no-seat-home)
+            seat_home=0
+            shift
             ;;
         --net)
             [ $# -ge 2 ] || die "--net needs isolated, door, none or share"
@@ -82,7 +92,7 @@ while [ $# -gt 0 ]; do
             break
             ;;
         -h | --help)
-            sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,41p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -239,12 +249,37 @@ ro_if_present "$home/.local/bin"
 ro_if_present "$home/.bun"
 ro_if_present "$home/.npm-global"
 ro_if_present "$home/.nvm"
+# System-installed agent builds: rg-grok runs /opt/grok-build/*.real, and
+# /etc/grok holds the root-pinned requirements that keep uploads and telemetry
+# off. Without them the CLI is missing inside, or runs unpinned.
+ro_if_present /opt/grok-build
+ro_if_present /etc/grok
 # Where the tools are actually installed. A launcher on PATH is usually a
 # symlink into a versioned directory elsewhere, and binding the link without its
 # target fails with "No such file or directory" naming a command that plainly
 # exists. The target's directory is bound when it is an installation; when it
 # sits in a git checkout only the target file is, so a launcher symlinked out
 # of a repository does not carry the repository in.
+seen=""
+# --no-seat-home only follows install prefixes. It must not follow
+# ~/.local/bin/grok into ~/.grok/worktrees or grok-inside into ~/Git.
+tool_bind_ok() {
+    case "$1" in
+        "$home/.local" | "$home/.local"/*) return 0 ;;
+        "$home/.bun" | "$home/.bun"/*) return 0 ;;
+        "$home/.npm-global" | "$home/.npm-global"/*) return 0 ;;
+        "$home/.nvm" | "$home/.nvm"/*) return 0 ;;
+        "$home/.cache" | "$home/.cache"/*) return 0 ;;
+        "$home/.grok/downloads" | "$home/.grok/downloads"/*) return 0 ;;
+        "$home/.grok/bin" | "$home/.grok/bin"/*) return 0 ;;
+    esac
+    [ "$seat_home" = 1 ] || return 1
+    case "$1" in
+        "$home"/*) return 0 ;;
+    esac
+    return 1
+}
+
 seen=""
 for link in "$home/.local/bin"/* "$home/.bun/bin"/*; do
     [ -L "$link" ] || continue
@@ -278,6 +313,7 @@ for link in "$home/.local/bin"/* "$home/.bun/bin"/*; do
     else
         bind_path="$bind_dir"
     fi
+    tool_bind_ok "$bind_path" || continue
     case ":$seen:" in *":$bind_path:"*) continue ;; esac
     seen="$seen:$bind_path"
     ro_if_present "$bind_path"
@@ -306,27 +342,54 @@ args+=(
 # the directories are writable; what the host seat later runs or obeys (hooks,
 # skills, plugins, agent definitions, configuration, installed binaries) is
 # bound back read-only on top, so the agent cannot plant code for the host.
-rw_if_present "$home/.grok"
-for p in hooks skills agents installed-plugins bin downloads bundled \
-    config.toml trusted_folders.toml; do
-    ro_if_present "$home/.grok/$p"
-done
-# Top-level scripts and instruction files are read by the host seat too.
-for p in "$home"/.grok/*.sh "$home"/.grok/*.md; do
-    [ -e "$p" ] && ro_if_present "$p"
-done
-rw_if_present "$home/.pi"
-for p in agent/mcp.json agent/skills; do
-    ro_if_present "$home/.pi/$p"
-done
-rw_if_present "$home/.hermes"
-for p in agent-hooks hooks plugins skills cron config.yaml SOUL.md HOUSE.md; do
-    ro_if_present "$home/.hermes/$p"
-done
+# Campaign runs must pass --no-seat-home: ~/.grok holds worktrees of every
+# other repository, which would hand a campaign solver unrelated work.
+if [ "$seat_home" = 1 ]; then
+    rw_if_present "$home/.grok"
+    for p in hooks skills agents installed-plugins bin downloads bundled \
+        config.toml trusted_folders.toml; do
+        ro_if_present "$home/.grok/$p"
+    done
+    # Top-level scripts and instruction files are read by the host seat too.
+    for p in "$home"/.grok/*.sh "$home"/.grok/*.md; do
+        [ -e "$p" ] && ro_if_present "$p"
+    done
+    rw_if_present "$home/.pi"
+    for p in agent/mcp.json agent/skills; do
+        ro_if_present "$home/.pi/$p"
+    done
+    rw_if_present "$home/.hermes"
+    for p in agent-hooks hooks plugins skills cron config.yaml SOUL.md HOUSE.md; do
+        ro_if_present "$home/.hermes/$p"
+    done
+else
+    grok_home="${GROK_HOME:-}"
+    case "$grok_home" in
+        "" | "$home/.grok" | "$home/.grok/")
+            die "--no-seat-home requires GROK_HOME set to a dedicated tree, not ~/.grok"
+            ;;
+    esac
+    # ~/.local/bin/grok -> ~/.grok/bin/grok -> ~/.grok/downloads/<build>
+    # Bind only that chain, never worktrees or sessions.
+    ro_if_present "$home/.grok/bin"
+    ro_if_present "$home/.grok/downloads"
+fi
 
 for extra in ${resolved_allow+"${resolved_allow[@]}"}; do
     args+=(--bind "$extra" "$extra")
 done
+
+# A dedicated GROK_HOME may borrow the seat's login and nothing else of
+# ~/.grok: RG_AGENT_SANDBOX_GROK_AUTH=1 binds auth.json and its locks into it,
+# read-write, so a token refresh lands in the one real file instead of
+# forking the session. The tree itself must be an --allow path.
+if [ "$seat_home" = 0 ] && [ "${RG_AGENT_SANDBOX_GROK_AUTH:-0}" = 1 ]; then
+    for p in auth.json auth.json.lock auth.json.commit.lock; do
+        [ -e "$home/.grok/$p" ] || continue
+        [ -e "$grok_home/$p" ] || : >"$grok_home/$p"
+        args+=(--bind "$home/.grok/$p" "$grok_home/$p")
+    done
+fi
 
 # Bind whatever the command actually resolves to. Launchers are commonly
 # symlinks on PATH pointing into a checkout elsewhere, and binding the link
@@ -339,11 +402,16 @@ if [ -n "$target" ]; then
     real_dir="$(dirname -- "$real")"
     case "$real_dir" in
         "$home"/*)
+            # Daily mode binds the project. Campaign mode binds only an
+            # allowed install dir, never ~/.grok or ~/Git.
             project="$real_dir"
-            [ "$(basename -- "$real_dir")" = "bin" ] && project="$(dirname -- "$real_dir")"
+            if [ "$seat_home" = 1 ] && [ "$(basename -- "$real_dir")" = "bin" ]; then
+                project="$(dirname -- "$real_dir")"
+            fi
             # ~/.local/bin/x would make the project ~/.local, which holds the
             # dotfiles source and keyrings: bind the command alone then.
-            if checked="$(checked_path "command project" "$project" 2>/dev/null)"; then
+            if tool_bind_ok "$project" \
+                && checked="$(checked_path "command project" "$project" 2>/dev/null)"; then
                 printf '%s\n' "${resolved_allow[@]:-}" | grep -qxF "$checked" 2>/dev/null \
                     || args+=(--ro-bind "$checked" "$checked")
             else
@@ -361,6 +429,18 @@ if [ "${RG_AGENT_SANDBOX_DRY_RUN:-0}" = "1" ]; then
     printf '%q ' bwrap "${args[@]}" --chdir "$workdir" -- "$@"
     printf '\n'
     exit 0
+fi
+
+# Campaign jails are disposable. Move this process into campaign.slice
+# before bwrap so the jail inherits the cap. A transient systemd unit
+# drops the caller's cwd and environment and the jail exits at once.
+if [ "$seat_home" = 0 ]; then
+    systemctl --user start campaign.slice >/dev/null 2>&1 \
+        || die "cannot start campaign.slice"
+    cg="$(systemctl --user show -p ControlGroup --value campaign.slice)"
+    [ -n "$cg" ] || die "campaign.slice has no cgroup"
+    echo "$BASHPID" >"/sys/fs/cgroup${cg}/cgroup.procs" \
+        || die "cannot enter campaign.slice"
 fi
 
 if [ "$net_mode" = "door" ]; then
