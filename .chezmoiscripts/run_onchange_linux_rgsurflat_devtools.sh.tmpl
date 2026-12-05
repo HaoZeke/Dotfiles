@@ -111,7 +111,11 @@ if command -v x >/dev/null 2>&1 || [[ -f "${HOME}/.x-cmd.root/X" ]]; then
     pueue starship tokei watchexec zoxide
     bun fzf uv vale shfmt miller pandoc sd
   )
+  installed_env=$(x env ls 2>/dev/null || true)
   for item in "${tools[@]}"; do
+    if printf '%s\n' "$installed_env" | grep -q -E "(^|[[:space:]/])${item}([[:space:]@=]|$)"; then
+      continue
+    fi
     x env use "$item" 2>/dev/null \
       || log "skip x env use $item"
   done
@@ -121,16 +125,11 @@ else
   log "WARN: x-cmd not on PATH after install"
 fi
 
-# Fallback zoxide if x-cmd registry rename
+# Fallback zoxide prebuilt release binary if x-cmd registry skipped it (never compile locally)
 if ! command -v zoxide >/dev/null 2>&1; then
-  log "installing zoxide via cargo/curl fallback"
-  if command -v cargo >/dev/null 2>&1; then
-    cargo install zoxide --locked 2>/dev/null || true
-  fi
-  if ! command -v zoxide >/dev/null 2>&1; then
-    curl -fsSL https://raw.githubusercontent.com/ajeetdsouza/zoxide/main/install.sh \
-      | bash 2>/dev/null || log "WARN: zoxide fallback failed"
-  fi
+  log "installing zoxide via prebuilt release installer"
+  curl -fsSL https://raw.githubusercontent.com/ajeetdsouza/zoxide/main/install.sh \
+    | bash 2>/dev/null || log "WARN: zoxide fallback failed"
 fi
 
 # ---------- gibo (not carried by the x-cmd registry) ----------

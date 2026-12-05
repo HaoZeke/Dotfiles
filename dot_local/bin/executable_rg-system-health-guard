@@ -281,6 +281,15 @@ def unit_active(unit: str, user: bool = False) -> str:
         return "unknown"
 
 
+def unit_enabled(unit: str, user: bool = False) -> bool:
+    cmd = ["systemctl"] + (["--user"] if user else []) + ["is-enabled", unit]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=4, check=False)
+        return proc.stdout.strip() in ("enabled", "static", "linked")
+    except (subprocess.SubprocessError, OSError):
+        return False
+
+
 def failed_units(user: bool = False) -> list[str]:
     cmd = (
         ["systemctl"]
@@ -527,8 +536,12 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
                 now,
             )
 
-    for svc in ("oomd", "systemd_oomd", "tlp"):
-        if snap["services"][svc] != "active":
+    for svc, unit_name in (
+        ("oomd", "oomd.service"),
+        ("systemd_oomd", "systemd-oomd.service"),
+        ("tlp", "tlp.service"),
+    ):
+        if unit_enabled(unit_name) and snap["services"][svc] != "active":
             warnings.append(f"{svc} is {snap['services'][svc]}")
             if mutate:
                 log_and_notify(

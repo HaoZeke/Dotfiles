@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# List or reclaim Btrfs subvolumes nested below the root filesystem.
+set -Eeuo pipefail
+
+if (( EUID != 0 )); then
+  exec sudo -- "$0" "$@"
+fi
+
+delete=false
+if [[ ${1:-} == "--delete" ]]; then
+  delete=true
+elif [[ $# -ne 0 ]]; then
+  printf 'Usage: %s [--delete]\n' "$0" >&2
+  exit 2
+fi
+
+mapfile -t snapshots < <(btrfs subvolume list -o / | sed -n 's/^.* path //p' | awk '{ print length, $0 }' | sort -rn | cut -d' ' -f2-)
+if (( ${#snapshots[@]} == 0 )); then
+  printf 'No nested Btrfs subvolumes exist below /.\n'
+  exit 0
+fi
+
+printf 'Nested Btrfs subvolumes below /:\n'
+printf '  %s\n' "${snapshots[@]}"
+
+if ! "$delete"; then
+  printf '\nRun with --delete to remove every listed nested subvolume.\n'
+  exit 0
+fi
+
+for snapshot in "${snapshots[@]}"; do
+  path="/$snapshot"
+  btrfs property set -ts "$path" ro false 2>/dev/null || true
+  btrfs subvolume delete "$path"
+done
+
+btrfs filesystem sync /
+btrfs filesystem usage /

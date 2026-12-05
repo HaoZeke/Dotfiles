@@ -27,9 +27,11 @@ SYSCTL_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linux_memory_
 #
 # Tuned for a zram-equipped Rust/Linux workstation on rgx1gen11. Anchored on:
 #   * /dev/zram0 at prio 100, zstd compression (see zram-generator.conf)
-#   * systemd-oomd managing user-.slice via PSI (see oomd.conf.d + user-.slice.d)
-#     — primary ManagedOOM path. Meta facebookincubator/oomd is also required on
-#     rgx1gen11 (run_onchange_linux_rgx1gen11_oomd.sh.tmpl + /etc/oomd/oomd.json).
+#   * systemd-oomd on user-.slice is installed, then 60-no-autokill.conf
+#     turns the cgroup kill off so a session scope that also holds herdr
+#     is not the kill target. earlyoom is the process killer instead:
+#     one hog, before swap hits zero. Meta oomd stays required
+#     (run_onchange_linux_rgx1gen11_oomd.sh.tmpl + /etc/oomd/oomd.json).
 #   * Per-workload caps via browser.slice, build.slice, rust-analyzer.slice
 #   * Profile sizing overrides in zram-generator.conf.d/10-rg-profile.conf from
 #     rg-x1gen11-profile apply
@@ -97,11 +99,24 @@ USER_SLICE_OOMD_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linu
 # Enable systemd-oomd PSI-based kills on every user-UID.slice. Kills the
 # largest process inside the user session when memory-pressure stall
 # averages exceed 50% for the duration configured in oomd.conf.d.
+# 60-no-autokill.conf overrides this on rgx1gen11. earlyoom is the live killer.
 [Slice]
 ManagedOOMMemoryPressure=kill
 ManagedOOMMemoryPressureLimit=50%
 '
 {{- end }}
+
+EARLYOOM_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linux_memory_tuning.sh.tmpl)
+# Process killer. user-.slice systemd-oomd kills are off (60-no-autokill.conf)
+# so a full user scope is not destroyed. This sends SIGTERM to one hog when
+# available memory is under 30% and free swap is under 15%, then SIGKILL
+# under 20% / 8%. The 8%/10% pair misses this host: at the 2026-09-22
+# failure, swap was empty while file cache still kept MemAvailable near
+# 6 GiB, above an 8% line, and an iwlwifi order-6 DMA allocation failed.
+# zram is about 12 GiB of 27 GiB of swap, so intended zram use stays
+# above the 15% free-swap gate. Session programs and herdr are avoided.
+EARLYOOM_ARGS="-r 60 -m 30,20 -s 15,8 --avoid ^(init|systemd|Xorg|sway|sshd|dbus|herdr|tmux|emacs|foot|kanata|pipewire|wireplumber)$ --prefer ^(grok|rust-analyzer|rust-analyzer-proc|rustc|cargo|clangd|node|chrome|electron)$ -n --syslog"
+'
 
 # Ensure zram-generator + playerctl on Arch hosts. playerctl is used by
 # browser-media-watchdog.service to detect active MPRIS playback and
@@ -121,6 +136,7 @@ fi
 SYSCTL_CHANGED=0
 ZRAM_CHANGED=0
 OOMD_CHANGED=0
+EARLYOOM_CHANGED=0
 write_if_diff /etc/sysctl.d/99-memory.conf                     "$SYSCTL_CONTENT"         && SYSCTL_CHANGED=1 || true
 # Retire unowned laptop.conf now that vm.laptop_mode lives in 99-memory.conf.
 if sudo test -e /etc/sysctl.d/laptop.conf; then
@@ -136,6 +152,7 @@ write_if_diff /etc/systemd/zram-generator.conf                 "$ZRAM_CONTENT"  
 sudo install -d -m 0755 /etc/systemd/zram-generator.conf.d 2>/dev/null || true
 write_if_diff /etc/systemd/oomd.conf.d/aggressive.conf         "$OOMD_CONF_CONTENT"      && OOMD_CHANGED=1   || true
 write_if_diff /etc/systemd/system/user-.slice.d/50-oomd.conf   "$USER_SLICE_OOMD_CONTENT" && OOMD_CHANGED=1   || true
+write_if_diff /etc/default/earlyoom                            "$EARLYOOM_CONTENT"       && EARLYOOM_CHANGED=1 || true
 {{- if eq .chezmoi.hostname "rglat5340" }}
 write_if_diff /etc/systemd/zram-generator.conf.d/20-rglat5340.conf "$RGLAT_ZRAM_CONTENT" && ZRAM_CHANGED=1 || true
 # Overflow swap behind zram so swap never fills: a nested subvolume keeps
@@ -170,6 +187,11 @@ if [ "$OOMD_CHANGED" = "1" ]; then
     sudo systemctl restart systemd-oomd
 elif ! systemctl is-active systemd-oomd >/dev/null 2>&1; then
     sudo systemctl start systemd-oomd
+fi
+
+if [ "${EARLYOOM_CHANGED:-0}" = "1" ] || ! systemctl is-active earlyoom >/dev/null 2>&1; then
+    sudo systemctl enable earlyoom >/dev/null
+    sudo systemctl restart earlyoom
 fi
 
 # Reload user manager so rust-analyzer.slice and browser.slice

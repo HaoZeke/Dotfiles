@@ -5,7 +5,7 @@ set -euo pipefail
 shopt -s inherit_errexit 2>/dev/null || true
 
 script_dir=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-source_dir=${CHEZMOI_SOURCE_DIR:-}
+source_dir=${RG_KERNEL_DOTFILES_DIR:-}
 case "$script_dir" in
     */dot_local/bin)
         candidate_source_dir=${script_dir%/dot_local/bin}
@@ -24,7 +24,7 @@ if [ -z "$policy_file" ]; then
     fi
 fi
 if [ ! -r "$policy_file" ]; then
-    source_dir=${source_dir:-"$HOME/.local/share/chezmoi"}
+    source_dir=${source_dir:-${CHEZMOI_SOURCE_DIR:-"$HOME/.local/share/chezmoi"}}
     source_policy="$source_dir/dot_config/rg-kernel/build-lanes.env"
     if [ -r "$source_policy" ]; then
         policy_file=$source_policy
@@ -39,10 +39,10 @@ fi
 # shellcheck source=/dev/null
 source "$policy_file"
 
-chezmoi_source_dir=$source_dir
+dotfiles_source_dir=$source_dir
 case "$policy_file" in
     */dot_config/rg-kernel/build-lanes.env)
-        chezmoi_source_dir=${policy_file%/dot_config/rg-kernel/build-lanes.env}
+        dotfiles_source_dir=${policy_file%/dot_config/rg-kernel/build-lanes.env}
         ;;
 esac
 
@@ -124,16 +124,16 @@ managed_path() {
         printf '%s\n' "$path"
         return 0
     fi
-    if [ -n "$chezmoi_source_dir" ]; then
+    if [ -n "$dotfiles_source_dir" ]; then
         case "$path" in
             "$HOME/.config/rg-kernel/"*)
                 printf '%s/dot_config/rg-kernel/%s\n' \
-                    "$chezmoi_source_dir" "${path#"$HOME/.config/rg-kernel/"}"
+                    "$dotfiles_source_dir" "${path#"$HOME/.config/rg-kernel/"}"
                 return 0
                 ;;
             "$HOME/.config/oomd/"*)
                 printf '%s/dot_config/oomd/%s\n' \
-                    "$chezmoi_source_dir" "${path#"$HOME/.config/oomd/"}"
+                    "$dotfiles_source_dir" "${path#"$HOME/.config/oomd/"}"
                 return 0
                 ;;
         esac
@@ -525,8 +525,8 @@ local_preflight() {
             || fail "source repo has no PKGBUILD: $RG_KERNEL_SOURCE_REPO"
         [ -r "$RG_KERNEL_SOURCE_REPO/.SRCINFO" ] \
             || fail "source repo has no .SRCINFO: $RG_KERNEL_SOURCE_REPO"
-        [ -r "$RG_KERNEL_SOURCE_REPO/0021-mm-bulk-free-hotpaths.patch" ] \
-            || fail "source repo does not include the finalized 0021 patch queue"
+        [ -r "$RG_KERNEL_SOURCE_REPO/0035-tcp-bbrrg.patch" ] \
+            || fail "source repo does not include the finalized 0035 patch queue"
         if [ -n "$(git -C "$RG_KERNEL_SOURCE_REPO" status --porcelain)" ]; then
             fail "source repo has uncommitted changes: $RG_KERNEL_SOURCE_REPO"
         fi

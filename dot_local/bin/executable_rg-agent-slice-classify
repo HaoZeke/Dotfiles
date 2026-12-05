@@ -10,7 +10,10 @@ set -u
 SLICE=agent.slice
 UID_NOW=$(id -u)
 # Process names, encoded so this source stays committable.
-# Seat comms stay in foot-server and outside the workload slice.
+# Seat comms (herdr, grokos-shell-mcp) stay in foot-server and outside the
+# workload slice. Never scoop them: Meta oomd killed herdr inside agent.slice
+# on 2026-09-14. Campaign jails already in campaign.slice stay there. That
+# slice is the kill target; this one is not.
 # Decode each name on its own: one base64 stream of the three would join
 # them into a single string that matches no process.
 mapfile -t COMMS < <(for enc in Z3Jvaw== Y2xhdWRl Y29kZXg=; do
@@ -32,6 +35,16 @@ already_in_slice() {
     return 1
 }
 
+in_disposable_sandbox() {
+    local pid="$1" line
+    while IFS= read -r line; do
+        case "$line" in
+            *'/campaign.slice'*) return 0 ;;
+        esac
+    done <"/proc/${pid}/cgroup" 2>/dev/null
+    return 1
+}
+
 declare -A seen=()
 pids=()
 collect_tree() {
@@ -48,6 +61,7 @@ collect_tree() {
         esac
     done <"/proc/${pid}/status"
     [ "$process_uid" = "$UID_NOW" ] || return
+    in_disposable_sandbox "$pid" && return
 
     pids+=("$pid")
     for task in /proc/"$pid"/task/*; do
@@ -64,6 +78,7 @@ for comm in "${COMMS[@]}"; do
     while read -r pid; do
         [ -n "$pid" ] || continue
         [ -d "/proc/${pid}" ] || continue
+        in_disposable_sandbox "$pid" && continue
         collect_tree "$pid"
     done < <(pgrep -x --uid "$UID_NOW" "$comm" 2>/dev/null || true)
 done
