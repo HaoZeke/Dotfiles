@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+{{- if and (eq .chezmoi.os "linux") (has .chezmoi.hostname (list "rgx1gen11" "rglat5340")) }}
+# Cap systemd-coredump size, bound user-manager stop timeout, and reconcile
+# stale geo-split dnsmasq/unbound fragments when their nftables tables are gone.
+
+set -euo pipefail
+
+write_if_diff() {
+    local dst="$1" content="$2"
+    local tmp
+    tmp=$(mktemp)
+    printf '%s' "$content" >"$tmp"
+    if ! sudo test -f "$dst" || ! sudo cmp -s "$tmp" "$dst"; then
+        echo "chezmoi: updating $dst"
+        sudo install -D -m 0644 -o root -g root "$tmp" "$dst"
+        rm -f "$tmp"
+        return 0
+    fi
+    rm -f "$tmp"
+    return 1
+}
+
+COREDUMP_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linux_session_coredump_bounds.sh.tmpl)
+# Cap core dumps so bloated Electron/AppImage/FUSE virtual address spaces never
+# stall session teardown writing 30+ GiB to disk or spiking 15+ GiB of RAM.
+[Coredump]
+ProcessSizeMax=2G
+ExternalSizeMax=2G
+MaxUse=4G
+KeepFree=8G
+'
+
+USER_MGR_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linux_session_coredump_bounds.sh.tmpl)
+# Reap unresponsive user-session units in 15s instead of 90s during logout so
+# immediate greetd relogin is never blocked by a queued shutdown.target job.
+[Manager]
+DefaultTimeoutStopSec=15s
+DefaultLimitCORE=0:2G
+'
+
+CHANGED=0
+write_if_diff /etc/systemd/coredump.conf.d/50-rg-bounds.conf "$COREDUMP_CONTENT" && CHANGED=1 || true
+write_if_diff /etc/systemd/user.conf.d/50-fast-stop.conf     "$USER_MGR_CONTENT" && CHANGED=1 || true
+
+if [ "$CHANGED" = "1" ]; then
+    sudo systemctl daemon-reload
+    systemctl --user daemon-reload 2>/dev/null || true
+fi
+
+# Reconcile /etc/dnsmasq.d/rg-geo.conf if it still references retired rg_us_split
+# or inactive rg_geo_* tables (prevents dnsmasq nftset ENOENT spam every lookup).
+if [ -f /etc/dnsmasq.d/rg-geo.conf ] && grep -q '^nftset=' /etc/dnsmasq.d/rg-geo.conf 2>/dev/null; then
+    if [ -x "$HOME/.local/bin/rg-geo-dnsmasq" ]; then
+        echo "chezmoi: reconciling /etc/dnsmasq.d/rg-geo.conf against active nftables tables"
+        sudo RG_GEO_BASE="$HOME/.config/rg-geo-egress" "$HOME/.local/bin/rg-geo-dnsmasq" apply
+    fi
+fi
+{{- end }}
