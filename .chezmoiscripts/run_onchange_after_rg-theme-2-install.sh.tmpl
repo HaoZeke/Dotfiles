@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-{{- if and (eq .chezmoi.os "linux") (ne .display_manager "none") }}
-# Install (or refresh) the rg-theme binary from its source repo at
-# ~/Git/Github/Tools/rg-theme.  Runs on content change of this script
-# and whenever the source tree's HEAD commit changes -- triggered via
-# the HEAD stamp baked into the comment below.
+{{- if and (eq .chezmoi.os "linux") (or (eq .chezmoi.hostname "rgam5terra") (ne .display_manager "none")) }}
+# Keep rg-theme built from ~/Git/Github/Tools/rg-theme without compiling on a
+# laptop. rgam5terra builds inside Slurm and records the source hash beside the
+# binary; every other host copies that binary only when the recorded hash
+# matches its own source.
 #
 {{- $themeSrc := printf "%s/Git/Github/Tools/rg-theme" .chezmoi.homeDir }}
 # HEAD stamp (updates on apply): {{ if stat (joinPath $themeSrc ".git") }}{{ output "git" "-C" $themeSrc "rev-parse" "HEAD" | trim }}{{ else }}no-checkout{{ end }}
@@ -12,6 +12,7 @@ set -euo pipefail
 
 SRC="$HOME/Git/Github/Tools/rg-theme"
 BIN="$HOME/.local/bin/rg-theme"
+STAMP="$HOME/.local/state/rg-theme/built-from.sha256"
 
 if [ ! -d "$SRC" ]; then
     echo "chezmoi: rg-theme source missing at $SRC; skipping install." >&2
@@ -19,23 +20,48 @@ if [ ! -d "$SRC" ]; then
     exit 0
 fi
 
-if ! command -v pixi >/dev/null 2>&1; then
-    echo "chezmoi: pixi not found; install pixi first, then rerun chezmoi apply." >&2
-    exit 0
+want=$(cd "$SRC" && cat Cargo.toml Cargo.lock $(find src -type f | LC_ALL=C sort) | sha256sum | cut -d' ' -f1)
+have=$(cat "$STAMP" 2>/dev/null || true)
+mkdir -p "$(dirname "$STAMP")" "$(dirname "$BIN")"
+
+if [ -x "$BIN" ] && [ "$have" = "$want" ]; then
+    :
+{{- if eq .chezmoi.hostname "rgam5terra" }}
+elif ! command -v cargo >/dev/null 2>&1 || ! command -v srun >/dev/null 2>&1; then
+    echo "chezmoi: cargo or srun missing; rg-theme left at its current build." >&2
+else
+    echo "chezmoi: building rg-theme inside Slurm ..."
+    if SLURM_CONF=/etc/slurm-llnl/slurm.conf srun -p cpu -c 4 --mem=4G -t 30 --immediate=120 \
+        -J rg-theme-build \
+        cargo install --path "$SRC" --root "$HOME/.local" --force --locked -j 4; then
+        printf '%s\n' "$want" >"$STAMP"
+    else
+        echo "chezmoi: rg-theme build did not run or failed; retried on the next apply." >&2
+    fi
+{{- else }}
+else
+    # Laptops never compile: copy the binary rg.terra built from this source.
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    terra_has=$(ssh -o BatchMode=yes -o ConnectTimeout=10 rg.terra \
+        'cat ~/.local/state/rg-theme/built-from.sha256' 2>/dev/null || true)
+    if [ "$terra_has" != "$want" ]; then
+        echo "chezmoi: rg.terra has no rg-theme built from this source yet;" \
+            "apply there first. Keeping the current binary." >&2
+    elif scp -q -o BatchMode=yes -o ConnectTimeout=10 rg.terra:.local/bin/rg-theme "$tmp/rg-theme"; then
+        install -m 0755 "$tmp/rg-theme" "$BIN"
+        printf '%s\n' "$want" >"$STAMP"
+        echo "chezmoi: rg-theme updated from rg.terra's build."
+    else
+        echo "chezmoi: could not copy rg-theme from rg.terra; retried on the next apply." >&2
+    fi
+{{- end }}
 fi
 
-# -j4 cap per the local-build policy in ~/.claude/CLAUDE.md. The
-# pixi task just wraps `cargo install --path . --root ~/.local`, so
-# the env var flows through to cargo and caps parallelism at four.
-export CARGO_BUILD_JOBS=4
-
-echo "chezmoi: installing rg-theme via 'pixi run install' ..."
-(cd "$SRC" && pixi run install)
-
-# Bootstrap the default state + symlinks if this is a fresh install.
-# rg-theme apply is idempotent; calling it twice is harmless.
-if [ ! -f "$HOME/.local/state/rg-theme/state" ]; then
+{{- if ne .display_manager "none" }}
+if [ -x "$BIN" ] && [ ! -f "$HOME/.local/state/rg-theme/state" ]; then
     echo "chezmoi: bootstrapping rg-theme state (tomorrow / dark)"
     "$BIN" apply || true
 fi
+{{- end }}
 {{- end }}

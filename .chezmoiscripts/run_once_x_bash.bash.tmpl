@@ -28,7 +28,7 @@ fi
 tools=(
     "atuin"
     "bat"
-    "btm"
+    "bottom" # btm
     "delta" # git-delta
     "difft"
     "dust" # du-dust
@@ -63,11 +63,15 @@ tools+=(
     # NOTE(rg): khal?
 )
 
+installed_pkgs=$(x env ls 2>/dev/null | awk '{print $1}' || true)
 for item in "${tools[@]}"; do
-    # x-cmd 'env use' aborts on unknown package names (e.g. btm vs the
-    # registry's 'bottom'). Without this guard, a single registry
-    # rename takes the whole chezmoi apply down.
-    x env use "$item" || echo "x_bash: skipping $item (not in x-cmd registry)" >&2
+    # Skip packages already present in x-cmd: unpinned `x env use` attempts an
+    # interactive upgrade when a newer upstream version exists and aborts under
+    # non-interactive `chezmoi apply`.
+    if printf '%s\n' "$installed_pkgs" | grep -qxF "$item"; then
+        continue
+    fi
+    x env use "$item" || echo "x_bash: skipping $item (unavailable or requires interactive x env)" >&2
 done
 
 # installables=(
