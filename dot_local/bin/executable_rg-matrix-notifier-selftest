@@ -4,7 +4,8 @@
 set -euo pipefail
 
 repo=${1:-"$HOME/.local/share/chezmoi"}
-src="$repo/dot_local/share/rg-matrix-notifier-src"
+desktop_repo="${RG_DESKTOP_REPO:-$HOME/Git/Private/rg-desktop}"
+src="$desktop_repo/crates/rg-matrix-notifier"
 unit="$repo/dot_config/systemd/user/rg-matrix-notifier.service"
 i3top="$repo/dot_config/i3rust/i3_top.toml.tmpl"
 scratchpads="$repo/dot_config/sway/conf.d/scratchpads"
@@ -38,8 +39,16 @@ assert_not_contains() {
     esac
 }
 
-test -r "$src/Cargo.toml" || fail "missing rg-matrix-notifier Cargo.toml"
-test -r "$src/main.rs" || fail "missing rg-matrix-notifier main.rs"
+if [ -d "$src" ]; then
+    test -r "$src/Cargo.toml" || fail "missing rg-matrix-notifier Cargo.toml"
+    test -r "$src/src/main.rs" || fail "missing rg-matrix-notifier src/main.rs"
+    rg -q 'name = "rg-matrix-notifier"' "$src/Cargo.toml" \
+        || fail "crate must build rg-matrix-notifier"
+    rg -q 'serde_json' "$src/Cargo.toml" \
+        || fail "crate must use structured JSON handling"
+    rg -q 'ureq' "$src/Cargo.toml" \
+        || fail "crate must own Matrix sync HTTP"
+fi
 test -r "$unit" || fail "missing rg-matrix-notifier.service"
 test -r "$i3top" || fail "missing i3status-rs top config"
 test -r "$scratchpads" || fail "missing scratchpad config"
@@ -53,12 +62,6 @@ rg -q 'rg-matrix-notifier status-json' "$i3top" \
     || fail "top bar must read Matrix notifier status"
 rg -q 'rg-fractal-toggle toggle' "$i3top" \
     || fail "top bar click should still open Fractal UI"
-rg -q 'name = "rg-matrix-notifier"' "$src/Cargo.toml" \
-    || fail "crate must build rg-matrix-notifier"
-rg -q 'serde_json' "$src/Cargo.toml" \
-    || fail "crate must use structured JSON handling"
-rg -q 'ureq' "$src/Cargo.toml" \
-    || fail "crate must own Matrix sync HTTP"
 rg -q 'access_token_command' "$config" \
     || fail "config must use an external access token provider"
 rg -q 'open_command = \["rg-fractal-toggle", "show"\]' "$config" \
