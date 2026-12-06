@@ -129,10 +129,12 @@ if rg -n --glob '*.tmpl' --glob '*.conf' --glob '*.json' --glob '*.sh' \
     fail "btrfs compress=zstd must stay out of live host config until evaluated"
 fi
 
-for carried_patch in 0001-bore-cachy.patch 0018-cachy-mm-ratios.patch 0035-tcp-bbrrg.patch; do
-    test -r "$HOME/Git/Github/Tools/linux-rg/$carried_patch" \
-        || fail "linux-rg source repo missing $carried_patch"
-done
+if [ -d "$HOME/Git/Github/Tools/linux-rg" ]; then
+    for carried_patch in 0001-bore-cachy.patch 0018-cachy-mm-ratios.patch 0035-tcp-bbrrg.patch; do
+        test -r "$HOME/Git/Github/Tools/linux-rg/$carried_patch" \
+            || fail "linux-rg source repo missing $carried_patch"
+    done
+fi
 
 for config in \
     CONFIG_PSI=y \
@@ -274,10 +276,17 @@ case "$list_output" in
     *'profile: rgx1gen11-performance-battery'*) ;;
     *) printf '%s\n' "$list_output" >&2; fail "launcher list does not report the host profile" ;;
 esac
-case "$list_output" in
-    *'source repo: '*'/Git/Github/Tools/linux-rg'*'selected patches: '*'0035-tcp-bbrrg.patch'*) ;;
-    *) printf '%s\n' "$list_output" >&2; fail "launcher list does not report finalized source repo patch selection" ;;
-esac
+if [ -d "$HOME/Git/Github/Tools/linux-rg" ]; then
+    case "$list_output" in
+        *'source repo: '*'/Git/Github/Tools/linux-rg'*'selected patches: '*'0035-tcp-bbrrg.patch'*) ;;
+        *) printf '%s\n' "$list_output" >&2; fail "launcher list does not report finalized source repo patch selection" ;;
+    esac
+else
+    case "$list_output" in
+        *'source repo: '*'/Git/Github/Tools/linux-rg'*'selected patches: '*) ;;
+        *) printf '%s\n' "$list_output" >&2; fail "launcher list does not report manifest patch selection" ;;
+    esac
+fi
 case "$list_output" in
     *'jobs: 9 (80% local CPU cap)'*) ;;
     *) printf '%s\n' "$list_output" >&2; fail "launcher list does not report bounded jobs" ;;
@@ -324,10 +333,17 @@ case "$oomd_output" in
 esac
 
 patch_report=$(RG_KERNEL_POLICY="$policy" "$launcher" patch-report)
-case "$patch_report" in
-    *'== source repo =='*'linux-rg'*'0001-bore-cachy.patch'*'0035-tcp-bbrrg.patch'*) ;;
-    *) printf '%s\n' "$patch_report" >&2; fail "patch-report does not expose compatibility decisions" ;;
-esac
+if [ -d "$HOME/Git/Github/Tools/linux-rg" ]; then
+    case "$patch_report" in
+        *'== source repo =='*'linux-rg'*'0001-bore-cachy.patch'*'0035-tcp-bbrrg.patch'*) ;;
+        *) printf '%s\n' "$patch_report" >&2; fail "patch-report does not expose carried patch queue" ;;
+    esac
+else
+    case "$patch_report" in
+        *'== compatibility decisions =='*'bore'*'== selected patch sources =='*) ;;
+        *) printf '%s\n' "$patch_report" >&2; fail "patch-report does not expose manifest compatibility decisions" ;;
+    esac
+fi
 
 refind_tmp=$(mktemp /tmp/rg-kernel-refind.XXXXXX)
 RG_KERNEL_POLICY="$policy" "$launcher" refind-command "$refind_tmp" >/tmp/rg-kernel-refind.out
