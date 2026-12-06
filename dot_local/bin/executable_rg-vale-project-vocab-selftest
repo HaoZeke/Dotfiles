@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Managed by chezmoi (dot_local/bin/executable_rg-vale-project-vocab-selftest).
+# Managed by dotfiles (dot_local/bin/executable_rg-vale-project-vocab-selftest).
 
 set -euo pipefail
 
@@ -12,12 +12,24 @@ fail() {
 }
 
 test -x "$script" || fail "missing executable helper: $script"
-test -r "$HOME/.config/vale/.vale.ini" || fail "missing live Vale config"
-test -d "$HOME/.config/vale/styles" || fail "missing live Vale styles"
 command -v sqlite3 >/dev/null 2>&1 || fail "sqlite3 is required"
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+
+vale_styles="$HOME/.config/vale/styles"
+[ -d "$vale_styles" ] || vale_styles="$repo/dot_config/vale/styles"
+test -d "$vale_styles" || fail "missing Vale styles directory"
+
+if [ -r "$HOME/.config/vale/.vale.ini" ]; then
+    vale_cfg="$HOME/.config/vale/.vale.ini"
+elif [ -r "$repo/dot_config/vale/.vale.ini" ]; then
+    vale_cfg="$tmp/global-vale.ini"
+    awk -v sp="$vale_styles" '/^StylesPath[[:space:]]*=/ { print "StylesPath = " sp; next } { print }' \
+        "$repo/dot_config/vale/.vale.ini" >"$vale_cfg"
+else
+    fail "missing Vale config"
+fi
 
 project="$tmp/metatensor-docs"
 mkdir -p "$project"
@@ -28,8 +40,8 @@ state_home="$tmp/state"
 db="$state_home/rg-vale-vocab/registry.sqlite"
 
 XDG_STATE_HOME="$state_home" \
-RG_VALE_GLOBAL_CONFIG="$HOME/.config/vale/.vale.ini" \
-RG_VALE_STYLES_PATH="$HOME/.config/vale/styles" \
+RG_VALE_GLOBAL_CONFIG="$vale_cfg" \
+RG_VALE_STYLES_PATH="$vale_styles" \
     "$script" --root "$project" accept LDX ldd
 
 test -r "$db" || fail "registry database was not created"
@@ -39,7 +51,7 @@ test -r "$project/styles/config/vocabularies/$project_vocab/accept.txt" \
 test -r "$project/styles/config/vocabularies/$project_vocab/reject.txt" \
     || fail "project reject vocabulary was not created"
 
-rg -q '^StylesPath = '"$HOME"'/\.config/vale/styles$' "$project/.vale.ini" \
+rg -Fq "StylesPath = $vale_styles" "$project/.vale.ini" \
     || fail "project config does not point at managed global styles"
 rg -q '^Vocab = RG, '"$project_vocab"'$' "$project/.vale.ini" \
     || fail "project config does not enable RG plus project-named vocabulary"
@@ -136,19 +148,21 @@ printf '%s\n' "$completion_out" | rg -q 'import-existing' \
 printf '%s\n' "$completion_out" | rg -q 'export' \
     || fail "completion command omits export"
 
-project_out="$tmp/project-vale.out"
-if ! vale --config="$project/.vale.ini" "$project/test.md" >"$project_out" 2>&1; then
-    cat "$project_out" >&2
-    fail "project Vale config should accept project vocabulary"
-fi
+if command -v vale >/dev/null 2>&1; then
+    project_out="$tmp/project-vale.out"
+    if ! vale --config="$project/.vale.ini" "$project/test.md" >"$project_out" 2>&1; then
+        cat "$project_out" >&2
+        fail "project Vale config should accept project vocabulary"
+    fi
 
-global_out="$tmp/global-vale.out"
-if vale --config="$HOME/.config/vale/.vale.ini" "$project/test.md" >"$global_out" 2>&1; then
-    cat "$global_out" >&2
-    fail "global Vale config should still reject project-only vocabulary"
+    global_out="$tmp/global-vale.out"
+    if vale --config="$vale_cfg" "$project/test.md" >"$global_out" 2>&1; then
+        cat "$global_out" >&2
+        fail "global Vale config should still reject project-only vocabulary"
+    fi
+    rg -q 'rgoswami\.Acronyms' "$global_out" \
+        || fail "global Vale failure was not the acronym rule"
 fi
-rg -q 'rgoswami\.Acronyms' "$global_out" \
-    || fail "global Vale failure was not the acronym rule"
 
 legacy_project="$tmp/legacy-system-notes"
 mkdir -p "$legacy_project/styles/config/vocabularies/Project"
@@ -156,7 +170,7 @@ printf 'LDY\n' > "$legacy_project/styles/config/vocabularies/Project/accept.txt"
 printf 'Use LDY here. Use LDZ here.\n' > "$legacy_project/test.md"
 legacy_hash=$(printf '%s' "$legacy_project" | sha256sum | awk '{print substr($1, 1, 12)}')
 legacy_vocab="legacy-system-notes-$legacy_hash"
-awk -v styles="$HOME/.config/vale/styles" '
+awk -v styles="$vale_styles" '
     /^StylesPath[[:space:]]*=/ {
         print "StylesPath = " styles
         next
@@ -166,11 +180,11 @@ awk -v styles="$HOME/.config/vale/styles" '
         next
     }
     { print }
-' "$HOME/.config/vale/.vale.ini" > "$legacy_project/.vale.ini"
+' "$vale_cfg" > "$legacy_project/.vale.ini"
 
 XDG_STATE_HOME="$state_home" \
-RG_VALE_GLOBAL_CONFIG="$HOME/.config/vale/.vale.ini" \
-RG_VALE_STYLES_PATH="$HOME/.config/vale/styles" \
+RG_VALE_GLOBAL_CONFIG="$vale_cfg" \
+RG_VALE_STYLES_PATH="$vale_styles" \
     "$script" --root "$legacy_project" accept LDZ
 
 rg -q '^Vocab = RG, '"$legacy_vocab"'$' "$legacy_project/.vale.ini" \
@@ -182,10 +196,12 @@ rg -q '^LDY$' "$legacy_project/styles/config/vocabularies/$legacy_vocab/accept.t
 rg -q '^LDZ$' "$legacy_project/styles/config/vocabularies/$legacy_vocab/accept.txt" \
     || fail "new legacy-project term was not added"
 
-legacy_out="$tmp/legacy-vale.out"
-if ! vale --config="$legacy_project/.vale.ini" "$legacy_project/test.md" >"$legacy_out" 2>&1; then
-    cat "$legacy_out" >&2
-    fail "migrated project Vale config should accept copied and new vocabulary"
+if command -v vale >/dev/null 2>&1; then
+    legacy_out="$tmp/legacy-vale.out"
+    if ! vale --config="$legacy_project/.vale.ini" "$legacy_project/test.md" >"$legacy_out" 2>&1; then
+        cat "$legacy_out" >&2
+        fail "migrated project Vale config should accept copied and new vocabulary"
+    fi
 fi
 
 sweep_project="$tmp/sweep-docs"
@@ -199,8 +215,8 @@ sweep_hash=$(printf '%s' "$sweep_project" | sha256sum | awk '{print substr($1, 1
 sweep_vocab="sweep-docs-$sweep_hash"
 
 XDG_STATE_HOME="$state_home" \
-RG_VALE_GLOBAL_CONFIG="$HOME/.config/vale/.vale.ini" \
-RG_VALE_STYLES_PATH="$HOME/.config/vale/styles" \
+RG_VALE_GLOBAL_CONFIG="$vale_cfg" \
+RG_VALE_STYLES_PATH="$vale_styles" \
     "$script" --root "$sweep_project" import-existing
 
 test -r "$sweep_project/styles/config/vocabularies/$sweep_vocab/accept.txt" \
@@ -222,8 +238,8 @@ mkdir -p "$manual_project"
 manual_hash=$(printf '%s' "$manual_project" | sha256sum | awk '{print substr($1, 1, 12)}')
 manual_vocab="manual-docs-$manual_hash"
 XDG_STATE_HOME="$state_home" \
-RG_VALE_GLOBAL_CONFIG="$HOME/.config/vale/.vale.ini" \
-RG_VALE_STYLES_PATH="$HOME/.config/vale/styles" \
+RG_VALE_GLOBAL_CONFIG="$vale_cfg" \
+RG_VALE_STYLES_PATH="$vale_styles" \
     "$script" --root "$manual_project" --name manual-docs reject BadTerm
 rg -q '^Vocab = RG, '"$manual_vocab"'$' "$manual_project/.vale.ini" \
     || fail "explicit name did not derive hash-qualified vocabulary"
@@ -232,8 +248,8 @@ rg -q '^BadTerm$' "$manual_project/styles/config/vocabularies/$manual_vocab/reje
 
 rm -f "$manual_project/styles/config/vocabularies/$manual_vocab/reject.txt"
 XDG_STATE_HOME="$state_home" \
-RG_VALE_GLOBAL_CONFIG="$HOME/.config/vale/.vale.ini" \
-RG_VALE_STYLES_PATH="$HOME/.config/vale/styles" \
+RG_VALE_GLOBAL_CONFIG="$vale_cfg" \
+RG_VALE_STYLES_PATH="$vale_styles" \
     "$script" --root "$manual_project" sync
 rg -q '^BadTerm$' "$manual_project/styles/config/vocabularies/$manual_vocab/reject.txt" \
     || fail "sync did not rematerialize project files from registry"
@@ -244,14 +260,14 @@ rename_hash=$(printf '%s' "$rename_project" | sha256sum | awk '{print substr($1,
 rename_old_vocab="rename-project-$rename_hash"
 rename_new_vocab="renamed-docs-$rename_hash"
 XDG_STATE_HOME="$state_home" \
-RG_VALE_GLOBAL_CONFIG="$HOME/.config/vale/.vale.ini" \
-RG_VALE_STYLES_PATH="$HOME/.config/vale/styles" \
+RG_VALE_GLOBAL_CONFIG="$vale_cfg" \
+RG_VALE_STYLES_PATH="$vale_styles" \
     "$script" --root "$rename_project" accept KeepTerm
 rg -q '^Vocab = RG, '"$rename_old_vocab"'$' "$rename_project/.vale.ini" \
     || fail "rename fixture did not start with the default vocabulary name"
 XDG_STATE_HOME="$state_home" \
-RG_VALE_GLOBAL_CONFIG="$HOME/.config/vale/.vale.ini" \
-RG_VALE_STYLES_PATH="$HOME/.config/vale/styles" \
+RG_VALE_GLOBAL_CONFIG="$vale_cfg" \
+RG_VALE_STYLES_PATH="$vale_styles" \
     "$script" --root "$rename_project" rename renamed-docs
 rg -q '^Vocab = RG, '"$rename_new_vocab"'$' "$rename_project/.vale.ini" \
     || fail "rename did not rewrite project config to the new vocabulary name"
@@ -267,13 +283,13 @@ stale_project="$tmp/stale-project"
 mkdir -p "$stale_project"
 stale_hash=$(printf '%s' "$stale_project" | sha256sum | awk '{print substr($1, 1, 12)}')
 XDG_STATE_HOME="$state_home" \
-RG_VALE_GLOBAL_CONFIG="$HOME/.config/vale/.vale.ini" \
-RG_VALE_STYLES_PATH="$HOME/.config/vale/styles" \
+RG_VALE_GLOBAL_CONFIG="$vale_cfg" \
+RG_VALE_STYLES_PATH="$vale_styles" \
     "$script" --root "$stale_project" accept StaleTerm
 rm -rf "$stale_project"
 XDG_STATE_HOME="$state_home" \
-RG_VALE_GLOBAL_CONFIG="$HOME/.config/vale/.vale.ini" \
-RG_VALE_STYLES_PATH="$HOME/.config/vale/styles" \
+RG_VALE_GLOBAL_CONFIG="$vale_cfg" \
+RG_VALE_STYLES_PATH="$vale_styles" \
     "$script" --root "$project" prune
 sqlite3 "$db" "select count(*) from projects where hash = '$stale_hash';" \
     | rg -q '^0$' \
