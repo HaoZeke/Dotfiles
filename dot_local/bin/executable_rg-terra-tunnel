@@ -8,7 +8,9 @@ SLEEP="${RG_TERRA_SLEEP:-/usr/bin/sleep}"
 LAN_TARGET="${RG_TERRA_LAN_TARGET:-rgoswami@192.168.68.65}"
 TAILNET_TARGET="${RG_TERRA_TAILNET_TARGET:-rg.terra.ts}"
 RELAY_TARGET="${RG_TERRA_RELAY_TARGET:-rg.terra}"
-ICELAND_PORT="${RG_TERRA_ICELAND_PORT:-1085}"
+ICELAND_PORT="${RG_TERRA_ICELAND_PORT:-10851}"
+ICELAND_REMOTE_PORT="${RG_TERRA_ICELAND_REMOTE_PORT:-10850}"
+ICELAND_IDENTITY_FILE="${RG_TERRA_ICELAND_IDENTITY_FILE:-$HOME/.local/share/rg-keys/terra-iceland/id_ed25519}"
 READY_ATTEMPTS="${RG_TERRA_READY_ATTEMPTS:-40}"
 
 die() {
@@ -16,20 +18,63 @@ die() {
     exit 1
 }
 
+identity_args_for() {
+    local kind="$1" candidate="${2:-}" ts_ip="" cfg_file
+    identity_args=()
+    if [ "$kind" = "iceland" ] && [ -r "$ICELAND_IDENTITY_FILE" ]; then
+        identity_args=(
+            -F /dev/null
+            -o IdentityAgent=none
+            -o "IdentityFile=$ICELAND_IDENTITY_FILE"
+            -o IdentitiesOnly=yes
+            -o StrictHostKeyChecking=accept-new
+            -o "UserKnownHostsFile=$HOME/.ssh/known_hosts"
+            -o HostKeyAlias=rg.terra
+        )
+        case "$candidate" in
+            rg.terra.ts)
+                cfg_file="${RG_NET_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/rg-net/config.toml}"
+                if [ -r "$cfg_file" ]; then
+                    ts_ip="$(sed -nE 's/^[[:space:]]*personal_canary_ip[[:space:]]*=[[:space:]]*"([^"]*)".*/\1/p' "$cfg_file" | head -n 1)"
+                fi
+                identity_args+=(
+                    -o "User=${USER:-rgoswami}"
+                    -o "HostName=${RG_TERRA_TS_HOST:-${ts_ip:-rg.terra.ts}}"
+                    -o "ProxyCommand=$HOME/.local/bin/ssh-haozeke-socks-proxy %h %p rg.terra"
+                )
+                ;;
+            rg.terra)
+                identity_args+=(
+                    -o "User=${USER:-rgoswami}"
+                    -o HostName=127.0.0.1
+                    -o Port=22222
+                )
+                ;;
+        esac
+    fi
+}
+
 probe_target() {
+    local kind="$1" candidate="$2"
+    local -a identity_args
+    identity_args_for "$kind" "$candidate"
     "$SSH" \
         -o BatchMode=yes \
         -o ConnectTimeout=6 \
         -o ConnectionAttempts=1 \
         -o ControlMaster=no \
+        -o ForwardAgent=no \
+        -o ForwardX11=no \
+        -o PermitLocalCommand=no \
         -S none \
-        "$1" true </dev/null >/dev/null 2>&1
+        "${identity_args[@]}" \
+        "$candidate" true </dev/null >/dev/null 2>&1
 }
 
 select_target() {
-    local candidate
+    local kind="$1" candidate
     for candidate in "$LAN_TARGET" "$TAILNET_TARGET" "$RELAY_TARGET"; do
-        if probe_target "$candidate"; then
+        if probe_target "$kind" "$candidate"; then
             printf '%s\n' "$candidate"
             return 0
         fi
@@ -65,7 +110,7 @@ append_forwards() {
             forward_args=(-L 127.0.0.1:42731:127.0.0.1:4000)
             ;;
         iceland)
-            forward_args=(-D "127.0.0.1:${ICELAND_PORT}")
+            forward_args=(-L "127.0.0.1:${ICELAND_PORT}:127.0.0.1:${ICELAND_REMOTE_PORT}")
             ;;
         mail)
             forward_args=(
@@ -91,13 +136,18 @@ print_command() {
 
 run_tunnel() {
     local kind="$1" target ssh_pid attempt rc
-    local -a forward_args ssh_args
+    local -a forward_args identity_args ssh_args
     append_forwards "$kind"
-    target="$(select_target)" || die "no candidate completed authenticated SSH"
+    target="$(select_target "$kind")" || die "no candidate completed authenticated SSH"
+    identity_args_for "$kind" "$target"
     ssh_args=(
         -N
         -S none
         -o GatewayPorts=no
+        -o ForwardAgent=no
+        -o ForwardX11=no
+        -o Tunnel=no
+        -o PermitLocalCommand=no
         -o ControlMaster=no
         -o ExitOnForwardFailure=yes
         -o ServerAliveInterval=30
@@ -105,6 +155,7 @@ run_tunnel() {
         -o BatchMode=yes
         -o ConnectTimeout=6
         -o ConnectionAttempts=1
+        "${identity_args[@]}"
         "${forward_args[@]}"
         "$target"
     )

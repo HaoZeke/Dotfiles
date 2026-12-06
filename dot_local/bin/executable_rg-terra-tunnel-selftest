@@ -68,11 +68,20 @@ printf '%s\n' "$out" | rg -F -q -- '-L [::1]:1143:127.0.0.1:143' \
     || fail "mail IPv6 loopback forward is incorrect"
 
 : >"$ssh_log"
-out=$(RG_FAKE_LAN_RC=1 RG_FAKE_TS_RC=0 RG_FAKE_RELAY_RC=0 run_helper iceland)
+fake_key="$tmp/fake_iceland_key"
+printf 'fake\n' >"$fake_key"
+chmod 0600 "$fake_key"
+out=$(RG_FAKE_LAN_RC=1 RG_FAKE_TS_RC=0 RG_FAKE_RELAY_RC=0 RG_TERRA_ICELAND_IDENTITY_FILE="$fake_key" run_helper iceland)
 printf '%s\n' "$out" | rg -q '^target=rg\.terra\.ts$' \
     || fail "iceland tunnel did not select personal Tailscale when LAN failed"
-printf '%s\n' "$out" | rg -F -q -- '-D 127.0.0.1:1085' \
-    || fail "iceland SOCKS5 forward is incorrect"
+printf '%s\n' "$out" | rg -F -q -- '-L 127.0.0.1:10851:127.0.0.1:10850' \
+    || fail "iceland hardened loopback forward is incorrect"
+printf '%s\n' "$out" | rg -F -q -- "-F /dev/null -o IdentityAgent=none -o IdentityFile=$fake_key -o IdentitiesOnly=yes" \
+    || fail "iceland tunnel did not isolate SSH from ~/.ssh/config and SSH_AUTH_SOCK"
+printf '%s\n' "$out" | rg -F -q -- '-o ForwardAgent=no -o ForwardX11=no -o Tunnel=no -o PermitLocalCommand=no' \
+    || fail "tunnel SSH flags lack agent/X11/tunnel/localcmd lockdown"
+! rg -q -- '-D ' "$helper" \
+    || fail "rg-terra-tunnel must never expose raw unfiltered ssh -D"
 
 if RG_FAKE_LAN_RC=1 RG_FAKE_TS_RC=1 RG_FAKE_RELAY_RC=1 run_helper caldav >/dev/null 2>&1; then
     fail "selector accepted a path that failed authenticated SSH"
@@ -106,8 +115,8 @@ done
 
 http_door="$repo/dot_config/systemd/user/terra-iceland-http-door.service.tmpl"
 test -r "$http_door" || fail "missing terra-iceland-http-door unit"
-rg -F -q -- '--port 1086 --upstream 127.0.0.1:1085 --no-upstream-auth' "$http_door" \
-    || fail "terra-iceland-http-door does not bridge 127.0.0.1:1086 -> 127.0.0.1:1085"
+rg -F -q -- '--port 1085 --extra-port 1086 --upstream 127.0.0.1:10851 --no-upstream-auth --public-web-only --allow-ports 80,443' "$http_door" \
+    || fail "terra-iceland-http-door does not enforce --public-web-only --allow-ports 80,443 on :1085/:1086 -> :10851"
 rg -q '^Restart=always$' "$http_door" \
     || fail "terra-iceland-http-door does not restart automatically"
 
