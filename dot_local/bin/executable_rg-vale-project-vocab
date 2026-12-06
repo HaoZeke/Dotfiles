@@ -110,10 +110,13 @@ vocab_name="$project_slug-$project_hash"
 global_config=${RG_VALE_GLOBAL_CONFIG:-"$HOME/.config/vale/.vale.ini"}
 global_styles=${RG_VALE_STYLES_PATH:-"$HOME/.config/vale/styles"}
 state_home=${XDG_STATE_HOME:-"$HOME/.local/state"}
+data_home=${XDG_DATA_HOME:-"$HOME/.local/share"}
 registry_db=${RG_VALE_REGISTRY_DB:-"$state_home/rg-vale-vocab/registry.sqlite"}
 project_config="$root/.vale.ini"
 vocab_root="$root/styles/config/vocabularies"
 vocab_dir="$vocab_root/$vocab_name"
+data_vocab_root="$data_home/vale/styles/config/vocabularies"
+data_vocab_dir="$data_vocab_root/$vocab_name"
 
 emit_completion() {
     case "$1" in
@@ -350,11 +353,23 @@ materialize_terms() {
     " > "$target"
 }
 
+cleanup_data_vocab_dir() {
+    local target_dir=$1
+    [ -n "$target_dir" ] && [ -d "$target_dir" ] || return 0
+    if command -v rtrash >/dev/null 2>&1; then
+        rtrash -rf "$target_dir" >/dev/null 2>&1 || rm -rf "$target_dir"
+    else
+        rm -rf "$target_dir"
+    fi
+}
+
 materialize_project() {
-    mkdir -p "$vocab_dir"
+    mkdir -p "$vocab_dir" "$data_vocab_dir"
     rewrite_config
     materialize_terms accept "$vocab_dir/accept.txt"
     materialize_terms reject "$vocab_dir/reject.txt"
+    cp -f "$vocab_dir/accept.txt" "$data_vocab_dir/accept.txt"
+    cp -f "$vocab_dir/reject.txt" "$data_vocab_dir/reject.txt"
 }
 
 print_identity() {
@@ -476,10 +491,11 @@ export_project() {
 
 prune_missing_projects() {
     local entry_hash
+    local entry_vocab
     local entry_root
     local pruned=0
 
-    while IFS=$'\t' read -r entry_hash entry_root; do
+    while IFS=$'\t' read -r entry_hash entry_vocab entry_root; do
         [ -n "$entry_hash" ] || continue
         if [ -z "$entry_root" ] || [ ! -d "$entry_root" ]; then
             sqlite3 "$registry_db" "
@@ -488,9 +504,12 @@ prune_missing_projects() {
                 DELETE FROM projects
                 WHERE hash = $(sql_literal "$entry_hash");
             "
+            if [ -n "$entry_vocab" ]; then
+                cleanup_data_vocab_dir "$data_vocab_root/$entry_vocab"
+            fi
             pruned=$((pruned + 1))
         fi
-    done < <(sqlite3 -separator $'\t' "$registry_db" "SELECT hash, root FROM projects ORDER BY hash;")
+    done < <(sqlite3 -separator $'\t' "$registry_db" "SELECT hash, vocab, root FROM projects ORDER BY hash;")
 
     printf 'pruned %s stale project(s)\n' "$pruned"
 }
@@ -510,6 +529,7 @@ load_registered_slug() {
     project_slug=$registered_slug
     vocab_name="$project_slug-$project_hash"
     vocab_dir="$vocab_root/$vocab_name"
+    data_vocab_dir="$data_vocab_root/$vocab_name"
 }
 
 init_db
@@ -551,6 +571,9 @@ case "$command_name" in
         ;;
     rename)
         import_existing_terms
+        if [ -n "$registered_slug" ] && [ "$registered_slug-$project_hash" != "$vocab_name" ]; then
+            cleanup_data_vocab_dir "$data_vocab_root/$registered_slug-$project_hash"
+        fi
         materialize_project
         printf 'renamed %s\n' "$vocab_dir"
         ;;

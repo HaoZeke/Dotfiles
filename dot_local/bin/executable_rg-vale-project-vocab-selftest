@@ -16,23 +16,34 @@ command -v sqlite3 >/dev/null 2>&1 || fail "sqlite3 is required"
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+export XDG_DATA_HOME="$tmp/data"
 
 vale_styles="$HOME/.config/vale/styles"
 [ -d "$vale_styles" ] || vale_styles="$repo/dot_config/vale/styles"
 test -d "$vale_styles" || fail "missing Vale styles directory"
 
+vale_src_cfg=""
 if [ -r "$HOME/.config/vale/.vale.ini" ]; then
-    vale_cfg="$HOME/.config/vale/.vale.ini"
+    vale_src_cfg="$HOME/.config/vale/.vale.ini"
 elif [ -r "$repo/dot_config/vale/.vale.ini" ]; then
-    vale_cfg="$tmp/global-vale.ini"
-    awk -v sp="$vale_styles" '/^StylesPath[[:space:]]*=/ { print "StylesPath = " sp; next } { print }' \
-        "$repo/dot_config/vale/.vale.ini" >"$vale_cfg"
+    vale_src_cfg="$repo/dot_config/vale/.vale.ini"
 elif [ -r "$repo/dot_config/vale/dot_vale.ini.tmpl" ]; then
-    vale_cfg="$tmp/global-vale.ini"
-    awk -v sp="$vale_styles" '/^StylesPath[[:space:]]*=/ { print "StylesPath = " sp; next } { print }' \
-        "$repo/dot_config/vale/dot_vale.ini.tmpl" >"$vale_cfg"
+    vale_src_cfg="$repo/dot_config/vale/dot_vale.ini.tmpl"
 else
     fail "missing Vale config"
+fi
+
+if [ "$vale_src_cfg" = "$HOME/.config/vale/.vale.ini" ] && [ -d "$vale_styles/write-good" ]; then
+    vale_cfg="$vale_src_cfg"
+else
+    vale_cfg="$tmp/global-vale.ini"
+    has_wg=0
+    [ -d "$vale_styles/write-good" ] && has_wg=1
+    awk -v sp="$vale_styles" -v wg="$has_wg" '
+        /^StylesPath[[:space:]]*=/ { print "StylesPath = " sp; next }
+        wg == 0 && /^BasedOnStyles[[:space:]]*=/ { print "BasedOnStyles = Vale, rgoswami, proselint"; next }
+        { print }
+    ' "$vale_src_cfg" >"$vale_cfg"
 fi
 
 project="$tmp/metatensor-docs"
@@ -54,6 +65,8 @@ test -r "$project/styles/config/vocabularies/$project_vocab/accept.txt" \
     || fail "project accept vocabulary was not created"
 test -r "$project/styles/config/vocabularies/$project_vocab/reject.txt" \
     || fail "project reject vocabulary was not created"
+test -r "$XDG_DATA_HOME/vale/styles/config/vocabularies/$project_vocab/accept.txt" \
+    || fail "XDG_DATA_HOME vocabulary mirror was not created for Vale 3.26+"
 
 rg -Fq "StylesPath = $vale_styles" "$project/.vale.ini" \
     || fail "project config does not point at managed global styles"
@@ -282,6 +295,10 @@ rg -q '^KeepTerm$' "$rename_project/styles/config/vocabularies/$rename_new_vocab
 sqlite3 "$db" "select slug || ':' || vocab from projects where hash = '$rename_hash';" \
     | rg -q "^renamed-docs:$rename_new_vocab$" \
     || fail "rename did not update the registry project entry"
+test ! -d "$XDG_DATA_HOME/vale/styles/config/vocabularies/$rename_old_vocab" \
+    || fail "rename left stale XDG_DATA_HOME vocabulary mirror"
+test -r "$XDG_DATA_HOME/vale/styles/config/vocabularies/$rename_new_vocab/accept.txt" \
+    || fail "rename did not mirror new vocabulary under XDG_DATA_HOME"
 
 stale_project="$tmp/stale-project"
 mkdir -p "$stale_project"
@@ -301,5 +318,7 @@ sqlite3 "$db" "select count(*) from projects where hash = '$stale_hash';" \
 sqlite3 "$db" "select count(*) from terms where project_hash = '$stale_hash';" \
     | rg -q '^0$' \
     || fail "prune did not remove stale project terms"
+test ! -d "$XDG_DATA_HOME/vale/styles/config/vocabularies/stale-project-$stale_hash" \
+    || fail "prune did not remove stale XDG_DATA_HOME vocabulary mirror"
 
 printf 'ok\n'
