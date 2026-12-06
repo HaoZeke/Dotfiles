@@ -67,6 +67,13 @@ printf '%s\n' "$out" | rg -F -q -- '-L 127.0.0.1:1143:127.0.0.1:143' \
 printf '%s\n' "$out" | rg -F -q -- '-L [::1]:1143:127.0.0.1:143' \
     || fail "mail IPv6 loopback forward is incorrect"
 
+: >"$ssh_log"
+out=$(RG_FAKE_LAN_RC=1 RG_FAKE_TS_RC=0 RG_FAKE_RELAY_RC=0 run_helper iceland)
+printf '%s\n' "$out" | rg -q '^target=rg\.terra\.ts$' \
+    || fail "iceland tunnel did not select personal Tailscale when LAN failed"
+printf '%s\n' "$out" | rg -F -q -- '-D 127.0.0.1:1085' \
+    || fail "iceland SOCKS5 forward is incorrect"
+
 if RG_FAKE_LAN_RC=1 RG_FAKE_TS_RC=1 RG_FAKE_RELAY_RC=1 run_helper caldav >/dev/null 2>&1; then
     fail "selector accepted a path that failed authenticated SSH"
 fi
@@ -84,7 +91,7 @@ rg -q ' true$' "$ssh_log" \
 ! rg -q 'nc -z|/usr/bin/nc' "$helper" \
     || fail "Terra selector still trusts a TCP accept"
 
-for unit in caldav mail netdata; do
+for unit in caldav iceland mail netdata; do
     service="$repo/dot_config/systemd/user/terra-${unit}-tunnel.service.tmpl"
     test -r "$service" || fail "missing $unit tunnel unit"
     rg -q '^Type=notify$' "$service" \
@@ -96,5 +103,12 @@ for unit in caldav mail netdata; do
     rg -q '^Restart=always$' "$service" \
         || fail "$unit unit does not retry clean and failed SSH exits"
 done
+
+http_door="$repo/dot_config/systemd/user/terra-iceland-http-door.service.tmpl"
+test -r "$http_door" || fail "missing terra-iceland-http-door unit"
+rg -F -q -- '--port 1086 --upstream 127.0.0.1:1085 --no-upstream-auth' "$http_door" \
+    || fail "terra-iceland-http-door does not bridge 127.0.0.1:1086 -> 127.0.0.1:1085"
+rg -q '^Restart=always$' "$http_door" \
+    || fail "terra-iceland-http-door does not restart automatically"
 
 printf 'ok\n'
