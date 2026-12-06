@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Managed by dotfiles (dot_local/bin/executable_rg-system-health-guard-selftest).
+#
+# Smoke and JSON-contract tests for rg-system-health-guard (read-only status mode
+# inside an isolated XDG_RUNTIME_DIR).
+
+set -euo pipefail
+
+here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+guard="${1:-}"
+if [ -z "$guard" ]; then
+    guard="$here/rg-system-health-guard"
+    [ -f "$guard" ] || guard="$here/executable_rg-system-health-guard"
+fi
+[ -f "$guard" ] || { printf 'FAIL: missing %s\n' "$guard" >&2; exit 1; }
+
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/rg-health-guard-selftest.XXXXXX")"
+trap 'rm -rf -- "$tmp"' EXIT
+
+human_out="$(XDG_RUNTIME_DIR="$tmp" python3 "$guard" status)"
+case "$human_out" in
+    *"NoneC"*|*"None MiB"*|*"NoneMHz"*)
+        printf 'FAIL: unformatted None in human output:\n%s\n' "$human_out" >&2
+        exit 1
+        ;;
+esac
+printf '%s\n' "$human_out" | rg -q '^thermal : CPU ' || { printf 'FAIL: missing thermal row\n' >&2; exit 1; }
+printf '%s\n' "$human_out" | rg -q '^storage : / ' || { printf 'FAIL: missing storage row\n' >&2; exit 1; }
+
+json_out="$(XDG_RUNTIME_DIR="$tmp" python3 "$guard" status --json)"
+python3 - "$json_out" <<'PY'
+import json, sys
+
+data = json.loads(sys.argv[1])
+for key in ("ts", "thermal", "power", "load", "storage", "services", "warnings", "actions"):
+    assert key in data, f"missing top-level key {key}"
+assert "_rapl_uj" not in data["thermal"], "internal _rapl_uj leaked into JSON output"
+assert "_dir_sizes_at" not in data["storage"], "internal _dir_sizes_at leaked into JSON output"
+assert data["storage"]["root_total_gib"] > 0, "root_total_gib must be positive"
+assert data["load"]["mem_total_gib"] > 0, "mem_total_gib must be positive"
+PY
+
+printf 'ok\n'

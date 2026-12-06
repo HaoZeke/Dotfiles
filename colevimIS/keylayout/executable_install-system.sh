@@ -7,7 +7,7 @@ layout="colemak"
 
 OPTIND=1
 
-while getopts "d:i:l:" opt; do
+while getopts "d:i:o:l:" opt; do
   case "$opt" in
     d|i) dir_from="$OPTARG";;
     o) dir_to="$OPTARG";;

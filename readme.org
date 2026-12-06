@@ -1,75 +1,65 @@
-* About
-For historical purposes, the older versions of my Dotfiles are
-retained as branches. However, the ~chezmoi~ approach is current.
+#+TITLE: Dotfiles
 
-A key understanding of the workflow here is that Dotfiles should be
-per machine, and not generically per configuration.
+* Overview
+Per-machine Arch Linux (and macOS fallback) configuration rendered from host-
+and role-aware templates.
 
-By leveraging template substitution, conditionals can be eliminated from the
-actual shell scripts, which allows for a faster shell. This does come at the
-cost of portability, without the backing ~chezmoi~ machinery, the scripts are no
-longer very portable.
+Rather than evaluating host-detection conditionals on every interactive shell
+startup, templates resolve host, hardware, and role differences once at apply
+time. Secrets and sensitive overlays are split cleanly across two mechanisms:
+- ~age~-encrypted files (~encrypted_*.age~) unlocked via ~~/key.txt~.
+- An optional gitignored private overlay unsealed separately on personal hosts;
+  clean public checkouts and work-only machines apply and pass self-tests
+  without it.
 
-** Usage
-To get started, we need:
-#+begin_src bash
-sh -c "$(curl -fsLS chezmoi.io/get)" -- init --apply HaoZeke --branch chezmoi
-chezmoi init
-#+end_src
-Note that the ~chezmoi init~ command is being run twice, to grab some sensitive
-information which needs the encryption settings, as [[https://github.com/twpayne/chezmoi/pull/1521#issuecomment-940840570][discussed here]].
-
-** Desktop Notes
-The current sway-session semantics, tmux integration, and keyboard controls are documented in
-[[file:dot_config/sway/readme.org][dot_config/sway/readme.org]].
-
-* Hosts
-Templates branch on ~.chezmoi.hostname~. Hardware gates name one host;
-role gates list every host that shares the role.
+* Host Matrix
+Templates branch on the target hostname. Hardware-specific scripts (~TLP~,
+input udev rules, display/resume quirks, custom kernel config) target a single
+host; shared role capabilities list every host in that role.
 
 | Host | Hardware | Role |
 |------+----------+------|
-| ~rgx1gen11~ | ThinkPad X1 Carbon Gen 11 | Personal laptop, Livingston profile |
-| ~rglat5340~ | Dell Latitude 5340, i5-1345U, 16 GB, 256 GB | Replaces ~rgx1gen11~; same role gates |
-| ~rgSURFLat~ | Dell Latitude 7430 | SURF work laptop |
-| ~rgam5terra~ | AM5 desktop, NVIDIA | Build and serve box |
+| ~rgx1gen11~ | ThinkPad X1 Carbon Gen 11 (i7-1365U) | Primary personal Wayland laptop |
+| ~rglat5340~ | Dell Latitude 5340 (i5-1345U, 16 GB) | Secondary personal Wayland laptop + EESSI |
+| ~rgSURFLat~ | Dell Latitude 7430 | Work laptop (split-DNS / OpenVPN / Sway) |
+| ~rgam5terra~ | Ryzen 9 9950X (AM5) + NVIDIA RTX | Headless build, Slurm, mail, and service hub |
 
-** rglat5340
-Installed from hzArchiso with ~hz-install --profile rglat5340~. The role
-gates it shares with ~rgx1gen11~ cover the shell environment, the x-cmd
-bundle, KSM, ananicy, realtime audio, the session OOM baseline, memory and
-zram tuning, network ingress, the terra mail tunnel, and orgaw.
+* Repository Layout
+- ~dot_bashrc.tmpl~, ~dot_zshrc.tmpl~, ~dot_config/shellrc/~ :: Shared POSIX
+  layer (~posix.d/~) plus shell-specific modules (~bash.d/~, ~zsh.d/~), ~fish~
+  (~dot_config/private_fish/~), and ~nushell~ (~dot_config/nushell/~).
+  Conda/micromamba hooks are lazy-loaded (~micromamba_load~), ~zcompdump~ is
+  bytecode-compiled once per day, and ~direnv~/~atuin~ hooks are cached on
+  plugin update rather than forked per shell.
+- ~dot_config/sway/~, ~dot_config/foot/~, ~dot_config/dunst/~, ~dot_config/rofi/~ ::
+  Wayland desktop session, scratchpads, ~dunstctl~ notification bindings, and
+  live light/dark palette switching via ~rg-theme~
+  (~.chezmoiscripts/run_onchange_rg-theme-1-palettes.sh.tmpl~). See
+  [[file:dot_config/sway/readme.org][dot_config/sway/readme.org]].
+- ~dot_config/systemd/user/~ :: Workload cgroup v2 slices (~agent.slice~,
+  ~campaign.slice~, ~build.slice~, ~browser.slice~, ~desktop-app.slice~,
+  ~rust-analyzer.slice~), ~50-session-bounds.conf~, timers (~rg-tmp-sweep~,
+  ~rg-space-sweep~, ~rg-system-health-guard~), and ~rgam5terra~ service units.
+- ~.chezmoiscripts/~ :: Idempotent ~run_onchange_*~ system/user provisioning
+  for ~kanata~ (Colemak), ~TLP~, ~zram~/~zswap~, ~KSM~, ~ananicy-cpp~,
+  ~systemd-oomd~ + Meta ~oomd~, ~btrfs~ ~discard=async~, and EESSI CVMFS.
+- ~dot_local/bin/~ :: Host policy checkers (~rg-*-check~, ~rg-system-health-guard~,
+  ~rg-battery-health~, ~rg-mirrors~, ~rg-cache-subvol~, ~rg-tmp-sweep~),
+  sandboxed execution (~rg-agent-sandbox~), commit-hook enforcement shims
+  (~dot_local/libexec/rg-git-shim/~), and hermetic ~*-selftest~ suites.
 
-The hardware gates stay per host. The ThinkPad trackpoint, power bindings,
-plymouth resume, TLP baseline and ~linux-rg~ fragment stay on ~rgx1gen11~.
-The 5340 has its own ~run_onchange_linux_rglat5340_power.sh.tmpl~ and
-~dot_local/share/rglat5340/tlp-00-base.conf~: Dell platform profile
-balanced on AC and quiet on battery, charge thresholds 75 to 90, and the
-LPSS I2C controllers of the ELAN touchscreen and touchpad pinned on.
-~run_onchange_linux_rglat5340_system.sh.tmpl~ sets up the greetd and tuigreet
-login into ~start-sway~, uinput and the input group for kanata (Colemak),
-and enables bluetooth, tailscaled and sshd.
-
-EESSI is the primary software stack there. The same script mounts
-~software.eessi.io~ system-wide through ~cvmfs-eessi.service~, running
-~cvmfs2 -o libfuse=2~ with CERN's el9 fuse2 libraries in ~/opt/cvmfs-fuse2~,
-because the fuse3 path of the Arch package never answers a read. It needs
-the AUR ~cvmfs~ and ~cvmfs-config-eessi~ packages. ~eessi [VERSION]~ in any
-shell then loads the stack:
+* Verification
+Run the full hermetic self-test, template-render, and ~shellcheck~ suite from
+any checkout:
 #+begin_src bash
-eessi 2025.06 && module load GCC/13.3.0
+./dot_local/bin/executable_rg-dotfiles-selftest
 #+end_src
 
-Meta oomd joins it too, from a stage tarball built on rg.terra and placed at
-~~/.local/share/rg-oomd/~. The two cosmoet relay forwards stay on the X1, since
-they name it.
-
-First apply, as the user, after the age identity is at ~~/key.txt~:
+Inspect live thermal, power, PSI memory/CPU/IO pressure, storage, and daemon
+health on any Linux host:
 #+begin_src bash
-chezmoi init --apply HaoZeke --branch chezmoi
+rg-system-health-guard status
 #+end_src
-The Livingston stack and the full assistant profile come from the sealed
-store; unseal it before the second apply.
 
 * License
 MIT.

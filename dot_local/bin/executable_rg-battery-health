@@ -91,9 +91,18 @@ done
 cpu_temp=""
 for z in /sys/class/thermal/thermal_zone*; do
     case "$(cat "$z/type" 2>/dev/null)" in
-        x86_pkg_temp | TCPU) cpu_temp=$(( $(cat "$z/temp") / 1000 )); break ;;
+        x86_pkg_temp | TCPU | B0D4) cpu_temp=$(( $(cat "$z/temp") / 1000 )); break ;;
     esac
 done
+if [ -z "$cpu_temp" ]; then
+    for hw in /sys/class/hwmon/hwmon*; do
+        case "$(cat "$hw/name" 2>/dev/null)" in
+            k10temp | zenpower | coretemp | cpu_thermal)
+                [ -r "$hw/temp1_input" ] && { cpu_temp=$(( $(cat "$hw/temp1_input") / 1000 )); break; }
+                ;;
+        esac
+    done
+fi
 load=$(cut -d' ' -f1 /proc/loadavg)
 
 printf 'Battery      %s%% %s, %s of %s Wh (design %s Wh)\n' "$cap" "$status" "$(wh "$now")" "$(wh "$full")" "$(wh "$design")"
@@ -111,10 +120,9 @@ fi
 [ -n "$start$end" ] && printf 'Thresholds   start %s%%, stop %s%%\n' "${start:-?}" "${end:-?}"
 printf 'System       CPU %s°C, load %s\n' "${cpu_temp:-?}" "$load"
 # Package power needs the root-owned RAPL reader (see rg-rapl-watts).
-if sudo -n /usr/local/sbin/rg-rapl-watts 2 >/tmp/rg-rapl.$$ 2>/dev/null; then
-    printf 'Power        %s\n' "$(paste -sd, /tmp/rg-rapl.$$ | sed 's/  */ /g; s/,/, /g')"
+if [ -x /usr/local/sbin/rg-rapl-watts ] && rapl_out="$(sudo -n /usr/local/sbin/rg-rapl-watts 2 2>/dev/null)"; then
+    printf 'Power        %s\n' "$(printf '%s\n' "$rapl_out" | paste -sd, - | sed 's/  */ /g; s/,/, /g')"
 fi
-rm -f /tmp/rg-rapl.$$
 
 verdict=()
 if [ "$health" -gt 0 ]; then

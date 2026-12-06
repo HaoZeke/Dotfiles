@@ -26,7 +26,7 @@ live=$(find /nix/store -mindepth 1 -maxdepth 1 -printf . 2>/dev/null | wc -c)
 [[ $live -gt 0 ]] || { echo "live store looks empty, refusing to compare" >&2; exit 1; }
 echo "live store entries: $live"
 
-mapfile -t all < <(ls /.snapshots 2>/dev/null | grep -E '^[0-9]+$' | sort -n)
+mapfile -t all < <(find /.snapshots -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null | grep -E '^[0-9]+$' | sort -n)
 [[ ${#all[@]} -gt 0 ]] || { echo "no snapshots found, nothing to do" >&2; exit 1; }
 echo "snapshots present: ${all[*]}"
 
@@ -78,4 +78,4 @@ done
 echo
 echo "=== after ==="
 df -h /
-echo "snapshots kept: $(ls /.snapshots | grep -E '^[0-9]+$' | sort -n | tr '\n' ' ')"
+echo "snapshots kept: $(find /.snapshots -mindepth 1 -maxdepth 1 -printf '%f\n' | grep -E '^[0-9]+$' | sort -n | tr '\n' ' ')"

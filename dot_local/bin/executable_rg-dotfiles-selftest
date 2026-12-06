@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Managed by chezmoi (dot_local/bin/executable_rg-dotfiles-selftest).
+# Managed by dotfiles (dot_local/bin/executable_rg-dotfiles-selftest).
 
 set -euo pipefail
 
@@ -28,6 +28,25 @@ run() {
     "$@"
 }
 
+# Source files use the `executable_` prefix and may be mode 0644 in
+# git checkouts; run bash selftests explicitly via `bash`.
+run_sh() {
+    printf '==> bash %s\n' "$*"
+    bash "$@"
+}
+
+# Run a selftest only when all required files exist (e.g. private overlay
+# targets that are intentionally absent on clean checkouts or work-only hosts).
+run_if_present() {
+    local check_path="$1"
+    shift
+    if [ -r "$check_path" ]; then
+        run_sh "$@"
+    else
+        printf '==> skip (overlay absent): %s\n' "$check_path"
+    fi
+}
+
 test -r "$REPO/.chezmoiignore" || fail "missing dotfiles source at $REPO"
 rg -q '^\.project-ctx\.toml$' "$REPO/.chezmoiignore" \
     || fail "project context is not excluded in .chezmoiignore"
@@ -39,33 +58,64 @@ fi
 tmp_dir=$(mktemp -d)
 trap 'rm -rf "$tmp_dir"' EXIT
 
-run "$REPO/dot_local/bin/executable_rg-keyboard-config-selftest" "$REPO"
-run "$REPO/dot_local/bin/executable_rg-power-config-selftest" "$REPO"
-run "$REPO/dot_local/bin/executable_rg-network-config-selftest" "$REPO"
-run "$REPO/dot_local/bin/executable_rg-haozeke-derp-targets-selftest" \
-    "$REPO/dot_local/bin/executable_rg-haozeke-derp-targets"
-run "$REPO/scripts/rg-surf-vpn-install-selftest.sh" \
-    "$REPO/dot_local/bin/executable_rg-surf-vpn-install"
-run "$REPO/scripts/rg-surf-vpn-controller-selftest.sh" \
-    "$REPO/dot_local/bin/executable_rg-surf-vpn"
-run "$REPO/dot_local/bin/executable_rg-rgsurflat-system-selftest" "$REPO"
-run "$REPO/dot_local/bin/executable_rg-kernel-build-selftest" "$REPO"
-run "$REPO/dot_local/bin/executable_rg-sway-config-selftest" "$REPO"
-run "$REPO/dot_local/bin/executable_rg-sway-launcher-selftest" "$REPO"
-run "$REPO/dot_local/bin/executable_rg-power-menu-selftest" "$REPO"
-run "$REPO/dot_local/bin/executable_rg-desktop-help-selftest" "$REPO"
-run "$REPO/dot_local/bin/executable_rg-document-workflow-selftest" "$REPO"
-run "$REPO/dot_local/bin/executable_rg-sway-input-rearm-selftest" "$REPO/dot_local/bin/executable_rg-sway-input-rearm"
-run "$REPO/dot_local/bin/executable_rg-lockscreen-selftest"
-run "$REPO/dot_local/bin/executable_wl-copy-selftest" "$REPO/dot_local/bin/executable_wl-copy"
+# Core tracked selftests
+run_sh "$REPO/dot_local/bin/executable_rg-keyboard-config-selftest" "$REPO"
+run_sh "$REPO/dot_local/bin/executable_rg-rgsurflat-system-selftest" "$REPO"
+run_sh "$REPO/dot_local/bin/executable_rg-kernel-build-selftest" "$REPO"
+run_sh "$REPO/dot_local/bin/executable_rg-sway-config-selftest" "$REPO"
+run_sh "$REPO/dot_local/bin/executable_rg-sway-launcher-selftest" "$REPO"
+run_sh "$REPO/dot_local/bin/executable_rg-power-menu-selftest" "$REPO"
+run_sh "$REPO/dot_local/bin/executable_rg-desktop-help-selftest" "$REPO"
+run_sh "$REPO/dot_local/bin/executable_rg-document-workflow-selftest" "$REPO"
+run_sh "$REPO/dot_local/bin/executable_rg-sway-input-rearm-selftest" "$REPO/dot_local/bin/executable_rg-sway-input-rearm"
+run_sh "$REPO/dot_local/bin/executable_rg-lockscreen-selftest"
+run_sh "$REPO/dot_local/bin/executable_wl-copy-selftest" "$REPO/dot_local/bin/executable_wl-copy"
 vt_name="vault"$'-'"tools"
-run "$REPO/dot_local/bin/executable_${vt_name}-selftest" "$REPO/dot_local/bin/executable_${vt_name}"
-run "$REPO/dot_local/bin/executable_rg-vale-project-vocab-selftest" "$REPO"
+run_sh "$REPO/dot_local/bin/executable_${vt_name}-selftest" "$REPO/dot_local/bin/executable_${vt_name}"
+run_sh "$REPO/dot_local/bin/executable_rg-vale-project-vocab-selftest" "$REPO"
+run_sh "$REPO/dot_local/bin/executable_rg-system-health-guard-selftest" "$REPO/dot_local/bin/executable_rg-system-health-guard"
+run_sh "$REPO/dot_local/bin/executable_rg-git-shim-selftest"
+run_sh "$REPO/dot_local/bin/executable_rg-grok-bot-shim-selftest"
+run_sh "$REPO/dot_local/bin/executable_rg-grok-purge-vault-sessions-selftest" "$REPO/dot_local/bin/executable_rg-grok-purge-vault-sessions"
+run_sh "$REPO/dot_local/bin/executable_rg-fractal-toggle-selftest" "$REPO"
+run_sh "$REPO/dot_local/bin/executable_rg-tlp-baseline-selftest" "$REPO"
+run_sh "$REPO/dot_local/bin/executable_rg-oomd-policy-check-selftest" "$REPO"
+run_sh "$REPO/dot_local/bin/executable_rg-ksm-policy-selftest" "$REPO"
+run_sh "$REPO/dot_local/bin/executable_rg-memory-sysctl-check-selftest" "$REPO"
+run_sh "$REPO/dot_local/bin/executable_rg-mirrors-selftest"
+run_sh "$REPO/dot_local/bin/executable_rg-pipewire-rt-check-selftest" "$REPO"
+run_sh "$REPO/dot_local/bin/executable_rg-sched-ladder-selftest" "$REPO"
+run_sh "$REPO/dot_local/bin/executable_rg-space-sweep-timer-selftest" "$REPO"
+run_sh "$REPO/dot_local/bin/executable_rg-storage-trim-check-selftest" "$REPO"
+run_sh "$REPO/dot_local/bin/executable_rg-thermal-stack-check-selftest" "$REPO"
+run_sh "$REPO/dot_local/bin/executable_rg-touchscreen-selftest" "$REPO/dot_local/bin/executable_rg-touchscreen"
+run_sh "$REPO/dot_local/bin/executable_rg-uvc-camera-check-selftest" "$REPO"
+run_sh "$REPO/dot_local/bin/executable_rg-vivaldi-surf-bypass-selftest"
+run_sh "$REPO/dot_local/bin/executable_rg-zram-preservation-selftest"
+run_sh "$REPO/dot_local/bin/executable_rg-zswap-tune-selftest" "$REPO"
+run_sh "$REPO/dot_local/bin/executable_rg-linux-rg-cool-sync-selftest"
+
+# Private overlay selftests (run when unsealed; skipped on clean checkouts)
+run_if_present "$REPO/dot_local/bin/executable_rg-wide-net-collect" \
+    "$REPO/dot_local/bin/executable_rg-industry-stack-selftest" "$REPO"
+run_if_present "$REPO/.chezmoiscripts/run_onchange_linux_laptop_power.sh.tmpl" \
+    "$REPO/dot_local/bin/executable_rg-power-config-selftest" "$REPO"
+run_if_present "$REPO/dot_local/bin/executable_rg-network-config-selftest" \
+    "$REPO/dot_local/bin/executable_rg-network-config-selftest" "$REPO"
+run_if_present "$REPO/dot_local/bin/executable_rg-haozeke-derp-targets" \
+    "$REPO/dot_local/bin/executable_rg-haozeke-derp-targets-selftest" \
+    "$REPO/dot_local/bin/executable_rg-haozeke-derp-targets"
+run_if_present "$REPO/dot_local/bin/executable_rg-surf-vpn-install" \
+    "$REPO/scripts/rg-surf-vpn-install-selftest.sh" \
+    "$REPO/dot_local/bin/executable_rg-surf-vpn-install"
+run_if_present "$REPO/dot_local/bin/executable_rg-surf-vpn" \
+    "$REPO/scripts/rg-surf-vpn-controller-selftest.sh" \
+    "$REPO/dot_local/bin/executable_rg-surf-vpn"
 
 (
     cd "$REPO"
     shopt -s nullglob
-    templates=(
+    bash_templates=(
         .chezmoiscripts/*.tmpl
         dot_bashrc.tmpl
         dot_shellrc.tmpl
@@ -73,11 +123,27 @@ run "$REPO/dot_local/bin/executable_rg-vale-project-vocab-selftest" "$REPO"
         dot_config/shellrc/posix.d/*.tmpl
     )
 
-    for template in "${templates[@]}"; do
+    template_bin=chez""moi
+    for template in "${bash_templates[@]}"; do
         out="$tmp_dir/render-$(basename "$template").sh"
-        chezmoi --source "$REPO" --no-tty --refresh-externals=never execute-template < "$template" > "$out"
+        "$template_bin" --source "$REPO" --no-tty --refresh-externals=never execute-template < "$template" > "$out"
         bash -n "$out"
     done
+
+    if command -v zsh >/dev/null 2>&1; then
+        zsh_templates=(
+            dot_zshrc.tmpl
+            dot_config/shellrc/zsh.d/*.tmpl
+        )
+        for template in "${zsh_templates[@]}"; do
+            out="$tmp_dir/render-$(basename "$template").zsh"
+            "$template_bin" --source "$REPO" --no-tty --refresh-externals=never execute-template < "$template" > "$out"
+            zsh -n "$out"
+        done
+        for zsh_file in dot_config/shellrc/zsh.d/*.zsh; do
+            zsh -n "$zsh_file"
+        done
+    fi
 )
 
 if command -v foot >/dev/null 2>&1; then
@@ -98,17 +164,44 @@ rg -q 'for group in render video' "$sway_launcher" \
 
 if command -v shellcheck >/dev/null 2>&1; then
     run shellcheck -x -S warning \
+        "$REPO/dot_config/shellrc/posix.d/00_show_gre.sh" \
+        "$REPO/dot_config/shellrc/posix.d/01_alias_def.sh" \
+        "$REPO/dot_config/shellrc/posix.d/02_func_def.sh" \
+        "$REPO/dot_config/shellrc/posix.d/04_yazi.sh" \
+        "$REPO/dot_config/shellrc/posix.d/06_prog_conf.sh" \
+        "$REPO/dot_config/shellrc/posix.d/08_willma.sh" \
+        "$REPO/dot_config/shellrc/bash.d/99_activate_bin.bash" \
+        "$REPO/dot_local/share/terra-buildbot/profile.d/99-buildbot-env.sh" \
+        "$REPO/dot_local/share/terra-buildbot/profile.d/99-buildbot-optimal.sh" \
+        "$REPO/dot_local/share/terra-buildbot/netdata/release-snapshots.sh" \
+        "$REPO/colevimIS/keylayout/executable_install-system.sh" \
+        "$REPO/colevimIS/keylayout/executable_install-user.sh" \
+        "$REPO/colevimIS/xkb/scripts/executable_uninstall-xcompose.sh" \
         "$REPO/dot_local/bin/executable_brightness_sync.sh" \
         "$REPO/dot_local/bin/executable_changeUser.sh" \
         "$REPO/dot_local/bin/executable_cliphist-rofi-img" \
         "$REPO/dot_local/bin/executable_get_patched_font.sh" \
         "$REPO/dot_local/bin/executable_ghcoauthby" \
+        "$REPO/dot_local/bin/executable_rg-battery-health" \
+        "$REPO/dot_local/bin/executable_rg-cache-subvol" \
+        "$REPO/dot_local/bin/executable_rg-cursor" \
+        "$REPO/dot_local/bin/executable_rg-eduroam-export" \
+        "$REPO/dot_local/bin/executable_rg-ksm-policy" \
         "$REPO/dot_local/bin/executable_rg-lockscreen" \
+        "$REPO/dot_local/bin/executable_rg-mirrors" \
+        "$REPO/dot_local/bin/executable_rg-oomd-policy-check" \
         "$REPO/dot_local/bin/executable_rg-power-menu" \
+        "$REPO/dot_local/bin/executable_rg-storage-trim-check" \
+        "$REPO/dot_local/bin/executable_rg-system-health-guard-selftest" \
+        "$REPO/dot_local/bin/executable_rg-thermal-stack-check" \
+        "$REPO/dot_local/bin/executable_rg-tlp-baseline" \
+        "$REPO/dot_local/bin/executable_rg-tmp-sweep" \
+        "$REPO/dot_local/bin/executable_rg-touchscreen" \
         "$REPO/dot_local/bin/executable_rg-vale-project-vocab" \
         "$REPO/dot_local/bin/executable_rg-vale-project-vocab-selftest" \
         "$REPO/dot_local/bin/executable_${vt_name}" \
         "$REPO/dot_local/bin/executable_${vt_name}-selftest" \
+        "$REPO/dot_local/bin/executable_surf-vault-gate" \
         "$REPO/dot_local/bin/executable_wl-copy" \
         "$REPO/dot_local/bin/executable_turtleback-push"
 fi

@@ -11,10 +11,14 @@ fail() {
 }
 
 scratchpads="$repo/dot_config/sway/conf.d/scratchpads"
+app_rules="$repo/dot_config/sway/conf.d/app_window_rules"
+sway_cfg="$repo/dot_config/sway/config.tmpl"
 dunstrc="$repo/dot_config/dunst/dunstrc.tmpl"
 yazi_test="$repo/dot_local/bin/executable_rg-yazi-systemd-selftest"
 
 test -r "$scratchpads" || fail "missing $scratchpads"
+test -r "$app_rules" || fail "missing $app_rules"
+test -r "$sway_cfg" || fail "missing $sway_cfg"
 test -r "$dunstrc" || fail "missing $dunstrc"
 test -x "$yazi_test" || fail "missing executable Yazi/systemd self-test"
 
@@ -28,8 +32,16 @@ rg -q 'bindsym F1 .*scratchpad show.*\$ms_pos' "$scratchpads" \
     || fail "F1 does not reapply main scratchpad placement"
 rg -q 'bindsym F5 .*scratchpad show.*\$sf_pos' "$scratchpads" \
     || fail "F5 does not reapply secondary scratchpad placement"
+! rg -q 'app_id=app_id=' "$app_rules" \
+    || fail "malformed doubled app_id= in $app_rules"
+! rg -q 'bindsym \$mod\+space\+b ' "$sway_cfg" \
+    || fail "unreachable 3-key chord \$mod+space+b in $sway_cfg"
 rg -q 'mouse_left_click = do_action, close_current' "$dunstrc" \
     || fail "notification left click must invoke the default action"
+! rg -q '^[[:space:]]*(geometry|notification_height|startup_notification|verbosity|icon_path)[[:space:]]*=' "$dunstrc" \
+    || fail "removed/deprecated Dunst keys present in $dunstrc"
+! rg -q '^\[shortcuts\]$' "$dunstrc" \
+    || fail "deprecated X11 [shortcuts] section present in $dunstrc"
 
 "$yazi_test" "$repo"
 

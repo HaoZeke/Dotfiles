@@ -13,7 +13,6 @@ set -euo pipefail
 swaymsg_bin="${RG_SWAYMSG:-swaymsg}"
 socket_override=""
 notify=1
-name_glob='ELAN901C:00 04F3:2C4E*'
 
 usage() {
     cat <<'USAGE'
@@ -90,7 +89,7 @@ inhibited_nodes() {
     for node in /sys/class/input/input*/inhibited; do
         name=$(cat "${node%/inhibited}/name" 2>/dev/null || true)
         case "$name" in
-            $name_glob) printf '%s\n' "$node" ;;
+            "ELAN901C:00 04F3:2C4E"*) printf '%s\n' "$node" ;;
         esac
     done
     shopt -u nullglob
@@ -110,7 +109,7 @@ udev_still_ignores() {
     shopt -s nullglob
     for ev in /sys/class/input/event*/device/name; do
         case "$(cat "$ev" 2>/dev/null || true)" in
-            $name_glob)
+            "ELAN901C:00 04F3:2C4E"*)
                 if udevadm info -q property -p "${ev%/device/name}" 2>/dev/null \
                     | grep -qx 'LIBINPUT_IGNORE_DEVICE=1'; then
                     shopt -u nullglob
@@ -181,13 +180,13 @@ if [ "$action" = "status" ]; then
 fi
 
 case "$action" in
-    on) want_inhibited=0; want_sway=enabled ;;
-    off) want_inhibited=1; want_sway=disabled ;;
+    on) want_inhibited=0 ;;
+    off) want_inhibited=1 ;;
     toggle)
         if [ "$state" = "enabled" ]; then
-            want_inhibited=1; want_sway=disabled
+            want_inhibited=1
         else
-            want_inhibited=0; want_sway=enabled
+            want_inhibited=0
         fi
         ;;
 esac

@@ -73,6 +73,21 @@ def read_cpu_temp_c() -> float | None:
             best = c if best is None else max(best, c)
     if best is not None:
         return round(best, 1)
+    # AMD Zen (k10temp/zenpower) and generic hwmon CPU sensors (e.g. rgam5terra 9950X)
+    for hw in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        hname = read_text(Path(hw) / "name") or ""
+        if hname not in ("k10temp", "zenpower", "coretemp", "cpu_thermal", "acpitz"):
+            continue
+        raw = read_text(Path(hw) / "temp1_input")
+        if raw is None:
+            continue
+        try:
+            c = int(raw) / 1000.0
+            best = c if best is None else max(best, c)
+        except ValueError:
+            continue
+    if best is not None:
+        return round(best, 1)
     ibm = read_text("/proc/acpi/ibm/thermal")
     if ibm and "temperatures:" in ibm:
         parts = ibm.split(":", 1)[1].split()
@@ -103,8 +118,6 @@ def read_nvme_temp_c() -> float | None:
 def read_fans_rpm() -> list[int]:
     rpms: list[int] = []
     for hw in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
-        if (read_text(Path(hw) / "name") or "") != "thinkpad":
-            continue
         for fpath in sorted(glob.glob(f"{hw}/fan*_input")):
             raw = read_text(fpath)
             if raw and raw.isdigit():
@@ -153,6 +166,12 @@ def read_power_policy() -> dict[str, Any]:
         "/sys/devices/system/cpu/intel_pstate/hwp_dynamic_boost"
     )
     no_turbo = read_text("/sys/devices/system/cpu/intel_pstate/no_turbo")
+    cpufreq_boost = read_text("/sys/devices/system/cpu/cpufreq/boost")
+    turbo_enabled: bool | None = None
+    if no_turbo in ("0", "1"):
+        turbo_enabled = no_turbo == "0"
+    elif cpufreq_boost in ("0", "1"):
+        turbo_enabled = cpufreq_boost == "1"
     max_khz = read_text(
         "/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq"
     )
@@ -164,7 +183,7 @@ def read_power_policy() -> dict[str, Any]:
         "governor": gov,
         "epp": epp,
         "hwp_dynamic_boost": int(hwp_boost) if hwp_boost and hwp_boost.isdigit() else None,
-        "turbo_enabled": (no_turbo == "0") if no_turbo in ("0", "1") else None,
+        "turbo_enabled": turbo_enabled,
         "scaling_max_mhz": round(int(max_khz) / 1000) if max_khz and max_khz.isdigit() else None,
         "ac_online": (ac_online == "1") if ac_online in ("0", "1") else None,
         "battery_pct": int(bat_cap) if bat_cap and bat_cap.isdigit() else None,
@@ -646,18 +665,22 @@ def format_human(snap: dict[str, Any], warnings: list[str], actions: list[str]) 
     l = snap["load"]
     s = snap["storage"]
     svc = snap["services"]
+    cpu_s = f"{t['cpu_c']}C" if t["cpu_c"] is not None else "n/a"
+    nvme_s = f"{t['nvme_c']}C" if t["nvme_c"] is not None else "n/a"
     watts_s = f"{t['pkg_watts']}W" if t["pkg_watts"] is not None else "n/a"
     fans_s = "/".join(str(r) for r in t["fans_rpm"]) + " RPM" if t["fans_rpm"] else "0 RPM"
+    max_mhz_s = f"{p['scaling_max_mhz']}MHz" if p["scaling_max_mhz"] is not None else "n/a"
+    boot_s = f"{s['boot_free_mib']} MiB free" if s["boot_free_mib"] is not None else "n/a"
     hotspots = ", ".join(
         f"{k}={v}G"
         for k, v in sorted(s["hotspots_gib"].items(), key=lambda kv: kv[1], reverse=True)
         if v >= 0.25
     )
     lines = [
-        f"thermal : CPU {t['cpu_c']}C | NVMe {t['nvme_c']}C | fans {fans_s} | pkg {watts_s}",
-        f"power   : rg_profile={p['rg_profile']} | acpi={p['platform_profile']} | epp={p['epp']} | hwp_boost={p['hwp_dynamic_boost']} | max={p['scaling_max_mhz']}MHz",
+        f"thermal : CPU {cpu_s} | NVMe {nvme_s} | fans {fans_s} | pkg {watts_s}",
+        f"power   : rg_profile={p['rg_profile']} | acpi={p['platform_profile']} | epp={p['epp']} | hwp_boost={p['hwp_dynamic_boost']} | max={max_mhz_s}",
         f"load    : {l['load1']} / {l['load5']} / {l['load15']} | MemAvail {l['mem_avail_gib']}/{l['mem_total_gib']} GiB | SwapFree {l['swap_free_gib']}/{l['swap_total_gib']} GiB | PSI cpu={l['psi']['cpu'].get('some_avg10', 0)}% mem={l['psi']['memory'].get('some_avg10', 0)}% io={l['psi']['io'].get('some_avg10', 0)}%",
-        f"storage : / {s['root_free_gib']} GiB free of {s['root_total_gib']} GiB ({s['root_used_pct']}% used, 10m delta -{s['drop_10m_gib']} GiB) | /boot {s['boot_free_mib']} MiB free",
+        f"storage : / {s['root_free_gib']} GiB free of {s['root_total_gib']} GiB ({s['root_used_pct']}% used, 10m delta -{s['drop_10m_gib']} GiB) | /boot {boot_s}",
         f"hotspots: {hotspots or 'none'}",
         f"daemons : oomd={svc['oomd']} systemd-oomd={svc['systemd_oomd']} tlp={svc['tlp']} mesh={svc['mesh']}",
     ]

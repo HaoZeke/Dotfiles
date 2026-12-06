@@ -1,7 +1,6 @@
 #!/bin/sh
 set -eu
 
-dir=$(dirname "$0")
 layout="colemak"
 layout=${1:-$layout}
 xcompose_file=${XCOMPOSEFILE:-$HOME/.XCompose}
