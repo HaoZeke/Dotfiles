@@ -27,6 +27,10 @@ elif [ -r "$repo/dot_config/vale/.vale.ini" ]; then
     vale_cfg="$tmp/global-vale.ini"
     awk -v sp="$vale_styles" '/^StylesPath[[:space:]]*=/ { print "StylesPath = " sp; next } { print }' \
         "$repo/dot_config/vale/.vale.ini" >"$vale_cfg"
+elif [ -r "$repo/dot_config/vale/dot_vale.ini.tmpl" ]; then
+    vale_cfg="$tmp/global-vale.ini"
+    awk -v sp="$vale_styles" '/^StylesPath[[:space:]]*=/ { print "StylesPath = " sp; next } { print }' \
+        "$repo/dot_config/vale/dot_vale.ini.tmpl" >"$vale_cfg"
 else
     fail "missing Vale config"
 fi
@@ -70,8 +74,8 @@ sqlite3 "$db" "select mode || ':' || term from terms where project_hash = '$proj
 
 id_out=$(
     XDG_STATE_HOME="$state_home" \
-    RG_VALE_GLOBAL_CONFIG="$HOME/.config/vale/.vale.ini" \
-    RG_VALE_STYLES_PATH="$HOME/.config/vale/styles" \
+    RG_VALE_GLOBAL_CONFIG="$vale_cfg" \
+    RG_VALE_STYLES_PATH="$vale_styles" \
         "$script" --root "$project" id
 )
 printf '%s\n' "$id_out" | rg -q "^hash=$project_hash$" \
@@ -81,8 +85,8 @@ printf '%s\n' "$id_out" | rg -q "^vocab=$project_vocab$" \
 
 list_out=$(
     XDG_STATE_HOME="$state_home" \
-    RG_VALE_GLOBAL_CONFIG="$HOME/.config/vale/.vale.ini" \
-    RG_VALE_STYLES_PATH="$HOME/.config/vale/styles" \
+    RG_VALE_GLOBAL_CONFIG="$vale_cfg" \
+    RG_VALE_STYLES_PATH="$vale_styles" \
         "$script" --root "$project" list
 )
 printf '%s\n' "$list_out" | diff -u <(printf 'accept\tldd\naccept\tLDX\n') - \
@@ -90,8 +94,8 @@ printf '%s\n' "$list_out" | diff -u <(printf 'accept\tldd\naccept\tLDX\n') - \
 
 audit_out=$(
     XDG_STATE_HOME="$state_home" \
-    RG_VALE_GLOBAL_CONFIG="$HOME/.config/vale/.vale.ini" \
-    RG_VALE_STYLES_PATH="$HOME/.config/vale/styles" \
+    RG_VALE_GLOBAL_CONFIG="$vale_cfg" \
+    RG_VALE_STYLES_PATH="$vale_styles" \
         "$script" --root "$project" audit
 )
 printf '%s\n' "$audit_out" | rg -q "^hash=$project_hash$" \
@@ -107,8 +111,8 @@ printf '%s\n' "$audit_out" | rg -q '^reject_terms=0$' \
 
 report_out=$(
     XDG_STATE_HOME="$state_home" \
-    RG_VALE_GLOBAL_CONFIG="$HOME/.config/vale/.vale.ini" \
-    RG_VALE_STYLES_PATH="$HOME/.config/vale/styles" \
+    RG_VALE_GLOBAL_CONFIG="$vale_cfg" \
+    RG_VALE_STYLES_PATH="$vale_styles" \
         "$script" --root "$project" report
 )
 printf '%s\n' "$report_out" | rg -q '^hash\tslug\tvocab\troot_state\taccept_terms\treject_terms\troot$' \
@@ -118,8 +122,8 @@ printf '%s\n' "$report_out" | rg -q "^$project_hash"$'\t'"metatensor-docs"$'\t'"
 
 export_out=$(
     XDG_STATE_HOME="$state_home" \
-    RG_VALE_GLOBAL_CONFIG="$HOME/.config/vale/.vale.ini" \
-    RG_VALE_STYLES_PATH="$HOME/.config/vale/styles" \
+    RG_VALE_GLOBAL_CONFIG="$vale_cfg" \
+    RG_VALE_STYLES_PATH="$vale_styles" \
         "$script" --root "$project" export
 )
 printf '%s\n' "$export_out" | rg -q "^project_hash=$project_hash$" \
@@ -137,8 +141,8 @@ printf '%s\n' "$export_out" | rg -q '^\[reject\]$' \
 
 completion_out=$(
     XDG_STATE_HOME="$state_home" \
-    RG_VALE_GLOBAL_CONFIG="$HOME/.config/vale/.vale.ini" \
-    RG_VALE_STYLES_PATH="$HOME/.config/vale/styles" \
+    RG_VALE_GLOBAL_CONFIG="$vale_cfg" \
+    RG_VALE_STYLES_PATH="$vale_styles" \
         "$script" completion bash
 )
 printf '%s\n' "$completion_out" | rg -q '_rg_vale_project_vocab_complete' \
