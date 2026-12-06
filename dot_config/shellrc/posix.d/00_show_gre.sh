@@ -5,18 +5,94 @@
 # provisioning script, which only acts when SETUP_GRE_WORDS=true. On a host
 # that never set it there is nothing to print, and nothing to nag about either.
 #
-# The pick is done here rather than through the repo's random_gre.sh, which
-# spends four processes on it -- wc to count the lines, shuf to choose one, and
-# two sed passes to cut it out and strip the delimiters -- for 22 ms on every
-# interactive shell. `shuf -n 1` reads the file and picks in one, and the
-# delimiter strip and escape expansion are both builtins.
+# Unwraps pre-baked 75-col hyphenations in custom_gre_word_list and word-wraps
+# cleanly to the actual terminal width (COLUMNS) using ANSI palette colours so
+# narrow Wayland splits never tear words mid-syllable.
 _gre_list=$HOME/.local/greWords/gre-cli-words/custom_gre_word_list
-# Product mux panes are not a flashcard.
+# Product mux panes and non-TTY command captures are not a flashcard.
 if [[ -n ${GROKOS_SHELL_ENGINE:-} || -n ${GROKOS_IN_SEAT:-} ]]; then
     :
 elif [[ $- = *i* ]] && [ -t 0 ] && [ -t 1 ] && [ "${TERM:-}" != "dumb" ] && [ -r "$_gre_list" ]; then
+    _gre_cols=${COLUMNS:-}
+    if [ -z "$_gre_cols" ] || [ "$_gre_cols" -lt 20 ] 2>/dev/null; then
+        _gre_cols=$(tput cols 2>/dev/null || printf '80')
+    fi
     _gre_word=$(shuf -n 1 "$_gre_list")
-    printf '%b\n' "${_gre_word//|/}"
+    printf '%b\n' "${_gre_word//|/}" | awk -v cols="$_gre_cols" '
+        function vis_len(s,    t) {
+            t = s
+            gsub(/\033\[[0-9;]*m/, "", t)
+            return length(t)
+        }
+        function wrap_line(prefix, indent, text,    n, words, i, line, w, wlen, plen) {
+            n = split(text, words, /[[:space:]]+/)
+            line = prefix
+            plen = vis_len(prefix)
+            for (i = 1; i <= n; i++) {
+                w = words[i]
+                if (w == "") continue
+                wlen = vis_len(w)
+                if (plen > vis_len(prefix) && plen + 1 + wlen > cols) {
+                    print line
+                    line = indent w
+                    plen = length(indent) + wlen
+                } else if (line == prefix && (prefix == "" || prefix ~ /[[:space:]]$/)) {
+                    line = line w
+                    plen += wlen
+                } else {
+                    line = line " " w
+                    plen += 1 + wlen
+                }
+            }
+            if (line != "") print line
+        }
+        { lines[++nr] = $0 }
+        END {
+            if (nr == 0) exit
+            idx = 0
+            for (i = 1; i <= nr; i++) {
+                l = lines[i]
+                if (i == 1) {
+                    if (match(l, /[[:space:]]+\((noun|verb|adj|adjective|adv|adverb)\)/)) {
+                        senses[++idx] = substr(l, 1, RSTART - 1)
+                        is_head[idx] = 1
+                        rest = substr(l, RSTART)
+                        sub(/^[[:space:]]+/, "", rest)
+                        senses[++idx] = rest
+                        is_head[idx] = 0
+                    } else {
+                        senses[++idx] = l
+                        is_head[idx] = 1
+                    }
+                } else if (l ~ /^[[:space:]]*\(/) {
+                    sub(/^[[:space:]]+/, "", l)
+                    senses[++idx] = l
+                    is_head[idx] = 0
+                } else if (idx > 0) {
+                    sub(/^[[:space:]]+/, "", l)
+                    if (senses[idx] ~ /-$/) {
+                        sub(/-$/, "", senses[idx])
+                        senses[idx] = senses[idx] l
+                    } else {
+                        senses[idx] = senses[idx] " " l
+                    }
+                }
+            }
+            for (i = 1; i <= idx; i++) {
+                s = senses[i]
+                if (is_head[i]) {
+                    sub(/^\033\[1m/, "\033[1;34m", s)
+                    sub(/\033\[3m/, "\033[3;35m", s)
+                    sub(/\033\[23m/, "\033[0m", s)
+                    wrap_line("", "  ", s)
+                } else {
+                    sub(/^\([^)]+\)/, "\033[36m&\033[0m", s)
+                    wrap_line("  ", "         ", s)
+                }
+            }
+        }
+    '
+    unset _gre_cols
 fi
 unset _gre_list _gre_word
 

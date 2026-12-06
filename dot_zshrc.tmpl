@@ -19,19 +19,18 @@ if [[ ${TERM:-} == "dumb" ]]; then
   return
 fi
 
-# Load all files from the posix.d directory
+# Load PATH toolchains and theme/locale exports first so aliases see eza/rtrash/wl-copy,
+# then load the remaining posix.d modules once each.
 if [ -d "$shellHome/posix.d" ]; then
+  [ -r "$shellHome/posix.d/05_paths.sh" ] && source "$shellHome/posix.d/05_paths.sh"
+  [ -r "$shellHome/posix.d/03_exports.sh" ] && source "$shellHome/posix.d/03_exports.sh"
   for file in "$shellHome"/posix.d/*.sh; do
+    case "$file" in
+      */05_paths.sh|*/03_exports.sh) continue ;;
+    esac
     source "$file"
   done
 fi
-
-{{- if (has .chezmoi.hostname (list "rgx1gen11" "rglat5340")) }}
-# Expose x-cmd shims on PATH without sourcing the ~2s X runtime on every shell;
-# run `x_load` when full interactive x-cmd shell functions are wanted.
-[ -d "$HOME/.x-cmd.root/bin" ] && path=("$HOME/.x-cmd.root/bin" $path)
-x_load() { [ -f "$HOME/.x-cmd.root/X" ] && . "$HOME/.x-cmd.root/X"; }
-{{- end }}
 
 # Load all files from the zsh.d directory (05_platform.zsh symlink selects OS;
 # skip the target 05_linux.zsh / 05_darwin.zsh files so platform init runs once).

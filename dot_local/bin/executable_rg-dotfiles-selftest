@@ -162,6 +162,13 @@ sway_launcher="$REPO/.chezmoiscripts/run_onchange_linux_sway_launcher.sh.tmpl"
 rg -q 'for group in render video' "$sway_launcher" \
     || fail "sway launcher installer does not ensure GPU access groups"
 
+rg -q '\.x-cmd\.root/local/data/pkg/sphere/X/l/j/h/bin' "$REPO/dot_config/shellrc/posix.d/05_paths.sh.tmpl" \
+    || fail "05_paths.sh.tmpl must expose x-cmd sphere binaries (starship, atuin, eza) on PATH"
+awk '/export shellHome=/{s=1} s && !p && /source.*05_paths\.sh/{p=NR} s && !b && /source.*BLE_SH_PATH/{b=NR} s && !a && /source.*01_alias_def\.sh/{a=NR} END{exit !(p && b && a && p < b && b < a)}' "$REPO/dot_bashrc.tmpl" \
+    || fail "dot_bashrc.tmpl must source 05_paths.sh before ble.sh and 01_alias_def.sh"
+awk '/if \[ -d "[$]shellHome\/posix\.d" \]/,/^fi$/{ if (!p && /source.*05_paths\.sh/) p=NR; if (!a && /for file in/) a=NR } END{exit !(p && a && p < a)}' "$REPO/dot_zshrc.tmpl" \
+    || fail "dot_zshrc.tmpl must source 05_paths.sh before remaining posix.d aliases"
+
 if command -v shellcheck >/dev/null 2>&1; then
     run shellcheck -x -S warning \
         "$REPO/dot_config/shellrc/posix.d/00_show_gre.sh" \
@@ -170,6 +177,7 @@ if command -v shellcheck >/dev/null 2>&1; then
         "$REPO/dot_config/shellrc/posix.d/04_yazi.sh" \
         "$REPO/dot_config/shellrc/posix.d/06_prog_conf.sh" \
         "$REPO/dot_config/shellrc/posix.d/08_willma.sh" \
+        "$REPO/dot_blerc" \
         "$REPO/dot_config/shellrc/bash.d/99_activate_bin.bash" \
         "$REPO/dot_local/share/terra-buildbot/profile.d/99-buildbot-env.sh" \
         "$REPO/dot_local/share/terra-buildbot/profile.d/99-buildbot-optimal.sh" \
