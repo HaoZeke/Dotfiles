@@ -1,4 +1,4 @@
-#!/usr/bin/env sh
+# shellcheck shell=bash
 
 # Path Additions
 ##################
@@ -7,11 +7,10 @@
 export PATH=$HOME/.linuxbrew/bin:$PATH
 
 {{- if .tex_date }}
-# TeX (overloaded variables with chezmoi)
-# Guarded on tex_date: with it empty the path resolves to `texlive-` with no
-# version, a directory that cannot exist, and the three forks behind $(uname)
-# are spent per shell to prepend it anyway.
-export PATH="$HOME/.local/share/texlive-{{ .tex_date }}/bin/$(uname -m)-$(uname -s | tr '[:upper:]' '[:lower:]')/:$PATH"
+{{- $tex_arch := .chezmoi.arch }}
+{{- if eq $tex_arch "amd64" }}{{- $tex_arch = "x86_64" }}{{- else if eq $tex_arch "arm64" }}{{- $tex_arch = "aarch64" }}{{- end }}
+# TeX Live: arch/os resolved at template render time (zero forks per shell).
+export PATH="$HOME/.local/share/texlive-{{ .tex_date }}/bin/{{ $tex_arch }}-{{ .chezmoi.os }}:$PATH"
 {{- end }}
 
 # Poetry
@@ -63,11 +62,24 @@ PERL_LOCAL_LIB_ROOT="$HOME/perl5${PERL_LOCAL_LIB_ROOT:+:${PERL_LOCAL_LIB_ROOT}}"
 PERL_MB_OPT="--install_base \"$HOME/perl5\""; export PERL_MB_OPT;
 PERL_MM_OPT="INSTALL_BASE=$HOME/perl5"; export PERL_MM_OPT;
 
-# Snap and Flatpak for rofi
-# /usr/share/:/usr/local/share/:
-export XDG_DATA_DIRS="$XDG_DATA_DIRS:/var/lib/snapd/desktop:/var/lib/flatpak/exports/share/applications"
-# Should be part of the default..
-export XDG_DATA_DIRS="$XDG_DATA_DIRS:$HOME/.local/share"
+# Snap, Flatpak, and user XDG data dirs (preserve spec default /usr/local/share:/usr/share
+# when XDG_DATA_DIRS starts unset, and deduplicate across nested shells).
+_xdg_base="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+_xdg_raw="$_xdg_base:/var/lib/snapd/desktop:/var/lib/flatpak/exports/share:$HOME/.local/share/flatpak/exports/share:$HOME/.local/share"
+_xdg_out=""
+_xdg_rest="$_xdg_raw:"
+while [ -n "$_xdg_rest" ]; do
+    _xdg_item="${_xdg_rest%%:*}"
+    _xdg_rest="${_xdg_rest#*:}"
+    [ -n "$_xdg_item" ] || continue
+    [ "$_xdg_item" = "/var/lib/flatpak/exports/share/applications" ] && _xdg_item="/var/lib/flatpak/exports/share"
+    case ":$_xdg_out:" in
+        *":$_xdg_item:"*) ;;
+        *) _xdg_out="${_xdg_out:+$_xdg_out:}$_xdg_item" ;;
+    esac
+done
+export XDG_DATA_DIRS="$_xdg_out"
+unset _xdg_base _xdg_raw _xdg_out _xdg_rest _xdg_item
 
 
 # Deduplicate
@@ -117,10 +129,12 @@ spack_load() {
 {{- end }}
 # Now use x pixi instead of pixi
 {{- if eq .setup_mamba "yes" }}
-# Mamba / Micromamba setup
+# Mamba / Micromamba on-demand setup (avoids startup latency and broken-install crashes)
 micromamba_load() {
-  echo "Sourcing Micromamba environment..."
-  eval "$(micromamba shell hook --shell=bash)"
+  local _mm_shell="bash"
+  [ -n "${ZSH_VERSION:-}" ] && _mm_shell="zsh"
+  echo "Sourcing Micromamba environment ($_mm_shell)..."
+  eval "$(micromamba shell hook --shell="$_mm_shell")"
   unset -f micromamba_load
 }
 {{- end }}

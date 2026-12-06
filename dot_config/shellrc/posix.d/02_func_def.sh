@@ -1,24 +1,28 @@
+# shellcheck shell=bash
 # Functions
 ############
 
 # From https://github.com/xvoland/Extract/
 # Now a script.
 
-# Spit out a deduplicated PATH
+# Deduplicate PATH in place (delegates to associative-array dedup_path when loaded)
 pathdup() {
-	if [ -n "$PATH" ]; then
-		old_PATH=$PATH:
-		PATH=
-		while [ -n "$old_PATH" ]; do
-			x=${old_PATH%%:*} # the first remaining entry
-			case $PATH: in
-				*:"$x":*) ;;        # already there
-				*) PATH=$PATH:$x ;; # not there yet
+	if command -v dedup_path >/dev/null 2>&1; then
+		dedup_path
+		return 0
+	fi
+	if [ -n "${PATH:-}" ]; then
+		local old_path="$PATH:" new_path="" x
+		while [ -n "$old_path" ]; do
+			x=${old_path%%:*}
+			case ":$new_path:" in
+				*":$x:"*) ;;
+				*) new_path="${new_path:+$new_path:}$x" ;;
 			esac
-			old_PATH=${old_PATH#*:}
+			old_path=${old_path#*:}
 		done
-		PATH=${PATH#:}
-		unset old_PATH x
+		PATH="$new_path"
+		export PATH
 	fi
 }
 
@@ -70,17 +74,17 @@ transfer() {
 
 # Image resizer
 smartresize() {
-	mogrify -path $3 -filter Triangle -define filter:support=2 -thumbnail $2 -unsharp 0.25x0.08+8.3+0.045 -dither None -posterize 136 -quality 82 -define jpeg:fancy-upsampling=off -define png:compression-filter=5 -define png:compression-level=9 -define png:compression-strategy=1 -define png:exclude-chunk=all -interlace none -colorspace sRGB $1
+	mogrify -path "$3" -filter Triangle -define filter:support=2 -thumbnail "$2" -unsharp 0.25x0.08+8.3+0.045 -dither None -posterize 136 -quality 82 -define jpeg:fancy-upsampling=off -define png:compression-filter=5 -define png:compression-level=9 -define png:compression-strategy=1 -define png:exclude-chunk=all -interlace none -colorspace sRGB "$1"
 }
 
 getCloud() {
-	fileName=$(curl -sI "${1}" | grep -o -E 'filename=.*$' | sed -e 's/filename=//')
-	echo $fileName
-	if [[ ! -a $fileName ]]; then
-		if which aria2c >/dev/null 2>&1; then
+	local fileName
+	fileName=$(curl -sI "${1}" | grep -o -E 'filename=.*$' | sed -e 's/filename=//' | tr -d '\r"')
+	printf '%s\n' "$fileName"
+	if [ -z "$fileName" ] || [ ! -e "$fileName" ]; then
+		if command -v aria2c >/dev/null 2>&1; then
 			aria2c -j2 "$1"
-		elif which wget >/dev/null 2>&1; then
-			wget -v -c "${1}"
+		elif command -v wget >/dev/null 2>&1; then
 			wget --trust-server-names -v -c "${1}"
 		else
 			curl -L -J -O "${1}" --progress-bar
@@ -101,26 +105,31 @@ fif() {
 
 # Modified fast-p (https://github.com/bellecp/fast-p)
 pf() {
-	open=zathura
-	ag -U -g ".pdf$" |
+	local open=zathura
+	{ if command -v rg >/dev/null 2>&1; then rg --files --no-ignore -g '*.pdf'; else ag -U -g ".pdf$"; fi; } |
 		fast-p |
 		fzf --read0 --reverse -e -d $'\t' \
 			--preview-window down:80% --preview '
             v=$(echo {q} | tr " " "|");
             echo -e {1}"\n"{2} | grep -E "^|$v" -i --color=always;
         ' |
-		cut -z -f 1 -d $'\t' | tr -d '\n' | xargs -r --null $open >/dev/null 2>/dev/null
+		cut -z -f 1 -d $'\t' | tr -d '\n' | xargs -r --null "$open" >/dev/null 2>/dev/null
 }
 
 # Cleanup old mosh sessions
 killmosh() {
-	who | grep -v 'via mosh' | grep -oP '(?<=mosh \[)(\d+)(?=\])' | xargs kill
+	who | grep -v 'via mosh' | grep -oP '(?<=mosh \[)(\d+)(?=\])' | xargs -r kill
 }
 
 
-# Find and replace, e.g. agr "np.float" "float"
-# Kanged from: https://gist.github.com/hlissner/db74d23fc00bed81ff62?permalink_comment_id=4492301#gistcomment-4492301
-agr() { ag -0 -l "$1" | AGR_FROM="$1" AGR_TO="$2" xargs -r0 perl -pi -e 'BEGIN{undef $/;} s/$ENV{AGR_FROM}/$ENV{AGR_TO}/g'; }
+# Find and replace across matching files, e.g. agr "np.float" "float"
+agr() {
+	if command -v rg >/dev/null 2>&1; then
+		rg -0 -l -- "$1" | AGR_FROM="$1" AGR_TO="$2" xargs -r0 perl -pi -e 'BEGIN{undef $/;} s/$ENV{AGR_FROM}/$ENV{AGR_TO}/g'
+	else
+		ag -0 -l "$1" | AGR_FROM="$1" AGR_TO="$2" xargs -r0 perl -pi -e 'BEGIN{undef $/;} s/$ENV{AGR_FROM}/$ENV{AGR_TO}/g'
+	fi
+}
 
 # Load EESSI from the system CernVM-FS mount: `eessi [VERSION]`.
 # Prefers the Lmod init for the running shell and falls back to init/bash.
@@ -134,8 +143,10 @@ eessi() {
 	_eessi_shell=bash
 	[ -n "${ZSH_VERSION:-}" ] && _eessi_shell=zsh
 	if [ -r "$_eessi_root/lmod/$_eessi_shell" ]; then
+		# shellcheck source=/dev/null
 		. "$_eessi_root/lmod/$_eessi_shell"
 	else
+		# shellcheck source=/dev/null
 		. "$_eessi_root/bash"
 	fi
 	unset _eessi_root _eessi_shell

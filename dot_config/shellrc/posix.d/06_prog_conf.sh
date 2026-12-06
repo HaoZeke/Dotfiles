@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # For ssh-add
 #
 # Test the socket before scanning the process table. `pgrep` walks /proc and
@@ -19,12 +20,14 @@ if [ ! -S "${SSH_AUTH_SOCK:-}" ]; then
 fi
 
 # Rclone Config
-RCLONE_STATS=5s
+export RCLONE_STATS=5s
 
 # Common Configuration
 ######################
 
-export SSH_ASKPASS=lxqt-openssh-askpass
+if command -v lxqt-openssh-askpass >/dev/null 2>&1; then
+  export SSH_ASKPASS=lxqt-openssh-askpass
+fi
 export PAGER=less
 # Less status line
 export LESS='-R -f -X -i -P ?f%f:(stdin). ?lb%lb?L/%L.. [?eEOF:?pb%pb\%..]'
@@ -46,5 +49,4 @@ export LSCOLORS=exfxcxdxbxegedabagacad
 export CORRECT_IGNORE='_*'
 export CORRECT_IGNORE_FILE='.*'
 
-export WORDCHARS='*?_-.[]~=&;!#$%^(){}<>'
 export WORDCHARS='*?.[]~&;!#$%^(){}<>'

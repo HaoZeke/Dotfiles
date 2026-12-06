@@ -30,6 +30,7 @@ for prog in "${programs[@]}"; do
             *) "$_prog_bin" init bash >|"$_prog_cache" ;;
         esac
     fi
+    # shellcheck source=/dev/null
     source "$_prog_cache"
 done
 unset prog _prog_bin _prog_cache _init_cache

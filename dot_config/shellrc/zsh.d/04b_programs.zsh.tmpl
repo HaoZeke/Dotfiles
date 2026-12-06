@@ -20,7 +20,7 @@ zinit ice wait"0a" lucid as"program" from"gh-r" bpick"*{{ .chezmoi.os }}*" mv"wa
 zinit load 'wakatime/wakatime-cli'
 
 # wakatime
-zinit ice wait lucid depth=1 atload'export ZSH_WAKATIME_BIN="$(which wakatime-cli)"'; zinit light sobolevn/wakatime-zsh-plugin
+zinit ice wait lucid depth=1 atload'export ZSH_WAKATIME_BIN="${commands[wakatime-cli]:-}"'; zinit light sobolevn/wakatime-zsh-plugin
 
 {{ if eq .use_rust "no" -}}
 # sharkdp/fd
@@ -61,8 +61,9 @@ fi
 zinit ice wait"0a" lucid from"gh-r" as"program" bpick"*{{ .chezmoi.os }}*" mv"shfmt* -> shfmt"
 zinit light 'mvdan/sh'
 
-# direnv/direnv
-zinit ice wait"0a" lucid from"gh-r" as"program" bpick"*{{ .chezmoi.os }}*" mv"direnv* -> direnv" atload'eval "$(direnv hook zsh)"'
+# direnv/direnv (cache generated hook on clone/pull; zero forks per shell)
+zinit ice wait"0a" lucid from"gh-r" as"program" bpick"*{{ .chezmoi.os }}*" mv"direnv* -> direnv" \
+    atclone"./direnv hook zsh > zhook.zsh" atpull"%atclone" src"zhook.zsh"
 zinit light 'direnv/direnv'
 
 # simonwhitaker/gibo
@@ -78,8 +79,8 @@ zinit light 'mholt/archiver'
 zinit ice wait"0a" lucid as"command" from"gh-r" bpick"*{{ .chezmoi.os }}*" mv"task* -> task" pick"task/task"
 zinit light "go-task/task"
 
-# Better git
-zinit ice wait"0a" lucid as"program" make pick"bin/git-fzf.zsh"
+# Better git (pure shell script; no local make invocation)
+zinit ice wait"0a" lucid as"program" pick"bin/git-fzf.zsh"
 zinit light 'b4b4r07/git-fzf'
 
 # age
@@ -103,18 +104,11 @@ zinit ice wait"0a" lucid from"gh-r" as"program" bpick"*.sh" mv"restream.sh -> re
 zinit light rien/reStream
 {{ end -}}
 
-# nnn
-zinit wait lucid id-as'nnn' from'github' as'program' for \
-{{ if eq .key_layout "colemak" -}}
-  make'O_NERD=1 O_QSORT=1 O_PCRE=1 O_COLEMAK=1' \
-{{ else -}}
-  make'O_NERD=1 O_QSORT=1 O_PCRE=1' \
+# nnn: prebuilt static nerd binary from GitHub releases (never compile C locally on laptops)
+{{ if eq .chezmoi.os "linux" -}}
+zinit ice wait"0a" lucid from"gh-r" as"program" nocompletions bpick"nnn-nerd-static*" mv"nnn* -> nnn"
+zinit light 'jarun/nnn'
 {{ end -}}
-  pick"nnn" \
-  src'misc/quitcd/quitcd.bash_sh_zsh' \
-  jarun/nnn
-zinit wait lucid light-mode blockf for \
-    as"completion" "https://github.com/jarun/nnn/blob/master/misc/auto-completion/zsh/_nnn"
 
 # Evaluated
 
@@ -124,7 +118,8 @@ zinit wait lucid light-mode blockf for \
 # glob then renames its binary to `atuin`; what lands on PATH answers `--help`
 # but has no `init` subcommand, so every shell start prints a clap usage error.
 # `[^s]` after the dash is what separates the client from the server build.
-zinit ice wait"0a" lucid from"gh-r" as"program" bpick"atuin-[^s]*{{ .chezmoi.os }}*" pick"atuin" extract mv"*/atuin -> atuin" atload'eval "$(atuin init zsh)"'
+zinit ice wait"0a" lucid from"gh-r" as"program" bpick"atuin-[^s]*{{ .chezmoi.os }}*" pick"atuin" extract mv"*/atuin -> atuin" \
+    atclone"./atuin init zsh > init.zsh; ./atuin gen-completions --shell zsh > _atuin" atpull"%atclone" src"init.zsh"
 zinit light 'atuinsh/atuin'
 
 # Emacs Stuff (cross platform)

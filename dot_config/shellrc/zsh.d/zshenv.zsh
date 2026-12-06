@@ -1,23 +1,25 @@
 # Completion
 
-# fixme - the load process here seems a bit bizarre
 zmodload -i zsh/complist
-
-WORDCHARS=''
 
 # autoload
 autoload -Uz run-help
 autoload -Uz add-zsh-hook
 autoload -Uz colors && colors
 # compinit -u rebuilds and re-verifies the dump: 36-48 ms. -C trusts what is
-# already there and takes 26-28 ms. Run the full one once a day, when the dump
-# is more than 24 hours old, and trust it for every shell in between.
+# already there and takes 26-28 ms. Run the full one when the dump is missing
+# or more than 24 hours old, and trust it for every shell in between.
 autoload -Uz compinit
-if [[ -n ${ZDOTDIR:-$HOME}/.zcompdump(#qN.mh+24) ]]; then
-    compinit -u
+_zcompdump="${ZDOTDIR:-$HOME}/.zcompdump"
+if [[ ! -s "$_zcompdump" || -n $_zcompdump(#qN.mh+24) ]]; then
+    compinit -u -d "$_zcompdump"
 else
-    compinit -C
+    compinit -C -d "$_zcompdump"
 fi
+if [[ -s "$_zcompdump" && ( ! -s "${_zcompdump}.zwc" || "$_zcompdump" -nt "${_zcompdump}.zwc" ) ]]; then
+    zcompile "$_zcompdump" &!
+fi
+unset _zcompdump
 autoload -Uz is-at-least
 zstyle ':completion:*' menu select
 
@@ -33,16 +35,14 @@ setopt interactivecomments # recognize comments
 setopt auto_menu           # show completion menu on successive tab press
 setopt complete_in_word
 setopt always_to_end
-setopt HIST_IGNORE_SPACE # Don't save things with a space
-setopt no_global_rcs
 setopt append_history
 setopt extended_history
 setopt hist_expire_dups_first
-setopt hist_ignore_dups # ignore duplication command history list
-setopt hist_ignore_space
+setopt hist_ignore_dups  # ignore duplicate command history entries
+setopt hist_ignore_space # omit commands prefixed with a space
 setopt hist_verify
 setopt inc_append_history
-setopt share_history # share command history data
+setopt share_history     # share command history data
 
 # should this be in keybindings?
 bindkey -M menuselect '^o' accept-and-infer-next-history
@@ -73,8 +73,10 @@ fi
 zstyle ':completion:*:cd:*' tag-order local-directories directory-stack path-directories
 
 # Use caching so that commands like apt and dpkg complete are useable
+: "${ZSH_CACHE_DIR:=${XDG_CACHE_HOME:-$HOME/.cache}/zsh/zcompcache}"
+[[ -d "$ZSH_CACHE_DIR" ]] || mkdir -p "$ZSH_CACHE_DIR"
 zstyle ':completion::complete:*' use-cache 1
-zstyle ':completion::complete:*' cache-path $ZSH_CACHE_DIR
+zstyle ':completion::complete:*' cache-path "$ZSH_CACHE_DIR"
 
 # Don't complete uninteresting users
 zstyle ':completion:*:*:*:users' ignored-patterns \

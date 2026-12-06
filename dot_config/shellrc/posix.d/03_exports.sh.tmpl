@@ -1,11 +1,10 @@
+# shellcheck shell=bash
 # Exports
 ##########
 
-if [ ! $DISPLAY ]; then
-	if [ "$SSH_CLIENT" ]; then
-		export DISPLAY=$(echo $SSH_CLIENT | cut -f1 -d\ ):0.0
-	fi
-fi
+# Do not synthesize TCP DISPLAY=$SSH_CLIENT:0.0 on headless SSH logins:
+# modern desktops do not listen on unencrypted TCP :6000, and a bogus DISPLAY
+# stalls pinentry, ssh-askpass, git, and clipboard tools on connect timeouts.
 
 # Common Exports
 ###################
@@ -49,8 +48,20 @@ if [ -z "${GPG_TTY:-}" ] && [ -t 0 ]; then
 	export GPG_TTY=$(tty)
 fi
 
-# Tmux update
-export TERM=xterm-256color
+# Preserve native terminfo (foot, tmux-256color, screen-256color, dumb);
+# only fall back to xterm-256color when a remote host lacks the client's terminfo.
+if [ -z "${TERM:-}" ]; then
+	export TERM=xterm-256color
+elif [ "$TERM" != "dumb" ]; then
+	_term_char="${TERM:0:1}"
+	if [ ! -r "/usr/share/terminfo/$_term_char/$TERM" ] \
+		&& [ ! -r "/lib/terminfo/$_term_char/$TERM" ] \
+		&& [ ! -r "${TERMINFO:-$HOME/.terminfo}/$_term_char/$TERM" ] \
+		&& ! infocmp "$TERM" >/dev/null 2>&1; then
+		export TERM=xterm-256color
+	fi
+	unset _term_char
+fi
 
 # rg-theme: BAT_THEME / DELTA / optional wall paths for this mode.
 # Written by `rg-theme apply`; missing file is a no-op until first apply.

@@ -21,6 +21,28 @@ if [ -r "$mise_direnv_hook" ]; then
 fi
 unset mise_direnv_hook
 
+######
+# uv #
+######
+
+# Usage: layout uv
+# Activates .venv (creating it via `uv venv` when missing) and watches pyproject.toml / uv.lock.
+layout_uv() {
+  if [ -d ".venv" ]; then
+    VIRTUAL_ENV="$PWD/.venv"
+  elif command -v uv >/dev/null 2>&1; then
+    uv venv
+    VIRTUAL_ENV="$PWD/.venv"
+  else
+    log_error "layout_uv: uv is not installed and .venv is missing"
+    return 1
+  fi
+  export VIRTUAL_ENV
+  export UV_PROJECT_ENVIRONMENT="$VIRTUAL_ENV"
+  PATH_add "$VIRTUAL_ENV/bin"
+  watch_file pyproject.toml uv.lock
+}
+
 ########
 # Ruby #
 ########
@@ -94,8 +116,6 @@ layout_golang() {
 # `find .direnv -name 'env-*' -and -not -name `readlink .direnv/default` -exec rm -rf {} +`
 #
 
-set -eo pipefail
-
 use_nix() {
 	# define all local variables
 	local shell f env_hash dir default wd drv dump path_backup
@@ -156,7 +176,7 @@ use_nix() {
 	drv=$(readlink "${default}/env.drv")
 	dump="${dir}/dump-$(hashFile ".envrc")-$(hashFile ${drv})"
 
-	if [[ ! -f "${dump}" ]] || [[ "${XDG_CONFIG_DIR}/direnv/direnvrc" -nt "${dump}" ]]; then
+	if [[ ! -f "${dump}" ]] || [[ "${XDG_CONFIG_HOME:-$HOME/.config}/direnv/direnvrc" -nt "${dump}" ]]; then
 		log_status "use nix: updating cache"
 
 		old=$(find "${dir}" -name 'dump-*')
@@ -198,23 +218,6 @@ fail() {
 	log_error "${@}"
 	exit 1
 }
-
-validateVersion() {
-	local version="$("${direnv}" version)"
-	local major="$(echo "${version}" | cut -d. -f1)"
-	local minor="$(echo "${version}" | cut -d. -f2)"
-	local patch="$(echo "${version}" | cut -d. -f3)"
-
-	if [[ "${major}" -gt 2 ]]; then return 0; fi
-	if [[ "${major}" -eq 2 ]] && [[ "${minor}" -gt 18 ]]; then return 0; fi
-	if [[ "${major}" -eq 2 ]] && [[ "${minor}" -eq 18 ]] && [[ "${patch}" -ge 2 ]]; then return 0; fi
-	return 1
-}
-
-if ! validateVersion; then
-	echo "This .envrc requires direnv version 2.18.2 or above."
-	exit 1
-fi
 
 # Local Variables:
 # mode: sh

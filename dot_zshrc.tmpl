@@ -5,24 +5,48 @@ fi
 
 export shellHome=$HOME/.config/shellrc
 
+# Non-PTY / Emacs TRAMP / dumb terminals: configure PATH + shims cleanly and
+# return before greeting output, zle, zinit, or starship prompt hooks.
+if [[ ${TERM:-} == "dumb" ]]; then
+  [ -r "$shellHome/posix.d/05_paths.sh" ] && source "$shellHome/posix.d/05_paths.sh"
+  path=("$HOME/.local/libexec/rg-git-shim" $path)
+{{- if has .machine_name (list "rgx1gen11" "rglat5340") }}
+  path=("$HOME/.local/libexec/rg-grok-shim" $path)
+{{- end }}
+  export PATH
+  unsetopt zle prompt_cr prompt_subst
+  PS1='$ '
+  return
+fi
+
 # Load all files from the posix.d directory
-if [ -d $shellHome/posix.d ]; then
-  for file in $shellHome/posix.d/*.sh; do
-    source $file
+if [ -d "$shellHome/posix.d" ]; then
+  for file in "$shellHome"/posix.d/*.sh; do
+    source "$file"
   done
 fi
 
-# Load all files from the zsh.d directory
-if [ -d $shellHome/zsh.d ]; then
-  for file in $shellHome/zsh.d/*.zsh; do
-    source $file
+{{- if (has .chezmoi.hostname (list "rgx1gen11" "rglat5340")) }}
+# Expose x-cmd shims on PATH without sourcing the ~2s X runtime on every shell;
+# run `x_load` when full interactive x-cmd shell functions are wanted.
+[ -d "$HOME/.x-cmd.root/bin" ] && path=("$HOME/.x-cmd.root/bin" $path)
+x_load() { [ -f "$HOME/.x-cmd.root/X" ] && . "$HOME/.x-cmd.root/X"; }
+{{- end }}
+
+# Load all files from the zsh.d directory (05_platform.zsh symlink selects OS;
+# skip the target 05_linux.zsh / 05_darwin.zsh files so platform init runs once).
+if [ -d "$shellHome/zsh.d" ]; then
+  for file in "$shellHome"/zsh.d/*.zsh; do
+    case "$file" in
+      */05_linux.zsh|*/05_darwin.zsh) continue ;;
+    esac
+    source "$file"
   done
 fi
 
-# Environment helpers
-{{ if eq .setup_mamba "yes" }}
-eval "$(micromamba shell hook --shell=zsh)"
-{{ end }}
+# Micromamba is lazy-loaded via `micromamba_load` (defined in posix.d/05_paths.sh)
+# rather than eagerly evaluated here: eager `micromamba shell hook` adds ~270 ms
+# and aborts the shell startup path if a rolling system library update breaks mamba.
 
 
 {{ if eq .use_rust "yes" -}}
@@ -84,3 +108,13 @@ fi
 
 # nimvault local install
 [ -f "$HOME/.config/nimvault/env.sh" ] && . "$HOME/.config/nimvault/env.sh"
+
+# Host-local zsh overrides (unmanaged)
+[[ -r "$HOME/.zshrc.local" ]] && . "$HOME/.zshrc.local"
+
+# Keep the git and launcher shims ahead of ~/.local/bin (typeset -gU deduplicates)
+path=("$HOME/.local/libexec/rg-git-shim" $path)
+{{- if has .machine_name (list "rgx1gen11" "rglat5340") }}
+path=("$HOME/.local/libexec/rg-grok-shim" $path)
+{{- end }}
+export PATH
