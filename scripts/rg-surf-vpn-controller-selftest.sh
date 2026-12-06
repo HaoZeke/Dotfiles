@@ -305,6 +305,7 @@ run_controller() {
         RG_SURF_GETENT="$tmp_dir/bin/getent"
         RG_SURF_NOW="${RG_SURF_NOW:-1000000000}"
         RG_SURF_NOTIFY_TIMEOUT=1
+        RG_SURF_EDUVPN_STATE="$tmp_dir/eduvpn/state.json"
         RG_TEST_SERVER_MODE="${RG_TEST_SERVER_MODE:-present}"
         RG_TEST_VALIDATE_MODE="${RG_TEST_VALIDATE_MODE:-success}"
         RG_TEST_NOTIFY_ACTION="${RG_TEST_NOTIFY_ACTION:-later}"
@@ -398,40 +399,53 @@ JSON
 run_controller renew --timer || fail "healthy timer check failed"
 [ ! -s "$calls" ] || fail "healthy long-lived tunnel triggered controller activity"
 
-# SURF OAuth session ceiling (>12h remaining, <72h threshold): silent refresh
-# returns a new ephemeral cert capped at the exact same not_after_epoch.
-# First hourly tick must NOT spool pending.ovpn (which would restart OpenVPN
-# and drop SSH sessions) and must record the ceiling so subsequent hourly ticks
-# make zero portal requests until the final 12h authorization window.
+# SURF OAuth session ceiling in eduvpn state.json (>12h remaining, <72h threshold):
+# Because POST /portal/api/v3/connect revokes the active certificate on SURF's
+# OpenVPN server immediately, the controller MUST check state.json expire_time
+# BEFORE calling get_config() and make ZERO portal requests while >12h remain.
+mkdir -p "$tmp_dir/eduvpn"
+cat >"$tmp_dir/eduvpn/state.json" <<'JSON'
+{"v2":{"server_list":{"1,https://surf.eduvpn.nl/":{"expire_time":"2001-09-11T09:13:20Z"}}}}
+JSON
 cat >"$status_file" <<'JSON'
 {"result":"active","not_after_epoch":1000200000,"cert_sha256":"11:22"}
 JSON
 printf 'KEEP LIVE TUNNEL\n' >"$pending"
 rm -f "$tmp_dir/state/rg-surf-vpn/session-ceiling-epoch"
 : >"$calls"
+run_controller renew --timer || fail "state.json session-capped >12h timer check failed"
+[ ! -s "$calls" ] || fail "state.json capped >12h tick called get_config() and would revoke live tunnel"
+[ "$(cat "$pending")" = "KEEP LIVE TUNNEL" ] || fail "state.json capped >12h tick touched pending.ovpn"
+
+# Final 12h window with state.json session ceiling: still MUST NOT call
+# get_config() (preserving the live tunnel!) while prompting for browser OAuth.
+rm -f "$tmp_dir/state/rg-surf-vpn/auth-notified-at"
+: >"$calls"
+RG_SURF_NOW=1000192800 run_controller renew --timer \
+    || fail "final-12h state.json capped timer check failed"
+! rg -q '^get-config$' "$calls" || fail "final-12h capped tick called get_config() and revoked live tunnel"
+[ "$(cat "$pending")" = "KEEP LIVE TUNNEL" ] || fail "final-12h capped tick touched pending.ovpn"
+rg -q '^notify$' "$calls" || fail "final-12h capped tick did not prompt for reauthorization"
+
+# Fallback when state.json lacks expire_time: if get_config() IS called and
+# returns a valid capped cert, it MUST spool pending.ovpn (since /connect
+# revoked the previous cert) AND record session-ceiling-epoch so subsequent
+# hourly ticks make zero portal requests.
+rm -f "$tmp_dir/eduvpn/state.json" "$tmp_dir/state/rg-surf-vpn/auth-notified-at" "$tmp_dir/state/rg-surf-vpn/session-ceiling-epoch"
+printf 'OLD PROFILE\n' >"$pending"
+: >"$calls"
 RG_TEST_CANDIDATE_NOT_AFTER=1000200000 RG_TEST_CANDIDATE_SHA256="CC:DD" \
-    run_controller renew --timer || fail "session-capped >12h timer check failed"
-rg -q '^get-config$' "$calls" || fail "first capped tick did not probe silent renewal"
-! rg -q '^notify$' "$calls" || fail "capped >12h tick notified prematurely"
-[ "$(cat "$pending")" = "KEEP LIVE TUNNEL" ] \
-    || fail "capped silent renewal overwrote pending.ovpn and would restart OpenVPN"
+    run_controller renew --timer || fail "fallback capped tick failed"
+rg -q '^get-config$' "$calls" || fail "fallback capped tick did not probe silent renewal"
+[ "$(cat "$pending")" = "VALID PROFILE" ] \
+    || fail "fallback capped tick failed to spool replacement cert after /connect revoked old cert"
 [ "$(cat "$tmp_dir/state/rg-surf-vpn/session-ceiling-epoch")" = "1000200000" ] \
-    || fail "capped silent renewal did not record session ceiling epoch"
+    || fail "fallback capped tick did not record session ceiling epoch"
 
 : >"$calls"
 RG_SURF_NOW=1000003600 RG_TEST_CANDIDATE_NOT_AFTER=1000200000 \
-    run_controller renew --timer || fail "second hourly capped tick failed"
+    run_controller renew --timer || fail "second hourly fallback tick failed"
 [ ! -s "$calls" ] || fail "second hourly tick after ceiling detection still hit eduVPN portal"
-[ "$(cat "$pending")" = "KEEP LIVE TUNNEL" ] || fail "second hourly tick touched pending.ovpn"
-
-# Final 12h window with capped silent renewal: still must NOT touch pending.ovpn,
-# and must prompt for interactive browser authorization before expiry.
-: >"$calls"
-RG_SURF_NOW=1000192800 RG_TEST_CANDIDATE_NOT_AFTER=1000200000 \
-    run_controller renew --timer || fail "final-12h capped timer check failed"
-[ "$(cat "$pending")" = "KEEP LIVE TUNNEL" ] \
-    || fail "final-12h capped renewal overwrote pending.ovpn"
-rg -q '^notify$' "$calls" || fail "final-12h capped renewal did not prompt for reauthorization"
 
 # Final-hour (<1h) silent candidate rejected by --validate-only must fall
 # through to browser authorization prompt instead of aborting with exit 1.
