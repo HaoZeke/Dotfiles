@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+{{- if eq .chezmoi.os "linux" }}
+# Keep ~/.local/bin/cursor-spend synchronized with the standalone repository
+# built inside Slurm on the configured remote builder -- never compiling on a laptop.
+
+set -euo pipefail
+
+REPO="${CURSOR_SPEND_REPO:-$HOME/Git/Github/HaoZeke/cursor-spend}"
+if [ ! -x "$REPO/install.sh" ] && [ -x "$HOME/Git/Private/cursor-spend/install.sh" ]; then
+    REPO="$HOME/Git/Private/cursor-spend"
+fi
+BIN="$HOME/.local/bin/cursor-spend"
+STAMP="$HOME/.local/state/cursor-spend/built-from.sha256"
+
+mkdir -p "$(dirname "$STAMP")" "$(dirname "$BIN")"
+
+if [ -x "$REPO/install.sh" ]; then
+    "$REPO/install.sh" || echo "chezmoi: cursor-spend install.sh failed; keeping existing binary." >&2
+    exit 0
+fi
+
+cfg_file="${RG_NET_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/rg-net/config.toml}"
+builder=""
+if [ -r "$cfg_file" ]; then
+    builder="$(sed -nE 's/^[[:space:]]*builder_ssh_host[[:space:]]*=[[:space:]]*"([^"]*)".*/\1/p' "$cfg_file" | head -n 1)"
+fi
+
+if [ ! -x "$BIN" ] && [ -n "$builder" ]; then
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    if scp -q -o BatchMode=yes -o ConnectTimeout=10 "${builder}:.local/bin/cursor-spend" "$tmp/cursor-spend" 2>/dev/null; then
+        install -m 0755 "$tmp/cursor-spend" "$BIN"
+        scp -q -o BatchMode=yes -o ConnectTimeout=10 "${builder}:.local/state/cursor-spend/built-from.sha256" "$STAMP" 2>/dev/null || true
+        echo "chezmoi: fetched cursor-spend binary from configured builder."
+    fi
+fi
+{{- end }}
