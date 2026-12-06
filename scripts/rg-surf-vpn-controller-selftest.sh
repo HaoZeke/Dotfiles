@@ -241,8 +241,8 @@ printf 'validate %s\n' "$*" >>"$RG_TEST_CALLS"
 [ "$1" = --validate-only ]
 [ "$(cat "$2")" = "VALID PROFILE" ]
 [ "${RG_TEST_VALIDATE_MODE:-success}" = success ]
-cat <<'JSON'
-{"cert_sha256":"AA:BB","not_after":"2026-08-03T00:00:00+00:00","not_after_epoch":1785715200,"profile":"medewerkers-split","remote_host":"medewerkers-split.surf.eduvpn.nl","remote_port":1197}
+cat <<JSON
+{"cert_sha256":"${RG_TEST_CANDIDATE_SHA256:-AA:BB}","not_after":"2026-08-03T00:00:00+00:00","not_after_epoch":${RG_TEST_CANDIDATE_NOT_AFTER:-1785715200},"profile":"medewerkers-split","remote_host":"medewerkers-split.surf.eduvpn.nl","remote_port":1197}
 JSON
 EOF
 chmod +x "$tmp_dir/bin/installer"
@@ -303,12 +303,14 @@ run_controller() {
         RG_SURF_SYSTEMCTL="$tmp_dir/bin/systemctl"
         RG_SURF_IP="$tmp_dir/bin/ip"
         RG_SURF_GETENT="$tmp_dir/bin/getent"
-        RG_SURF_NOW=1000000000
+        RG_SURF_NOW="${RG_SURF_NOW:-1000000000}"
         RG_SURF_NOTIFY_TIMEOUT=1
         RG_TEST_SERVER_MODE="${RG_TEST_SERVER_MODE:-present}"
         RG_TEST_VALIDATE_MODE="${RG_TEST_VALIDATE_MODE:-success}"
         RG_TEST_NOTIFY_ACTION="${RG_TEST_NOTIFY_ACTION:-later}"
         RG_TEST_OAUTH_MODE="${RG_TEST_OAUTH_MODE:-tokens}"
+        RG_TEST_CANDIDATE_NOT_AFTER="${RG_TEST_CANDIDATE_NOT_AFTER:-1785715200}"
+        RG_TEST_CANDIDATE_SHA256="${RG_TEST_CANDIDATE_SHA256:-AA:BB}"
     )
     # The escalation scenarios exercise the built-in cooldown defaults.
     if [ "${RG_TEST_COOLDOWN_DEFAULTS:-0}" != 1 ]; then
@@ -395,5 +397,54 @@ JSON
 : >"$calls"
 run_controller renew --timer || fail "healthy timer check failed"
 [ ! -s "$calls" ] || fail "healthy long-lived tunnel triggered controller activity"
+
+# SURF OAuth session ceiling (>12h remaining, <72h threshold): silent refresh
+# returns a new ephemeral cert capped at the exact same not_after_epoch.
+# First hourly tick must NOT spool pending.ovpn (which would restart OpenVPN
+# and drop SSH sessions) and must record the ceiling so subsequent hourly ticks
+# make zero portal requests until the final 12h authorization window.
+cat >"$status_file" <<'JSON'
+{"result":"active","not_after_epoch":1000200000,"cert_sha256":"11:22"}
+JSON
+printf 'KEEP LIVE TUNNEL\n' >"$pending"
+rm -f "$tmp_dir/state/rg-surf-vpn/session-ceiling-epoch"
+: >"$calls"
+RG_TEST_CANDIDATE_NOT_AFTER=1000200000 RG_TEST_CANDIDATE_SHA256="CC:DD" \
+    run_controller renew --timer || fail "session-capped >12h timer check failed"
+rg -q '^get-config$' "$calls" || fail "first capped tick did not probe silent renewal"
+! rg -q '^notify$' "$calls" || fail "capped >12h tick notified prematurely"
+[ "$(cat "$pending")" = "KEEP LIVE TUNNEL" ] \
+    || fail "capped silent renewal overwrote pending.ovpn and would restart OpenVPN"
+[ "$(cat "$tmp_dir/state/rg-surf-vpn/session-ceiling-epoch")" = "1000200000" ] \
+    || fail "capped silent renewal did not record session ceiling epoch"
+
+: >"$calls"
+RG_SURF_NOW=1000003600 RG_TEST_CANDIDATE_NOT_AFTER=1000200000 \
+    run_controller renew --timer || fail "second hourly capped tick failed"
+[ ! -s "$calls" ] || fail "second hourly tick after ceiling detection still hit eduVPN portal"
+[ "$(cat "$pending")" = "KEEP LIVE TUNNEL" ] || fail "second hourly tick touched pending.ovpn"
+
+# Final 12h window with capped silent renewal: still must NOT touch pending.ovpn,
+# and must prompt for interactive browser authorization before expiry.
+: >"$calls"
+RG_SURF_NOW=1000192800 RG_TEST_CANDIDATE_NOT_AFTER=1000200000 \
+    run_controller renew --timer || fail "final-12h capped timer check failed"
+[ "$(cat "$pending")" = "KEEP LIVE TUNNEL" ] \
+    || fail "final-12h capped renewal overwrote pending.ovpn"
+rg -q '^notify$' "$calls" || fail "final-12h capped renewal did not prompt for reauthorization"
+
+# Final-hour (<1h) silent candidate rejected by --validate-only must fall
+# through to browser authorization prompt instead of aborting with exit 1.
+rm -f "$tmp_dir/state/rg-surf-vpn/auth-notified-at" "$tmp_dir/state/rg-surf-vpn/session-ceiling-epoch"
+cat >"$status_file" <<'JSON'
+{"result":"active","not_after_epoch":1000001800,"cert_sha256":"11:22"}
+JSON
+printf 'KEEP LIVE TUNNEL\n' >"$pending"
+: >"$calls"
+RG_TEST_VALIDATE_MODE=fail run_controller renew --timer \
+    || fail "sub-hour silent candidate rejection aborted timer before notifying"
+[ "$(cat "$pending")" = "KEEP LIVE TUNNEL" ] \
+    || fail "sub-hour rejected candidate touched pending.ovpn"
+rg -q '^notify$' "$calls" || fail "sub-hour silent candidate rejection did not prompt for authorization"
 
 printf 'ok\n'

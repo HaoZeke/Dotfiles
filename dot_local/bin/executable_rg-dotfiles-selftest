@@ -144,6 +144,29 @@ run_if_present "$REPO/dot_local/bin/executable_rg-surf-vpn" \
             zsh -n "$zsh_file"
         done
     fi
+
+    if [ -f private_dot_ssh/encrypted_private_config.tmpl.age ] && command -v ssh >/dev/null 2>&1; then
+        ssh_tmpl="$tmp_dir/ssh_config.tmpl"
+        ssh_rendered="$tmp_dir/ssh_config"
+        umask 077
+        if "$template_bin" --source "$REPO" --no-tty decrypt private_dot_ssh/encrypted_private_config.tmpl.age > "$ssh_tmpl" 2>/dev/null; then
+            "$template_bin" --source "$REPO" --no-tty --refresh-externals=never execute-template < "$ssh_tmpl" > "$ssh_rendered"
+            rm -f "$ssh_tmpl"
+            last_host="$(awk '/^Host[[:space:]]+/ { last = $0 } END { print last }' "$ssh_rendered")"
+            [ "$last_host" = "Host *" ] \
+                || fail "Host * must remain the final Host stanza in ~/.ssh/config (first-match-wins), got: $last_host"
+            snellius_cfg="$(ssh -F "$ssh_rendered" -G snellius.surf.nl 2>/dev/null)"
+            rm -f "$ssh_rendered"
+            printf '%s\n' "$snellius_cfg" | rg -qx 'serveraliveinterval 30' \
+                || fail "snellius.surf.nl must resolve to serveraliveinterval 30"
+            printf '%s\n' "$snellius_cfg" | rg -qx 'serveralivecountmax 20' \
+                || fail "snellius.surf.nl must resolve to serveralivecountmax 20"
+            printf '%s\n' "$snellius_cfg" | rg -qx 'ipqos none none' \
+                || fail "snellius.surf.nl must disable DSCP EF (ipqos none)"
+        else
+            rm -f "$ssh_tmpl"
+        fi
+    fi
 )
 
 if command -v foot >/dev/null 2>&1; then

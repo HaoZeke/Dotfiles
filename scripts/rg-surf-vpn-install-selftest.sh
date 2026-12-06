@@ -189,6 +189,49 @@ run_install >/dev/null
 [ "$(grep -c '^systemctl restart openvpn-client@surf-split.service$' "$calls")" = 1 ] \
     || fail "same certificate with a healthy tunnel must not restart again"
 
+# Ephemeral key rotation capped at the same OAuth session ceiling must NOT
+# restart a healthy live tunnel or replace its active configuration.
+openssl req -newkey rsa:2048 -nodes \
+    -subj '/CN=test-client/OU=medewerkers-split' \
+    -keyout "$tmp_dir/capped.key" -out "$tmp_dir/capped.csr" >/dev/null 2>&1
+openssl x509 -req -days 2 -sha256 \
+    -in "$tmp_dir/capped.csr" \
+    -CA "$tmp_dir/ca.pem" -CAkey "$tmp_dir/ca.key" -CAcreateserial \
+    -out "$tmp_dir/capped.pem" >/dev/null 2>&1
+cp "$tmp_dir/capped.pem" "$tmp_dir/client.pem"
+capped="$tmp_dir/capped.ovpn"
+write_profile "$capped" "$tmp_dir/capped.key"
+cp "$destination" "$tmp_dir/before-capped.ovpn"
+RG_SURF_CA_SHA256="$ca_fingerprint" \
+RG_SURF_SYSTEMCTL="$tmp_dir/bin/systemctl" \
+RG_SURF_JOURNALCTL="$tmp_dir/bin/journalctl" \
+RG_SURF_IP="$tmp_dir/bin/ip" \
+RG_SURF_GETENT="$tmp_dir/bin/getent" \
+RG_SURF_SLEEP="$tmp_dir/bin/sleep" \
+RG_SURF_OVPN="$destination" \
+RG_SURF_STATUS_FILE="$status_file" \
+RG_SURF_SOURCE_UID="$(id -u)" \
+RG_SURF_WAIT_ATTEMPTS=1 \
+RG_TEST_CALLS="$calls" \
+"$installer" install "$capped" >/dev/null
+[ "$(grep -c '^systemctl restart openvpn-client@surf-split.service$' "$calls")" = 1 ] \
+    || fail "same-ceiling certificate must not restart a healthy OpenVPN tunnel"
+cmp -s "$tmp_dir/before-capped.ovpn" "$destination" \
+    || fail "same-ceiling certificate must not overwrite active OpenVPN config"
+
+# A genuinely extended certificate (new 6-day session) must promote and restart.
+openssl req -newkey rsa:2048 -nodes \
+    -subj '/CN=test-client/OU=medewerkers-split' \
+    -keyout "$tmp_dir/extended.key" -out "$tmp_dir/extended.csr" >/dev/null 2>&1
+openssl x509 -req -days 6 -sha256 \
+    -in "$tmp_dir/extended.csr" \
+    -CA "$tmp_dir/ca.pem" -CAkey "$tmp_dir/ca.key" -CAcreateserial \
+    -out "$tmp_dir/client.pem" >/dev/null 2>&1
+write_profile "$profile" "$tmp_dir/extended.key"
+run_install >/dev/null
+[ "$(grep -c '^systemctl restart openvpn-client@surf-split.service$' "$calls")" = 2 ] \
+    || fail "extended certificate must restart OpenVPN once to load new session"
+
 cp "$profile" "$tmp_dir/accepted.ovpn"
 printf 'script-security 2\n' >>"$profile"
 if run_install >/dev/null 2>&1; then
