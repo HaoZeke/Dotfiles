@@ -14,7 +14,7 @@ _gre_list=$HOME/.local/greWords/gre-cli-words/custom_gre_word_list
 # Product mux panes are not a flashcard.
 if [[ -n ${GROKOS_SHELL_ENGINE:-} || -n ${GROKOS_IN_SEAT:-} ]]; then
     :
-elif [[ $- = *i* ]] && [ -r "$_gre_list" ]; then
+elif [[ $- = *i* ]] && [ -t 0 ] && [ -t 1 ] && [ "${TERM:-}" != "dumb" ] && [ -r "$_gre_list" ]; then
     _gre_word=$(shuf -n 1 "$_gre_list")
     printf '%b\n' "${_gre_word//|/}"
 fi
