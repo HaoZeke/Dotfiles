@@ -192,6 +192,93 @@ awk '/export shellHome=/{s=1} s && !p && /source.*05_paths\.sh/{p=NR} s && !b &&
 awk '/if \[ -d "[$]shellHome\/posix\.d" \]/,/^fi$/{ if (!p && /source.*05_paths\.sh/) p=NR; if (!a && /for file in/) a=NR } END{exit !(p && a && p < a)}' "$REPO/dot_zshrc.tmpl" \
     || fail "dot_zshrc.tmpl must source 05_paths.sh before remaining posix.d aliases"
 
+if [ -r "$HOME/.local/share/blesh/ble.sh" ] && command -v python3 >/dev/null 2>&1; then
+    printf '==> ble.sh interactive startup regression check (dot_blerc)\n'
+    python3 - "$REPO/dot_blerc" "$HOME/.local/share/blesh/ble.sh" <<'PY' || fail "dot_blerc ble.sh interactive startup check failed"
+import os
+import pty
+import re
+import select
+import sys
+import tempfile
+import time
+
+blerc, ble_sh = sys.argv[1], sys.argv[2]
+
+def run_ble(with_tokens: bool) -> str:
+    with tempfile.TemporaryDirectory() as td:
+        cfg = os.path.join(td, "cfg")
+        if with_tokens:
+            os.makedirs(os.path.join(cfg, "rg-theme"), exist_ok=True)
+            with open(os.path.join(cfg, "rg-theme", "tokens.env"), "w", encoding="utf-8") as fh:
+                fh.write(
+                    "RG_THEME_BG=282828\nRG_THEME_FG=ebdbb2\n"
+                    "RG_THEME_R0=3c3836\nRG_THEME_R1=fb4934\n"
+                    "RG_THEME_R2=b8bb26\nRG_THEME_R3=fabd2f\n"
+                    "RG_THEME_R4=83a598\nRG_THEME_R5=d3869b\n"
+                    "RG_THEME_R6=8ec07c\nRG_THEME_R7=d5c4a1\n"
+                    "RG_THEME_B0=665c54\nRG_THEME_ORANGE=fe8019\n"
+                    "RG_THEME_SEL_BG=504945\nRG_THEME_SEL_FG=ebdbb2\n"
+                    "RG_THEME_CURSOR=ebdbb2\n"
+                )
+        rc = os.path.join(td, "bashrc")
+        with open(rc, "w", encoding="utf-8") as fh:
+            fh.write(
+                f'PS1="$ "\n'
+                f'source "{ble_sh}" --attach=none --rcfile "{blerc}"\n'
+                f'ble-attach\n'
+            )
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.environ["TERM"] = "xterm-256color"
+            os.environ["XDG_CONFIG_HOME"] = cfg
+            os.execvp("bash", ["bash", "--rcfile", rc, "-i"])
+        out = bytearray()
+        sent = False
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 5.0:
+            r, _, _ = select.select([fd], [], [], 0.05)
+            if r:
+                try:
+                    chunk = os.read(fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                out.extend(chunk)
+                for _ in range(chunk.count(b"\x1b[6n")):
+                    os.write(fd, b"\x1b[1;1R")
+                if b"\x1b[>c" in chunk:
+                    os.write(fd, b"\x1b[>0;0;0c")
+            elif not sent and time.monotonic() - t0 > 0.6:
+                os.write(
+                    fd,
+                    b"ble-import lib/core-complete; ble-face --color=never command_builtin menu_filter_input; exit\r",
+                )
+                sent = True
+        os.close(fd)
+        os.waitpid(pid, 0)
+        raw = out.decode("utf-8", "replace")
+        return re.sub(r"\x1b\[[0-9;?>]*[A-Za-z]|\x1b\([AB0]|\x1b[78]", "", raw)
+
+for with_tokens, exp_builtin, exp_menu in (
+    (True, "fg=#fe8019", "fg=#282828,bg=#fabd2f"),
+    (False, "fg=#fab387", "fg=#1e1e2e,bg=#f9e2af"),
+):
+    text = run_ble(with_tokens)
+    for bad in ("not found", "unrecognized", "invalid", "ble.sh: the specified face"):
+        if bad in text:
+            sys.stderr.write(f"unexpected ble.sh diagnostic (with_tokens={with_tokens}):\n{text}\n")
+            sys.exit(1)
+    if f"ble-face command_builtin={exp_builtin}" not in text:
+        sys.stderr.write(f"missing command_builtin={exp_builtin} (with_tokens={with_tokens}):\n{text}\n")
+        sys.exit(1)
+    if f"ble-face menu_filter_input={exp_menu}" not in text:
+        sys.stderr.write(f"missing menu_filter_input={exp_menu} (with_tokens={with_tokens}):\n{text}\n")
+        sys.exit(1)
+PY
+fi
+
 if command -v shellcheck >/dev/null 2>&1; then
     run shellcheck -x -S warning \
         "$REPO/dot_config/shellrc/posix.d/00_show_gre.sh" \

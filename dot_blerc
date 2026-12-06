@@ -1,68 +1,108 @@
-# shellcheck shell=bash disable=SC2154
+# shellcheck shell=bash
 # -*- mode: sh; sh-shell: bash -*-
 # Managed by dotfiles (dot_blerc -> ~/.blerc).
 # Synchronizes ble.sh syntax and completion faces with the active rg-theme
 # palette (catppuccin / gruvbox / tomorrow, dark or light) via tokens.env.
+#
+# Core and syntax faces are registered during `color_defface`, whereas older
+# ble.sh 0.4.0-devel3 builds register `menu_filter_*` later when lazy-loading
+# `lib/core-complete.sh` (`complete`). Guarding face assignment and splitting
+# the completion hook avoids startup `ble-face: face 'menu_filter_input' not
+# found` messages and avoids re-applying all core faces on `complete`.
 
-_rg_blerc_apply_theme() {
+_rg_blerc_set_face() {
+  local face="$1" spec="$2"
+  local face_var="_ble_faces__${face}"
+  if [[ -z ${_ble_color_faces_initialized-} || -n ${!face_var-} ]]; then
+    ble-face -s "$face" "$spec"
+  fi
+}
+
+_rg_blerc_load_tokens() {
   local tokens="${XDG_CONFIG_HOME:-$HOME/.config}/rg-theme/tokens.env"
   if [[ -r $tokens ]]; then
     # shellcheck source=/dev/null
     source "$tokens"
-    ble-face -s argument_error            "bg=#${RG_THEME_R1},fg=#${RG_THEME_BG}"
-    ble-face -s argument_option           "fg=#${RG_THEME_R6},italic"
-    ble-face -s auto_complete             "fg=#${RG_THEME_B0},italic"
-    ble-face -s cmdinfo_cd_cdpath         "fg=#${RG_THEME_R4},bg=#${RG_THEME_BG},italic"
-    ble-face -s command_alias             "fg=#${RG_THEME_R6}"
-    ble-face -s command_builtin           "fg=#${RG_THEME_ORANGE}"
-    ble-face -s command_directory         "fg=#${RG_THEME_R4}"
-    ble-face -s command_file              "fg=#${RG_THEME_R4}"
-    ble-face -s command_function          "fg=#${RG_THEME_R6}"
-    ble-face -s command_keyword           "fg=#${RG_THEME_R5}"
-    ble-face -s disabled                  "fg=#${RG_THEME_B0}"
-    ble-face -s filename_directory        "fg=#${RG_THEME_R4}"
-    ble-face -s filename_directory_sticky "fg=#${RG_THEME_BG},bg=#${RG_THEME_R2}"
-    ble-face -s filename_executable       "fg=#${RG_THEME_R2},bold"
-    ble-face -s filename_ls_colors        'none'
-    ble-face -s filename_orphan           "fg=#${RG_THEME_R6},bold"
-    ble-face -s filename_other            'none'
-    ble-face -s menu_filter_input         "fg=#${RG_THEME_BG},bg=#${RG_THEME_R3}"
-    ble-face -s overwrite_mode            "fg=#${RG_THEME_BG},bg=#${RG_THEME_R6}"
-    ble-face -s prompt_status_line        "fg=#${RG_THEME_FG},bg=#${RG_THEME_R0}"
-    ble-face -s region                    "fg=#${RG_THEME_SEL_FG},bg=#${RG_THEME_SEL_BG}"
-    ble-face -s region_insert             "fg=#${RG_THEME_SEL_FG},bg=#${RG_THEME_SEL_BG}"
-    ble-face -s region_match              "fg=#${RG_THEME_BG},bg=#${RG_THEME_R3}"
-    ble-face -s region_target             "fg=#${RG_THEME_BG},bg=#${RG_THEME_R5}"
-    ble-face -s syntax_brace              "fg=#${RG_THEME_B0}"
-    ble-face -s syntax_command            "fg=#${RG_THEME_R4}"
-    ble-face -s syntax_comment            "fg=#${RG_THEME_B0},italic"
-    ble-face -s syntax_delimiter          "fg=#${RG_THEME_B0}"
-    ble-face -s syntax_document           "fg=#${RG_THEME_R3}"
-    ble-face -s syntax_document_begin     "fg=#${RG_THEME_R3},bold"
-    ble-face -s syntax_error              "bg=#${RG_THEME_R1},fg=#${RG_THEME_BG}"
-    ble-face -s syntax_escape             "fg=#${RG_THEME_R5}"
-    ble-face -s syntax_expr               "fg=#${RG_THEME_R5}"
-    ble-face -s syntax_function_name      "fg=#${RG_THEME_R4},bold"
-    ble-face -s syntax_glob               "fg=#${RG_THEME_ORANGE}"
-    ble-face -s syntax_history_expansion  "fg=#${RG_THEME_R5},italic"
-    ble-face -s syntax_param_expansion    "fg=#${RG_THEME_R1}"
-    ble-face -s syntax_quotation          "fg=#${RG_THEME_R2}"
-    ble-face -s syntax_tilde              "fg=#${RG_THEME_R5}"
-    ble-face -s syntax_varname            "fg=#${RG_THEME_FG}"
-    ble-face -s varname_array             "fg=#${RG_THEME_ORANGE}"
-    ble-face -s varname_empty             "fg=#${RG_THEME_ORANGE}"
-    ble-face -s varname_export            "fg=#${RG_THEME_ORANGE}"
-    ble-face -s varname_expr              "fg=#${RG_THEME_ORANGE}"
-    ble-face -s varname_hash              "fg=#${RG_THEME_ORANGE}"
-    ble-face -s varname_number            "fg=#${RG_THEME_R3}"
-    ble-face -s varname_readonly          "fg=#${RG_THEME_ORANGE}"
-    ble-face -s varname_transform         "fg=#${RG_THEME_ORANGE}"
-    ble-face -s varname_unset             "fg=#${RG_THEME_R1},underline"
-    ble-face -s vbell_erase               "bg=#${RG_THEME_R0}"
   else
-    bleopt color_scheme=catppuccin_mocha 2>/dev/null || true
+    RG_THEME_BG=1e1e2e
+    RG_THEME_FG=cdd6f4
+    RG_THEME_R0=45475a
+    RG_THEME_R1=f38ba8
+    RG_THEME_R2=a6e3a1
+    RG_THEME_R3=f9e2af
+    RG_THEME_R4=89b4fa
+    RG_THEME_R5=f5c2e7
+    RG_THEME_R6=94e2d5
+    RG_THEME_B0=585b70
+    RG_THEME_ORANGE=fab387
+    RG_THEME_SEL_BG=585b70
+    RG_THEME_SEL_FG=cdd6f4
   fi
 }
 
-blehook/eval-after-load color_defface _rg_blerc_apply_theme
-blehook/eval-after-load complete _rg_blerc_apply_theme
+_rg_blerc_apply_core_theme() {
+  _rg_blerc_load_tokens
+  _rg_blerc_set_face argument_error            "bg=#${RG_THEME_R1},fg=#${RG_THEME_BG}"
+  _rg_blerc_set_face argument_option           "fg=#${RG_THEME_R6},italic"
+  _rg_blerc_set_face auto_complete             "fg=#${RG_THEME_B0},italic"
+  _rg_blerc_set_face cmdinfo_cd_cdpath         "fg=#${RG_THEME_R4},bg=#${RG_THEME_BG},italic"
+  _rg_blerc_set_face command_alias             "fg=#${RG_THEME_R6}"
+  _rg_blerc_set_face command_builtin           "fg=#${RG_THEME_ORANGE}"
+  _rg_blerc_set_face command_directory         "fg=#${RG_THEME_R4}"
+  _rg_blerc_set_face command_file              "fg=#${RG_THEME_R4}"
+  _rg_blerc_set_face command_function          "fg=#${RG_THEME_R6}"
+  _rg_blerc_set_face command_keyword           "fg=#${RG_THEME_R5}"
+  _rg_blerc_set_face disabled                  "fg=#${RG_THEME_B0}"
+  _rg_blerc_set_face filename_directory        "fg=#${RG_THEME_R4}"
+  _rg_blerc_set_face filename_directory_sticky "fg=#${RG_THEME_BG},bg=#${RG_THEME_R2}"
+  _rg_blerc_set_face filename_executable       "fg=#${RG_THEME_R2},bold"
+  _rg_blerc_set_face filename_ls_colors        'none'
+  _rg_blerc_set_face filename_orphan           "fg=#${RG_THEME_R6},bold"
+  _rg_blerc_set_face filename_other            'none'
+  _rg_blerc_set_face menu_filter_input         "fg=#${RG_THEME_BG},bg=#${RG_THEME_R3}"
+  _rg_blerc_set_face overwrite_mode            "fg=#${RG_THEME_BG},bg=#${RG_THEME_R6}"
+  _rg_blerc_set_face prompt_status_line        "fg=#${RG_THEME_FG},bg=#${RG_THEME_R0}"
+  _rg_blerc_set_face region                    "fg=#${RG_THEME_SEL_FG},bg=#${RG_THEME_SEL_BG}"
+  _rg_blerc_set_face region_insert             "fg=#${RG_THEME_SEL_FG},bg=#${RG_THEME_SEL_BG}"
+  _rg_blerc_set_face region_match              "fg=#${RG_THEME_BG},bg=#${RG_THEME_R3}"
+  _rg_blerc_set_face region_target             "fg=#${RG_THEME_BG},bg=#${RG_THEME_R5}"
+  _rg_blerc_set_face syntax_brace              "fg=#${RG_THEME_B0}"
+  _rg_blerc_set_face syntax_command            "fg=#${RG_THEME_R4}"
+  _rg_blerc_set_face syntax_comment            "fg=#${RG_THEME_B0},italic"
+  _rg_blerc_set_face syntax_delimiter          "fg=#${RG_THEME_B0}"
+  _rg_blerc_set_face syntax_document           "fg=#${RG_THEME_R3}"
+  _rg_blerc_set_face syntax_document_begin     "fg=#${RG_THEME_R3},bold"
+  _rg_blerc_set_face syntax_error              "bg=#${RG_THEME_R1},fg=#${RG_THEME_BG}"
+  _rg_blerc_set_face syntax_escape             "fg=#${RG_THEME_R5}"
+  _rg_blerc_set_face syntax_expr               "fg=#${RG_THEME_R5}"
+  _rg_blerc_set_face syntax_function_name      "fg=#${RG_THEME_R4},bold"
+  _rg_blerc_set_face syntax_glob               "fg=#${RG_THEME_ORANGE}"
+  _rg_blerc_set_face syntax_history_expansion  "fg=#${RG_THEME_R5},italic"
+  _rg_blerc_set_face syntax_param_expansion    "fg=#${RG_THEME_R1}"
+  _rg_blerc_set_face syntax_quotation          "fg=#${RG_THEME_R2}"
+  _rg_blerc_set_face syntax_tilde              "fg=#${RG_THEME_R5}"
+  _rg_blerc_set_face syntax_varname            "fg=#${RG_THEME_FG}"
+  _rg_blerc_set_face varname_array             "fg=#${RG_THEME_ORANGE}"
+  _rg_blerc_set_face varname_empty             "fg=#${RG_THEME_ORANGE}"
+  _rg_blerc_set_face varname_export            "fg=#${RG_THEME_ORANGE}"
+  _rg_blerc_set_face varname_expr              "fg=#${RG_THEME_ORANGE}"
+  _rg_blerc_set_face varname_hash              "fg=#${RG_THEME_ORANGE}"
+  _rg_blerc_set_face varname_number            "fg=#${RG_THEME_R3}"
+  _rg_blerc_set_face varname_readonly          "fg=#${RG_THEME_ORANGE}"
+  _rg_blerc_set_face varname_transform         "fg=#${RG_THEME_ORANGE}"
+  _rg_blerc_set_face varname_unset             "fg=#${RG_THEME_R1},underline"
+  _rg_blerc_set_face vbell_erase               "bg=#${RG_THEME_R0}"
+}
+
+_rg_blerc_apply_complete_theme() {
+  _rg_blerc_load_tokens
+  _rg_blerc_set_face menu_filter_input "fg=#${RG_THEME_BG},bg=#${RG_THEME_R3}"
+}
+
+_rg_blerc_apply_theme() {
+  _rg_blerc_apply_core_theme
+  _rg_blerc_apply_complete_theme
+}
+
+blehook/eval-after-load color_defface _rg_blerc_apply_core_theme
+blehook/eval-after-load complete _rg_blerc_apply_complete_theme
