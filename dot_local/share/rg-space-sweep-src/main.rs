@@ -1551,7 +1551,7 @@ fn verify_no_nested_mounts(path: &Path, mountinfo: &str) -> Result<(), String> {
         if fields.len() < 10
             || fields[0].parse::<u64>().is_err()
             || fields[1].parse::<u64>().is_err()
-            || separator.map_or(true, |index| index < 6 || fields.len() < index + 4)
+            || separator.is_none_or(|index| index < 6 || fields.len() < index + 4)
         {
             return Err("cannot parse mount information".into());
         }
@@ -2666,7 +2666,7 @@ fn gsocket_secret_file_ok(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        return secret_permissions_private(metadata.permissions().mode() & 0o777);
+        secret_permissions_private(metadata.permissions().mode() & 0o777)
     }
     #[cfg(not(unix))]
     {
