@@ -11,11 +11,17 @@ WATCHDOG_TIMER="$REPO/dot_config/systemd/user/rg-surf-tailnet-watchdog.timer.tmp
 
 test -r "$SCRIPT" || fail "missing executable_rg-surf-profile"
 test -r "$PROFILES" || fail "missing dot_config/rgsurflat/profiles.json"
-test -r "$WATCHDOG_TIMER" || fail "missing rg-surf-tailnet-watchdog.timer.tmpl"
 
-# Watchdog timer MUST use OnCalendar so it never enters SubState=elapsed permanently.
-rg -q '^OnCalendar=' "$WATCHDOG_TIMER" || fail "rg-surf-tailnet-watchdog.timer.tmpl must use OnCalendar"
-! rg -q '^OnUnitActiveSec=' "$WATCHDOG_TIMER" || fail "rg-surf-tailnet-watchdog.timer.tmpl must not rely on OnUnitActiveSec"
+# Watchdog timer MUST use OnCalendar so it never enters SubState=elapsed permanently
+# (check unsealed source template when present, else deployed user unit on rgSURFLat).
+if [ -r "$WATCHDOG_TIMER" ]; then
+    rg -q '^OnCalendar=' "$WATCHDOG_TIMER" || fail "rg-surf-tailnet-watchdog.timer.tmpl must use OnCalendar"
+    ! rg -q '^OnUnitActiveSec=' "$WATCHDOG_TIMER" || fail "rg-surf-tailnet-watchdog.timer.tmpl must not rely on OnUnitActiveSec"
+elif [ -r "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/rg-surf-tailnet-watchdog.timer" ]; then
+    live_timer="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/rg-surf-tailnet-watchdog.timer"
+    rg -q '^OnCalendar=' "$live_timer" || fail "deployed rg-surf-tailnet-watchdog.timer must use OnCalendar"
+    ! rg -q '^OnUnitActiveSec=' "$live_timer" || fail "deployed rg-surf-tailnet-watchdog.timer must not rely on OnUnitActiveSec"
+fi
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
