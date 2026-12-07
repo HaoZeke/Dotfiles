@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+
+REPO="${1:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}"
+SCRIPT="$REPO/dot_local/bin/executable_rg-terra-profile"
+PROFILES="$REPO/dot_config/rgam5terra/profiles.json"
+
+test -r "$SCRIPT" || fail "missing executable_rg-terra-profile"
+test -r "$PROFILES" || fail "missing dot_config/rgam5terra/profiles.json"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+fake_power="$tmp/rg-terra-power"
+cat >"$fake_power" <<'SH'
+#!/usr/bin/env bash
+cp "$RG_TERRA_POWER_CONF" "$RG_TEST_APPLIED_CONF"
+SH
+chmod +x "$fake_power"
+
+cur=$(RG_TERRA_STATE_DIR="$tmp/state" RG_TERRA_PROFILES="$PROFILES" bash "$SCRIPT" current)
+[ "$cur" = "balanced-builder" ] || fail "default profile should be balanced-builder, got $cur"
+
+lst=$(RG_TERRA_STATE_DIR="$tmp/state" RG_TERRA_PROFILES="$PROFILES" bash "$SCRIPT" list)
+printf '%s\n' "$lst" | rg -q 'cool-sustained' || fail "missing cool-sustained in list"
+printf '%s\n' "$lst" | rg -q 'max-throughput' || fail "missing max-throughput in list"
+
+RG_TERRA_STATE_DIR="$tmp/state" \
+RG_TERRA_PROFILES="$PROFILES" \
+RG_TERRA_POWER_BIN="$fake_power" \
+RG_TEST_APPLIED_CONF="$tmp/applied.conf" \
+bash "$SCRIPT" apply cool-sustained >/dev/null
+
+[ "$(RG_TERRA_STATE_DIR="$tmp/state" RG_TERRA_PROFILES="$PROFILES" bash "$SCRIPT" current)" = "cool-sustained" ] \
+    || fail "active profile state did not update to cool-sustained"
+rg -qx 'CPU_ENERGY_PERF_POLICY=balance_power' "$tmp/applied.conf" \
+    || fail "cool-sustained did not emit balance_power"
+rg -qx 'CPU_SCALING_MAX_FREQ=5200000' "$tmp/applied.conf" \
+    || fail "cool-sustained did not emit 5200000 kHz cap"
+
+printf 'ok\n'

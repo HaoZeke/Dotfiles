@@ -35,7 +35,13 @@ JOB_ID="${BUILDBOT_JOB_ID:-$$-$STAMP}"
 LOG_FILE="$LOG_ROOT/${JOB_ID}.log"
 IDENT="buildbot-run/${JOB_ID}"
 
-args=(--slice="$SLICE" --same-dir --uid="$(id -u)" --gid="$(id -g)" --wait --collect --quiet)
+if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
+  args=(--slice="$SLICE" --same-dir --uid="$(id -u)" --gid="$(id -g)" --wait --collect --quiet)
+else
+  # Unprivileged callers cannot create transient units on the system bus without
+  # polkit escalation; isolate inside the user systemd manager scope instead.
+  args=(--user --scope --collect --quiet)
+fi
 [[ -n "$MEM" ]] && args+=(--property="MemoryMax=$MEM")
 [[ -n "$CPU" ]] && args+=(--property="CPUQuota=${CPU}00%")
 

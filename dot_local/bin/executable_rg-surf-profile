@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# Managed by dotfiles (dot_local/bin/executable_rg-surf-profile).
+#
+# Workload profile switcher, AC/battery auto-selector, and system health doctor
+# for rgSURFLat (Dell Latitude 7430, Sway, NetworkManager + SURF eduVPN).
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+STATE_DIR="${RG_SURF_STATE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/rgsurflat}"
+PROFILES_JSON="${RG_SURF_PROFILES:-$STATE_DIR/profiles.json}"
+SOURCE_PROFILES="$SCRIPT_DIR/../../dot_config/rgsurflat/profiles.json"
+X1_ENGINE="${RG_SURF_ENGINE:-$HOME/.local/bin/rg-x1gen11-profile}"
+SYSFS_ROOT="${RG_SURF_SYSFS_ROOT:-/sys}"
+
+if [ ! -r "$PROFILES_JSON" ] && [ -r "$SOURCE_PROFILES" ]; then
+    PROFILES_JSON="$SOURCE_PROFILES"
+fi
+if [ ! -x "$X1_ENGINE" ] && [ -r "$SCRIPT_DIR/executable_rg-x1gen11-profile" ]; then
+    X1_ENGINE="$SCRIPT_DIR/executable_rg-x1gen11-profile"
+fi
+
+usage() {
+    cat <<'USAGE'
+usage: rg-surf-profile COMMAND [ARGS...]
+
+Commands:
+  list               List rgSURFLat Dell Latitude 7430 profiles.
+  show [PROFILE]     Print resolved knobs for PROFILE or the active profile.
+  current            Print the active profile name.
+  apply PROFILE      Apply PROFILE (sysfs + user slices).
+  apply-user PROFILE Apply user-manager slice caps only.
+  auto               Apply ac-workstation on AC power, or cool-daily on battery.
+  doctor             Audit Dell ACPI/battery, TLP, NM, SURF eduVPN, Tailscale, DNS, and role isolation.
+  -h, --help         Show this help.
+USAGE
+}
+
+die() {
+    printf 'rg-surf-profile: %s\n' "$*" >&2
+    exit 2
+}
+
+run_engine() {
+    RG_X1GEN11_STATE_DIR="$STATE_DIR" \
+    RG_X1GEN11_PROFILES="$PROFILES_JSON" \
+    RG_X1GEN11_SYSFS_ROOT="$SYSFS_ROOT" \
+    bash "$X1_ENGINE" "$@"
+}
+
+on_ac_power() {
+    local ps
+    for ps in "$SYSFS_ROOT"/class/power_supply/AC*/online "$SYSFS_ROOT"/class/power_supply/ADP*/online; do
+        if [ -r "$ps" ] && [ "$(cat "$ps" 2>/dev/null || echo 0)" = "1" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+auto_profile() {
+    local target
+    if on_ac_power; then
+        target="ac-workstation"
+    else
+        target="cool-daily"
+    fi
+    run_engine apply "$target"
+}
+
+run_doctor() {
+    local ok_n=0 wrn_n=0 bad_n=0
+    ok()  { ok_n=$((ok_n + 1)); printf '  OK   %s\n' "$*"; }
+    wrn() { wrn_n=$((wrn_n + 1)); printf '  WRN  %s\n' "$*"; }
+    bad() { bad_n=$((bad_n + 1)); printf '  BAD  %s\n' "$*"; }
+
+    printf '== rgSURFLat Dell Latitude 7430 profile & thermal/power ==\n'
+    local cur pprof gov epp maxf ac_str
+    cur="$(run_engine current 2>/dev/null || echo unknown)"
+    pprof="$(cat "$SYSFS_ROOT/firmware/acpi/platform_profile" 2>/dev/null || echo unknown)"
+    gov="$(cat "$SYSFS_ROOT/devices/system/cpu/cpu0/cpufreq/scaling_governor" 2>/dev/null || echo unknown)"
+    epp="$(cat "$SYSFS_ROOT/devices/system/cpu/cpu0/cpufreq/energy_performance_preference" 2>/dev/null || echo unknown)"
+    maxf="$(cat "$SYSFS_ROOT/devices/system/cpu/cpu0/cpufreq/scaling_max_freq" 2>/dev/null || echo unknown)"
+    ac_str="battery"
+    on_ac_power && ac_str="AC"
+    ok "profile=$cur power=$ac_str platform_profile=$pprof gov=$gov epp=$epp max_khz=$maxf"
+
+    if [ -r "$SYSFS_ROOT/class/power_supply/BAT0/charge_types" ]; then
+        local ctypes cstart cstop
+        ctypes="$(cat "$SYSFS_ROOT/class/power_supply/BAT0/charge_types" 2>/dev/null || true)"
+        cstart="$(cat "$SYSFS_ROOT/class/power_supply/BAT0/charge_control_start_threshold" 2>/dev/null || echo '?')"
+        cstop="$(cat "$SYSFS_ROOT/class/power_supply/BAT0/charge_control_end_threshold" 2>/dev/null || echo '?')"
+        case "$ctypes" in
+            *\[Custom\]*) ok "BAT0 Dell Custom charge threshold active (${cstart}%->${cstop}%)" ;;
+            *) wrn "BAT0 charge_types is '$ctypes' (${cstart}%->${cstop}%); run interactively once: sudo ~/.local/bin/rg-dell-charge-limit" ;;
+        esac
+    fi
+
+    for i2c in 0000:00:15.0 0000:00:15.1; do
+        if [ -r "$SYSFS_ROOT/bus/pci/devices/$i2c/power/control" ]; then
+            if [ "$(cat "$SYSFS_ROOT/bus/pci/devices/$i2c/power/control")" = "on" ]; then
+                ok "LPSS I2C $i2c power/control=on (touchpad/touchscreen anti-freeze)"
+            else
+                bad "LPSS I2C $i2c power/control!=on"
+            fi
+        fi
+    done
+
+    printf '== services, SURF eduVPN, DNS & Tailscale ==\n'
+    for svc in tlp.service NetworkManager.service systemd-resolved.service unbound.service tailscaled.service; do
+        if systemctl is-active --quiet "$svc" 2>/dev/null; then
+            ok "$svc active"
+        else
+            bad "$svc inactive"
+        fi
+    done
+
+    if command -v nmcli >/dev/null 2>&1 && nmcli -t -f NAME,STATE connection show --active 2>/dev/null | grep -qx 'eduVPN:activated'; then
+        ok "SURF eduVPN active via NetworkManager"
+    else
+        wrn "SURF eduVPN not currently active"
+    fi
+
+    local wd_sub
+    wd_sub="$(systemctl --user show -P SubState rg-surf-tailnet-watchdog.timer 2>/dev/null || echo missing)"
+    case "$wd_sub" in
+        waiting|running) ok "rg-surf-tailnet-watchdog.timer armed (SubState=$wd_sub)" ;;
+        *) bad "rg-surf-tailnet-watchdog.timer disarmed (SubState=$wd_sub) — expected calendar timer waiting" ;;
+    esac
+
+    printf '== timezone & session hygiene ==\n'
+    local tz_val
+    tz_val="$(timedatectl show -p Timezone --value 2>/dev/null || echo unknown)"
+    if [ "$tz_val" = "Europe/Amsterdam" ]; then
+        ok "timezone is Europe/Amsterdam"
+    else
+        wrn "timezone is $tz_val (expected Europe/Amsterdam on rgSURFLat)"
+    fi
+
+    local failed_units
+    failed_units="$(systemctl --user --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+    if [ -z "$failed_units" ]; then
+        ok "0 failed systemd --user units"
+    else
+        bad "failed user units: $failed_units"
+    fi
+
+    printf '\n== summary: %d ok, %d warn, %d bad ==\n' "$ok_n" "$wrn_n" "$bad_n"
+    [ "$bad_n" -eq 0 ]
+}
+
+cmd="${1:-doctor}"
+[ $# -eq 0 ] || shift
+
+case "$cmd" in
+    list | show | current | apply | apply-user) run_engine "$cmd" "$@" ;;
+    auto) auto_profile ;;
+    doctor | status) run_doctor ;;
+    -h | --help | help) usage ;;
+    *) die "unknown command: $cmd" ;;
+esac

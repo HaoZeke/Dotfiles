@@ -1,11 +1,15 @@
 {{- if eq .chezmoi.hostname "rgam5terra" -}}
 #!/usr/bin/env bash
-# Hermetic buildbot readiness: nix + apptainer via buildbot-run; off-box notify on fail.
+# Hermetic buildbot readiness: Slurm cgroup + nix + apptainer; off-box notify on fail.
 set -euo pipefail
 ENV_FILE="${HOME}/.config/terra-observability/env"
 # shellcheck disable=SC1090
 [[ -f "$ENV_FILE" ]] && set -a && source "$ENV_FILE" && set +a
-BB="${BUILDBOT_RUN:-/usr/local/bin/buildbot-run}"
+SLURM_CONF="${SLURM_CONF:-/etc/slurm-llnl/slurm.conf}"
+export SLURM_CONF
+export TMPDIR="${TMPDIR:-/var/lib/builds/tmp}"
+mkdir -p "$TMPDIR" 2>/dev/null || true
+
 fail() {
   local msg=$1
   echo "terra-canary-hermetic: $msg" >&2
@@ -16,19 +20,32 @@ fail() {
   fi
   exit 1
 }
-command -v "$BB" >/dev/null 2>&1 || fail "buildbot-run missing at $BB"
+
+run_isolated() {
+  if command -v srun >/dev/null 2>&1 && [[ -r "$SLURM_CONF" ]]; then
+    srun -p cpu -c 2 --mem=2G -t 5 --immediate=60 -J terra-canary-hermetic "$@"
+  else
+    systemd-run --user --scope --collect --quiet --property=MemoryMax=2G -- "$@"
+  fi
+}
+
 # Nix smoke
 if command -v nix-shell >/dev/null 2>&1 || command -v nix >/dev/null 2>&1; then
-  "$BB" -- /bin/bash -c 'command -v nix-shell >/dev/null && nix-shell -p hello --run hello || nix run nixpkgs#hello --' \
-    || fail "nix hello via buildbot-run failed"
+  run_isolated /bin/bash -c 'command -v nix-shell >/dev/null && nix-shell -p hello --run hello || nix run nixpkgs#hello --' >/dev/null \
+    || fail "nix hello inside Slurm/scope failed"
 else
   fail "nix/nix-shell not installed"
 fi
+
 # Apptainer / singularity smoke
 APPT=apptainer
 command -v apptainer >/dev/null 2>&1 || APPT=singularity
 command -v "$APPT" >/dev/null 2>&1 || fail "apptainer/singularity missing"
-"$BB" -- "$APPT" exec docker://alpine:3.19 echo ok \
-  || fail "apptainer alpine exec via buildbot-run failed"
+export APPTAINER_CACHEDIR="${APPTAINER_CACHEDIR:-/var/lib/apptainer-cache}"
+export SINGULARITY_CACHEDIR="${SINGULARITY_CACHEDIR:-$APPTAINER_CACHEDIR}"
+run_isolated "$APPT" exec docker://alpine:3.19 echo ok >/dev/null \
+  || fail "apptainer alpine exec inside Slurm/scope failed"
+
+echo "terra-canary-hermetic: ok (nix + apptainer via Slurm)"
 exit 0
 {{- end -}}

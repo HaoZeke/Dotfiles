@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# Managed by dotfiles (dot_local/bin/executable_rg-terra-profile).
+#
+# Workload profile controller and comprehensive health doctor for rgam5terra
+# (AMD Ryzen 9 9950X Slurm buildbot and mail host).
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+STATE_DIR="${RG_TERRA_STATE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/rgam5terra}"
+STATE_FILE="$STATE_DIR/active-profile"
+PROFILES_JSON="${RG_TERRA_PROFILES:-$STATE_DIR/profiles.json}"
+SOURCE_PROFILES="$SCRIPT_DIR/../../dot_config/rgam5terra/profiles.json"
+POWER_BIN="${RG_TERRA_POWER_BIN:-$HOME/.local/bin/rg-terra-power}"
+SLURM_CONF_PATH="${SLURM_CONF:-/etc/slurm-llnl/slurm.conf}"
+
+if [ ! -r "$PROFILES_JSON" ] && [ -r "$SOURCE_PROFILES" ]; then
+    PROFILES_JSON="$SOURCE_PROFILES"
+fi
+
+usage() {
+    cat <<'USAGE'
+usage: rg-terra-profile COMMAND [ARGS...]
+
+Commands:
+  list             List rgam5terra builder profiles and descriptions.
+  show [PROFILE]   Print resolved knobs for PROFILE or the active profile.
+  current          Print the active profile name.
+  apply PROFILE    Apply PROFILE via rg-terra-power (requires root/sudo for sysfs).
+  doctor           Run comprehensive Slurm, thermal, storage, mail, and egress audit.
+  -h, --help       Show this help.
+USAGE
+}
+
+die() {
+    printf 'rg-terra-profile: %s\n' "$*" >&2
+    exit 2
+}
+
+current_profile() {
+    if [ -r "$STATE_FILE" ]; then
+        head -n 1 "$STATE_FILE" | tr -d '[:space:]'
+        printf '\n'
+        return 0
+    fi
+    python3 - "$PROFILES_JSON" <<'PY'
+import json, sys
+print(json.load(open(sys.argv[1], encoding="utf-8")).get("default", "balanced-builder"))
+PY
+}
+
+list_profiles() {
+    local cur
+    cur="$(current_profile)"
+    python3 - "$PROFILES_JSON" "$cur" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+cur = sys.argv[2]
+default = data.get("default", "")
+for name, spec in data["profiles"].items():
+    tags = []
+    if name == cur:
+        tags.append("active")
+    if name == default:
+        tags.append("default")
+    suffix = f" ({', '.join(tags)})" if tags else ""
+    print(f"{name:<18}{suffix:<20} {spec.get('description', '')}")
+PY
+}
+
+render_power_conf() {
+    local profile="$1"
+    python3 - "$PROFILES_JSON" "$profile" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+prof = sys.argv[2]
+if prof not in data["profiles"]:
+    raise SystemExit(f"unknown rgam5terra profile: {prof}")
+s = data["profiles"][prof]
+print(f"# Generated from rgam5terra profile: {prof}")
+print(f"CPU_SCALING_GOVERNOR={s['scaling_governor']}")
+print(f"CPU_ENERGY_PERF_POLICY={s['energy_performance_preference']}")
+print(f"CPU_BOOST={s['boost']}")
+print(f"CPU_SCALING_MAX_FREQ={s['scaling_max_freq']}")
+print(f"NVME_IOSCHED={s.get('nvme_iosched', 'bfq')}")
+print("DISABLE_POWER_PROFILES_DAEMON=1")
+print("USE_TLP=0")
+PY
+}
+
+show_profile() {
+    local profile="${1:-$(current_profile)}"
+    render_power_conf "$profile"
+}
+
+apply_profile() {
+    local profile="$1" tmp_conf
+    [ -n "$profile" ] || die "apply requires a profile name"
+    tmp_conf="$(mktemp "${TMPDIR:-/tmp}/rg-terra-profile.XXXXXX")"
+    trap 'rm -f "$tmp_conf"' EXIT
+    render_power_conf "$profile" >"$tmp_conf"
+    [ -x "$POWER_BIN" ] || POWER_BIN="$SCRIPT_DIR/executable_rg-terra-power"
+    RG_TERRA_POWER_CONF="$tmp_conf" bash "$POWER_BIN" apply
+    mkdir -p "$STATE_DIR"
+    printf '%s\n' "$profile" >"$STATE_FILE"
+    rm -f "$tmp_conf"
+    trap - EXIT
+    printf 'rg-terra-profile: active=%s\n' "$profile"
+}
+
+run_doctor() {
+    local ok_n=0 wrn_n=0 bad_n=0
+    ok()  { ok_n=$((ok_n + 1)); printf '  OK   %s\n' "$*"; }
+    wrn() { wrn_n=$((wrn_n + 1)); printf '  WRN  %s\n' "$*"; }
+    bad() { bad_n=$((bad_n + 1)); printf '  BAD  %s\n' "$*"; }
+
+    printf '== rgam5terra profile & CPU/thermal ==\n'
+    local cur drv gov epp boost tctl
+    cur="$(current_profile)"
+    drv="$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_driver 2>/dev/null || echo unknown)"
+    gov="$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo unknown)"
+    epp="$(cat /sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference 2>/dev/null || echo unknown)"
+    boost="$(cat /sys/devices/system/cpu/cpufreq/boost 2>/dev/null || cat /sys/devices/system/cpu/cpu0/cpufreq/boost 2>/dev/null || echo unknown)"
+    ok "profile=$cur driver=$drv governor=$gov epp=$epp boost=$boost"
+
+    if [ -r /sys/class/hwmon/hwmon1/temp1_input ]; then
+        tctl="$(awk '{printf "%.1f", $1/1000}' /sys/class/hwmon/hwmon1/temp1_input)"
+        if awk -v t="$tctl" 'BEGIN{exit !(t < 90.0)}'; then
+            ok "CPU Tctl=${tctl}C (< 90.0C)"
+        else
+            wrn "CPU Tctl=${tctl}C elevated (consider: rg-terra-profile apply cool-sustained)"
+        fi
+    fi
+
+    local sched
+    sched="$(cat /sys/block/nvme0n1/queue/scheduler 2>/dev/null || echo unknown)"
+    case "$sched" in
+        *\[bfq\]*) ok "nvme0n1 I/O scheduler is [bfq]" ;;
+        *) wrn "nvme0n1 scheduler is $sched (expected [bfq])" ;;
+    esac
+
+    printf '== build scratch, memory & Slurm ==\n'
+    local builds_tmp="${TMPDIR:-/var/lib/builds/tmp}"
+    if [ -d "$builds_tmp" ] && [ -w "$builds_tmp" ]; then
+        local free_gb
+        free_gb="$(df -BG "$builds_tmp" 2>/dev/null | awk 'NR==2{gsub(/G/,"",$4); print $4}')"
+        if [ "${free_gb:-0}" -ge 25 ]; then
+            ok "TMPDIR=$builds_tmp writable (${free_gb}G free)"
+        else
+            wrn "TMPDIR=$builds_tmp low disk headroom (${free_gb:-?}G free)"
+        fi
+    else
+        bad "TMPDIR=$builds_tmp missing or not writable"
+    fi
+
+    if swapon --show=NAME --noheadings 2>/dev/null | grep -q zram; then
+        ok "zram swap active"
+    else
+        wrn "zram swap not detected"
+    fi
+
+    if systemctl is-active --quiet slurmctld.service 2>/dev/null && systemctl is-active --quiet slurmd.service 2>/dev/null; then
+        local sstate
+        sstate="$(SLURM_CONF="$SLURM_CONF_PATH" sinfo -h -o '%T' 2>/dev/null | head -n 1 || echo unknown)"
+        case "$sstate" in
+            idle|mixed|allocated) ok "Slurm active (slurmctld + slurmd, node=$sstate)" ;;
+            *drain*|*down*) bad "Slurm node state degraded: $sstate" ;;
+            *) wrn "Slurm node state: $sstate" ;;
+        esac
+    else
+        bad "slurmctld or slurmd inactive"
+    fi
+
+    printf '== Tailscale, Fornhagi zero-trust egress & mail doors ==\n'
+    if systemctl is-active --quiet tailscaled.service 2>/dev/null; then
+        ok "tailscaled.service active"
+    else
+        bad "tailscaled.service inactive"
+    fi
+    for u in terra-iceland-egress.service terra-iceland-wg-egress.service terra-iceland-portmap.timer terra-us-mail-door.service; do
+        if systemctl --user is-active --quiet "$u" 2>/dev/null; then
+            ok "$u active"
+        else
+            wrn "$u inactive"
+        fi
+    done
+
+    printf '== systemd user unit health ==\n'
+    local failed_units
+    failed_units="$(systemctl --user --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+    if [ -z "$failed_units" ]; then
+        ok "0 failed systemd --user units"
+    else
+        wrn "failed user units: $failed_units"
+    fi
+
+    printf '\n== summary: %d ok, %d warn, %d bad ==\n' "$ok_n" "$wrn_n" "$bad_n"
+    [ "$bad_n" -eq 0 ]
+}
+
+cmd="${1:-doctor}"
+[ $# -eq 0 ] || shift
+
+case "$cmd" in
+    list) list_profiles ;;
+    show) show_profile "${1:-}" ;;
+    current) current_profile ;;
+    apply) apply_profile "${1:-}" ;;
+    doctor | status) run_doctor ;;
+    -h | --help | help) usage ;;
+    *) die "unknown command: $cmd" ;;
+esac

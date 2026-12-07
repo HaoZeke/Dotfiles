@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+
+REPO="${1:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}"
+SCRIPT="$REPO/dot_local/bin/executable_rg-surf-profile"
+ENGINE="$REPO/dot_local/bin/executable_rg-x1gen11-profile"
+PROFILES="$REPO/dot_config/rgsurflat/profiles.json"
+WATCHDOG_TIMER="$REPO/dot_config/systemd/user/rg-surf-tailnet-watchdog.timer.tmpl"
+
+test -r "$SCRIPT" || fail "missing executable_rg-surf-profile"
+test -r "$PROFILES" || fail "missing dot_config/rgsurflat/profiles.json"
+test -r "$WATCHDOG_TIMER" || fail "missing rg-surf-tailnet-watchdog.timer.tmpl"
+
+# Watchdog timer MUST use OnCalendar so it never enters SubState=elapsed permanently.
+rg -q '^OnCalendar=' "$WATCHDOG_TIMER" || fail "rg-surf-tailnet-watchdog.timer.tmpl must use OnCalendar"
+! rg -q '^OnUnitActiveSec=' "$WATCHDOG_TIMER" || fail "rg-surf-tailnet-watchdog.timer.tmpl must not rely on OnUnitActiveSec"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/sys/class/power_supply/AC" "$tmp/sys/firmware/acpi"
+printf 'cool quiet balanced performance\n' >"$tmp/sys/firmware/acpi/platform_profile_choices"
+printf 'cool\n' >"$tmp/sys/firmware/acpi/platform_profile"
+
+cur=$(RG_SURF_STATE_DIR="$tmp/state" RG_SURF_PROFILES="$PROFILES" RG_SURF_ENGINE="$ENGINE" RG_SURF_SYSFS_ROOT="$tmp/sys" bash "$SCRIPT" current)
+[ "$cur" = "cool-daily" ] || fail "expected default cool-daily, got $cur"
+
+lst=$(RG_SURF_STATE_DIR="$tmp/state" RG_SURF_PROFILES="$PROFILES" RG_SURF_ENGINE="$ENGINE" RG_SURF_SYSFS_ROOT="$tmp/sys" bash "$SCRIPT" list)
+for expected in cool-daily ac-workstation quiet-meeting travel-saver performance-burst; do
+    printf '%s\n' "$lst" | rg -q "^$expected" || fail "missing $expected in rg-surf-profile list"
+done
+
+RG_SURF_STATE_DIR="$tmp/state" RG_SURF_PROFILES="$PROFILES" RG_SURF_ENGINE="$ENGINE" RG_SURF_SYSFS_ROOT="$tmp/sys" \
+    bash "$SCRIPT" apply-user ac-workstation >/dev/null
+[ "$(RG_SURF_STATE_DIR="$tmp/state" RG_SURF_PROFILES="$PROFILES" RG_SURF_ENGINE="$ENGINE" RG_SURF_SYSFS_ROOT="$tmp/sys" bash "$SCRIPT" current)" = "ac-workstation" ] \
+    || fail "apply-user did not update active profile to ac-workstation"
+
+printf 'ok\n'

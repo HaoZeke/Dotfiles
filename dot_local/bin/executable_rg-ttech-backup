@@ -34,16 +34,31 @@ stale_check() {
 { exec 9>"$LOCK"; } 2>/dev/null || exit 0
 flock -n 9 || { echo "another run holds the lock; skipping"; exit 0; }
 
-# Pull-only and append-only; see the comments in ttech.rc. A sync failure is
-# reported and then stepped over.
+# Pre-flight PassCmd before invoking mbsync: upstream mbsync aborts with SIGABRT
+# (drv_imap.c:2033: Assertion `!ctx->pending && !ctx->in_progress' failed) when
+# PassCmd fails across a multi-account channel because gpg-agent's passphrase
+# cache expired overnight.
 MIRROR=ok
-if ! mbsync -c "$RC" ttech; then
+first_passcmd="$(awk -F'"' '/^[[:space:]]*PassCmd[[:space:]]+"/ {print $2; exit}' "$RC" 2>/dev/null || true)"
+if [ -n "$first_passcmd" ] && ! timeout 8 bash -c "$first_passcmd" >/dev/null 2>&1; then
+    MIRROR=locked
+    echo "rg-ttech-backup: gpg-agent cache locked; skipping mbsync (avoiding mbsync PassCmd SIGABRT)"
+elif ! mbsync -c "$RC" ttech; then
     MIRROR=failed
     alert "mbsync failed; archiving whatever is already mirrored"
 fi
 
 if [ ! -d "$REPO_LOCAL/data" ]; then
     stale_check "TurtleTech repo missing at $REPO_LOCAL"
+    exit 1
+fi
+
+if [ "$MIRROR" = locked ]; then
+    stale_check "gpg-agent cache locked during nightly TurtleTech backup"
+    if [ -n "$(find "$STAMP" -mtime "-$STALE_DAYS" 2>/dev/null)" ]; then
+        echo "rg-ttech-backup: recent archive within ${STALE_DAYS}d exists; deferring until gpg-agent is unlocked"
+        exit 0
+    fi
     exit 1
 fi
 
