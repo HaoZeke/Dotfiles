@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# Selftest for rg-captive: direct uplink binding, HTTP 200 HTML hijack detection,
+# RFC 8908 captive JSON detection, and throwaway bwrap sandbox isolation.
+set -euo pipefail
+
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+
+SCRIPT="${1:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/executable_rg-captive}"
+[ -r "$SCRIPT" ] || SCRIPT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/rg-captive"
+[ -r "$SCRIPT" ] || fail "missing rg-captive script"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+fake_ip="$tmp/ip"
+cat >"$fake_ip" <<'SH'
+#!/usr/bin/env sh
+printf 'default via 192.168.88.1 dev wlan0 proto dhcp src 192.168.88.22 metric 600\n'
+SH
+chmod +x "$fake_ip"
+
+curl_log="$tmp/curl.log"
+fake_curl="$tmp/curl"
+cat >"$fake_curl" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$RG_TEST_CURL_LOG"
+out_file=""
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then
+        out_file="$a"
+    fi
+    prev="$a"
+done
+case "${RG_TEST_MODE:-online}" in
+    online)
+        [ -z "$out_file" ] || printf 'success\n' >"$out_file"
+        printf '200 '
+        ;;
+    hijack200)
+        [ -z "$out_file" ] || printf '<html><body>Hotel Login</body></html>\n' >"$out_file"
+        printf '200 '
+        ;;
+    redirect)
+        [ -z "$out_file" ] || : >"$out_file"
+        printf '302 http://portal.airport.example/login'
+        ;;
+    rfc8908)
+        printf '{"captive": true, "user-portal-url": "https://captive.hotel.example/welcome"}\n'
+        ;;
+esac
+SH
+chmod +x "$fake_curl"
+
+fake_browser="$tmp/chromium"
+cat >"$fake_browser" <<'SH'
+#!/usr/bin/env sh
+exit 0
+SH
+chmod +x "$fake_browser"
+
+# 1. Clean online check binds wlan0 directly with --noproxy '*'
+: >"$curl_log"
+res=$(RG_CAPTIVE_IP="$fake_ip" RG_CAPTIVE_CURL="$fake_curl" RG_TEST_CURL_LOG="$curl_log" RG_TEST_MODE=online bash "$SCRIPT" probe)
+[ "$res" = "online" ] || fail "expected online, got $res"
+rg -Fq -- "--noproxy * --interface wlan0" "$curl_log" || fail "probe did not bind wlan0 with --noproxy *"
+
+# 2. HTTP 200 HTML captive hijack (body != "success") detected as captive
+res=$(RG_CAPTIVE_IP="$fake_ip" RG_CAPTIVE_CURL="$fake_curl" RG_TEST_CURL_LOG="$curl_log" RG_TEST_MODE=hijack200 bash "$SCRIPT" probe)
+[ "$res" = "http://detectportal.firefox.com/success.txt" ] || fail "HTTP 200 hijack not detected: $res"
+
+# 3. HTTP 302 redirect portal detected
+res=$(RG_CAPTIVE_IP="$fake_ip" RG_CAPTIVE_CURL="$fake_curl" RG_TEST_CURL_LOG="$curl_log" RG_TEST_MODE=redirect bash "$SCRIPT" probe)
+[ "$res" = "http://portal.airport.example/login" ] || fail "302 redirect not detected: $res"
+
+# 4. RFC 8908 Captive Portal API JSON detected
+res=$(RG_CAPTIVE_IP="$fake_ip" RG_CAPTIVE_CURL="$fake_curl" RG_TEST_CURL_LOG="$curl_log" RG_TEST_MODE=rfc8908 RG_CAPTIVE_API="https://api.example/captive" bash "$SCRIPT" probe)
+[ "$res" = "https://captive.hotel.example/welcome" ] || fail "RFC 8908 portal URL not detected: $res"
+
+# 5. Sandboxed throwaway browser dry-run isolates $HOME via tmpfs, clears proxy env, and disables NetworkLocationProvider
+dry=$(RG_CAPTIVE_DRY_RUN=1 RG_CAPTIVE_IP="$fake_ip" RG_CAPTIVE_CURL="$fake_curl" RG_TEST_CURL_LOG="$curl_log" RG_TEST_MODE=redirect RG_CAPTIVE_BROWSER="$fake_browser" XDG_RUNTIME_DIR="$tmp" bash "$SCRIPT" browser)
+printf '%s\n' "$dry" | rg -Fq -- "--proxy-server=direct://" || fail "sandboxed browser must force direct:// proxy"
+printf '%s\n' "$dry" | rg -Fq -- "NetworkLocationProvider" || fail "sandboxed browser must disable NetworkLocationProvider"
+printf '%s\n' "$dry" | rg -Fq -- "http://portal.airport.example/login" || fail "sandboxed browser did not open detected portal URL"
+if command -v bwrap >/dev/null 2>&1; then
+    printf '%s\n' "$dry" | rg -Fq -- "--clearenv" || fail "bwrap sandbox must clear inherited environment"
+    printf '%s\n' "$dry" | rg -Fq -- "--tmpfs" || fail "bwrap sandbox must mount tmpfs over HOME"
+fi
+
+echo "ok"

@@ -1,48 +1,97 @@
 #!/usr/bin/env bash
-# rg-captive: get through a captive portal without opening a browser.
+# rg-captive: detect, auto-accept, or safely isolate captive portals on wlan0.
 #
-#   rg-captive          probe, and accept the portal when a handler knows it
-#   rg-captive probe    probe only; print online, portal URL, or offline
-#   rg-captive install  enable the user timer that runs this every 2 minutes
-#
-# A guest network that is "free" still gates each device behind an Agree page,
-# and the controller forgets the agreement after its session timeout, so access
-# drops every few hours until somebody clicks again. This does the clicking.
-#
-# Probe: the Firefox detection URL answers 200 "success" on an open network and
-# a redirect to the portal behind one. Handlers are matched on the portal host.
-# An unknown portal is not guessed at: it is logged and shown as a desktop
-# notification with its URL, which captive-browser
-# (https://github.com/FiloSottile/captive-browser) opens even when the local
-# resolver cannot see the portal's DNS.
+#   rg-captive                probe over uplink; auto-accept known portals
+#   rg-captive probe          print online, portal URL, or offline (direct uplink)
+#   rg-captive browser [URL]  open a throwaway bwrap-sandboxed browser on wlan0
+#                             while keeping Houston/Livingston/Iceland fail-closed
+#   rg-captive install        enable the 2-minute user timer
 set -uo pipefail
 
 PROBE="${RG_CAPTIVE_PROBE:-http://detectportal.firefox.com/success.txt}"
+RFC8908_API="${RG_CAPTIVE_API:-}"
 UA="Mozilla/5.0 (X11; Linux x86_64) rg-captive"
+CURL_BIN="${RG_CAPTIVE_CURL:-curl}"
+IP_BIN="${RG_CAPTIVE_IP:-ip}"
+BWRAP_BIN="${RG_CAPTIVE_BWRAP:-bwrap}"
+DRY_RUN="${RG_CAPTIVE_DRY_RUN:-0}"
 
 log() { printf 'rg-captive: %s\n' "$*" >&2; }
 
+uplink_iface() {
+    if [ -n "${RG_CAPTIVE_IFACE:-}" ]; then
+        printf '%s\n' "$RG_CAPTIVE_IFACE"
+        return 0
+    fi
+    "$IP_BIN" -4 route show default table main 2>/dev/null |
+        awk '$1 == "default" {
+            for (i = 1; i <= NF; i++) {
+                if ($i == "dev" && $(i + 1) !~ /^(rg-|tun|tailscale)/) {
+                    print $(i + 1)
+                    exit
+                }
+            }
+        }'
+}
+
+curl_uplink() {
+    local iface
+    iface="$(uplink_iface)"
+    if [ -n "$iface" ]; then
+        "$CURL_BIN" --noproxy '*' --interface "$iface" "$@"
+    else
+        "$CURL_BIN" --noproxy '*' "$@"
+    fi
+}
+
 # Prints "online", "offline", or the portal URL the probe was redirected to.
 probe() {
-    local out code url
-    out="$(curl -s -m 10 -A "$UA" -o /dev/null -w '%{http_code} %{redirect_url}' "$PROBE" 2>/dev/null)" || {
+    local out code url body api_json
+    if [ -n "$RFC8908_API" ]; then
+        api_json="$(curl_uplink -fsS -m 5 -H 'Accept: application/captive+json' "$RFC8908_API" 2>/dev/null || true)"
+        if printf '%s' "$api_json" | grep -q '"captive"[[:space:]]*:[[:space:]]*true'; then
+            url="$(printf '%s' "$api_json" | sed -n 's/.*"user-portal-url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)"
+            [ -n "$url" ] && { printf '%s\n' "$url"; return 0; }
+        fi
+    fi
+
+    body="$(mktemp "${TMPDIR:-/tmp}/rg-captive-body.XXXXXX")" || { echo offline; return; }
+    out="$(curl_uplink -s -m 8 -A "$UA" -o "$body" -w '%{http_code} %{redirect_url}' "$PROBE" 2>/dev/null)" || {
+        rm -f "$body"
         echo offline
         return
     }
     code="${out%% *}"
     url="${out#* }"
     case "$code" in
-        200) echo online ;;
-        301 | 302 | 303 | 307 | 308) echo "${url:-offline}" ;;
-        *) echo offline ;;
+        200)
+            if grep -qx 'success' "$body" 2>/dev/null; then
+                rm -f "$body"
+                echo online
+            else
+                # HTTP 200 captive hijack returning HTML login form instead of "success"
+                rm -f "$body"
+                echo "$PROBE"
+            fi
+            ;;
+        301 | 302 | 303 | 307 | 308)
+            rm -f "$body"
+            echo "${url:-$PROBE}"
+            ;;
+        511)
+            rm -f "$body"
+            echo "$PROBE"
+            ;;
+        *)
+            rm -f "$body"
+            echo offline
+            ;;
     esac
 }
 
-# Zyxel Nebula click-to-continue: the Agree button posts an empty form back to
-# Clicktocontinue.cgi, and the query string names the AP and the client.
 accept_zyxel_nebula() {
     local url="$1"
-    curl -s -m 20 -A "$UA" -X POST -H 'Content-Type: application/x-www-form-urlencoded' \
+    curl_uplink -s -m 20 -A "$UA" -X POST -H 'Content-Type: application/x-www-form-urlencoded' \
         -H "Referer: $url" --data '' -o /dev/null "$url"
 }
 
@@ -51,7 +100,142 @@ notify() {
     notify-send -a rg-captive "Captive portal" "$1" 2>/dev/null || true
 }
 
+resolve_captive_browser() {
+    local cand
+    if [ -n "${RG_CAPTIVE_BROWSER:-}" ]; then
+        printf '%s\n' "$RG_CAPTIVE_BROWSER"
+        return 0
+    fi
+    for cand in /usr/bin/chromium /usr/lib/chromium/chromium /usr/bin/vivaldi-stable /usr/bin/vivaldi /usr/lib/firefox/firefox; do
+        if [ -x "$cand" ]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+cleanup_dir() {
+    local d="$1"
+    [ -d "$d" ] || return 0
+    if command -v rtrash >/dev/null 2>&1; then
+        rtrash -rf "$d" 2>/dev/null || rm -rf "$d"
+    else
+        rm -rf "$d"
+    fi
+}
+
+open_sandboxed_browser() {
+    local target_url="${1:-}" state browser_bin scratch runtime_dir wayland_sock
+    local -a bwrap_cmd browser_cmd
+    if [ -z "$target_url" ]; then
+        state="$(probe)"
+        case "$state" in
+            online)
+                log "uplink is already online (no captive portal detected)"
+                target_url="http://neverssl.com/"
+                ;;
+            offline)
+                target_url="http://neverssl.com/"
+                ;;
+            *)
+                target_url="$state"
+                ;;
+        esac
+    fi
+
+    browser_bin="$(resolve_captive_browser)" || {
+        log "no Chromium/Vivaldi/Firefox binary found"
+        return 1
+    }
+
+    runtime_dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+    wayland_sock="${WAYLAND_DISPLAY:-wayland-1}"
+    scratch="$(mktemp -d "${runtime_dir}/rg-captive-sandbox.XXXXXX" 2>/dev/null || mktemp -d "/tmp/rg-captive-sandbox.XXXXXX")"
+    mkdir -p "$scratch/home" "$scratch/profile"
+
+    browser_cmd=(
+        "$browser_bin"
+        "--user-data-dir=$scratch/profile"
+        "--incognito"
+        "--no-first-run"
+        "--no-default-browser-check"
+        "--disable-extensions"
+        "--disable-sync"
+        "--proxy-server=direct://"
+        "--enable-features=UseOzonePlatform,WaylandWindowDecorations"
+        "--disable-features=Vulkan,NetworkLocationProvider"
+        "--ozone-platform=wayland"
+        "$target_url"
+    )
+
+    if command -v "$BWRAP_BIN" >/dev/null 2>&1; then
+        bwrap_cmd=(
+            "$BWRAP_BIN"
+            --ro-bind /usr /usr
+            --symlink usr/lib /lib
+            --symlink usr/lib /lib64
+            --symlink usr/bin /bin
+            --ro-bind /etc /etc
+            --proc /proc
+            --dev /dev
+            --dev-bind-try /dev/dri /dev/dri
+            --ro-bind-try /sys/dev /sys/dev
+            --ro-bind-try /sys/devices /sys/devices
+            --tmpfs /tmp
+            --tmpfs /var
+            --tmpfs "$HOME"
+            --bind "$scratch/home" "$HOME"
+            --bind "$scratch" "$scratch"
+            --dir "$runtime_dir"
+            --ro-bind-try "$runtime_dir/$wayland_sock" "$runtime_dir/$wayland_sock"
+            --unshare-ipc
+            --unshare-uts
+            --die-with-parent
+            --clearenv
+            --setenv HOME "$HOME"
+            --setenv USER "${USER:-user}"
+            --setenv PATH "/usr/bin:/bin"
+            --setenv LANG "en_US.UTF-8"
+            --setenv XDG_RUNTIME_DIR "$runtime_dir"
+            --setenv WAYLAND_DISPLAY "$wayland_sock"
+            --setenv XDG_SESSION_TYPE "wayland"
+            --setenv LIBVA_DRIVER_NAME "iHD"
+            --
+            "${browser_cmd[@]}"
+        )
+    else
+        bwrap_cmd=(
+            env -i
+            "HOME=$scratch/home"
+            "PATH=/usr/bin:/bin"
+            "LANG=en_US.UTF-8"
+            "XDG_RUNTIME_DIR=$runtime_dir"
+            "WAYLAND_DISPLAY=$wayland_sock"
+            "${browser_cmd[@]}"
+        )
+    fi
+
+    if [ "$DRY_RUN" = "1" ]; then
+        printf '%q ' "${bwrap_cmd[@]}"
+        printf '\n'
+        cleanup_dir "$scratch"
+        return 0
+    fi
+
+    trap 'cleanup_dir "$scratch"' EXIT HUP INT TERM
+    "${bwrap_cmd[@]}"
+    local rc=$?
+    cleanup_dir "$scratch"
+    trap - EXIT HUP INT TERM
+    return "$rc"
+}
+
 accept() {
+    local open_on_unknown=0
+    if [ "${1:-}" = "--open" ]; then
+        open_on_unknown=1
+    fi
     local state host
     state="$(probe)"
     case "$state" in
@@ -63,7 +247,11 @@ accept() {
         *.nebula.zyxel.com) accept_zyxel_nebula "$state" ;;
         *)
             log "unknown portal at $host: $state"
-            notify "Unknown portal at $host. Open it with captive-browser or: $state"
+            notify "Captive portal at $host. Run: rg-net captive browser"
+            if [ "$open_on_unknown" -eq 1 ]; then
+                open_sandboxed_browser "$state"
+                return $?
+            fi
             return 2
             ;;
     esac
@@ -83,9 +271,10 @@ install_timer() {
 }
 
 case "${1:-accept}" in
-    accept) accept ;;
+    accept) shift 2>/dev/null || true; accept "$@" ;;
     probe) probe ;;
+    browser | open) shift 2>/dev/null || true; open_sandboxed_browser "$@" ;;
     install) install_timer ;;
-    -h | --help) sed -n '2,17p' "$0" ;;
-    *) sed -n '2,17p' "$0" >&2; exit 2 ;;
+    -h | --help) sed -n '2,8p' "$0" ;;
+    *) sed -n '2,8p' "$0" >&2; exit 2 ;;
 esac
