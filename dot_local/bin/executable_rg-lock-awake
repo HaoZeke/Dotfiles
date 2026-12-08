@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Managed by chezmoi (dot_local/bin/executable_rg-lock-awake).
+#
+# Lock the screen and keep the machine running until it is unlocked.
+#
+# The plain lock ($mod+Escape) leaves the sleep policy alone: on battery the
+# idle ladder hibernates after its last timeout, and closing the lid suspends.
+# That is right for walking away, and wrong when a build, a transfer or a
+# remote session has to keep going behind the lock.
+#
+# This holds one logind block inhibitor for exactly as long as the lock is up:
+#   sleep              suspend / hibernate requests are refused, the idle
+#                      hibernate hook included
+#   idle               logind's own idle action stays off
+#   handle-lid-switch  closing the lid does not suspend
+# The display still dims and powers off on the idle ladder. Unlocking ends the
+# inhibitor and the normal policy is back; nothing is left to switch off.
+#
+#   rg-lock-awake            lock now and hold the inhibitor
+#   rg-lock-awake --dry-run  print what would run
+#
+# With the lid closed the machine keeps drawing power and making heat. Do not
+# put it in a bag in this state.
+set -eu
+
+lock="${RG_LOCK_AWAKE_LOCK:-$HOME/.local/bin/rg-lockscreen}"
+inhibit="${RG_LOCK_AWAKE_INHIBIT:-systemd-inhibit}"
+what="${RG_LOCK_AWAKE_WHAT:-sleep:idle:handle-lid-switch}"
+
+dry_run=0
+case "${1:-}" in
+    --dry-run) dry_run=1 ;;
+    -h|--help) sed -n '3,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    '') ;;
+    *) echo "rg-lock-awake: unknown argument: $1" >&2; exit 2 ;;
+esac
+
+hold=("$inhibit" "--what=$what" --who=rg-lock-awake
+      "--why=Locked; keep running until unlocked" --mode=block)
+
+# A lock that is already up was started without the inhibitor. Leave it as it
+# is and hold the inhibitor until that swaylock exits.
+if locker="$(pgrep -x -o swaylock 2>/dev/null)" && [ -n "$locker" ]; then
+    cmd=("${hold[@]}" tail --pid="$locker" -f /dev/null)
+else
+    # Foreground lock: rg-lockscreen without --daemonize execs swaylock and
+    # returns on unlock, which is what ends the inhibitor.
+    cmd=("${hold[@]}" "$lock")
+fi
+
+if [ "$dry_run" = "1" ]; then
+    printf '%q ' "${cmd[@]}"; printf '\n'
+    exit 0
+fi
+exec "${cmd[@]}"

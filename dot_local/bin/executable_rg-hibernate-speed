@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# Managed by chezmoi (dot_local/bin/executable_rg-hibernate-speed).
+#
+# Make resume from hibernation faster without changing what hibernation is:
+# still a full image on the encrypted swap, still a passphrase before anything
+# is read, no suspend or hybrid state substituted for it.
+#
+# Resume time after the passphrase is the kernel reading the image back
+# through dm-crypt and decompressing it. Two settings govern that:
+#
+#   compressor   The image compressor. lzo is the kernel default; lz4
+#                decompresses several times faster for a slightly larger
+#                image. The resuming kernel reads the algorithm from the image
+#                header, so nothing changes on the boot command line.
+#   workqueues   dm-crypt queues every read and write to a kernel worker
+#                before doing the AES work. On NVMe that hand-off costs more
+#                than the cipher. The LUKS2 flags no-read-workqueue and
+#                no-write-workqueue do the work inline; stored in the header
+#                they also apply when the initramfs opens the volume for the
+#                resume read.
+#
+#   rg-hibernate-speed status     current settings and the last measured
+#                                 image write / read rates
+#   sudo rg-hibernate-speed apply set both, persistently
+#   sudo rg-hibernate-speed revert  lzo, and drop the two LUKS flags
+#
+# apply asks for the LUKS passphrase once: changing header flags on an open
+# volume is a `cryptsetup refresh`.
+set -euo pipefail
+
+tmpfiles="${RG_HIBERNATE_SPEED_TMPFILES:-/etc/tmpfiles.d/rg-hibernate-speed.conf}"
+param="${RG_HIBERNATE_SPEED_PARAM:-/sys/module/hibernate/parameters/compressor}"
+want="${RG_HIBERNATE_SPEED_COMPRESSOR:-lz4}"
+
+die() { echo "rg-hibernate-speed: $*" >&2; exit 1; }
+
+# The mapper device hibernation resumes from, by name.
+resume_mapper() {
+    local dev
+    dev="$(tr ' ' '\n' </proc/cmdline | sed -n 's|^resume=/dev/mapper/||p' | head -1)"
+    [ -n "$dev" ] || die "no resume=/dev/mapper/NAME on the kernel command line"
+    printf '%s\n' "$dev"
+}
+
+status() {
+    local name flags
+    name="$(resume_mapper)"
+    printf 'compressor (running):   %s\n' "$(cat "$param" 2>/dev/null || echo unknown)"
+    printf 'compressor (at boot):   %s\n' \
+        "$(sed -n 's|^w .*/compressor .* \([a-z0-9]*\)$|\1|p' "$tmpfiles" 2>/dev/null | head -1 | grep . || echo 'kernel default')"
+    printf 'image_size target:      %s MiB\n' "$(( $(cat /sys/power/image_size) / 1048576 ))"
+    if [ "$(id -u)" = "0" ]; then
+        flags="$(cryptsetup status "$name" 2>/dev/null | sed -n 's/^ *flags: *//p')"
+        printf 'dm-crypt flags (%s): %s\n' "$name" "${flags:-none}"
+    else
+        printf 'dm-crypt flags (%s): run as root to read them\n' "$name"
+    fi
+    printf 'last image write / read (kernel log):\n'
+    journalctl -k --no-pager -q 2>/dev/null \
+        | grep -E 'PM: hibernation: (Wrote|Read) [0-9]+ kbytes' | tail -4 \
+        | sed 's/^/  /' | grep . || printf '  no hibernation in the retained kernel log\n'
+}
+
+apply() {
+    local name type flags discard=()
+    [ "$(id -u)" = "0" ] || die "apply needs root"
+    name="$(resume_mapper)"
+
+    printf '%s\n' "$want" >"$param" 2>/dev/null \
+        || die "this kernel does not offer the $want image compressor"
+    install -D -m 0644 /dev/stdin "$tmpfiles" <<EOF
+# Managed by rg-hibernate-speed. Hibernation image compressor.
+w $param - - - - $want
+EOF
+    echo "compressor: $want (now and at boot, via $tmpfiles)"
+
+    type="$(cryptsetup status "$name" | sed -n 's/^ *type: *//p')"
+    [ "$type" = "LUKS2" ] || die "$name is $type; persistent flags need LUKS2 (compressor change is applied)"
+    flags="$(cryptsetup status "$name" | sed -n 's/^ *flags: *//p')"
+    case " $flags " in
+        *no_read_workqueue*no_write_workqueue*|*no_write_workqueue*no_read_workqueue*)
+            echo "dm-crypt: workqueue flags already set on $name"; return 0 ;;
+    esac
+    # --persistent stores exactly the flags given, so carry discards over.
+    case " $flags " in *discards*) discard=(--allow-discards) ;; esac
+    cryptsetup refresh "$name" "${discard[@]}" \
+        --perf-no_read_workqueue --perf-no_write_workqueue --persistent
+    echo "dm-crypt: $(cryptsetup status "$name" | sed -n 's/^ *flags: *//p')"
+}
+
+revert() {
+    local name flags discard=()
+    [ "$(id -u)" = "0" ] || die "revert needs root"
+    name="$(resume_mapper)"
+    printf 'lzo\n' >"$param" 2>/dev/null || true
+    rm -f "$tmpfiles"
+    flags="$(cryptsetup status "$name" | sed -n 's/^ *flags: *//p')"
+    case " $flags " in *discards*) discard=(--allow-discards) ;; esac
+    cryptsetup refresh "$name" "${discard[@]}" --persistent
+    echo "reverted: compressor lzo, dm-crypt flags: $(cryptsetup status "$name" | sed -n 's/^ *flags: *//p')"
+}
+
+case "${1:-status}" in
+    status) status ;;
+    apply) apply ;;
+    revert) revert ;;
+    -h|--help) sed -n '3,30p' "$0" | sed 's/^# \{0,1\}//' ;;
+    *) die "usage: rg-hibernate-speed [status|apply|revert]" ;;
+esac
