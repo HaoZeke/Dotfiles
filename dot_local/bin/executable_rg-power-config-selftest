@@ -190,6 +190,33 @@ KICK_HANG='type:pointer events disabled' "$kick_dir/kick" sway thawed 2>/dev/nul
     || fail "resume kick keeps asking a sway that does not answer"
 rg -q 'type:pointer events enabled' "$KICK_LOG" \
     || fail "resume kick can leave an input class disabled"
+# The network hook has the same constraint: anything it waits for is
+# time the session stays frozen. From systemd-sleep it must only hand
+# the work to a unit; the route wait and the heal run in that unit.
+awk '/^RESUME_NET_CONTENT=/{f=1; sub(/^RESUME_NET_CONTENT=./,"")} f&&/^\047$/{exit} f' \
+    "$laptop_script" > "$kick_dir/net.raw"
+[ -s "$kick_dir/net.raw" ] || fail "network resume hook body was not found"
+sed -e "2,\$s#/usr/bin/#$kick_dir/bin/#g" "$kick_dir/net.raw" > "$kick_dir/net"
+chmod +x "$kick_dir/net"
+stub ip 'echo "ip $*" >> "$KICK_LOG"; echo "default via 192.0.2.1 dev wlan0"'
+stub grep 'exec grep "$@"'
+stub logger 'echo "logger $*" >> "$KICK_LOG"'
+stub systemctl 'echo "systemctl $*" >> "$KICK_LOG"'
+
+: > "$KICK_LOG"
+"$kick_dir/net" post suspend 2>/dev/null
+rg -q '^systemd-run .*--no-block.* net resumed$' "$KICK_LOG" \
+    || fail "network resume hook does not hand its work to a unit"
+! rg -q '^(ip|systemctl) ' "$KICK_LOG" \
+    || fail "network resume hook waits on the network while user.slice is frozen"
+
+: > "$KICK_LOG"
+"$kick_dir/net" net resumed 2>/dev/null
+rg -q '^systemctl start rg-net-heal.service$' "$KICK_LOG" \
+    || fail "network resume unit no longer heals the carve-outs"
+rg -q '^systemctl start --no-block rg-us-egress-guard.service$' "$KICK_LOG" \
+    || fail "network resume unit no longer starts the egress guard"
+
 rg -q "after-resume '%h/.local/bin/rg-sway-input-rearm --dpms'" "$swayidle_service" \
     || fail "swayidle does not re-arm input after resume"
 rg -q '^RestartPreventExitStatus=SIGKILL$' "$swayidle_service" \
