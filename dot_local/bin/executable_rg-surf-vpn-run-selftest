@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Selftest for rg-surf-vpn-run: mocked port probe and openvpn, no network.
+set -uo pipefail
+
+fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+dir=$(cd "$(dirname "$0")" && pwd)
+run="$dir/rg-surf-vpn-run"
+[ -f "$run" ] || run="$dir/executable_rg-surf-vpn-run"
+[ -f "$run" ] || fail "rg-surf-vpn-run not found"
+
+mkdir "$tmp/client"
+cat >"$tmp/client/surf-split.conf" <<'EOF'
+dev tun
+client
+remote vpn.example.net 1197 udp
+remote vpn.example.net 1197 tcp
+EOF
+printf 'dev tun\nclient\n' >"$tmp/client/no-remote.conf"
+
+# Mock openvpn: print its arguments and working directory.
+printf '#!/bin/sh\nprintf "%%s\\n" "cwd=$(pwd)" "$*"\n' >"$tmp/openvpn"
+# Mock probe: succeeds for the host:port pairs listed in RG_TEST_OPEN.
+cat >"$tmp/probe" <<'P'
+#!/bin/sh
+case " ${RG_TEST_OPEN:-} " in *" $1:$2 "*) exit 0 ;; esac
+exit 1
+P
+chmod +x "$tmp/openvpn" "$tmp/probe"
+
+go() {
+    RG_SURF_RUN_CONF_DIR="$tmp/client" RG_SURF_RUN_OPENVPN="$tmp/openvpn" \
+        RG_SURF_RUN_PROBE="$tmp/probe" RG_TEST_OPEN="$1" bash "$run" "${2:-surf-split}" 2>&1
+}
+
+out=$(go "vpn.example.net:1197 127.0.0.1:1088")
+printf '%s\n' "$out" | grep -q -- '--suppress-timestamps --nobind --config surf-split.conf$' \
+    || fail "reachable port must start openvpn unchanged: $out"
+printf '%s\n' "$out" | grep -q "cwd=$tmp/client" || fail "openvpn must run from the config directory"
+
+out=$(go "127.0.0.1:1088")
+printf '%s\n' "$out" | grep -q -- '--config surf-split.conf --socks-proxy 127.0.0.1 1088$' \
+    || fail "blocked port with a relay must add the SOCKS proxy: $out"
+
+out=$(go "")
+printf '%s\n' "$out" | grep -q -- '--config surf-split.conf$' \
+    || fail "blocked port without a relay must start unchanged: $out"
+printf '%s\n' "$out" | grep -q -- '--socks-proxy' && fail "no relay listening, yet a proxy was added"
+
+out=$(go "127.0.0.1:1088" no-remote)
+printf '%s\n' "$out" | grep -q -- '--socks-proxy' && fail "a profile without a remote must not get a proxy"
+
+RG_SURF_RUN_CONF_DIR="$tmp/client" bash "$run" missing >/dev/null 2>&1 && fail "a missing profile must fail"
+
+printf 'ok\n'

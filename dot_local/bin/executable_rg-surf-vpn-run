@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Managed by chezmoi (dot_local/bin/executable_rg-surf-vpn-run).
+#
+# Start the OpenVPN client for a validated profile, through the local relay
+# when the network blocks the profile's own port.
+#
+#   rg-surf-vpn-run NAME        (ExecStart of openvpn-client@NAME.service)
+#
+# The profile's remotes share one server-assigned port, over UDP and TCP. Some
+# networks pass neither (they drop UDP and allow only a few TCP ports), and
+# the client then retries forever with no tunnel. This checks whether the
+# port answers over TCP from here. If it does, OpenVPN runs exactly as the
+# stock unit runs it. If it does not and the local multi-outbound proxy is
+# listening, OpenVPN gets that proxy as its SOCKS server, so the same
+# end-to-end encrypted session reaches the server by TCP 443 through the
+# relay. The profile file is never edited; the installer's validation still
+# describes what is on disk.
+#
+# The choice is made once per start. After moving to a network that passes the
+# port, restart the unit to drop the relay.
+set -u
+
+name="${1:?usage: rg-surf-vpn-run NAME}"
+conf_dir="${RG_SURF_RUN_CONF_DIR:-/etc/openvpn/client}"
+openvpn="${RG_SURF_RUN_OPENVPN:-/usr/bin/openvpn}"
+relay_host="${RG_SURF_RUN_RELAY_HOST:-127.0.0.1}"
+relay_port="${RG_SURF_RUN_RELAY_PORT:-1088}"
+probe="${RG_SURF_RUN_PROBE:-}"
+conf="$conf_dir/$name.conf"
+
+[ -r "$conf" ] || { echo "rg-surf-vpn-run: $conf is not readable" >&2; exit 1; }
+
+# tcp_open SECONDS HOST PORT
+tcp_open() {
+    if [ -n "$probe" ]; then
+        "$probe" "$2" "$3"
+        return
+    fi
+    timeout "$1" bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$2" "$3" 2>/dev/null
+}
+
+remote_host=""
+remote_port=""
+while read -r key host port _; do
+    if [ "$key" = "remote" ] && [ -n "${host:-}" ] && [ -n "${port:-}" ]; then
+        remote_host="$host"
+        remote_port="$port"
+        break
+    fi
+done <"$conf"
+
+args=(--suppress-timestamps --nobind --config "$name.conf")
+if [ -z "$remote_host" ]; then
+    echo "rg-surf-vpn-run: no remote in $conf; starting unchanged"
+elif tcp_open 4 "$remote_host" "$remote_port"; then
+    echo "rg-surf-vpn-run: $remote_host:$remote_port answers; direct"
+elif tcp_open 2 "$relay_host" "$relay_port"; then
+    echo "rg-surf-vpn-run: $remote_host:$remote_port blocked on this network; using the relay at $relay_host:$relay_port"
+    args+=(--socks-proxy "$relay_host" "$relay_port")
+else
+    echo "rg-surf-vpn-run: $remote_host:$remote_port blocked and no relay listening; direct"
+fi
+
+cd "$conf_dir" || exit 1
+exec "$openvpn" "${args[@]}"
