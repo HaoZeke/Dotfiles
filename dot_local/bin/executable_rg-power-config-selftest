@@ -137,6 +137,59 @@ rg -q 'for cls in pointer touchpad touch keyboard' "$laptop_script" \
     || fail "resume hook does not re-arm every interactive input class"
 rg -q 'fullscreen disable' "$laptop_script" \
     || fail "resume hook does not clear stale fullscreen grabs"
+
+# The resume hook runs while user.slice is frozen, so nothing it sends
+# to sway from the hook itself is answered. Run the hook body against
+# stand-in tools and check that the hook returns at once, that the
+# sway part waits for the thaw, and that it stops at the first command
+# sway does not answer without leaving an input class disabled.
+kick_dir=$(mktemp -d)
+trap 'rm -rf "$kick_dir"' EXIT
+awk '/^RESUME_KICK_CONTENT=/{f=1; sub(/^RESUME_KICK_CONTENT=./,"")} f&&/^\047$/{exit} f' \
+    "$laptop_script" > "$kick_dir/kick.raw"
+[ -s "$kick_dir/kick.raw" ] || fail "resume hook body was not found"
+mkdir -p "$kick_dir/bin" "$kick_dir/run/1/"
+sed -e "2,\$s#/usr/bin/#$kick_dir/bin/#g" -e "s#/run/user/\*/#$kick_dir/run/*/#" \
+    "$kick_dir/kick.raw" > "$kick_dir/kick"
+chmod +x "$kick_dir/kick"
+python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' \
+    "$kick_dir/run/1/sway-ipc.1.1.sock"
+stub() { printf '#!/usr/bin/env bash\n%s\n' "$2" > "$kick_dir/bin/$1"; chmod +x "$kick_dir/bin/$1"; }
+stub udevadm 'echo udevadm >> "$KICK_LOG"'
+stub systemd-run 'echo "systemd-run $*" >> "$KICK_LOG"'
+stub systemctl 'n=$(cat "$KICK_DIR/polls" 2>/dev/null || echo 0); echo $((n+1)) > "$KICK_DIR/polls"
+if [ "$n" -lt "${KICK_FROZEN_POLLS:-0}" ]; then echo frozen; else echo running; fi'
+stub timeout 'shift; exec "$@"'
+stub sudo 'while [ "$#" -gt 0 ]; do case "$1" in -n|-u|"#"*|SWAYSOCK=*) shift ;; *) break ;; esac; done; exec "$@"'
+stub swaymsg 'shift 2; echo "swaymsg $*" >> "$KICK_LOG"
+case "$*" in *"${KICK_HANG:-no-such-command}"*) exit 124 ;; esac'
+mkdir -p "$kick_dir/path"
+printf '#!/bin/sh\nexit 0\n' > "$kick_dir/path/sleep"; chmod +x "$kick_dir/path/sleep"
+export KICK_LOG="$kick_dir/log" KICK_DIR="$kick_dir" PATH="$kick_dir/path:$PATH"
+
+: > "$KICK_LOG"
+"$kick_dir/kick" post suspend
+rg -q '^udevadm$' "$KICK_LOG" || fail "resume hook no longer re-enumerates input devices"
+rg -q '^systemd-run .*--no-block.* sway thawed$' "$KICK_LOG" \
+    || fail "resume hook does not hand the sway part to a unit"
+! rg -q '^swaymsg' "$KICK_LOG" \
+    || fail "resume hook sends swaymsg while user.slice is frozen"
+
+: > "$KICK_LOG"; rm -f "$kick_dir/polls"
+KICK_FROZEN_POLLS=2 "$kick_dir/kick" sway thawed
+[ "$(cat "$kick_dir/polls")" -ge 3 ] || fail "resume kick does not wait for the thaw"
+[ "$(rg -c '^swaymsg' "$KICK_LOG")" -eq 16 ] || fail "resume kick did not send every command"
+
+: > "$KICK_LOG"; rm -f "$kick_dir/polls"
+KICK_FROZEN_POLLS=1000 "$kick_dir/kick" sway thawed 2>/dev/null
+! rg -q '^swaymsg' "$KICK_LOG" || fail "resume kick talks to sway while the session is frozen"
+
+: > "$KICK_LOG"; rm -f "$kick_dir/polls"
+KICK_HANG='type:pointer events disabled' "$kick_dir/kick" sway thawed 2>/dev/null
+[ "$(rg -c '^swaymsg' "$KICK_LOG")" -eq 2 ] \
+    || fail "resume kick keeps asking a sway that does not answer"
+rg -q 'type:pointer events enabled' "$KICK_LOG" \
+    || fail "resume kick can leave an input class disabled"
 rg -q "after-resume '%h/.local/bin/rg-sway-input-rearm --dpms'" "$swayidle_service" \
     || fail "swayidle does not re-arm input after resume"
 rg -q '^RestartPreventExitStatus=SIGKILL$' "$swayidle_service" \
