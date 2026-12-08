@@ -16,8 +16,12 @@
 # relay. The profile file is never edited; the installer's validation still
 # describes what is on disk.
 #
-# The choice is made once per start. After moving to a network that passes the
-# port, restart the unit to drop the relay.
+# The choice is made at start, and a small watcher keeps it current: it ends
+# the client when the path it chose no longer fits the network, and the unit's
+# Restart= brings it back through this wrapper, which chooses again.
+#   relay  -> the port answers directly again (two checks in a row)
+#   direct -> no tunnel device, the port is blocked, and the relay is there
+#             (two checks in a row)
 set -u
 
 name="${1:?usage: rg-surf-vpn-run NAME}"
@@ -59,6 +63,45 @@ elif tcp_open 2 "$relay_host" "$relay_port"; then
     args+=(--socks-proxy "$relay_host" "$relay_port")
 else
     echo "rg-surf-vpn-run: $remote_host:$remote_port blocked and no relay listening; direct"
+fi
+
+mode=direct
+case " ${args[*]} " in *" --socks-proxy "*) mode=relay ;; esac
+watch_interval="${RG_SURF_RUN_WATCH_INTERVAL:-60}"
+tun_dev="${RG_SURF_RUN_TUN:-tun0}"
+ip_bin="${RG_SURF_RUN_IP:-ip}"
+
+# wrong_path: is the running client on a path this network no longer wants?
+wrong_path() {
+    if [ "$mode" = "relay" ]; then
+        tcp_open 4 "$remote_host" "$remote_port"
+    else
+        ! "$ip_bin" link show "$tun_dev" >/dev/null 2>&1 \
+            && ! tcp_open 4 "$remote_host" "$remote_port" \
+            && tcp_open 2 "$relay_host" "$relay_port"
+    fi
+}
+
+# The watcher is a child of this shell; exec below keeps the PID, so $$ is the
+# client it watches. It leaves as soon as that process is gone.
+if [ -n "$remote_host" ] && [ "$watch_interval" != "0" ]; then
+    main=$$
+    (
+        strikes=0
+        while sleep "$watch_interval"; do
+            kill -0 "$main" 2>/dev/null || exit 0
+            if wrong_path; then
+                strikes=$((strikes + 1))
+            else
+                strikes=0
+            fi
+            if [ "$strikes" -ge 2 ]; then
+                echo "rg-surf-vpn-run: network changed under the $mode path; restarting the client"
+                kill -TERM "$main" 2>/dev/null
+                exit 0
+            fi
+        done
+    ) &
 fi
 
 cd "$conf_dir" || exit 1

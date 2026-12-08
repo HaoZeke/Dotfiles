@@ -31,6 +31,7 @@ P
 chmod +x "$tmp/openvpn" "$tmp/probe"
 
 go() {
+    RG_SURF_RUN_WATCH_INTERVAL=0 \
     RG_SURF_RUN_CONF_DIR="$tmp/client" RG_SURF_RUN_OPENVPN="$tmp/openvpn" \
         RG_SURF_RUN_PROBE="$tmp/probe" RG_TEST_OPEN="$1" bash "$run" "${2:-surf-split}" 2>&1
 }
@@ -53,5 +54,45 @@ out=$(go "127.0.0.1:1088" no-remote)
 printf '%s\n' "$out" | grep -q -- '--socks-proxy' && fail "a profile without a remote must not get a proxy"
 
 RG_SURF_RUN_CONF_DIR="$tmp/client" bash "$run" missing >/dev/null 2>&1 && fail "a missing profile must fail"
+
+# Watcher. A long-lived mock client, a probe whose answers come from a file,
+# and a short interval: the watcher must end the client when the path stops
+# fitting, and leave it alone when it fits.
+printf '#!/bin/sh\nexec sleep 30\n' >"$tmp/openvpn-long"
+cat >"$tmp/probe-file" <<'P'
+#!/bin/sh
+grep -q -x "$1:$2" "$RG_TEST_OPEN_FILE" 2>/dev/null
+P
+printf '#!/bin/sh\n[ -e "$RG_TEST_TUN" ]\n' >"$tmp/ip"
+chmod +x "$tmp/openvpn-long" "$tmp/probe-file" "$tmp/ip"
+
+watch_case() {  # OPEN_AT_START OPEN_AFTER TUN(0|1) -> prints "ended" or "running"
+    printf '%s\n' $1 >"$tmp/open"
+    rm -f "$tmp/tun"; [ "$3" = "1" ] && : >"$tmp/tun"
+    RG_SURF_RUN_WATCH_INTERVAL=0.3 RG_SURF_RUN_CONF_DIR="$tmp/client" \
+        RG_SURF_RUN_OPENVPN="$tmp/openvpn-long" RG_SURF_RUN_PROBE="$tmp/probe-file" \
+        RG_TEST_OPEN_FILE="$tmp/open" RG_SURF_RUN_IP="$tmp/ip" RG_TEST_TUN="$tmp/tun" \
+        bash "$run" surf-split >/dev/null 2>&1 &
+    pid=$!
+    sleep 0.5
+    printf '%s\n' $2 >"$tmp/open"
+    sleep 1.6
+    if kill -0 "$pid" 2>/dev/null; then
+        kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; echo running
+    else
+        wait "$pid" 2>/dev/null; echo ended
+    fi
+}
+
+[ "$(watch_case "127.0.0.1:1088" "127.0.0.1:1088 vpn.example.net:1197" 1)" = "ended" ] \
+    || fail "relay path must end once the port answers directly"
+[ "$(watch_case "127.0.0.1:1088" "127.0.0.1:1088" 1)" = "running" ] \
+    || fail "relay path must keep running while the port stays blocked"
+[ "$(watch_case "vpn.example.net:1197 127.0.0.1:1088" "127.0.0.1:1088" 0)" = "ended" ] \
+    || fail "direct path with no tunnel must end once the port is blocked and a relay exists"
+[ "$(watch_case "vpn.example.net:1197 127.0.0.1:1088" "127.0.0.1:1088" 1)" = "running" ] \
+    || fail "direct path with a live tunnel must be left alone"
+[ "$(watch_case "vpn.example.net:1197" "" 0)" = "running" ] \
+    || fail "direct path must keep retrying when there is no relay to switch to"
 
 printf 'ok\n'
