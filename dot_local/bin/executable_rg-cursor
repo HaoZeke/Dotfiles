@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Managed by chezmoi (dot_local/bin/executable_rg-cursor).
 #
-# Run the Cursor CLI from the Livingston egress, the same door rg-grok uses.
-# The host keeps Cursor's API closed unless the Houston tunnel is up, and that
-# tunnel shares its provider session with the Livingston namespace, so the CLI
-# rides the namespace door: a SOCKS listener whose only route is the tunnel.
-# A request either leaves from Houston or does not leave.
+# Run the Cursor CLI from the US egress, the same selector rg-grok uses.
+# The host keeps Cursor's API closed unless the Houston tunnel is up, so the
+# CLI rides the local multi-outbound proxy on :1088 instead. Its probe-driven
+# selector takes the Livingston namespace door when the WireGuard tunnel
+# answers and the TLS :443 transport to the same exit when the network drops
+# outbound UDP. A request either leaves from a US exit or does not leave.
 #
 #   rg-cursor [agent args...]     e.g. rg-cursor, rg-cursor login, rg-cursor models
 #
@@ -23,7 +24,7 @@
 # launch rather than falling back to the local address.
 set -euo pipefail
 
-door="${RG_CURSOR_DOOR:-socks5h://10.201.0.2:1080}"
+door="${RG_CURSOR_DOOR:-socks5h://127.0.0.1:1088}"
 profile="${RG_CURSOR_PROFILE:-$HOME/.local/bin/rg-livingston-profile}"
 install_root="$HOME/.local/share/cursor-agent"
 shim_dir="$HOME/.local/libexec/rg-cursor-shim"
@@ -71,7 +72,7 @@ done
 
 [ -x "$shim_dir/git" ] || die "git shim missing at $shim_dir/git"
 
-# The door answers only while the namespace tunnel is up. Verify the exit
+# The door answers only while one US outbound is up. Verify the exit
 # country through the same path the CLI will use.
 country=""
 for _ in 1 2; do
@@ -81,7 +82,7 @@ for _ in 1 2; do
     fi
     country=""
 done
-[ "$country" = "US" ] || die "egress through $door is not a US exit (got '${country:-none}'); raise it with: rg-net livingston up"
+[ "$country" = "US" ] || die "egress through $door is not a US exit (got '${country:-none}'); check it with: rg-net doctor"
 
 # Livingston process profile: timezone and locale as the browser has them.
 if [ -x "$profile" ]; then
