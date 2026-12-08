@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Managed by chezmoi (dot_local/bin/executable_rg-terra-fwd-alive).
+#
+# Exit 0 when the local relay forward to the build host hands back an SSH
+# banner, non-zero otherwise. The forward listens even while its relay is
+# unreachable (a network that blocks the relay port), and a connection to it
+# then hangs until ssh gives up. ssh_config uses this in a `Match exec` to pick
+# the tailnet path instead.
+#
+#   rg-terra-fwd-alive [HOST] [PORT] [SECONDS]
+set -u
+host="${1:-127.0.0.1}"
+port="${2:-22222}"
+wait_s="${3:-3}"
+banner=""
+exec 3<>"/dev/tcp/$host/$port" 2>/dev/null || exit 1
+IFS= read -r -t "$wait_s" -n 4 banner <&3 || true
+exec 3<&- 3>&-
+[ "$banner" = "SSH-" ]
