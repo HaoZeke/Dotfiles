@@ -42,6 +42,31 @@ resume_mapper() {
     printf '%s\n' "$dev"
 }
 
+# hibernate_room: can a hibernation start right now? The login manager refuses
+# (silently, from a key binding) when the active memory does not fit in the
+# free part of the swap area the image is written to. That area is the one
+# named by resume=, not the compressed RAM swap, and ordinary swapping fills
+# it too, so a loaded machine can lose the ability to hibernate at all.
+hibernate_room() {
+    local can active_kb free_kb=0 resume_dev name size used _rest
+    can="$(busctl call org.freedesktop.login1 /org/freedesktop/login1 \
+        org.freedesktop.login1.Manager CanHibernate 2>/dev/null | awk '{gsub(/"/,"",$2); print $2}')"
+    active_kb="$(awk '/^Active:/{print $2}' /proc/meminfo)"
+    while read -r name _rest size used _rest; do
+        case "$name" in
+        /dev/zram*|Filename) continue ;;
+        esac
+        free_kb=$((free_kb + size - used))
+        resume_dev="$name"
+    done </proc/swaps
+    printf 'hibernate possible now: %s\n' "${can:-unknown}"
+    printf 'image swap free:        %s MiB on %s (active memory %s MiB)\n' \
+        "$((free_kb / 1024))" "${resume_dev:-no disk swap}" "$((active_kb / 1024))"
+    if [ "${can:-}" != "yes" ] && [ "$active_kb" -gt "$free_kb" ]; then
+        printf '  active memory does not fit: close applications or enlarge the swap file\n'
+    fi
+}
+
 status() {
     local name flags
     name="$(resume_mapper)"
@@ -55,6 +80,7 @@ status() {
     else
         printf 'dm-crypt flags (%s): run as root to read them\n' "$name"
     fi
+    hibernate_room
     printf 'last image write / read (kernel log):\n'
     journalctl -k --no-pager -q 2>/dev/null \
         | grep -E 'PM: hibernation: (Wrote|Read) [0-9]+ kbytes' | tail -4 \
