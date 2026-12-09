@@ -42,6 +42,40 @@ resume_mapper() {
     printf '%s\n' "$dev"
 }
 
+# last_hibernation: what the log keeps about the most recent cycle. The
+# restored kernel only remembers what happened before its memory was
+# snapshotted: the entry, how long it took to make room for the image, and
+# the image size. The image write happens after the snapshot and the image
+# read happens in the short-lived boot kernel, so neither rate survives into
+# this log (a "Wrote"/"Read" line shows up only for a cycle that failed and
+# fell back before powering off).
+last_hibernation() {
+    local log entry alloc pages rates
+    printf 'last hibernation (kernel log):\n'
+    log="$(journalctl -k --no-pager -q -o short-iso 2>/dev/null \
+        | grep -E 'PM: hibernation: (hibernation entry|Allocated [0-9]+ kbytes|Normal pages needed|(Wrote|Read) [0-9]+ kbytes)')"
+    entry="$(printf '%s\n' "$log" | grep 'hibernation entry' | tail -1 | cut -d' ' -f1)"
+    if [ -z "$entry" ]; then
+        printf '  none in the retained kernel log\n'
+        return 0
+    fi
+    alloc="$(printf '%s\n' "$log" | grep 'Allocated' | tail -1 | sed -E 's/.*Allocated ([0-9]+) kbytes in ([0-9.]+) seconds \(([0-9.]+) MB\/s\).*/\1 \2 \3/')"
+    pages="$(printf '%s\n' "$log" | grep 'Normal pages needed' | tail -1 | sed -E 's/.*needed: ([0-9]+) .*/\1/')"
+    printf '  entered:            %s\n' "$entry"
+    if [ -n "$alloc" ]; then
+        # shellcheck disable=SC2086
+        set -- $alloc
+        printf '  making room:        %s s for %s MiB (%s MB/s)\n' "$2" "$(($1 / 1024))" "$3"
+    fi
+    [ -n "$pages" ] && printf '  image before compression: %s MiB\n' "$((pages * 4 / 1024))"
+    rates="$(printf '%s\n' "$log" | grep -E '(Wrote|Read) [0-9]+ kbytes' | tail -2 | sed 's/^/  /')"
+    if [ -n "$rates" ]; then
+        printf '%s\n' "$rates"
+    else
+        printf '  image write / read rates: not retained by the restored kernel\n'
+    fi
+}
+
 # hibernate_room: can a hibernation start right now? The login manager refuses
 # (silently, from a key binding) when the active memory does not fit in the
 # free part of the swap area the image is written to. That area is the one
@@ -81,10 +115,7 @@ status() {
         printf 'dm-crypt flags (%s): run as root to read them\n' "$name"
     fi
     hibernate_room
-    printf 'last image write / read (kernel log):\n'
-    journalctl -k --no-pager -q 2>/dev/null \
-        | grep -E 'PM: hibernation: (Wrote|Read) [0-9]+ kbytes' | tail -4 \
-        | sed 's/^/  /' | grep . || printf '  no hibernation in the retained kernel log\n'
+    last_hibernation
 }
 
 apply() {
