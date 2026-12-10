@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# Managed by chezmoi (dot_local/bin/executable_rg-cursor-selftest).
+#
+# Browser, location and proxy checks for rg-cursor. The CLI, the exit check,
+# the profile and proxychains are stand-ins; nothing leaves the machine.
+set -euo pipefail
+
+here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+script="${1:-}"
+if [ -z "$script" ]; then
+    script="$here/rg-cursor"
+    [ -f "$script" ] || script="$here/executable_rg-cursor"
+fi
+shim_src=""
+for c in "$here/../libexec/rg-cursor-shim" "$HOME/.local/libexec/rg-cursor-shim"; do
+    [ -d "$c" ] && { shim_src="$(cd "$c" && pwd)"; break; }
+done
+[ -n "$shim_src" ] || { echo "no rg-cursor-shim directory found" >&2; exit 1; }
+shim() {
+    local name=$1
+    if [ -f "$shim_src/$name" ]; then printf '%s' "$shim_src/$name"; else printf '%s' "$shim_src/executable_$name"; fi
+}
+
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/rg-cursor-selftest.XXXXXX")"
+trap 'rm -rf -- "$tmp"' EXIT
+
+cat >"$tmp/cursor" <<'SH'
+#!/bin/sh
+echo "reached-cli $*"
+env | grep -E '^(HTTPS_PROXY|HTTP_PROXY|ALL_PROXY|NO_PROXY|BROWSER|TZ|LANG|RG_LOCATION_NAME|RG_LOCATION_LAT|LIBVA_DRIVER_NAME|NODE_USE_ENV_PROXY|RG_CURSOR_PROFILE)=' | sort
+echo "PATH0=${PATH%%:*}"
+SH
+cat >"$tmp/profile" <<'SH'
+#!/bin/sh
+if [ "$1" = env ]; then
+    echo TZ=America/Chicago
+    echo LANG=en_US.UTF-8
+    echo LC_ALL=en_US.UTF-8
+    echo LANGUAGE=en_US:en
+    echo RG_LOCATION_NAME=Dallas, Texas
+    echo RG_LOCATION_LAT=32.9537
+    echo LIBVA_DRIVER_NAME=iHD
+    echo IGNORED=1
+    exit 0
+fi
+echo "profile $*"
+SH
+printf 'import sys\nprint("US")\n' >"$tmp/geo-us"
+printf 'import sys\nprint("DE")\n' >"$tmp/geo-de"
+printf 'import sys\nsys.exit(3)\n' >"$tmp/geo-fail"
+cat >"$tmp/proxychains" <<'SH'
+#!/bin/sh
+# proxychains4 -q -f conf command...
+[ "$1" = "-q" ] && shift
+[ "$1" = "-f" ] && shift
+conf="$1"
+shift
+echo "CONF $(grep -E '^(socks5|localnet) ' "$conf" | tr '\n' ' ')"
+exec "$@"
+SH
+mkdir -p "$tmp/bin" "$tmp/shims"
+for name in git xdg-open gio vivaldi vivaldi-stable; do
+    printf '#!/bin/sh\nexit 0\n' >"$tmp/shims/$name"
+done
+cat >"$tmp/bin/notify-send" <<'SH'
+#!/bin/sh
+exit 0
+SH
+chmod 755 "$tmp/cursor" "$tmp/profile" "$tmp/proxychains" "$tmp/bin/notify-send" "$tmp/shims"/*
+
+fail=0
+run() {
+    env -i HOME="$tmp" PATH="$tmp/bin:/usr/bin:/bin" \
+        RG_CURSOR_BIN="$tmp/cursor" RG_CURSOR_PROFILE="$tmp/profile" \
+        RG_CURSOR_DOOR="socks5h://127.0.0.1:9" RG_EGRESS_GEO="$tmp/geo-us" \
+        RG_CURSOR_SHIM="$tmp/shims" RG_CURSOR_PROXYCHAINS="$tmp/proxychains" \
+        "$@" "$script" --flag 2>&1
+}
+refused() {
+    local label=$1 out
+    shift
+    if out="$(run "$@")"; then
+        printf 'FAIL %s launched: %s\n' "$label" "$out" >&2
+        fail=1
+    elif [[ "$out" == *reached-cli* ]]; then
+        printf 'FAIL %s reached the CLI\n' "$label" >&2
+        fail=1
+    else
+        printf 'ok   %s refused: %s\n' "$label" "${out%%$'\n'*}"
+    fi
+}
+
+out="$(run)" || { printf 'FAIL US exit did not launch: %s\n' "$out" >&2; fail=1; }
+check() {
+    if [[ "$out" == *"$1"* ]]; then printf 'ok   %s\n' "$2"; else printf 'FAIL %s: %s\n' "$2" "$out" >&2; fail=1; fi
+}
+check "reached-cli --flag" "US exit launches the CLI with its arguments"
+check "HTTPS_PROXY=http://127.0.0.1:9" "HTTPS_PROXY is the door's HTTP CONNECT port"
+check "HTTP_PROXY=http://127.0.0.1:9" "HTTP_PROXY is the door's HTTP CONNECT port"
+check "ALL_PROXY=socks5h://127.0.0.1:9" "ALL_PROXY is the SOCKS door"
+check "NO_PROXY=localhost,127.0.0.1,::1" "NO_PROXY is loopback only"
+check "BROWSER=$tmp/profile vivaldi" "BROWSER is the Livingston profile"
+check "TZ=America/Chicago" "timezone from the profile"
+check "RG_LOCATION_NAME=Dallas, Texas" "location name from the profile"
+check "RG_LOCATION_LAT=32.9537" "location latitude from the profile"
+check "LIBVA_DRIVER_NAME=iHD" "VA-API driver from the profile"
+check "NODE_USE_ENV_PROXY=1" "Node fetch uses the env proxy"
+check "PATH0=$tmp/shims" "the browser shim directory is first on PATH"
+check "socks5 127.0.0.1 9" "proxychains uses the same door"
+check "localnet 127.0.0.0/255.0.0.0" "proxychains leaves loopback alone"
+[[ "$out" == *IGNORED* ]] && { echo "FAIL profile env outside the allow list was exported" >&2; fail=1; }
+
+refused "non-US exit" RG_EGRESS_GEO="$tmp/geo-de"
+refused "exit check failing" RG_EGRESS_GEO="$tmp/geo-fail"
+refused "missing profile" RG_CURSOR_PROFILE="$tmp/nonexistent"
+refused "missing CLI" RG_CURSOR_BIN="$tmp/nonexistent"
+refused "door that is not socks5h" RG_CURSOR_DOOR="http://127.0.0.1:9"
+refused "missing browser shim" RG_CURSOR_SHIM="$tmp/empty-shims"
+printf '#!/bin/sh\nexit 4\n' >"$tmp/profile-broken"
+chmod 755 "$tmp/profile-broken"
+refused "profile env failing" RG_CURSOR_PROFILE="$tmp/profile-broken"
+
+expect() {
+    local label=$1 want=$2 code_want=$3 out code
+    shift 3
+    set +e
+    out="$("$@" 2>&1)"
+    code=$?
+    set -e
+    if [ "$code" -eq "$code_want" ] && [[ "$out" == *"$want"* ]]; then
+        printf 'ok   %s\n' "$label"
+    else
+        printf 'FAIL %s: exit %s: %s\n' "$label" "$code" "$out" >&2
+        fail=1
+    fi
+}
+expect "xdg-open routes https to the profile" "profile vivaldi https://example.com" 0 \
+    env RG_CURSOR_PROFILE="$tmp/profile" bash "$(shim xdg-open)" https://example.com
+expect "xdg-open refuses https without the profile" "refusing to open https://example.com" 2 \
+    env RG_CURSOR_PROFILE="$tmp/missing" bash "$(shim xdg-open)" https://example.com
+expect "gio open routes https to the profile" "profile vivaldi https://example.com" 0 \
+    env RG_CURSOR_PROFILE="$tmp/profile" bash "$(shim gio)" open https://example.com
+expect "vivaldi routes to the profile" "profile vivaldi https://example.com" 0 \
+    env RG_CURSOR_PROFILE="$tmp/profile" bash "$(shim vivaldi)" https://example.com
+expect "vivaldi-stable refuses without the profile" "refusing to open outside the Houston door" 2 \
+    env RG_CURSOR_PROFILE="$tmp/missing" bash "$(shim vivaldi-stable)" https://example.com
+
+mkdir -p "$tmp/root/usr/bin"
+for name in xdg-open gio; do
+    sed "s#/usr/bin/$name#$tmp/root/usr/bin/$name#" "$(shim "$name")" >"$tmp/$name-shim"
+    printf '#!/bin/sh\necho "real %s $*"\n' "$name" >"$tmp/root/usr/bin/$name"
+    chmod 755 "$tmp/root/usr/bin/$name" "$tmp/$name-shim"
+done
+expect "xdg-open passes a file through" "real xdg-open /tmp/file.pdf" 0 \
+    env RG_CURSOR_PROFILE="$tmp/missing" bash "$tmp/xdg-open-shim" /tmp/file.pdf
+expect "gio passes a non-open command through" "real gio info /tmp" 0 \
+    env RG_CURSOR_PROFILE="$tmp/missing" bash "$tmp/gio-shim" info /tmp
+
+[ "$fail" -eq 0 ] && echo ok
+exit "$fail"

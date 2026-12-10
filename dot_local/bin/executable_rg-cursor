@@ -1,33 +1,45 @@
 #!/usr/bin/env bash
 # Managed by chezmoi (dot_local/bin/executable_rg-cursor).
 #
-# Run the Cursor CLI from the US egress, the same selector rg-grok uses.
-# The host keeps Cursor's API closed unless the Houston tunnel is up, so the
-# CLI rides the local multi-outbound proxy on :1088 instead. Its probe-driven
-# selector takes the Livingston namespace door when the WireGuard tunnel
-# answers and the TLS :443 transport to the same exit when the network drops
-# outbound UDP. A request either leaves from a US exit or does not leave.
+# Run the Cursor CLI through the same Livingston protections as rg-grok and
+# rg-grok-bot.
 #
 #   rg-cursor [agent args...]     e.g. rg-cursor, rg-cursor login, rg-cursor models
 #
-# The real binary is the newest install under ~/.local/share/cursor-agent.
-# The CLI's own updater links `cursor-agent` and `agent` in ~/.local/bin
-# straight at that binary, which launches it unwrapped; this launcher puts the
-# managed wrappers back before it runs. `agent` stays refused by name: it is
-# also the Grok CLI, and each CLI has its own launcher.
+# Browser. The CLI opens http(s) with xdg-open and never reads BROWSER.
+# ~/.local/libexec/rg-cursor-shim is first on PATH, and its xdg-open, gio,
+# vivaldi and vivaldi-stable send those opens through rg-livingston-profile.
+# A missing profile refuses the open. BROWSER is still set for a child that
+# does read it.
 #
-# Git inside the session goes through ~/.local/libexec/rg-cursor-shim first:
-# the harness writes an agent attribution trailer into every commit command,
-# and the shim drops it before gitguard and the hooks run.
+# Location. The profile's timezone, locale and RG_LOCATION_* values are
+# required. A missing profile, or a profile whose env command fails, refuses
+# the launch rather than running on the host timezone.
 #
-# The door is verified as a US exit before every run; a failure refuses the
-# launch rather than falling back to the local address.
+# Proxy. The CLI's HTTP client rejects a socks:// URL, so HTTPS_PROXY and
+# HTTP_PROXY are the HTTP CONNECT form of the fenced door on
+# 127.0.0.1:11081 (the same door rg-grok uses). That door upstreams to the
+# sing-box US selector on :1088 and refuses storage buckets, AWS, Mixpanel
+# and address literals. ALL_PROXY stays socks5h:// for children that speak
+# SOCKS. proxychains sends any other TCP through that same SOCKS door;
+# loopback is excluded so the CONNECT to the door is not wrapped again.
+# The exit country is checked before launch. A non-US exit refuses.
+#
+# The real binary is /opt/cursor-agent when the package is installed, else
+# the newest tree under ~/.local/share/cursor-agent. The CLI's own updater
+# links cursor-agent and agent in ~/.local/bin straight at that tree; this
+# launcher puts the managed wrappers back. `agent` stays refused by name:
+# it is also the Grok CLI.
+#
+# Git inside the session goes through the shim first: the harness writes an
+# agent attribution trailer into every commit command, and the shim drops it
+# before gitguard and the hooks run.
 set -euo pipefail
 
-door="${RG_CURSOR_DOOR:-socks5h://127.0.0.1:1088}"
+door="${RG_CURSOR_DOOR:-socks5h://127.0.0.1:11081}"
 profile="${RG_CURSOR_PROFILE:-$HOME/.local/bin/rg-livingston-profile}"
 install_root="$HOME/.local/share/cursor-agent"
-shim_dir="$HOME/.local/libexec/rg-cursor-shim"
+shim_dir="${RG_CURSOR_SHIM:-$HOME/.local/libexec/rg-cursor-shim}"
 
 die() {
     echo "rg-cursor: $*" >&2
@@ -37,9 +49,6 @@ die() {
     exit 2
 }
 
-# The archbuilds package (cursor-agent-cli) puts a pinned, door-fetched build
-# at /opt/cursor-agent; prefer it. Otherwise the newest installed version,
-# else the `current` link the first install left.
 cursor_bin="${RG_CURSOR_BIN:-}"
 if [ -z "$cursor_bin" ] && [ -x /opt/cursor-agent/cursor-agent ]; then
     cursor_bin=/opt/cursor-agent/cursor-agent
@@ -54,8 +63,6 @@ if [ -z "$cursor_bin" ]; then
 fi
 [ -x "$cursor_bin" ] || die "Cursor CLI not installed under $install_root"
 
-# The updater replaces the wrappers in ~/.local/bin with links into its install
-# tree. Put the managed files back so the bare names never launch unwrapped.
 for name in cursor-agent agent; do
     target="$HOME/.local/bin/$name"
     [ -L "$target" ] || continue
@@ -70,51 +77,86 @@ for name in cursor-agent agent; do
     fi
 done
 
-[ -x "$shim_dir/git" ] || die "git shim missing at $shim_dir/git"
-
-# The door answers only while one US outbound is up. Verify the exit
-# country through the same path the CLI will use.
-country=""
-for _ in 1 2; do
-    if country="$(curl -fsS --connect-timeout 4 --max-time 12 \
-        --noproxy "" --proxy "$door" https://ipinfo.io/country 2>/dev/null)"; then
-        break
-    fi
-    country=""
-done
-[ "$country" = "US" ] || die "egress through $door is not a US exit (got '${country:-none}'); check it with: rg-net doctor"
-
-# Livingston process profile: timezone and locale as the browser has them.
-if [ -x "$profile" ]; then
-    while IFS= read -r line; do
-        case "$line" in
-            TZ=*|LANG=*|LC_*=*|LANGUAGE=*) export "${line?}" ;;
-        esac
-    done < <("$profile" env)
-fi
-
-# OAuth callbacks stay on loopback; the sign-in page opens in the Livingston
-# browser so the session is created from Houston as well.
-if [ -x "$profile" ]; then
-    export BROWSER="$profile vivaldi"
-fi
-
-# The Cursor CLI's HTTP client rejects a socks:// proxy URL. proxychains sends
-# the process through the same door without exporting one. Inherited proxy
-# variables are cleared so that client does not try to parse the SOCKS URL.
-unset HTTPS_PROXY HTTP_PROXY ALL_PROXY https_proxy http_proxy all_proxy
-unset GLOBAL_AGENT_HTTP_PROXY GLOBAL_AGENT_HTTPS_PROXY GLOBAL_AGENT_NO_PROXY || true
-
-door_rest="${door#*://}"
+case "$door" in
+    socks5h://*:*/*|socks5h://*@*|socks5h://*:*) ;;
+    *) die "door '$door' is not socks5h://host:port" ;;
+esac
+door_rest="${door#socks5h://}"
+door_rest="${door_rest%%/*}"
+case "$door_rest" in
+    *@*) die "door '$door' is not socks5h://host:port" ;;
+esac
 door_host="${door_rest%%:*}"
 door_port="${door_rest##*:}"
-door_port="${door_port%%/*}"
+case "$door_host" in
+    ""|*:*) die "door '$door' is not socks5h://host:port" ;;
+esac
+case "$door_port" in
+    ""|*[!0-9]*) die "door '$door' is not socks5h://host:port" ;;
+esac
+http_proxy="http://${door_host}:${door_port}"
+
+[ -x "$profile" ] || die "rg-livingston-profile is not executable at $profile"
+for name in git xdg-open gio vivaldi vivaldi-stable; do
+    [ -x "$shim_dir/$name" ] || die "shim missing at $shim_dir/$name"
+done
+
+if [ "$door" = "socks5h://127.0.0.1:11081" ] && command -v systemctl >/dev/null 2>&1; then
+    if ! systemctl --user is-active --quiet rg-cli-door.service 2>/dev/null; then
+        systemctl --user start rg-cli-door.service >/dev/null 2>&1 || true
+        for _ in 1 2 3 4 5; do
+            systemctl --user is-active --quiet rg-cli-door.service 2>/dev/null && break
+            sleep 0.2
+        done
+    fi
+fi
+
+geo="${RG_EGRESS_GEO:-$HOME/.local/bin/rg-egress-geo}"
+[ -f "$geo" ] || die "rg-egress-geo is missing at $geo"
+country="$(python3 -I "$geo" --proxy "$http_proxy" country 2>/dev/null || true)"
+country="${country//$'\r'/}"
+country="${country//$'\n'/}"
+[ "$country" = "US" ] || die "egress through $http_proxy is not a US exit (got '${country:-none}'); raise it with: rg-net livingston up"
+
+if ! profile_env="$("$profile" env 2>/dev/null)"; then
+    die "rg-livingston-profile env failed; refusing to launch on the host timezone and locale"
+fi
+tz_set=0
+while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    key="${line%%=*}"
+    [ "$key" = "$line" ] && continue
+    case "$key" in
+        TZ|LANG|LANGUAGE|LIBVA_DRIVER_NAME|LC_*|RG_LOCATION_*)
+            export "$line"
+            [ "$key" = "TZ" ] && tz_set=1
+            ;;
+    esac
+done <<<"$profile_env"
+[ "$tz_set" = 1 ] || die "rg-livingston-profile env did not set TZ; refusing to launch on the host timezone"
+
+export RG_CURSOR_PROFILE="$profile"
+export BROWSER="$profile vivaldi"
+export NODE_USE_ENV_PROXY=1
+for key in HTTPS_PROXY HTTP_PROXY https_proxy http_proxy; do
+    export "$key=$http_proxy"
+done
+for key in ALL_PROXY all_proxy; do
+    export "$key=$door"
+done
+for key in NO_PROXY no_proxy; do
+    export "$key=localhost,127.0.0.1,::1"
+done
+unset GLOBAL_AGENT_HTTP_PROXY GLOBAL_AGENT_HTTPS_PROXY GLOBAL_AGENT_NO_PROXY || true
+
 conf_dir="${XDG_STATE_HOME:-$HOME/.local/state}/rg-cursor"
 mkdir -p "$conf_dir"
 conf="$conf_dir/proxychains.conf"
 cat >"$conf" <<EOF
 strict_chain
 proxy_dns
+localnet 127.0.0.0/255.0.0.0
+localnet ::1/128
 tcp_read_time_out 20000
 tcp_connect_time_out 8000
 [ProxyList]
