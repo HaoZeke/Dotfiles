@@ -1,21 +1,25 @@
-;; Colemak + Extend + AltGr (Icelandic) for Sway/Wayland
-;; Replaces klfc-generated XKB layout
+;; Extend layer on top of the xkb layout, for Sway/Wayland
+;;
+;; The layout itself is xkb (sway: xkb_layout rgcolemak, Left Alt as AltGr
+;; for the Icelandic letters). kanata passes every key through unchanged
+;; except CapsLock, so a kanata that stops, wedges or restarts leaves the
+;; layout Colemak; only Extend is missing until it is back.
 {{- if eq .chezmoi.hostname "rgSURFLat" }}
 ;; Dell Latitude firmware does not expose the Fn key as a Linux input key.
 ;; Kanata cannot remap a key event that is not emitted by the keyboard.
 {{- end }}
 ;;
-;; Layers:
-;;   colemak  -- base Colemak with CapsLock as tap-Backspace / hold-Extend
-;;   extend   -- VIM arrows (HJKL on Colemak home row = HNEI positions)
-;;   extshift -- Extend+Shift: brackets on N/V positions
-;;   extaltgr -- Extend+AltGr: Backspace, Delete, braces
-;;   altgr    -- Icelandic characters on AltGr (Left Alt)
+;; Layers (positions are physical keys; outputs are arrows and punctuation,
+;; which xkb Colemak leaves where QWERTY has them):
+;;   base     -- pass-through, CapsLock as tap-Backspace / hold-Extend
+;;   extend   -- arrows on the Colemak HNEI positions, Enter on O
+;;   extshift -- Extend+Shift: selection arrows, brackets on N/V positions
+;;   extaltgr -- Extend+Left Alt: Backspace, Delete, braces
 
 (defcfg
   process-unmapped-keys yes
-  ;; Exclusively grab the keyboards so sway never sees the raw QWERTY events
-  ;; alongside kanata's Colemak-remapped uinput output. Kanata opens these with
+  ;; Exclusively grab the keyboards so sway never sees the raw events
+  ;; alongside kanata's uinput output. Kanata opens these with
   ;; EVIOCGRAB; the grab releases automatically when kanata exits, so the
   ;; keyboards become live in sway again on crash -- that is the fallback path.
   ;;
@@ -32,7 +36,7 @@
   ;; Every real keyboard, so the layout is the same whichever one is typed on.
   ;; Listed by name rather than by path: a path match survives neither a change
   ;; of USB port nor a second keyboard, and a keyboard that is silently left out
-  ;; types raw QWERTY with no Extend layer, which reads as the remapping being
+  ;; types with no Extend layer, which reads as the remapping being
   ;; broken rather than as never having covered it.
   ;;
   ;; Named explicitly rather than letting kanata autodetect, so the hotkey and
@@ -49,11 +53,6 @@
     "Lab31 - Keyboard"
   )
   linux-continue-if-no-devs-found no
-  ;; On Colemak, physical 'u' key produces 'l', so tell kanata
-  ;; which keycode sends the 'u' keysym for unicode input (Ctrl+Shift+U)
-  ;; Physical 'i' key = Colemak 'u', so use 'i' keycode
-  linux-unicode-u-code i
-  linux-unicode-termination space
   log-layer-changes no
 )
 
@@ -73,20 +72,18 @@
 (defalias
   ;; CapsLock: tap for Backspace, hold for Extend layer
   ext (tap-hold-press $tap-time $hold-time bspc (layer-toggle extend))
-  ;; Left Alt: hold for AltGr (Icelandic) layer
-  ag  (layer-toggle altgr)
-  ;; Within Extend: Shift toggles extshift, AltGr toggles extaltgr
+  ;; Within Extend: Shift toggles extshift, Left Alt toggles extaltgr
   ext-sft (layer-toggle extshift)
   ext-ag  (layer-toggle extaltgr)
 )
 
-;; Base Colemak
-(deflayer colemak
-  grv  1    2    3    4    5    6    7    8    9    0    -    =    bspc
-  tab  q    w    f    p    g    j    l    u    y    ;    [    ]    \
-  @ext a    r    s    t    d    h    n    e    i    o    '    ret
-  lsft z    x    c    v    b    k    m    ,    .    /    rsft
-  lctl lmet @ag            spc            ralt rmet rctl
+;; Base: every key passes through to xkb; only CapsLock changes
+(deflayer base
+  _    _    _    _    _    _    _    _    _    _    _    _    _    _
+  _    _    _    _    _    _    _    _    _    _    _    _    _    _
+  @ext _    _    _    _    _    _    _    _    _    _    _    _
+  _    _    _    _    _    _    _    _    _    _    _    _
+  _    _    _              _              _    _    _
 )
 
 ;; Extend layer (CapsLock held)
@@ -116,14 +113,5 @@
   _    _    _    _    _    _    _    _    _    _    _    _    _    _
   _    _    _    _    _    _    bspc _    _    del  _    _    _
   _    _    _    _    S-]  _    S-[  _    _    _    _    _
-  _    _    _              _              _    _    _
-)
-
-;; AltGr layer (Left Alt held) -- Icelandic characters
-(deflayer altgr
-  _    _    _    _    _    _    _    _    _    _    _    _    _    _
-  _    _    _    _    _    _    _    _    (unicode U+00FA) (unicode U+00FD) _    _    _    _
-  _    (unicode U+00E1) _    _    (unicode U+00FE) (unicode U+00F0) _    _    (unicode U+00E9) (unicode U+00ED) (unicode U+00F3) _    _
-  _    _    _    _    _    _    _    _    _    _    _    _
   _    _    _              _              _    _    _
 )
