@@ -9,21 +9,11 @@ log() { printf 'devtools: %s\n' "$*"; }
 
 mkdir -p "${HOME}/.local/bin"
 
-# ---------- PATH durability (non-interactive + login) ----------
-ensure_path_line() {
-  local file="$1" line="$2" mark="$3"
-  [[ -f "$file" ]] || return 0
-  if ! grep -qF "$mark" "$file" 2>/dev/null; then
-    printf '\n# %s\n%s\n' "$mark" "$line" >> "$file"
-    log "appended PATH to ${file##*/}"
-  fi
-}
-ensure_path_line "${HOME}/.bashrc" \
-  'export PATH="$HOME/.bun/bin:$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.opencode/bin:$PATH"' \
-  'SURF tooling PATH'
-ensure_path_line "${HOME}/.zshrc" \
-  'export PATH="$HOME/.bun/bin:$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.opencode/bin:$PATH"' \
-  'SURF tooling PATH'
+# ---------- PATH durability (non-interactive ssh) ----------
+# Interactive shells get bun, cargo, opencode and ~/.local/bin from the managed
+# shellrc/posix.d/05_paths.sh, and zoxide from the managed rc files. This
+# script never appends to ~/.bashrc or ~/.zshrc: both are managed targets, and
+# an append makes the next apply stop at an overwrite prompt.
 # Always-on env snippet for non-interactive ssh
 ENVF="${HOME}/.local/bin/env"
 if [[ -f "$ENVF" ]]; then
@@ -150,18 +140,6 @@ if ! command -v gibo >/dev/null 2>&1; then
     rm -rf "$gibo_tmp"
   else
     log "WARN: could not resolve latest gibo tag"
-  fi
-fi
-
-# Ensure zoxide init lines exist for zsh (cmd Z matches house zshrc)
-if command -v zoxide >/dev/null 2>&1; then
-  if [[ -f "${HOME}/.zshrc" ]] && ! grep -q 'zoxide init' "${HOME}/.zshrc" 2>/dev/null; then
-    printf '\neval "$(zoxide init zsh --cmd Z)"\n' >> "${HOME}/.zshrc"
-    log "appended zoxide init to .zshrc"
-  fi
-  if [[ -f "${HOME}/.bashrc" ]] && ! grep -q 'zoxide init' "${HOME}/.bashrc" 2>/dev/null; then
-    printf '\neval "$(zoxide init bash --cmd z)"\n' >> "${HOME}/.bashrc"
-    log "appended zoxide init to .bashrc"
   fi
 fi
 
