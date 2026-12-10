@@ -15,6 +15,16 @@ if [ -x "$HOME/.local/bin/rg-caffeine" ] \
     exit 0
 fi
 
+# A block-mode idle inhibitor (rg-lock-awake, caffeine) means the machine is
+# meant to keep running while idle. Only idle is honoured here; sleep is never
+# blocked, so the critical-battery action still hibernates.
+if busctl --json=short call org.freedesktop.login1 /org/freedesktop/login1 \
+        org.freedesktop.login1.Manager ListInhibitors 2>/dev/null \
+    | jq -e '[.data[0][] | select((.[0] | split(":") | index("idle")) and .[3] == "block")] | length > 0' \
+        >/dev/null 2>&1; then
+    exit 0
+fi
+
 online=0
 for f in /sys/class/power_supply/A{C,DP}*/online; do
     [ -r "$f" ] || continue

@@ -3,29 +3,28 @@
 #
 # Lock the screen and keep the machine running until it is unlocked.
 #
-# The plain lock ($mod+Escape) leaves the sleep policy alone: on battery the
-# idle ladder hibernates after its last timeout, and closing the lid suspends.
-# That is right for walking away, and wrong when a build, a transfer or a
-# remote session has to keep going behind the lock.
+# The plain lock ($mod+Escape) leaves the idle policy alone: on battery the
+# idle ladder hibernates after its last timeout. That is right for walking
+# away, and wrong when a build, a transfer or a remote session has to keep
+# going behind the lock.
 #
 # This holds one logind block inhibitor for exactly as long as the lock is up:
-#   sleep              suspend / hibernate requests are refused, the idle
-#                      hibernate hook included
-#   idle               logind's own idle action stays off
-#   handle-lid-switch  closing the lid does not suspend
+#   idle  logind's idle action stays off, and rg-idle-hibernate skips its
+#         battery hibernate while it sees this
+# Nothing else is blocked. Closing the lid still suspends, since a closed
+# laptop that keeps running cannot shed its heat; the critical-battery action
+# and an explicit suspend or hibernate still go through, so a lock left
+# running on battery hibernates before the battery runs out.
 # The display still dims and powers off on the idle ladder. Unlocking ends the
 # inhibitor and the normal policy is back; nothing is left to switch off.
 #
 #   rg-lock-awake            lock now and hold the inhibitor
 #   rg-lock-awake --dry-run  print what would run
-#
-# With the lid closed the machine keeps drawing power and making heat. Do not
-# put it in a bag in this state.
 set -eu
 
 lock="${RG_LOCK_AWAKE_LOCK:-$HOME/.local/bin/rg-lockscreen}"
 inhibit="${RG_LOCK_AWAKE_INHIBIT:-systemd-inhibit}"
-what="${RG_LOCK_AWAKE_WHAT:-sleep:idle:handle-lid-switch}"
+what="${RG_LOCK_AWAKE_WHAT:-idle}"
 
 dry_run=0
 case "${1:-}" in
