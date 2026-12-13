@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+{{- if and (eq .chezmoi.os "linux") (eq .chezmoi.hostname "rgx1gen11") }}
+# Inbound reach. sshd is reached only through the userspace tailnet daemons,
+# which hand inbound sessions to loopback, so it listens nowhere else: not on
+# the LAN and not on a public address. No root login, keys only.
+set -euo pipefail
+
+work=$(mktemp -d)
+trap 'rtrash -rf "$work"' EXIT
+
+cat >"$work/sshd" <<'EOF'
+# Managed by chezmoi (run_onchange_after_linux_remote_reach.sh).
+ListenAddress 127.0.0.1
+ListenAddress ::1
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+EOF
+sudo install -D -m 0644 -o root -g root "$work/sshd" /etc/ssh/sshd_config.d/00-rg-remote.conf
+# sshd keeps the first value it reads for a keyword, and this host's main
+# file reads no drop-in directory: the Include goes on its first line.
+include='Include /etc/ssh/sshd_config.d/00-rg-remote.conf'
+if ! sudo grep -qxF "$include" /etc/ssh/sshd_config; then
+    sudo test -e /etc/ssh/sshd_config.pre-rg-remote || sudo cp -p /etc/ssh/sshd_config /etc/ssh/sshd_config.pre-rg-remote
+    sudo sed -i "1i $include" /etc/ssh/sshd_config
+fi
+sudo sshd -t
+if systemctl is-active --quiet sshd.service \
+    && ss -H -ltn | awk '$4 ~ /:22$/ && $4 !~ /^(127\.0\.0\.1|\[::1\]):22$/ { found = 1 } END { exit !found }'; then
+    sudo systemctl restart sshd.service
+fi
+{{- end }}
