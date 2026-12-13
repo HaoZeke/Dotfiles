@@ -140,11 +140,21 @@ res=$(env "${link_env[@]}" RG_CAPTIVE_CURL="$fake_curl_pinned" bash "$SCRIPT" pr
 rg -Fq -- "@192.168.88.1 " "$dig_log" || fail "probe did not fall back to the router"
 printf 'ADDRESS=192.168.88.22\nROUTER=192.168.88.1\nDNS=192.168.88.1 192.168.88.2\n' >"$tmp/leases/7"
 
-# 9. No lease at all: offline, as before.
+# 9. No lease file (iwd holds the lease): the default gateway is asked.
 : >"$curl_log"
-res=$(RG_CAPTIVE_IP="$fake_ip" RG_TEST_CURL_LOG="$curl_log" RG_CAPTIVE_CURL="$fake_curl_pinned" \
-    RG_CAPTIVE_SYS_NET="$tmp/sysnet" RG_CAPTIVE_LEASE_DIR="$tmp/none" bash "$SCRIPT" probe)
-[ "$res" = "offline" ] || fail "expected offline without a lease, got $res"
+: >"$dig_log"
+res=$(env "${link_env[@]}" RG_CAPTIVE_LEASE_DIR="$tmp/none" RG_CAPTIVE_CURL="$fake_curl_pinned" bash "$SCRIPT" probe)
+[ "$res" = "http://portal.hotel.example/login" ] || fail "gateway fallback did not find the portal: $res"
+rg -Fq -- "@192.168.88.1 detectportal.firefox.com A" "$dig_log" || fail "probe did not ask the default gateway"
+
+# 9b. No uplink at all: offline, and nothing is asked.
+no_route="$tmp/ip-none"
+printf '#!/usr/bin/env sh\nexit 0\n' >"$no_route"
+chmod +x "$no_route"
+: >"$dig_log"
+res=$(env "${link_env[@]}" RG_CAPTIVE_IP="$no_route" RG_CAPTIVE_CURL="$fake_curl_pinned" bash "$SCRIPT" probe)
+[ "$res" = "offline" ] || fail "expected offline without an uplink, got $res"
+[ ! -s "$dig_log" ] || fail "a probe without an uplink asked a resolver"
 
 # 10. The throwaway browser resolves through the lease's resolvers.
 if command -v bwrap >/dev/null 2>&1; then

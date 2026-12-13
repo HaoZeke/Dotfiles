@@ -9,8 +9,9 @@
 #
 # This host does not use the resolvers a network hands out, and a portal
 # network answers no other resolver until the login is done. When the probe
-# gets no answer the ordinary way it asks the network's own resolver, taken
-# from the DHCP lease, for that one name. The throwaway browser resolves
+# gets no answer the ordinary way it asks the network's own resolver for that
+# one name: the one in the networkd DHCP lease, or the default gateway where
+# another client holds the lease. The throwaway browser resolves
 # through the same servers. Nothing else on the host changes resolver.
 set -uo pipefail
 
@@ -46,16 +47,31 @@ uplink_iface() {
         }'
 }
 
-# The resolvers the uplink's DHCP lease names, or failing that its router.
+uplink_gateway() {
+    "$IP_BIN" -4 route show default table main 2>/dev/null |
+        awk '$1 == "default" {
+            via = ""; dev = ""
+            for (i = 1; i <= NF; i++) {
+                if ($i == "via") via = $(i + 1)
+                if ($i == "dev") dev = $(i + 1)
+            }
+            if (via != "" && dev !~ /^(rg-|tun|tailscale)/) { print via; exit }
+        }'
+}
+
+# The resolvers of the uplink's network: those in its networkd lease, else
+# the lease's router, else the default gateway (iwd keeps its lease to itself).
 link_dns() {
-    local iface index lease servers
+    local iface index lease servers=""
     iface="$(uplink_iface)"
     [ -n "$iface" ] || return 1
-    index="$(cat "$SYS_NET/$iface/ifindex" 2>/dev/null)" || return 1
+    index="$(cat "$SYS_NET/$iface/ifindex" 2>/dev/null || true)"
     lease="$LEASE_DIR/$index"
-    [ -r "$lease" ] || return 1
-    servers="$(sed -n 's/^DNS=//p' "$lease" | head -1)"
-    [ -n "$servers" ] || servers="$(sed -n 's/^ROUTER=//p' "$lease" | head -1)"
+    if [ -n "$index" ] && [ -r "$lease" ]; then
+        servers="$(sed -n 's/^DNS=//p' "$lease" | head -1)"
+        [ -n "$servers" ] || servers="$(sed -n 's/^ROUTER=//p' "$lease" | head -1)"
+    fi
+    [ -n "$servers" ] || servers="$(uplink_gateway)"
     [ -n "$servers" ] || return 1
     printf '%s\n' "$servers"
 }
