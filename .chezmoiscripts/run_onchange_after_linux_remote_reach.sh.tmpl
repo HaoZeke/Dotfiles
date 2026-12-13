@@ -25,6 +25,18 @@ if ! sudo grep -qxF "$include" /etc/ssh/sshd_config; then
     sudo sed -i "1i $include" /etc/ssh/sshd_config
 fi
 sudo sshd -t
+
+# No name of this host and no looked-up name goes onto the local link.
+cat >"$work/resolved" <<'EOF'
+# Managed by chezmoi (run_onchange_after_linux_remote_reach.sh).
+[Resolve]
+LLMNR=no
+MulticastDNS=no
+EOF
+if ! sudo cmp -s "$work/resolved" /etc/systemd/resolved.conf.d/90-rg-no-link-names.conf; then
+    sudo install -D -m 0644 -o root -g root "$work/resolved" /etc/systemd/resolved.conf.d/90-rg-no-link-names.conf
+    sudo systemctl try-restart systemd-resolved.service
+fi
 if systemctl is-active --quiet sshd.service \
     && ss -H -ltn | awk '$4 ~ /:22$/ && $4 !~ /^(127\.0\.0\.1|\[::1\]):22$/ { found = 1 } END { exit !found }'; then
     sudo systemctl restart sshd.service
