@@ -74,6 +74,155 @@ if systemctl is-active --quiet tailscaled.service \
     && ! pgrep -u rg-work-ts -x tailscaled >/dev/null 2>&1; then
     sudo systemctl restart tailscaled.service
 fi
+# The daemon lives in the Livingston network namespace. It sees loopback,
+# that namespace's own US tunnel and one veth link: no Wi-Fi interface, no
+# LAN address, no ISP prefix, whatever it is asked. The namespace has one
+# default route, the tunnel, so the daemon is fail-closed by construction.
+cat >"$work/nsguard" <<'EOF'
+#!/usr/bin/env bash
+# Mirror the work-service guard into the namespace the work tailnet daemon
+# runs in. nft tables are per namespace: the host's copy of the guard does
+# not see the daemon's sockets there.
+#
+#   rg-work-netns-guard mirror | status     (root)
+set -euo pipefail
+PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/bin
+ns="${RG_WORK_NETNS:-livingston}"
+table="${RG_WORK_GUARD_TABLE:-rg_teachx_connector}"
+
+host_rules() { nft -s list table inet "$table"; }
+ns_rules() { ip netns exec "$ns" nft -s list table inet "$table"; }
+
+case "${1:-}" in
+    mirror)
+        rules="$(host_rules)"
+        ip netns exec "$ns" nft -f - <<NFT
+table inet $table
+delete table inet $table
+$rules
+NFT
+        ;;
+    status)
+        if [ "$(host_rules)" = "$(ns_rules 2>/dev/null)" ]; then
+            echo "guard=mirrored"
+        else
+            echo "guard=differs"
+            exit 1
+        fi
+        ;;
+    *)
+        echo "usage: rg-work-netns-guard mirror|status" >&2
+        exit 2
+        ;;
+esac
+EOF
+cat >"$work/nsguard.service" <<'EOF'
+[Unit]
+Description=Work-service guard inside the work tailnet daemon's namespace
+Requires=rg-teachx-guard.service rg-livingston-netns.service
+After=rg-teachx-guard.service rg-livingston-netns.service
+PartOf=rg-livingston-netns.service
+Before=tailscaled.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/rg-work-netns-guard mirror
+ExecReload=/usr/local/sbin/rg-work-netns-guard mirror
+
+[Install]
+WantedBy=multi-user.target
+EOF
+cat >"$work/nsguard.path" <<'EOF'
+[Unit]
+Description=Mirror the work-service guard again when its addresses change
+
+[Path]
+PathChanged=/var/lib/rg-teachx-guard/addresses.json
+Unit=rg-work-netns-guard-refresh.service
+
+[Install]
+WantedBy=multi-user.target
+EOF
+cat >"$work/nsguard-refresh.service" <<'EOF'
+[Unit]
+Description=Mirror the work-service guard into the daemon's namespace
+After=rg-teachx-guard.service
+
+[Service]
+Type=oneshot
+# The address file is written before the host table is replaced.
+ExecStartPre=/usr/bin/sleep 2
+ExecStart=/usr/local/sbin/rg-work-netns-guard mirror
+EOF
+cat >"$work/nsdropin" <<'EOF'
+# The daemon runs inside the Livingston network namespace and resolves names
+# through that namespace's resolvers.
+[Unit]
+Requires=rg-livingston-netns.service rg-work-netns-guard.service
+After=rg-livingston-netns.service rg-work-netns-guard.service
+PartOf=rg-livingston-netns.service
+StartLimitIntervalSec=0
+
+[Service]
+NetworkNamespacePath=/run/netns/livingston
+BindReadOnlyPaths=/etc/netns/livingston/resolv.conf:/etc/resolv.conf
+BindReadOnlyPaths=/etc/netns/livingston/nsswitch.conf:/etc/nsswitch.conf
+RestartSec=5
+EOF
+# The daemon's two proxy ports listen on the namespace's loopback. The host
+# keeps the same two loopback addresses and hands each connection over.
+for pair in socks:1056 http:1057; do
+    name=${pair%%:*}
+    port=${pair##*:}
+    cat >"$work/rg-work-$name.socket" <<EOF
+[Unit]
+Description=Host loopback port $port of the work tailnet daemon
+
+[Socket]
+ListenStream=127.0.0.1:$port
+
+[Install]
+WantedBy=sockets.target
+EOF
+    cat >"$work/rg-work-$name.service" <<EOF
+[Unit]
+Description=Hand host loopback port $port to the work tailnet daemon's namespace
+Requires=tailscaled.service rg-work-$name.socket
+After=tailscaled.service rg-work-$name.socket
+PartOf=rg-livingston-netns.service tailscaled.service
+
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd 127.0.0.1:$port
+NetworkNamespacePath=/run/netns/livingston
+DynamicUser=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+EOF
+done
+sudo install -D -m 0755 -o root -g root "$work/nsguard" /usr/local/sbin/rg-work-netns-guard
+sudo install -D -m 0644 -o root -g root "$work/nsguard.service" /etc/systemd/system/rg-work-netns-guard.service
+sudo install -D -m 0644 -o root -g root "$work/nsguard.path" /etc/systemd/system/rg-work-netns-guard.path
+sudo install -D -m 0644 -o root -g root "$work/nsguard-refresh.service" /etc/systemd/system/rg-work-netns-guard-refresh.service
+for unit in rg-work-socks.socket rg-work-socks.service rg-work-http.socket rg-work-http.service; do
+    sudo install -D -m 0644 -o root -g root "$work/$unit" "/etc/systemd/system/$unit"
+done
+moved=1
+sudo cmp -s "$work/nsdropin" /etc/systemd/system/tailscaled.service.d/50-rg-work-netns.conf || moved=0
+sudo install -D -m 0644 -o root -g root "$work/nsdropin" /etc/systemd/system/tailscaled.service.d/50-rg-work-netns.conf
+sudo systemctl daemon-reload
+sudo systemctl enable --now rg-work-netns-guard.service rg-work-netns-guard.path
+sudo systemctl reload rg-work-netns-guard.service
+if [ "$moved" -eq 0 ]; then
+    # The daemon holds the two host ports until it stops.
+    sudo systemctl stop tailscaled.service
+    sudo systemctl enable --now rg-work-socks.socket rg-work-http.socket
+    sudo systemctl start tailscaled.service
+else
+    sudo systemctl enable --now rg-work-socks.socket rg-work-http.socket
+fi
 # No work-tailnet peer reaches a local service through the daemon.
 if systemctl is-active --quiet tailscaled.service; then
     sudo tailscale --socket=/run/tailscale/tailscaled.sock set --shields-up=true --ssh=false
