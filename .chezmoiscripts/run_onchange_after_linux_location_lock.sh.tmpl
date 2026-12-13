@@ -7,6 +7,8 @@ echo "chezmoi: rg-location-lock is not unsealed yet; skipping the location lock"
 exit 0
 {{- else }}
 # location-lock-sha256: {{ include $helper | sha256sum }}
+# wifi-fence-loader-sha256: {{ include (joinPath .chezmoi.sourceDir "dot_local/bin/executable_rg-wifi-fence") | sha256sum }}
+# wifi-fence-object-sha256: {{ include (joinPath .chezmoi.sourceDir "dot_local/share/rg-wifi-fence/rg-wifi-fence.bpf.o") | sha256sum }}
 # Pin the system location service to a persona address and keep it pinned.
 # GeoClue is D-Bus activated and its stock sources place the host by Wi-Fi and
 # address. The root copy of the helper is the only writer of that state; a
@@ -62,5 +64,80 @@ sudo install -D -m 0644 -o root -g root "$work/path" /etc/systemd/system/rg-loca
 sudo systemctl daemon-reload
 sudo /usr/local/sbin/rg-location-lock reassert
 sudo systemctl enable --now rg-location-lock.service rg-location-lock.path
+
+# Wi-Fi fence. The location service is not the only thing that can place the
+# host: the kernel gives any user the access point list (nl80211, wireless
+# extensions) and the gateway's hardware address (neighbour table), and iwd
+# gives the same list over the system bus. BPF LSM programs refuse the kernel
+# routes to every uid from 1000 up; a bus policy refuses iwd to this user.
+# Root is exempt, so sudo iw and sudo iwctl keep working.
+sudo install -D -m 0644 -o root -g root "$HOME/.local/share/rg-wifi-fence/rg-wifi-fence.bpf.o" /usr/local/lib/rg-wifi-fence/rg-wifi-fence.bpf.o
+sudo install -D -m 0755 -o root -g root "$HOME/.local/bin/rg-wifi-fence" /usr/local/sbin/rg-wifi-fence
+if ! sudo test -e /etc/rg-wifi-fence.mode; then
+    printf 'enforce\n' >"$work/mode"
+    sudo install -m 0644 -o root -g root "$work/mode" /etc/rg-wifi-fence.mode
+fi
+
+cat >"$work/fence-service" <<'EOF'
+[Unit]
+Description=Refuse users the access point list and the gateway hardware address (BPF LSM)
+Documentation=file:///usr/local/sbin/rg-wifi-fence
+After=local-fs.target
+Before=systemd-user-sessions.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/rg-wifi-fence load
+ExecReload=/usr/local/sbin/rg-wifi-fence refresh
+
+[Install]
+WantedBy=multi-user.target
+EOF
+cat >"$work/fence-refresh" <<'EOF'
+[Unit]
+Description=Re-resolve the nl80211 family id for the Wi-Fi fence
+After=rg-wifi-fence.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/rg-wifi-fence refresh
+EOF
+cat >"$work/fence-udev" <<'EOF'
+# A wireless device arriving can mean cfg80211 registered nl80211 again
+# under another family id.
+ACTION=="add", SUBSYSTEM=="ieee80211", TAG+="systemd", ENV{SYSTEMD_WANTS}+="rg-wifi-fence-refresh.service"
+EOF
+cat >"$work/fence-dbus" <<'EOF'
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <!-- iwd hands its access point list to wheel and network. A user policy
+       is read after the group ones, so this refusal wins. -->
+  <policy user="{{ .chezmoi.username }}">
+    <deny send_destination="net.connman.iwd"/>
+  </policy>
+</busconfig>
+EOF
+cat >"$work/fence-iwd-log" <<'EOF'
+# Keep access point hardware addresses out of the journal, which wheel reads.
+# Read at the next start of iwd.
+[Service]
+LogFilterPatterns=~([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}
+EOF
+sudo install -D -m 0644 -o root -g root "$work/fence-service" /etc/systemd/system/rg-wifi-fence.service
+sudo install -D -m 0644 -o root -g root "$work/fence-refresh" /etc/systemd/system/rg-wifi-fence-refresh.service
+sudo install -D -m 0644 -o root -g root "$work/fence-udev" /etc/udev/rules.d/90-rg-wifi-fence.rules
+sudo install -D -m 0644 -o root -g root "$work/fence-dbus" /etc/dbus-1/system.d/rg-wifi-fence-iwd.conf
+sudo install -D -m 0644 -o root -g root "$work/fence-iwd-log" /etc/systemd/system/iwd.service.d/10-rg-wifi-fence.conf
+sudo systemctl daemon-reload
+sudo udevadm control --reload
+if systemctl is-active --quiet dbus-broker.service; then
+    sudo systemctl reload dbus-broker.service
+else
+    sudo systemctl reload dbus.service
+fi
+sudo systemctl enable rg-wifi-fence.service
+sudo /usr/local/sbin/rg-wifi-fence load
 {{- end }}
 {{- end }}
