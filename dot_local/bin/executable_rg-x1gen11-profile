@@ -53,6 +53,16 @@ sys_path() {
     printf '%s%s\n' "$SYSFS_ROOT" "$1"
 }
 
+# Wireless interface names from sysfs. nl80211 does not list interfaces
+# to an ordinary user on a host with the Wi-Fi fence.
+wifi_ifaces() {
+    local d
+    for d in "$(sys_path /class/net)"/*/wireless; do
+        [ -d "$d" ] && basename "$(dirname "$d")"
+    done
+    return 0
+}
+
 proc_path() {
     printf '%s%s\n' "$PROC_ROOT" "$1"
 }
@@ -737,7 +747,7 @@ write_if_path /sys/module/iwlwifi/parameters/power_save "$iwl" iwlwifi_power_sav
 if [ ! -w /sys/module/iwlwifi/parameters/power_save ] && command -v iw >/dev/null 2>&1; then
     case "$iwl" in Y) iw_ps=on ;; N) iw_ps=off ;; *) iw_ps= ;; esac
     if [ -n "$iw_ps" ]; then
-        for wdev in $(iw dev 2>/dev/null | awk '/Interface/ { print $2 }'); do
+        for wdev in $(wifi_ifaces); do
             $SUDO iw dev "$wdev" set power_save "$iw_ps" 2>/dev/null || true
         done
     fi
@@ -865,7 +875,7 @@ profile_policy_check() {
     if [ -e "$path" ] && [ ! -w "$path" ] && command -v iw >/dev/null 2>&1; then
         # Read-only module parameter: the interface state is the live value.
         live=
-        for wdev in $(iw dev 2>/dev/null | awk '/Interface/ { print $2 }'); do
+        for wdev in $(wifi_ifaces); do
             case "$(iw dev "$wdev" get power_save 2>/dev/null)" in
                 *": on") live=Y ;;
                 *": off") live=N ;;
