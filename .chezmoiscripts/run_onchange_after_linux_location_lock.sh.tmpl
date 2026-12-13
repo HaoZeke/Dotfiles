@@ -1,16 +1,66 @@
 #!/usr/bin/env bash
 {{- if and (eq .chezmoi.os "linux") (has .chezmoi.hostname (list "rgx1gen11" "rglat5340")) }}
-{{- $helper := joinPath .chezmoi.sourceDir "dot_local/bin/executable_rg-livingston-profile" }}
+{{- $helper := joinPath .chezmoi.sourceDir "dot_local/bin/executable_rg-location-lock" }}
 {{- if not (stat $helper) }}
 # The helper is sealed; this renders again with its hash once it is unsealed.
-echo "chezmoi: rg-livingston-profile is not unsealed yet; skipping the location lock" >&2
+echo "chezmoi: rg-location-lock is not unsealed yet; skipping the location lock" >&2
 exit 0
 {{- else }}
-# location-profile-sha256: {{ include $helper | sha256sum }}
-# Pin the system location service to the US profile coordinates. GeoClue is
-# D-Bus activated and its stock sources place the host by Wi-Fi and address.
+# location-lock-sha256: {{ include $helper | sha256sum }}
+# Pin the system location service to a persona address and keep it pinned.
+# GeoClue is D-Bus activated and its stock sources place the host by Wi-Fi and
+# address. The root copy of the helper is the only writer of that state; a
+# path unit re-asserts it when the files change and a oneshot does at boot.
 set -euo pipefail
 
-RG_LIVINGSTON_NO_NOTIFY=1 "$HOME/.local/bin/rg-livingston-profile" lock-location
+sudo install -D -m 0755 -o root -g root "$HOME/.local/bin/rg-location-lock" /usr/local/sbin/rg-location-lock
+
+work=$(mktemp -d)
+trap 'rtrash -f "$work"' EXIT
+
+cat >"$work/sudoers" <<'EOF'
+# Switch the pinned location persona. Fixed arguments only.
+{{ .chezmoi.username }} ALL=(root) NOPASSWD: /usr/local/sbin/rg-location-lock set us, /usr/local/sbin/rg-location-lock set nl, /usr/local/sbin/rg-location-lock set is
+EOF
+sudo visudo -cf "$work/sudoers" >/dev/null
+sudo install -D -m 0440 -o root -g root "$work/sudoers" /etc/sudoers.d/rg-location-lock
+
+cat >"$work/service" <<'EOF'
+[Unit]
+Description=Re-assert the pinned system location (GeoClue static source and network fence)
+Documentation=file:///usr/local/sbin/rg-location-lock
+StartLimitIntervalSec=30
+StartLimitBurst=10
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/rg-location-lock reassert
+ProtectHome=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+cat >"$work/path" <<'EOF'
+[Unit]
+Description=Watch the pinned system location files
+
+[Path]
+PathChanged=/etc/geolocation
+PathChanged=/etc/rg-location-lock.persona
+PathChanged=/etc/geoclue/conf.d/90-rg-location-lock.conf
+PathChanged=/etc/systemd/system/geoclue.service.d/10-rg-location-lock.conf
+PathChanged=/etc/firefox/policies/policies.json
+Unit=rg-location-lock.service
+
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo install -D -m 0644 -o root -g root "$work/service" /etc/systemd/system/rg-location-lock.service
+sudo install -D -m 0644 -o root -g root "$work/path" /etc/systemd/system/rg-location-lock.path
+sudo systemctl daemon-reload
+sudo /usr/local/sbin/rg-location-lock reassert
+sudo systemctl enable --now rg-location-lock.service rg-location-lock.path
 {{- end }}
 {{- end }}
