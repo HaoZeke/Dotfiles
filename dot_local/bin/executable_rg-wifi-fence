@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# rg-wifi-fence: load and steer the BPF LSM programs that keep ordinary
+# users away from access point lists, the associated access point, and the
+# gateway's hardware address. Root only, except `status`.
+#
+#   rg-wifi-fence load              load and attach; mode from /etc/rg-wifi-fence.mode
+#   rg-wifi-fence mode audit|enforce   record the mode and apply it
+#   rg-wifi-fence refresh           re-resolve the nl80211 family id, keep the mode
+#   rg-wifi-fence hits              what was refused (or would be), per program name
+#   rg-wifi-fence status            mode=M links=N nl80211=ok|stale; exit 0 when enforcing and current
+#   rg-wifi-fence unload            detach everything
+set -euo pipefail
+PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/bin
+
+pin=/sys/fs/bpf/rg-wifi-fence
+obj=/usr/local/lib/rg-wifi-fence/rg-wifi-fence.bpf.o
+mode_file=/etc/rg-wifi-fence.mode
+state_file=/run/rg-wifi-fence.state
+min_uid=1000
+
+die() { printf 'rg-wifi-fence: %s\n' "$*" >&2; exit 1; }
+need_root() { [ "$(id -u)" -eq 0 ] || die "$1 needs root"; }
+
+recorded_mode() {
+    local m=audit
+    [ -r "$mode_file" ] && m="$(head -n1 "$mode_file")"
+    case "$m" in enforce|audit) printf '%s\n' "$m" ;; *) printf 'audit\n' ;; esac
+}
+
+# 0 when the family is not registered; the programs then refuse every
+# generic netlink family but the controller.
+family_id() {
+    local id
+    id="$(genl ctrl get name nl80211 2>/dev/null | awk '$1 == "ID:" { print $2; exit }' || true)"
+    printf '%d\n' "${id:-0}"
+}
+
+le32() {
+    local v="$1"
+    printf '%02x %02x %02x %02x' $((v & 255)) $(((v >> 8) & 255)) $(((v >> 16) & 255)) $(((v >> 24) & 255))
+}
+
+write_cfg() {
+    local mode="$1" enforce=0 id
+    [ "$mode" = enforce ] && enforce=1
+    id="$(family_id)"
+    # shellcheck disable=SC2046
+    bpftool map update pinned "$pin/maps/cfg" key hex 00 00 00 00 \
+        value hex $(le32 "$enforce") $(le32 "$id") $(le32 "$min_uid")
+    printf 'mode=%s nl80211_id=%s\n' "$mode" "$id" >"$state_file"
+    chmod 0644 "$state_file"
+}
+
+loaded() { [ -d "$pin/prog" ] && [ -e "$pin/maps/cfg" ]; }
+
+unload() {
+    local f
+    [ -d "$pin" ] || return 0
+    for f in "$pin"/prog/* "$pin"/maps/*; do
+        [ -e "$f" ] && unlink "$f"
+    done
+    rmdir "$pin/prog" "$pin/maps" "$pin" 2>/dev/null || true
+    printf 'mode=unloaded nl80211_id=0\n' >"$state_file"
+}
+
+load() {
+    [ -r "$obj" ] || die "missing $obj"
+    if loaded; then
+        write_cfg "$(recorded_mode)"
+        return 0
+    fi
+    unload
+    mkdir -p "$pin/maps"
+    bpftool prog loadall "$obj" "$pin/prog" autoattach pinmaps "$pin/maps"
+    write_cfg "$(recorded_mode)"
+}
+
+status() {
+    local mode=unloaded id=0 now links=0 fam=stale
+    if [ -r "$state_file" ]; then
+        mode="$(sed -n 's/^mode=\([a-z]*\) .*/\1/p' "$state_file")"
+        id="$(sed -n 's/.* nl80211_id=\([0-9]*\)$/\1/p' "$state_file")"
+    fi
+    now="$(family_id)"
+    [ "$now" = "${id:-0}" ] && [ "$now" != 0 ] && fam=ok
+    if [ "$(id -u)" -eq 0 ] && [ -d "$pin/prog" ]; then
+        links="$(find "$pin/prog" -mindepth 1 -maxdepth 1 | wc -l)"
+    else
+        links="$(bpftool link show 2>/dev/null | grep -c 'fence_' || true)"
+        [ "$links" != 0 ] || links=unknown
+    fi
+    printf 'mode=%s links=%s nl80211=%s\n' "${mode:-unloaded}" "$links" "$fam"
+    [ "$mode" = enforce ] && [ "$fam" = ok ]
+}
+
+hits() {
+    bpftool -j map dump pinned "$pin/maps/hits" | python3 -I -c '
+import json, sys
+names = ["nl80211", "genl-unknown-family", "genl-multicast", "neighbour-table", "wireless-ioctl", "proc-net-arp", "netlink-batch"]
+rows = []
+for e in json.load(sys.stdin):
+    k = e.get("formatted", {}).get("key") or {}
+    v = e.get("formatted", {}).get("value")
+    if not k:
+        continue
+    comm = k["comm"] if isinstance(k["comm"], str) else bytes(k["comm"]).split(b"\0")[0].decode("ascii", "replace")
+    rows.append((names[k["reason"]] if k["reason"] < len(names) else str(k["reason"]), comm, v))
+for reason, comm, n in sorted(rows):
+    print(f"{reason:22} {comm:16} {n}")
+'
+}
+
+case "${1:-}" in
+    load) need_root load; load; status || true ;;
+    refresh) need_root refresh; loaded || load; write_cfg "$(recorded_mode)"; status || true ;;
+    mode)
+        need_root mode
+        case "${2:-}" in audit|enforce) ;; *) die "mode takes audit or enforce" ;; esac
+        printf '%s\n' "$2" >"$mode_file"
+        loaded || load
+        write_cfg "$2"
+        status || true
+        ;;
+    hits) need_root hits; loaded || die "not loaded"; hits ;;
+    status) status ;;
+    unload) need_root unload; unload; status || true ;;
+    *) die "usage: rg-wifi-fence load|mode audit|enforce|refresh|hits|status|unload" ;;
+esac
