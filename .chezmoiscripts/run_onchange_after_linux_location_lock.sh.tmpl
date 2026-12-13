@@ -176,11 +176,19 @@ if sudo journalctl --namespace=kernel -k -q -n 1 --no-pager | grep -q .; then
     # What the main journal already holds stays readable to wheel until it
     # is archived; archived system files then lose the wheel entry.
     sudo journalctl --rotate
-    sudo find "/var/log/journal/$(cat /etc/machine-id)" -maxdepth 1 -name 'system@*.journal' -exec setfacl -x g:wheel {} +
+    sudo find "/var/log/journal/$(cat /etc/machine-id)" -maxdepth 1 -name 'system@*.journal*' -exec setfacl -x g:wheel {} +
 else
     echo "chezmoi: the kernel journal namespace reads nothing; the main journal keeps the kernel log" >&2
     sudo unlink /etc/systemd/journald.conf.d/90-rg-wifi-fence.conf
     exit 1
 fi
 {{- end }}
+
+# Persona launches carry a proxy auto-config as one data: URL argument,
+# longer than firejail's default limit for a single argument.
+if [ -f /etc/firejail/firejail.config ] && ! grep -qx 'arg-max-len 131072' /etc/firejail/firejail.config; then
+    sudo sed -i -E '/^[[:space:]]*arg-max-len[[:space:]]/d' /etc/firejail/firejail.config
+    printf 'arg-max-len 131072\n' | sudo tee -a /etc/firejail/firejail.config >/dev/null
+fi
+
 {{- end }}
