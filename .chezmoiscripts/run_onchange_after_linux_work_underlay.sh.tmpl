@@ -45,6 +45,24 @@ User=rg-work-ts
 Environment=TS_DEBUG_OMIT_LOCAL_ADDRS=true TS_DEBUG_DISABLE_PORTMAP=true
 ExecStopPost=
 EOF
+cat >"$work/refresh" <<'EOF'
+[Unit]
+Description=Re-key the work tailnet kill switch to the US tunnel's current port
+After=rg-work-underlay.service
+
+[Service]
+Type=oneshot
+# The interface exists before its port is set.
+ExecStart=/bin/sh -c 'for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do p=$(wg show rg-us-egress-wg listen-port 2>/dev/null); [ "$${p:-0}" != 0 ] && break; sleep 1; done; exec /usr/local/sbin/rg-work-underlay up'
+EOF
+cat >"$work/udev" <<'EOF'
+# A tunnel interface that comes back has a new source port; until the kill
+# switch learns it, the work tailnet daemon is shut in.
+ACTION=="add", SUBSYSTEM=="net", KERNEL=="rg-us-egress-wg", TAG+="systemd", ENV{SYSTEMD_WANTS}+="rg-work-underlay-refresh.service"
+EOF
+sudo install -D -m 0644 -o root -g root "$work/refresh" /etc/systemd/system/rg-work-underlay-refresh.service
+sudo install -D -m 0644 -o root -g root "$work/udev" /etc/udev/rules.d/90-rg-work-underlay.rules
+sudo udevadm control --reload
 sudo install -D -m 0644 -o root -g root "$work/sysusers" /etc/sysusers.d/rg-work-ts.conf
 sudo systemd-sysusers /etc/sysusers.d/rg-work-ts.conf
 sudo install -D -m 0644 -o root -g root "$work/unit" /etc/systemd/system/rg-work-underlay.service
@@ -52,7 +70,8 @@ sudo install -D -m 0644 -o root -g root "$work/dropin" /etc/systemd/system/tails
 sudo systemctl daemon-reload
 sudo systemctl enable --now rg-work-underlay.service
 sudo systemctl reload rg-work-underlay.service
-if systemctl is-active --quiet tailscaled.service; then
+if systemctl is-active --quiet tailscaled.service \
+    && ! pgrep -u rg-work-ts -x tailscaled >/dev/null 2>&1; then
     sudo systemctl restart tailscaled.service
 fi
 {{- end }}
