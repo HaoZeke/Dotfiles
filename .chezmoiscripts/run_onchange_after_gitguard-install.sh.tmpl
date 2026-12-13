@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+{{- if eq .chezmoi.os "linux" }}
+# Keep gitguard built from ~/Git/Github/gitguard without compiling on a
+# laptop. rgam5terra builds inside Slurm and records the source hash beside
+# the binary; every other host copies that binary only when the recorded hash
+# matches its own source. The names git, gh, glab, lab and tea in ~/.local/bin
+# link to it.
+#
+{{- $guardSrc := printf "%s/Git/Github/gitguard" .chezmoi.homeDir }}
+# HEAD stamp (updates on apply): {{ if stat (joinPath $guardSrc ".git") }}{{ output "git" "-C" $guardSrc "rev-parse" "HEAD" | trim }}{{ else }}no-checkout{{ end }}
+
+set -euo pipefail
+
+SRC="$HOME/Git/Github/gitguard"
+BIN="$HOME/.local/bin/gitguard"
+STAMP="$HOME/.local/state/gitguard/built-from.sha256"
+
+if [ ! -d "$SRC" ]; then
+    echo "chezmoi: gitguard source missing at $SRC; skipping install." >&2
+    echo "  git clone git@github.com:HaoZeke/gitguard.git $SRC" >&2
+    exit 0
+fi
+
+want=$(cd "$SRC" && cat Cargo.toml Cargo.lock $(find src -type f | LC_ALL=C sort) | sha256sum | cut -d' ' -f1)
+have=$(cat "$STAMP" 2>/dev/null || true)
+mkdir -p "$(dirname "$STAMP")" "$(dirname "$BIN")"
+
+if [ -x "$BIN" ] && [ "$have" = "$want" ]; then
+    :
+{{- if eq .chezmoi.hostname "rgam5terra" }}
+elif ! command -v cargo >/dev/null 2>&1 || ! command -v srun >/dev/null 2>&1; then
+    echo "chezmoi: cargo or srun missing; gitguard left at its current build." >&2
+else
+    echo "chezmoi: building gitguard inside Slurm ..."
+    if SLURM_CONF=/etc/slurm-llnl/slurm.conf srun -p cpu -c 4 --mem=4G -t 15 --immediate=120 \
+        -J gitguard-build \
+        cargo install --path "$SRC" --root "$HOME/.local" --force --locked -j 4; then
+        printf '%s\n' "$want" >"$STAMP"
+    else
+        echo "chezmoi: gitguard build did not run or failed; retried on the next apply." >&2
+    fi
+{{- else }}
+else
+    # Laptops never compile: copy the binary rg.terra built from this source.
+    # The copy lands beside the target and is renamed over it, so a running
+    # git or gh never sees a half-written wrapper.
+    tmp=$(mktemp -d "$(dirname "$BIN")/.gitguard.XXXXXX")
+    trap 'rm -rf "$tmp"' EXIT
+    terra_has=$(ssh -o BatchMode=yes -o ConnectTimeout=10 rg.terra \
+        'cat ~/.local/state/gitguard/built-from.sha256' 2>/dev/null || true)
+    if [ "$terra_has" != "$want" ]; then
+        echo "chezmoi: rg.terra has no gitguard built from this source yet;" \
+            "apply there first. Keeping the current binary." >&2
+    elif scp -q -o BatchMode=yes -o ConnectTimeout=10 rg.terra:.local/bin/gitguard "$tmp/gitguard"; then
+        chmod 0755 "$tmp/gitguard"
+        mv -f "$tmp/gitguard" "$BIN"
+        printf '%s\n' "$want" >"$STAMP"
+        echo "chezmoi: gitguard updated from rg.terra's build."
+    else
+        echo "chezmoi: could not copy gitguard from rg.terra; retried on the next apply." >&2
+    fi
+{{- end }}
+fi
+
+# The wrapper answers to these names. A name that is a regular file is some
+# other program and is left alone.
+if [ -x "$BIN" ]; then
+    for name in git gh glab lab tea; do
+        link="$(dirname "$BIN")/$name"
+        if [ -L "$link" ] || [ ! -e "$link" ]; then
+            ln -sfn "$BIN" "$link"
+        else
+            echo "chezmoi: $link is a regular file; not linked to gitguard." >&2
+        fi
+    done
+fi
+{{- end }}
