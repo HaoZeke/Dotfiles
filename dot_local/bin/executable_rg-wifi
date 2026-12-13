@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Join, list and forget Wi-Fi networks.
+#
+# The Wi-Fi fence keeps the login user away from the wireless daemon, and
+# the scan list names the neighbourhood, so every command here runs as root
+# behind the password. Networks already known reconnect without it.
+#
+#   rg-wifi list                 scan and show the networks in range
+#   rg-wifi join NAME            connect; asks for the passphrase when needed
+#   rg-wifi join-hidden NAME     the same for a network that hides its name
+#   rg-wifi status               the current connection
+#   rg-wifi known                the networks this machine remembers
+#   rg-wifi forget NAME          drop a remembered network
+set -euo pipefail
+
+if [ "$(id -u)" -ne 0 ]; then
+    exec sudo /usr/local/sbin/rg-wifi "$@"
+fi
+PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/bin
+
+usage() {
+    sed -n '8,13s/^# \{0,3\}//p' "$0" >&2
+    exit 2
+}
+
+iface() {
+    local d
+    for d in /sys/class/net/*/wireless; do
+        [ -d "$d" ] || continue
+        d=${d%/wireless}
+        printf '%s\n' "${d##*/}"
+        return 0
+    done
+    echo "rg-wifi: no wireless interface" >&2
+    return 1
+}
+
+scan() {
+    # A scan already under way is refused; its results serve as well.
+    iwctl station "$1" scan >/dev/null 2>&1 || true
+    sleep 4
+}
+
+joined() {
+    # The fence keeps a table of wireless links; a new association changes it.
+    systemctl start rg-wifi-fence-refresh.service >/dev/null 2>&1 || true
+    iwctl station "$1" show | grep -E 'State|Connected network' || true
+}
+
+cmd="${1:-}"
+case "$cmd" in
+    list)
+        [ $# -eq 1 ] || usage
+        dev="$(iface)"
+        scan "$dev"
+        iwctl station "$dev" get-networks
+        ;;
+    join|join-hidden)
+        [ $# -eq 2 ] || usage
+        dev="$(iface)"
+        scan "$dev"
+        if [ "$cmd" = join ]; then
+            iwctl station "$dev" connect "$2"
+        else
+            iwctl station "$dev" connect-hidden "$2"
+        fi
+        joined "$dev"
+        ;;
+    status)
+        [ $# -eq 1 ] || usage
+        iwctl station "$(iface)" show
+        ;;
+    known)
+        [ $# -eq 1 ] || usage
+        iwctl known-networks list
+        ;;
+    forget)
+        [ $# -eq 2 ] || usage
+        iwctl known-networks "$2" forget
+        ;;
+    *)
+        usage
+        ;;
+esac
