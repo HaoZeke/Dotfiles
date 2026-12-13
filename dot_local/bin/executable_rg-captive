@@ -6,6 +6,12 @@
 #   rg-captive browser [URL]  open a throwaway bwrap-sandboxed browser on wlan0
 #                             while keeping Houston/Livingston/Iceland fail-closed
 #   rg-captive install        enable the 2-minute user timer
+#
+# This host does not use the resolvers a network hands out, and a portal
+# network answers no other resolver until the login is done. When the probe
+# gets no answer the ordinary way it asks the network's own resolver, taken
+# from the DHCP lease, for that one name. The throwaway browser resolves
+# through the same servers. Nothing else on the host changes resolver.
 set -uo pipefail
 
 PROBE="${RG_CAPTIVE_PROBE:-http://detectportal.firefox.com/success.txt}"
@@ -14,7 +20,13 @@ UA="Mozilla/5.0 (X11; Linux x86_64) rg-captive"
 CURL_BIN="${RG_CAPTIVE_CURL:-curl}"
 IP_BIN="${RG_CAPTIVE_IP:-ip}"
 BWRAP_BIN="${RG_CAPTIVE_BWRAP:-bwrap}"
+DIG_BIN="${RG_CAPTIVE_DIG:-dig}"
+LEASE_DIR="${RG_CAPTIVE_LEASE_DIR:-/run/systemd/netif/leases}"
+SYS_NET="${RG_CAPTIVE_SYS_NET:-/sys/class/net}"
 DRY_RUN="${RG_CAPTIVE_DRY_RUN:-0}"
+# The shared /tmp carries a per-user quota; the runtime directory does not.
+SCRATCH_BASE="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}"
+USE_LINK_DNS=0
 
 log() { printf 'rg-captive: %s\n' "$*" >&2; }
 
@@ -34,18 +46,75 @@ uplink_iface() {
         }'
 }
 
-curl_uplink() {
-    local iface
+# The resolvers the uplink's DHCP lease names, or failing that its router.
+link_dns() {
+    local iface index lease servers
     iface="$(uplink_iface)"
+    [ -n "$iface" ] || return 1
+    index="$(cat "$SYS_NET/$iface/ifindex" 2>/dev/null)" || return 1
+    lease="$LEASE_DIR/$index"
+    [ -r "$lease" ] || return 1
+    servers="$(sed -n 's/^DNS=//p' "$lease" | head -1)"
+    [ -n "$servers" ] || servers="$(sed -n 's/^ROUTER=//p' "$lease" | head -1)"
+    [ -n "$servers" ] || return 1
+    printf '%s\n' "$servers"
+}
+
+# One IPv4 address for a name, asked of the network's own resolver.
+resolve_on_link() {
+    local host="$1" server address
+    command -v "$DIG_BIN" >/dev/null 2>&1 || return 1
+    for server in $(link_dns); do
+        address="$("$DIG_BIN" +short +tries=1 +time=2 "@$server" "$host" A 2>/dev/null |
+            grep -m1 -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$')" || continue
+        printf '%s\n' "$address"
+        return 0
+    done
+    return 1
+}
+
+# The URL is the last argument.
+curl_uplink() {
+    local iface url scheme host port address
+    local -a pin=()
+    iface="$(uplink_iface)"
+    if [ "$USE_LINK_DNS" -eq 1 ] && [ $# -gt 0 ]; then
+        url="${!#}"
+        scheme="${url%%://*}"
+        host="$(printf '%s' "$url" | sed -E 's#^[a-z]+://([^/:?]+).*#\1#')"
+        port="$(printf '%s' "$url" | sed -nE 's#^[a-z]+://[^/:?]+:([0-9]+).*#\1#p')"
+        if [ -z "$port" ]; then
+            case "$scheme" in https) port=443 ;; *) port=80 ;; esac
+        fi
+        case "$host" in
+            *[!0-9.]*)
+                if address="$(resolve_on_link "$host")"; then
+                    pin=(--resolve "$host:$port:$address")
+                fi
+                ;;
+        esac
+    fi
     if [ -n "$iface" ]; then
-        "$CURL_BIN" --noproxy '*' --interface "$iface" "$@"
+        "$CURL_BIN" --noproxy '*' --interface "$iface" "${pin[@]}" "$@"
     else
-        "$CURL_BIN" --noproxy '*' "$@"
+        "$CURL_BIN" --noproxy '*' "${pin[@]}" "$@"
     fi
 }
 
 # Prints "online", "offline", or the portal URL the probe was redirected to.
+# No answer the ordinary way is asked again through the network's resolver,
+# which stays in use for the rest of this run.
 probe() {
+    local state
+    state="$(probe_once)"
+    if [ "$state" = offline ] && [ "$USE_LINK_DNS" -eq 0 ] && link_dns >/dev/null 2>&1; then
+        USE_LINK_DNS=1
+        state="$(probe_once)"
+    fi
+    printf '%s\n' "$state"
+}
+
+probe_once() {
     local out code url body api_json
     if [ -n "$RFC8908_API" ]; then
         api_json="$(curl_uplink -fsS -m 5 -H 'Accept: application/captive+json' "$RFC8908_API" 2>/dev/null || true)"
@@ -55,7 +124,7 @@ probe() {
         fi
     fi
 
-    body="$(mktemp "${TMPDIR:-/tmp}/rg-captive-body.XXXXXX")" || { echo offline; return; }
+    body="$(mktemp "$SCRATCH_BASE/rg-captive-body.XXXXXX")" || { echo offline; return; }
     out="$(curl_uplink -s -m 8 -A "$UA" -o "$body" -w '%{http_code} %{redirect_url}' "$PROBE" 2>/dev/null)" || {
         rm -f "$body"
         echo offline
@@ -127,7 +196,8 @@ cleanup_dir() {
 
 open_sandboxed_browser() {
     local target_url="${1:-}" state browser_bin scratch runtime_dir wayland_sock
-    local -a bwrap_cmd browser_cmd
+    local servers server resolv_target
+    local -a bwrap_cmd browser_cmd resolv_bind=()
     if [ -z "$target_url" ]; then
         state="$(probe)"
         case "$state" in
@@ -154,6 +224,15 @@ open_sandboxed_browser() {
     scratch="$(mktemp -d "${runtime_dir}/rg-captive-sandbox.XXXXXX" 2>/dev/null || mktemp -d "/tmp/rg-captive-sandbox.XXXXXX")"
     mkdir -p "$scratch/home" "$scratch/profile"
 
+    # The browser asks the network's own resolver: a portal answers no other.
+    if servers="$(link_dns)"; then
+        for server in $servers; do
+            printf 'nameserver %s\n' "$server"
+        done >"$scratch/resolv.conf"
+        resolv_target="$(readlink -f /etc/resolv.conf 2>/dev/null || echo /etc/resolv.conf)"
+        resolv_bind=(--ro-bind "$scratch/resolv.conf" "$resolv_target")
+    fi
+
     browser_cmd=(
         "$browser_bin"
         "--user-data-dir=$scratch/profile"
@@ -177,6 +256,7 @@ open_sandboxed_browser() {
             --symlink usr/lib /lib64
             --symlink usr/bin /bin
             --ro-bind /etc /etc
+            "${resolv_bind[@]}"
             --proc /proc
             --dev /dev
             --dev-bind-try /dev/dri /dev/dri

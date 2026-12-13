@@ -52,6 +52,32 @@ esac
 SH
 chmod +x "$fake_curl"
 
+# A lease that names a resolver, and a resolver that answers.
+mkdir -p "$tmp/sysnet/wlan0" "$tmp/leases"
+echo 7 >"$tmp/sysnet/wlan0/ifindex"
+printf 'ADDRESS=192.168.88.22\nROUTER=192.168.88.1\nDNS=192.168.88.1 192.168.88.2\n' >"$tmp/leases/7"
+dig_log="$tmp/dig.log"
+fake_dig="$tmp/dig"
+cat >"$fake_dig" <<'SH'
+#!/usr/bin/env sh
+printf '%s\n' "$*" >>"$RG_TEST_DIG_LOG"
+printf 'portal-cname.example.\n10.9.9.9\n'
+SH
+chmod +x "$fake_dig"
+# Answers only a request that carries a pinned address.
+fake_curl_pinned="$tmp/curl-pinned"
+cat >"$fake_curl_pinned" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$RG_TEST_CURL_LOG"
+case " $* " in
+    *" --resolve "*) printf '302 http://portal.hotel.example/login' ;;
+    *) exit 6 ;;
+esac
+SH
+chmod +x "$fake_curl_pinned"
+link_env=(RG_CAPTIVE_IP="$fake_ip" RG_TEST_CURL_LOG="$curl_log" RG_TEST_DIG_LOG="$dig_log"
+    RG_CAPTIVE_DIG="$fake_dig" RG_CAPTIVE_SYS_NET="$tmp/sysnet" RG_CAPTIVE_LEASE_DIR="$tmp/leases")
+
 fake_browser="$tmp/chromium"
 cat >"$fake_browser" <<'SH'
 #!/usr/bin/env sh
@@ -86,5 +112,49 @@ if command -v bwrap >/dev/null 2>&1; then
     printf '%s\n' "$dry" | rg -Fq -- "--clearenv" || fail "bwrap sandbox must clear inherited environment"
     printf '%s\n' "$dry" | rg -Fq -- "--tmpfs" || fail "bwrap sandbox must mount tmpfs over HOME"
 fi
+
+# 6. No answer the ordinary way: the probe asks the link resolver for the
+#    name and pins the address, and finds the portal.
+: >"$curl_log"
+: >"$dig_log"
+res=$(env "${link_env[@]}" RG_CAPTIVE_CURL="$fake_curl_pinned" bash "$SCRIPT" probe)
+[ "$res" = "http://portal.hotel.example/login" ] || fail "portal behind the link resolver not found: $res"
+rg -Fq -- "--noproxy * --interface wlan0 --resolve detectportal.firefox.com:80:10.9.9.9" "$curl_log" \
+    || fail "probe did not pin the address the link resolver gave"
+rg -Fq -- "@192.168.88.1 detectportal.firefox.com A" "$dig_log" || fail "probe did not ask the lease's resolver"
+head -1 "$curl_log" | rg -Fqv -- "--resolve" || fail "the first attempt must go the ordinary way"
+
+# 7. An online uplink never consults the link resolver.
+: >"$curl_log"
+: >"$dig_log"
+res=$(env "${link_env[@]}" RG_CAPTIVE_CURL="$fake_curl" RG_TEST_MODE=online bash "$SCRIPT" probe)
+[ "$res" = "online" ] || fail "expected online with a lease present, got $res"
+[ ! -s "$dig_log" ] || fail "an online probe asked the link resolver"
+rg -Fq -- "--resolve" "$curl_log" && fail "an online probe pinned an address"
+
+# 8. A lease without a resolver falls back to its router.
+printf 'ADDRESS=192.168.88.22\nROUTER=192.168.88.1\n' >"$tmp/leases/7"
+: >"$dig_log"
+res=$(env "${link_env[@]}" RG_CAPTIVE_CURL="$fake_curl_pinned" bash "$SCRIPT" probe)
+[ "$res" = "http://portal.hotel.example/login" ] || fail "router fallback did not find the portal: $res"
+rg -Fq -- "@192.168.88.1 " "$dig_log" || fail "probe did not fall back to the router"
+printf 'ADDRESS=192.168.88.22\nROUTER=192.168.88.1\nDNS=192.168.88.1 192.168.88.2\n' >"$tmp/leases/7"
+
+# 9. No lease at all: offline, as before.
+: >"$curl_log"
+res=$(RG_CAPTIVE_IP="$fake_ip" RG_TEST_CURL_LOG="$curl_log" RG_CAPTIVE_CURL="$fake_curl_pinned" \
+    RG_CAPTIVE_SYS_NET="$tmp/sysnet" RG_CAPTIVE_LEASE_DIR="$tmp/none" bash "$SCRIPT" probe)
+[ "$res" = "offline" ] || fail "expected offline without a lease, got $res"
+
+# 10. The throwaway browser resolves through the lease's resolvers.
+if command -v bwrap >/dev/null 2>&1; then
+    dry=$(env "${link_env[@]}" RG_CAPTIVE_DRY_RUN=1 RG_CAPTIVE_CURL="$fake_curl" RG_TEST_MODE=redirect \
+        RG_CAPTIVE_BROWSER="$fake_browser" XDG_RUNTIME_DIR="$tmp" bash "$SCRIPT" browser)
+    printf '%s\n' "$dry" | rg -q -- '--ro-bind \S+/resolv\.conf \S*resolv\.conf' \
+        || fail "sandboxed browser does not get the link resolver: $dry"
+fi
+
+# 11. Scratch files stay out of the shared /tmp.
+rg -Fq -- 'mktemp "$SCRATCH_BASE/rg-captive-body' "$SCRIPT" || fail "probe body must live under the runtime directory"
 
 echo "ok"
