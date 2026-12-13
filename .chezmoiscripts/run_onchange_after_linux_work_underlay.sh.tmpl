@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+{{- if and (eq .chezmoi.os "linux") (eq .chezmoi.hostname "rgx1gen11") }}
+# work-underlay-sha256: {{ include (joinPath .chezmoi.sourceDir "dot_local/bin/executable_rg-work-underlay") | sha256sum }}
+# Route the work tailnet daemon's own packets through the US tunnel.
+# The daemon runs as a user of its own; rg-work-underlay keys an ip rule and
+# an nft kill switch on that uid. The unit below is required by
+# tailscaled.service, so the daemon never runs without both.
+set -euo pipefail
+
+work=$(mktemp -d)
+trap 'rtrash -rf "$work"' EXIT
+
+sudo install -D -m 0755 -o root -g root "$HOME/.local/bin/rg-work-underlay" /usr/local/sbin/rg-work-underlay
+
+cat >"$work/sysusers" <<'EOF'
+u rg-work-ts - "Work tailnet daemon" /var/lib/tailscale /usr/bin/nologin
+EOF
+cat >"$work/unit" <<'EOF'
+[Unit]
+Description=US-only underlay for the work tailnet daemon (uid route and kill switch)
+Documentation=file:///usr/local/sbin/rg-work-underlay
+After=nftables.service
+Before=tailscaled.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/rg-work-underlay up
+ExecReload=/usr/local/sbin/rg-work-underlay up
+ExecStop=/usr/local/sbin/rg-work-underlay down
+
+[Install]
+WantedBy=multi-user.target
+EOF
+cat >"$work/dropin" <<'EOF'
+# The daemon's coordination, relay and probe traffic leaves through the US
+# tunnel (rg-work-underlay). It advertises no local interface address and
+# does not ask the LAN gateway for a port mapping.
+[Unit]
+Requires=rg-work-underlay.service
+After=rg-work-underlay.service
+
+[Service]
+User=rg-work-ts
+Environment=TS_DEBUG_OMIT_LOCAL_ADDRS=true TS_DEBUG_DISABLE_PORTMAP=true
+ExecStopPost=
+EOF
+sudo install -D -m 0644 -o root -g root "$work/sysusers" /etc/sysusers.d/rg-work-ts.conf
+sudo systemd-sysusers /etc/sysusers.d/rg-work-ts.conf
+sudo install -D -m 0644 -o root -g root "$work/unit" /etc/systemd/system/rg-work-underlay.service
+sudo install -D -m 0644 -o root -g root "$work/dropin" /etc/systemd/system/tailscaled.service.d/40-rg-work-underlay.conf
+sudo systemctl daemon-reload
+sudo systemctl enable --now rg-work-underlay.service
+sudo systemctl reload rg-work-underlay.service
+if systemctl is-active --quiet tailscaled.service; then
+    sudo systemctl restart tailscaled.service
+fi
+{{- end }}

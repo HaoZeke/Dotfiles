@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# rg-work-underlay: the work tailnet daemon's own packets leave through the
+# US tunnel or not at all.
+#
+# tailscaled tells its coordination server, and through it the tailnet's
+# admins and peers, where it is: the public address its probes come from,
+# the relay region nearest to it, and every address on a local interface.
+# On the LAN default route that is the home network.
+#
+# The daemon runs as its own user. Two things are keyed on that uid:
+#
+#   ip rule   uidrange U-U lookup TABLE, both families. The uid is part of
+#             the first route lookup, so the table and the source address
+#             are chosen together and replies come back. TABLE is the
+#             fail-closed one: the tunnel, then unreachable.
+#   nft       packets from that uid leaving on anything but loopback or the
+#             tunnel interface are rejected. Whatever happens to the rules
+#             or the table, the daemon cannot use the LAN.
+#
+#   rg-work-underlay up | down     (root)
+#   rg-work-underlay status        exit 0 when both rules are in place
+set -euo pipefail
+PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/bin
+
+user="${RG_WORK_TS_USER:-rg-work-ts}"
+iface="${RG_US_EGRESS_IFACE:-rg-us-egress-wg}"
+table="${RG_PROTECTED_TABLE:-51821}"
+pref=5186
+nft_table=rg_work_underlay
+
+die() { printf 'rg-work-underlay: %s\n' "$*" >&2; exit 1; }
+need_root() { [ "$(id -u)" -eq 0 ] || die "$1 needs root"; }
+
+daemon_uid() {
+    local u
+    u="$(id -u "$user" 2>/dev/null)" || die "user $user does not exist"
+    case "$u" in ''|*[!0-9]*|0) die "refusing uid '$u' for $user" ;; esac
+    printf '%s\n' "$u"
+}
+
+drop_rules() {
+    local fam
+    for fam in -4 -6; do
+        while ip "$fam" rule del pref "$pref" 2>/dev/null; do :; done
+    done
+}
+
+up() {
+    local u fam
+    u="$(daemon_uid)"
+    # The kill switch goes in first: from here on the uid has no LAN.
+    nft -f - <<EOF
+table inet $nft_table
+delete table inet $nft_table
+table inet $nft_table {
+    chain output {
+        type filter hook output priority 0; policy accept;
+        meta skuid $u oifname != { "lo", "$iface" } counter reject with icmpx admin-prohibited comment "work-underlay-us-only"
+    }
+}
+EOF
+    drop_rules
+    for fam in -4 -6; do
+        ip "$fam" rule add pref "$pref" uidrange "$u-$u" lookup "$table"
+    done
+}
+
+down() {
+    drop_rules
+    nft delete table inet "$nft_table" 2>/dev/null || true
+}
+
+status() {
+    local u fam ok=1 rules=present switch=unknown
+    u="$(daemon_uid)"
+    for fam in -4 -6; do
+        ip "$fam" rule show pref "$pref" 2>/dev/null \
+            | grep -Eq "uidrange $u-$u lookup $table\$" || { rules=missing; ok=0; }
+    done
+    if [ "$(id -u)" -eq 0 ]; then
+        if nft list table inet "$nft_table" 2>/dev/null | grep -q "meta skuid $u oifname != "; then
+            switch=present
+        else
+            switch=missing; ok=0
+        fi
+    elif systemctl is-active --quiet rg-work-underlay.service 2>/dev/null; then
+        switch=unit-active
+    else
+        switch=unit-inactive; ok=0
+    fi
+    printf 'uid=%s rules=%s kill-switch=%s\n' "$u" "$rules" "$switch"
+    [ "$ok" -eq 1 ]
+}
+
+case "${1:-}" in
+    up) need_root up; up; status ;;
+    down) need_root down; down ;;
+    status) status ;;
+    *) die "usage: rg-work-underlay up|down|status" ;;
+esac
