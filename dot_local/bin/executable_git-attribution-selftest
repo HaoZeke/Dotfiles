@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Checks the installed commit-msg hook: every line under STRIP must be removed
+# from a message, every line under KEEP must survive. Exit status 0 when all
+# hold. Run it after changing the identity list in the hook.
+set -u
+hook="${1:-$HOME/.config/git/hooks/commit-msg}"
+[ -r "$hook" ] || { echo "no hook at $hook" >&2; exit 2; }
+w="$(mktemp -d)"
+trap 'rm -rf "$w"' EXIT
+bad=0
+n_strip=0
+n_keep=0
+section=""
+while IFS= read -r line; do
+    case "$line" in
+        "== STRIP") section="strip"; continue ;;
+        "== KEEP") section="keep"; continue ;;
+    esac
+    printf 'feat: add a thing\n\nBody text.\n\n%s\n' "$line" >"$w/m"
+    LEAKGUARD_BIN=/nonexistent PATH=/usr/bin:/bin HOME="$w" bash "$hook" "$w/m" 2>/dev/null
+    grep -q '^Body text\.$' "$w/m" || { echo "FAIL body lost: $line"; bad=1; }
+    if [ "$section" = strip ]; then
+        n_strip=$((n_strip + 1))
+        if grep -qF -- "$line" "$w/m"; then echo "FAIL not removed: $line"; bad=1; fi
+    else
+        n_keep=$((n_keep + 1))
+        grep -qF -- "$line" "$w/m" || { echo "FAIL wrongly removed: $line"; bad=1; }
+    fi
+done <<'CASES'
+== STRIP
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+Co-authored-by: Cursor Agent <cursoragent@cursor.com>
+Co-Authored-By: Claude Mythos 5.2 <noreply@anthropic.com>
+Co-authored-by: Codex <codex@openai.com>
+Co-authored-by: Copilot <198982749+Copilot@users.noreply.github.com>
+Co-authored-by: copilot-swe-agent[bot] <198982749+Copilot@users.noreply.github.com>
+Co-authored-by: gemini-cli <gemini-cli@google.com>
+Co-authored-by: opencode <noreply@opencode.ai>
+Co-authored-by: aider (gpt-5) <aider@aider.chat>
+Co-authored-by: Devin AI <158243242+devin-ai-integration[bot]@users.noreply.github.com>
+Co-authored-by: Amp <amp@ampcode.com>
+Co-authored-by: Jules <google-labs-jules[bot]@users.noreply.github.com>
+Co-authored-by: Kiro <noreply@kiro.dev>
+Co-authored-by: Windsurf <noreply@windsurf.com>
+Co-authored-by: omp <noreply@omp.dev>
+Co-authored-by: hermes-agent <hermes@nousresearch.com>
+Generated with [Claude Code](https://claude.com/claude-code)
+🤖 Generated with [Claude Code](https://claude.com/claude-code)
+Generated-by: Cursor Agent
+Assisted-by: Grok
+Signed-off-by: Cursor Agent <cursoragent@cursor.com>
+  Co-authored-by: Grok Build <cursoragent@cursor.com>
+Co-authored-by : Grok Build <cursoragent@cursor.com>
+CO-AUTHORED-BY: GROK BUILD <CURSORAGENT@CURSOR.COM>
+Co-authored-by: Gr​ok Build <agent@example.org>
+Co-authored-by: Cline <bot@cline.bot>
+Co-authored-by: Qwen Code <noreply@alibaba.com>
+Co-authored-by: OpenHands <openhands@all-hands.dev>
+Written by Claude.
+Created with Codex CLI
+Model: gpt-oss-120b
+Tool: opencode
+Co-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>
+== KEEP
+Co-authored-by: A Real Person <person@example.org>
+Signed-off-by: Jan Thompson <jan.thompson@example.org>
+Reviewed-by: Devin Brooks <devin@example.org>
+Co-authored-by: Jules Verne <jules@example.org>
+Fixes: #123
+Refs: stackhands/eb-local#569
+The cursor moves to the end of the line.
+Built with meson and tested by hand.
+Tested with OpenMPI 5.0.8 and the compute nodes.
+Change-Id: I0123456789abcdef
+CASES
+if [ "$bad" -eq 0 ]; then
+    echo "ok   $n_strip attribution lines removed, $n_keep ordinary lines kept"
+fi
+exit "$bad"

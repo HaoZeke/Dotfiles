@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Global pre-push hook: refuse a push that carries one of this person's
+# commits whose message credits an agent harness.
+#
+# The commit-msg hook removes such lines when a commit is made. A commit made
+# with the hooks skipped, or by a git binary that ignores them, still has to
+# pass here before it leaves the machine. Only commits this person committed
+# are read, so history written by others goes through untouched.
+set -u
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+remote="${1-}"
+
+# The push list arrives once on standard input; the ljos block below reads
+# the same copy.
+_ljos_in="$(mktemp 2>/dev/null || true)"
+if [ -n "$_ljos_in" ]; then
+    trap 'rm -f "$_ljos_in"' EXIT
+    cat >"$_ljos_in" || true
+fi
+
+if [ ! -r "$here/commit-msg" ]; then
+    echo "pre-push: $here/commit-msg is missing, so messages cannot be checked; nothing was pushed." >&2
+    exit 1
+fi
+# shellcheck source=/dev/null
+. "$here/commit-msg"
+
+me="$(git config user.email 2>/dev/null || true)"
+mark=$'\001'
+found=""
+if [ -n "$_ljos_in" ]; then
+    while read -r _lref lsha _rref rsha; do
+        [ -n "${lsha:-}" ] || continue
+        case "$lsha" in *[!0]*) ;; *) continue ;; esac
+        range=("$lsha" --not "--remotes=$remote")
+        case "$rsha" in
+            *[!0]*) git cat-file -e "${rsha}^{commit}" 2>/dev/null && range=("${rsha}..${lsha}") ;;
+        esac
+        hits="$(git log --max-count=5000 -F ${me:+"--committer=$me"} --format="${mark}%h %s%n%B" "${range[@]}" 2>/dev/null |
+            strip_invisible | LC_ALL=C grep -a -i -E "^${mark}|${attribution_re}" |
+            LC_ALL=C awk -v m="$mark" 'index($0, m) == 1 { head = substr($0, 2); next } { print "  " head; print "      " $0 }')"
+        [ -n "$hits" ] && found="${found}${hits}"$'\n'
+    done <"$_ljos_in"
+fi
+if [ -n "$found" ]; then
+    {
+        echo "pre-push: these commits credit an agent harness; nothing was pushed."
+        printf '%s' "$found"
+        echo "pre-push: remake them through the commit-msg hook, which removes the lines:"
+        echo "pre-push:   git rebase --exec 'git commit --amend --no-edit --allow-empty' BASE"
+    } >&2
+    exit 1
+fi
+
+# ljos:begin git-hook
+if [ -z "${_ljos_in:-}" ]; then
+	_ljos_in=$(mktemp 2>/dev/null || true)
+	if [ -n "$_ljos_in" ]; then
+		cat > "$_ljos_in" || true
+	fi
+fi
+if command -v ljos >/dev/null 2>&1; then
+	if [ -n "${_ljos_in:-}" ]; then
+		ljos git-hook pre-push "$@" < "$_ljos_in" >&2 || exit 1
+	else
+		ljos git-hook pre-push "$@" >&2 || exit 1
+	fi
+elif [ -x '/home/rgoswami/.local/bin/ljos' ]; then
+	if [ -n "${_ljos_in:-}" ]; then
+		'/home/rgoswami/.local/bin/ljos' git-hook pre-push "$@" < "$_ljos_in" >&2 || exit 1
+	else
+		'/home/rgoswami/.local/bin/ljos' git-hook pre-push "$@" >&2 || exit 1
+	fi
+fi
+# ljos:end git-hook

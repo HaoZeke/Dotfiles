@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Global commit-msg hook: strip agent attribution from the message, then scan
+# what remains with leakguard.
+#
+# Every agent harness tries to sign its commits: a `--trailer` on the command
+# line, a `Co-authored-by:` or `Generated with` line inside `-m`, a footer in
+# an edited message. All of them are in the message file by the time this hook
+# runs, for every git binary on the machine, because core.hooksPath is global.
+# The hook removes those lines and says so on stderr, so the commit lands as
+# the person's own and the harness sees what was taken out. A human co-author
+# never matches: only the agent identities below do.
+#
+# The pre-push hook beside this file sources it for the same definitions and
+# refuses a push that still carries such a line, which covers a commit made
+# with the hooks skipped. A repository that sets its own core.hooksPath runs
+# neither hook.
+#
+# The pre-commit hook covers SOURCE; this hook covers the MESSAGE.
+
+set -u
+
+# Agent identities as they appear in attribution lines. A word that is also
+# an ordinary word or a name is bound to its trailer form: `cursor` is a word
+# in editor code, `devin` and `jules` are first names, `amp`, `omp`, `cline`
+# and `roo` sit inside other words.
+# shellcheck disable=SC2034
+agent_ident='cursoragent|cursor\.com|cursor <|cursor agent|cursor ai|noreply@anthropic\.com|claude|anthropic|copilot|codex|openai|chatgpt|gemini|google-labs|jules\[bot\]|jules <|grok|xai\.com|x\.ai|devin-ai|devin ai|aider|windsurf|codeium|cascade <|gpt-|opencode|ampcode|amp <|sourcegraph|kiro\.dev|kiro <|amazon q|amazonq|q developer|codewhisperer|tabnine|qwen|deepseek|mistral|codestral|llama|hermes-agent|nousresearch|(^|[^a-z])omp([^a-z]|$)|oh-my-pi|cline <|cline\.bot|roo code|roo-code|roocode|kilo code|kilocode|continue\.dev|replit|lovable|bolt\.new|v0\.dev|zed ai|zed agent|goose <|block-goose|swe-agent|openhands|all-hands|factory-droid|droid <|augment code|augmentcode|warp agent|trae|junie|ai assistant|ai agent|coding agent|\[bot\]@users\.noreply|language model|llm'
+
+# A trailer whose value credits an agent, or a free line that says the
+# commit was generated, assisted or written by one. A trailer key may carry
+# leading blanks: git folds an indented line into the trailer before it.
+trailer_keys='co-?authored-by|co-?author|authored-by|generated-(by|with)|assisted-by|helped-by|signed-off-by|reviewed-by|suggested-by|reported-by|tested-by|acked-by|committed-by|written-by|created-by|made-(by|with)|built-with|powered-by|with|agent|model|tool|ai|via'
+attribution_re="^[[:space:]]*(${trailer_keys})[[:space:]]*:[[:space:]].*(${agent_ident})|(generated|assisted|co-?authored|authored|written|made|created|drafted|built|produced|committed)[[:space:]]+(with|by|using|via)[[:space:]].*(${agent_ident})|^[[:space:]]*(🤖|✨)"
+
+# Zero-width and bidirectional control characters, removed before matching so
+# that a name split by one still matches.
+strip_invisible() {
+    LC_ALL=C sed -e 's/\xe2\x80[\x8b-\x8f\xaa-\xae]//g' -e 's/\xe2\x81[\xa0-\xa9]//g' -e 's/\xef\xbb\xbf//g' -e 's/\xc2\xad//g'
+}
+
+# Line numbers and text of the attribution lines on standard input. Bytes are
+# compared as bytes, so the answer does not depend on the caller's locale.
+attribution_lines() {
+    strip_invisible | LC_ALL=C grep -a -n -i -E "$attribution_re" || true
+}
+
+# Sourced by pre-push for the definitions above.
+if [ "${BASH_SOURCE[0]}" != "$0" ]; then
+    return 0
+fi
+
+msg="${1-}"
+if [ -z "$msg" ] || [ ! -f "$msg" ]; then
+    exit 0
+fi
+
+# Match on a copy with invisible characters removed; delete by line number so
+# the kept lines are byte-for-byte the author's.
+hits="$(attribution_lines <"$msg")"
+if [ -n "$hits" ]; then
+    drop="$(printf '%s\n' "$hits" | cut -d: -f1 | sed 's/$/d/' | paste -sd';')"
+    tmp="$(mktemp "${msg}.XXXXXX")" || exit 1
+    sed "$drop" "$msg" >"$tmp" && cat "$tmp" >"$msg"
+    rm -f "$tmp"
+    echo "commit-msg: agent attribution removed from the message:" >&2
+    printf '%s\n' "$hits" | sed 's/^/commit-msg:   /' >&2
+    if [ -n "$(attribution_lines <"$msg")" ]; then
+        echo "commit-msg: attribution is still present after removal; refusing the commit." >&2
+        exit 1
+    fi
+fi
+
+# ljos:begin git-hook
+if command -v ljos >/dev/null 2>&1; then
+	ljos git-hook commit-msg "$@" >&2 || true
+else
+	'/home/rgoswami/.local/bin/ljos' git-hook commit-msg "$@" >&2 || true
+fi
+# ljos:end git-hook
+
+# Resolve the binary. A non-interactive shell (ssh, a detached pane, a hook
+# run by another tool) does not source the profile, so ~/.local/bin may be
+# missing from PATH; fall back to it rather than skipping the scan.
+bin="${LEAKGUARD_BIN:-}"
+if [ -z "$bin" ]; then
+    if command -v leakguard >/dev/null 2>&1; then
+        bin="leakguard"
+    elif [ -x "$HOME/.local/bin/leakguard" ]; then
+        bin="$HOME/.local/bin/leakguard"
+    fi
+fi
+if [ -z "$bin" ] || ! command -v "$bin" >/dev/null 2>&1; then
+    exit 0
+fi
+repo_root="$(git rev-parse --show-toplevel 2>/dev/null)"
+if [ -n "$repo_root" ] && [ -f "$repo_root/.leakguard-disable" ]; then
+    exit 0
+fi
+"$bin" commit-msg "$msg"
+exit_code=$?
+if [ "$exit_code" -ne 0 ]; then
+    echo >&2
+    echo "leakguard: commit message blocked." >&2
+    echo "leakguard: rewrite the message to remove the leaking token(s) above." >&2
+fi
+exit "$exit_code"
