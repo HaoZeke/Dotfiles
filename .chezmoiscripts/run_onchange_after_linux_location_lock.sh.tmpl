@@ -170,8 +170,27 @@ sudo install -D -m 0644 -o root -g root "$work/journald-main" /etc/systemd/journ
 sudo install -D -m 0644 -o root -g root "$work/journald-kernel" /etc/systemd/journald@kernel.conf
 sudo install -D -m 0644 -o root -g root "$work/journald-kernel-dropin" /etc/systemd/system/systemd-journald@kernel.service.d/10-rg-wifi-fence.conf
 sudo systemctl daemon-reload
+cat >"$work/journal-hold" <<'EOF'
+[Unit]
+Description=Hold the kernel journal namespace open
+# A journal namespace instance stops itself when no client is connected,
+# and the kernel log is not a client: this stream is.
+
+[Service]
+LogNamespace=kernel
+ExecStart=/usr/bin/sleep infinity
+DynamicUser=yes
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo install -D -m 0644 -o root -g root "$work/journal-hold" /etc/systemd/system/rg-kernel-journal-hold.service
+sudo systemctl daemon-reload
 sudo systemctl add-wants multi-user.target systemd-journald@kernel.service
 sudo systemctl restart systemd-journald@kernel.service
+sudo systemctl enable --now rg-kernel-journal-hold.service
 if sudo journalctl --namespace=kernel -k -q -n 1 --no-pager | grep -q .; then
     sudo systemctl restart systemd-journald.service
     # What the main journal already holds stays readable to wheel until it
