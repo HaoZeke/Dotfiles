@@ -139,5 +139,47 @@ else
 fi
 sudo systemctl enable rg-wifi-fence.service
 sudo /usr/local/sbin/rg-wifi-fence load
+
+# Kernel log. mac80211 names the access point's hardware address on every
+# association, and wheel reads the journal. Kernel messages go to a journal
+# namespace of their own whose directory carries no wheel entry:
+#   sudo journalctl --namespace=kernel -k
+cat >"$work/journald-main" <<'EOF'
+# Kernel messages are kept by the kernel journal namespace, root only.
+[Journal]
+ReadKMsg=no
+EOF
+cat >"$work/journald-kernel" <<'EOF'
+[Journal]
+Storage=persistent
+ReadKMsg=yes
+EOF
+cat >"$work/journald-kernel-dropin" <<'EOF'
+# The stock namespace instance can neither open /dev/kmsg nor read it under
+# dmesg_restrict. Its directory inherits the journal's default ACL, wheel
+# included; that is removed before the first file is created.
+[Service]
+DeviceAllow=/dev/kmsg r
+CapabilityBoundingSet=CAP_SYSLOG
+AmbientCapabilities=
+ExecStartPre=+/usr/bin/setfacl -R -b -k /var/log/journal/%m.kernel
+EOF
+sudo install -D -m 0644 -o root -g root "$work/journald-main" /etc/systemd/journald.conf.d/90-rg-wifi-fence.conf
+sudo install -D -m 0644 -o root -g root "$work/journald-kernel" /etc/systemd/journald@kernel.conf
+sudo install -D -m 0644 -o root -g root "$work/journald-kernel-dropin" /etc/systemd/system/systemd-journald@kernel.service.d/10-rg-wifi-fence.conf
+sudo systemctl daemon-reload
+sudo systemctl add-wants multi-user.target systemd-journald@kernel.service
+sudo systemctl restart systemd-journald@kernel.service
+if sudo journalctl --namespace=kernel -k -q -n 1 --no-pager | grep -q .; then
+    sudo systemctl restart systemd-journald.service
+    # What the main journal already holds stays readable to wheel until it
+    # is archived; archived system files then lose the wheel entry.
+    sudo journalctl --rotate
+    sudo find "/var/log/journal/$(cat /etc/machine-id)" -maxdepth 1 -name 'system@*.journal' -exec setfacl -x g:wheel {} +
+else
+    echo "chezmoi: the kernel journal namespace reads nothing; the main journal keeps the kernel log" >&2
+    sudo unlink /etc/systemd/journald.conf.d/90-rg-wifi-fence.conf
+    exit 1
+fi
 {{- end }}
 {{- end }}
