@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # `git` ahead of the real binary inside an agent launcher (rg-cursor, rg-grok).
 # A harness signs every commit by writing `--trailer "Co-authored-by: ..."`
 # into the command it runs. This shim drops such an argument before git sees
@@ -33,12 +33,27 @@
 # not meet this shim again when it walks PATH for the real binary.
 set -euo pipefail
 
-shim_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+self="${BASH_SOURCE[0]}"
 hook="${RG_GIT_SHIM_HOOK:-$HOME/.config/git/hooks/commit-msg}"
 agent_ident=""
-if [ -r "$hook" ]; then
-    agent_ident="$(sed -n "s/^agent_ident='\(.*\)'\$/\1/p" "$hook" | head -n 1)"
-fi
+agent_ident_loaded=0
+
+load_agent_ident() {
+    [ "$agent_ident_loaded" -eq 1 ] && return 0
+    agent_ident_loaded=1
+    local line
+    if [ -r "$hook" ]; then
+        while IFS= read -r line || [ -n "$line" ]; do
+            case "$line" in
+                "agent_ident='"*"'")
+                    agent_ident="${line#agent_ident=\'}"
+                    agent_ident="${agent_ident%\'}"
+                    break
+                    ;;
+            esac
+        done <"$hook"
+    fi
+}
 
 refuse() {
     echo "git-shim: $*" >&2
@@ -49,16 +64,32 @@ hooks_refusal="the shared hooks path is the attribution and leak gate; it is not
 verify_refusal="hooks are the attribution and leak gate; --no-verify is refused"
 
 signs_as_harness() {
+    load_agent_ident
     if [ -z "$agent_ident" ]; then
         return 0
     fi
-    printf '%s' "$1" | grep -q -i -E "$agent_ident"
+    local had_nocase=0 rc=1 LC_ALL=C
+    if shopt -q nocasematch; then
+        had_nocase=1
+    fi
+    shopt -s nocasematch
+    if [[ "$1" =~ $agent_ident ]]; then
+        rc=0
+    fi
+    if [ "$had_nocase" -eq 0 ]; then
+        shopt -u nocasematch
+    fi
+    return "$rc"
 }
 
 # core.hooksPath itself, or a config include, which can pull in a file that
 # sets it.
+_hooks_re='core\.hookspath|(^|[[:space:]='"'"'"])include(if\.[^=]*)?\.path'
 names_hooks_path() {
-    printf '%s' "$1" | grep -q -i -E 'core\.hookspath|(^|[[:space:]=])include(if\.[^=]*)?\.path'
+    [ -n "${1:-}" ] || return 1
+    local LC_ALL=C
+    local lower="${1,,}"
+    [[ "$lower" =~ $_hooks_re ]]
 }
 
 # git accepts any unambiguous prefix of a long option; --no-ve is the
@@ -212,10 +243,15 @@ done
 
 # An override in the environment: GIT_CONFIG_KEY_<n> or GIT_CONFIG_PARAMETERS
 # naming core.hooksPath or an include.
-while IFS= read -r name; do
+for name in "${!GIT_CONFIG_KEY_@}"; do
+    case "${name#GIT_CONFIG_KEY_}" in
+        ""|*[!0-9]*) continue ;;
+    esac
     names_hooks_path "${!name}" && refuse "$hooks_refusal"
-done < <(compgen -e | grep -E '^GIT_CONFIG_KEY_[0-9]+$' || true)
-names_hooks_path "${GIT_CONFIG_PARAMETERS:-}" && refuse "$hooks_refusal"
+done
+if [ -n "${GIT_CONFIG_PARAMETERS:-}" ]; then
+    names_hooks_path "$GIT_CONFIG_PARAMETERS" && refuse "$hooks_refusal"
+fi
 
 args=()
 global_args=()
@@ -252,7 +288,13 @@ for arg in "$@"; do
                 args+=("$arg")
                 continue
                 ;;
-            -c* | --config-env=*)
+            -c*)
+                names_hooks_path "${arg#-c}" && refuse "$hooks_refusal"
+                global_args+=("$arg")
+                args+=("$arg")
+                continue
+                ;;
+            --config-env=*)
                 names_hooks_path "$arg" && refuse "$hooks_refusal"
                 global_args+=("$arg")
                 args+=("$arg")
@@ -287,22 +329,53 @@ for arg in "$@"; do
     args+=("$arg")
 done
 
-# Hand off to the next git on PATH with this directory removed. Entries are
-# compared by resolved path, so a trailing slash or a symlinked spelling of
-# this directory cannot bring the shim back.
+# Hand off to the next git on PATH with every shim entry removed. Comparing
+# via -ef follows all symlinks via stat(2), so rg-grok-shim, rg-git-shim,
+# rg-cursor-shim, trailing slashes, and symlinked aliases are all stripped in
+# one zero-fork pass. Earlier git wrappers (such as gitguard in ~/.local/bin)
+# stay on exported PATH for hooks but are not selected again if their
+# directory also appears after the shim.
 new_path=""
+next=""
+first_git=""
+saw_self=0
+before_gits=()
 IFS=':' read -r -a path_entries <<<"$PATH"
 for entry in "${path_entries[@]}"; do
     [ -n "$entry" ] || continue
-    resolved="$(cd "$entry" 2>/dev/null && pwd -P || printf '%s' "$entry")"
-    [ "$resolved" = "$shim_dir" ] && continue
+    if [ "$entry/git" -ef "$self" ]; then
+        saw_self=1
+        continue
+    fi
     new_path="${new_path:+$new_path:}$entry"
+    if [ -x "$entry/git" ] && [ ! -d "$entry/git" ]; then
+        cand="${entry%/}/git"
+        if [ -z "$first_git" ]; then
+            first_git="$cand"
+        fi
+        if [ "$saw_self" -eq 0 ]; then
+            before_gits+=("$cand")
+        elif [ -z "$next" ]; then
+            skip_dup=0
+            for prev in "${before_gits[@]}"; do
+                if [ "$cand" -ef "$prev" ]; then
+                    skip_dup=1
+                    break
+                fi
+            done
+            if [ "$skip_dup" -eq 0 ]; then
+                next="$cand"
+            fi
+        fi
+    fi
 done
+if [ -z "$next" ] && [ "$saw_self" -eq 0 ]; then
+    next="$first_git"
+fi
 PATH="$new_path"
 export PATH
-next="$(command -v git || true)"
-if [ -z "$next" ] || [ "$(cd "$(dirname "$next")" 2>/dev/null && pwd -P)" = "$shim_dir" ]; then
-    refuse "no git wrapper found on PATH after removing $shim_dir"
+if [ -z "$next" ] || [ "$next" -ef "$self" ]; then
+    refuse "no git wrapper found on PATH after removing $self"
 fi
 
 # git never lets an alias shadow a built-in, so these skip the alias lookup.

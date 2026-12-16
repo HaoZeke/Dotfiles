@@ -45,6 +45,9 @@ fi
 printf 'reached'
 for a in "$@"; do printf ' [%s]' "$a"; done
 printf '\n'
+if [ -n "${SELFTEST_PRINT_PATH:-}" ]; then
+    printf 'PATH=%s\n' "$PATH"
+fi
 EOF
 chmod 755 "$work/next/git"
 printf "agent_ident='(noreply@example\\.invalid|Some Harness)'\n" >"$work/commit-msg"
@@ -155,6 +158,85 @@ else
     printf 'FAIL trailing-slash PATH entry: %s\n' "$out" >&2
     fail=1
 fi
+
+# Multiple symlinked shim directories on PATH must all be stripped in one pass.
+mkdir -p "$work/shim_a" "$work/shim_b"
+ln -s ../shim/git "$work/shim_a/git"
+ln -s ../shim/git "$work/shim_b/git"
+if out="$(env -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_GLOBAL -u GIT_CONFIG_SYSTEM -u GIT_CONFIG \
+    HOME="$work/home" RG_GIT_SHIM_HOOK="$work/commit-msg" SELFTEST_PRINT_PATH=1 \
+    PATH="$work/shim_a:$work/shim_b:$work/shim:$work/next:/usr/bin:/bin" timeout 10 git status 2>&1)" \
+    && [[ "$out" == "reached [status]"* ]] && [[ "$out" == *$'\n'"PATH="* ]]; then
+    exported_path="${out#*$'\n'PATH=}"
+    exported_path="${exported_path%%$'\n'*}"
+    case ":$exported_path:" in
+        *":$work/shim:"*|*":$work/shim_a:"*|*":$work/shim_b:"*)
+            printf 'FAIL multiple symlinked shim dirs still on PATH: %s\n' "$exported_path" >&2
+            fail=1
+            ;;
+        *)
+            printf 'ok   multiple symlinked shim dirs stripped in one pass\n'
+            ;;
+    esac
+else
+    printf 'FAIL multiple symlinked shim dirs: %s\n' "$out" >&2
+    fail=1
+fi
+
+# A wrapper directory that appears both before and after the shim on PATH
+# (e.g. gitguard in ~/.local/bin) must stay on exported PATH for hooks while
+# not being selected as `next` a second time.
+mkdir -p "$work/guard"
+cat >"$work/guard/git" <<'EOF'
+#!/bin/bash
+echo "WRONG_DOUBLE_GUARD"
+exit 1
+EOF
+chmod 755 "$work/guard/git"
+if out="$(env -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_GLOBAL -u GIT_CONFIG_SYSTEM -u GIT_CONFIG \
+    HOME="$work/home" RG_GIT_SHIM_HOOK="$work/commit-msg" SELFTEST_PRINT_PATH=1 \
+    PATH="$work/guard:$work/shim:$work/guard:$work/next:/usr/bin:/bin" \
+    timeout 10 "$work/shim/git" status 2>&1)" \
+    && [[ "$out" == "reached [status]"* ]] && [[ "$out" != *"WRONG_DOUBLE_GUARD"* ]] \
+    && [[ "$out" == *$'\n'"PATH="* ]]; then
+    exported_path="${out#*$'\n'PATH=}"
+    exported_path="${exported_path%%$'\n'*}"
+    case ":$exported_path:" in
+        *":$work/shim:"*)
+            printf 'FAIL duplicate-wrapper test left shim on PATH: %s\n' "$exported_path" >&2
+            fail=1
+            ;;
+        *":$work/guard:"*)
+            printf 'ok   duplicate earlier wrapper dir is not double-invoked and stays on PATH\n'
+            ;;
+        *)
+            printf 'FAIL duplicate-wrapper test dropped guard from PATH: %s\n' "$exported_path" >&2
+            fail=1
+            ;;
+    esac
+else
+    printf 'FAIL duplicate earlier wrapper dir: %s\n' "$out" >&2
+    fail=1
+fi
+
+# Direct invocation when the shim is not on PATH must still reach the first
+# git binary on PATH.
+if out="$(env -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_GLOBAL -u GIT_CONFIG_SYSTEM -u GIT_CONFIG \
+    HOME="$work/home" RG_GIT_SHIM_HOOK="$work/commit-msg" \
+    PATH="$work/next:/usr/bin:/bin" \
+    timeout 10 "$work/shim/git" status 2>&1)" \
+    && [[ "$out" == "reached [status]"* ]]; then
+    printf 'ok   direct invocation without shim on PATH reaches next git\n'
+else
+    printf 'FAIL direct invocation without shim on PATH: %s\n' "$out" >&2
+    fail=1
+fi
+
+passes "GIT_CONFIG_KEY_0=core.quotePath passes" "reached [status]" env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.quotePath GIT_CONFIG_VALUE_0=false git status
+refused "GIT_CONFIG_KEY_12=include.path" env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_12=include.path GIT_CONFIG_VALUE_12=/tmp/x git commit -m x
+refused "GIT_CONFIG_PARAMETERS core.hooksPath" env GIT_CONFIG_PARAMETERS="'core.hooksPath=/dev/null'" git status
+refused "GIT_CONFIG_PARAMETERS include.path" env GIT_CONFIG_PARAMETERS="'include.path=/tmp/x'" git status
+refused "-cinclude.path=" git -cinclude.path=/tmp/x commit -m x
 
 [ "$fail" -eq 0 ] && echo ok
 exit "$fail"
