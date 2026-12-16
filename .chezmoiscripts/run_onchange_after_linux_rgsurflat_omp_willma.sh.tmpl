@@ -300,23 +300,16 @@ d = json.loads(p.read_text())
 servers = d.setdefault("mcpServers", {})
 key = os.environ.get("CTX7_KEY") or ""
 if key:
-    s = servers.setdefault("context7", {"type": "stdio", "command": "bunx", "args": []})
-    args = s.get("args") or ["-y", "@upstash/context7-mcp"]
-    out = []
-    skip = False
-    for a in args:
-        if skip:
-            skip = False
-            continue
-        if a == "--api-key":
-            skip = True
-            continue
-        out.append(a)
-    if "-y" not in out:
-        out = ["-y", "@upstash/context7-mcp"] + out
-    out = out + ["--api-key", key]
-    s["args"] = out
-    s["command"] = s.get("command") or "bunx"
+    servers["context7"] = {
+        "type": "http",
+        "url": "https://mcp.context7.com/mcp",
+        "headers": {"CONTEXT7_API_KEY": key},
+    }
+elif "context7" in servers and servers["context7"].get("command") in ("bunx", "npx"):
+    servers["context7"] = {
+        "type": "http",
+        "url": "https://mcp.context7.com/mcp",
+    }
 # eb-stack MCP only if binary exists
 eb = Path(os.environ.get("EB_STACK_BIN", ""))
 if eb.is_file() and os.access(eb, os.X_OK):

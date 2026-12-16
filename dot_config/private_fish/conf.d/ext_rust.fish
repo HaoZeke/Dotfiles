@@ -1,11 +1,4 @@
-if command -q atuin
-    atuin init fish --disable-up-arrow | source
-end
-
-if command -q starship
-    starship init fish | source
-end
-
-if command -q zoxide
-    zoxide init fish | source
-end
+# Managed by chezmoi (dot_config/private_fish/conf.d/ext_rust.fish).
+# starship, zoxide, atuin, and direnv are initialized from disk caches in
+# ~/.config/fish/config.fish (interactive + non-dumb TERM) so fish never pays
+# for duplicate uncached binary forks at startup.

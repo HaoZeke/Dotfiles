@@ -34,9 +34,28 @@ if status is-interactive
     end
 
     if test "$TERM" != dumb
-        command -q starship; and starship init fish | source
-        command -q zoxide; and zoxide init fish --cmd Z | source
-        command -q atuin; and atuin init fish | string replace -r -a 'bind (-M \S+ )?-k up' 'bind $1up' | source
-        command -q direnv; and direnv hook fish | source
+        set -l _fish_cache (set -q XDG_CACHE_HOME; and echo "$XDG_CACHE_HOME"; or echo "$HOME/.cache")/shell-init
+        for _prog in starship zoxide atuin direnv
+            set -l _bin (command -s $_prog 2>/dev/null)
+            test -n "$_bin"; or continue
+            set -l _cf "$_fish_cache/$_prog.fish"
+            if not test -s "$_cf"; or test "$_bin" -nt "$_cf"; or test "$HOME/.config/fish/config.fish" -nt "$_cf"
+                mkdir -p "$_fish_cache"
+                switch $_prog
+                    case starship
+                        $_bin init fish --print-full-init >"$_cf"
+                    case zoxide
+                        $_bin init fish --cmd Z >"$_cf"
+                    case atuin
+                        $_bin init fish \
+                            | string replace -r -a 'bind (-M \S+ )?-k up' 'bind $1up' \
+                            | string replace 'set -gx ATUIN_SESSION (atuin uuid)' 'if test -r /proc/sys/kernel/random/uuid; read -l _atuin_u </proc/sys/kernel/random/uuid; set -gx ATUIN_SESSION (string replace -a "-" "" -- $_atuin_u); else; set -gx ATUIN_SESSION (atuin uuid); end' \
+                            >"$_cf"
+                    case direnv
+                        $_bin hook fish >"$_cf"
+                end
+            end
+            source "$_cf"
+        end
     end
 end

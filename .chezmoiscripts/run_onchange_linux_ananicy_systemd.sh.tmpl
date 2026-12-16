@@ -6,6 +6,21 @@
 
 set -euo pipefail
 
+# Prefer C++ ananicy-cpp (<0.1% CPU) over legacy Python ananicy 2.2.1 (~15% CPU)
+# whenever ananicy-cpp is installed.
+if command -v ananicy-cpp >/dev/null 2>&1; then
+    if ! sudo -n true 2>/dev/null; then
+        printf '%s\n' \
+            'chezmoi: no cached sudo credentials; skipping ananicy-cpp unit switch' >&2
+        exit 0
+    fi
+    if systemctl is-active --quiet ananicy.service 2>/dev/null || systemctl is-enabled --quiet ananicy.service 2>/dev/null; then
+        sudo systemctl disable --now ananicy.service >/dev/null 2>&1 || true
+    fi
+    sudo systemctl enable --now ananicy-cpp.service >/dev/null 2>&1 || true
+    exit 0
+fi
+
 if ! command -v ananicy >/dev/null 2>&1; then
     exit 0
 fi

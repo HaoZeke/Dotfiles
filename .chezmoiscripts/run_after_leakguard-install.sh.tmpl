@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+{{- if eq .chezmoi.os "linux" }}
+# Keep ~/.local/bin/leakguard synchronized with the standalone private
+# repository (~/Git/Github/Tools/leakguard) built as static-PIE musl inside
+# Slurm on rgam5terra -- never compiling on a laptop.
+
+set -euo pipefail
+
+REPO="${LEAKGUARD_REPO:-$HOME/Git/Github/Tools/leakguard}"
+BIN="$HOME/.local/bin/leakguard"
+STAMP="$HOME/.local/state/leakguard/built-from.sha256"
+
+mkdir -p "$(dirname "$STAMP")" "$(dirname "$BIN")"
+
+if [ -x "$REPO/install.sh" ]; then
+    "$REPO/install.sh" || echo "chezmoi: leakguard install.sh failed; keeping existing binary." >&2
+    exit 0
+fi
+
+{{- if ne .chezmoi.hostname "rgam5terra" }}
+if [ ! -x "$BIN" ]; then
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    if scp -q -o BatchMode=yes -o ConnectTimeout=10 rg.terra:.local/bin/leakguard "$tmp/leakguard"; then
+        install -m 0755 "$tmp/leakguard" "$BIN"
+        scp -q -o BatchMode=yes -o ConnectTimeout=10 rg.terra:.local/state/leakguard/built-from.sha256 "$STAMP" 2>/dev/null || true
+        echo "chezmoi: fetched leakguard binary from rg.terra."
+    fi
+fi
+{{- end }}
+{{- end }}

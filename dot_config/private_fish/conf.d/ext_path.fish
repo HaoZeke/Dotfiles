@@ -1,14 +1,20 @@
-# Generic PATH additions (prepend git shim ahead of ~/.local/bin)
-if test -d "$HOME/.x-cmd.root/local/data/pkg/sphere/X/l/j/h/bin"
-   fish_add_path "$HOME/.x-cmd.root/local/data/pkg/sphere/X/l/j/h/bin"
+# Generic PATH additions (prepend git shim ahead of ~/.local/bin).
+# Uses builtin `set -gx PATH` instead of repeated `fish_add_path` calls to
+# avoid autoloading `fish_add_path` and writing universal vars (~70ms/shell).
+for _p in \
+    "$HOME/.x-cmd.root/local/data/pkg/sphere/X/l/j/h/bin" \
+    "$HOME/.x-cmd.root/bin" \
+    "$HOME/.pixi/bin"
+    if test -d "$_p"; and not contains -- "$_p" $PATH
+        set -gx PATH $_p $PATH
+    end
 end
-if test -d "$HOME/.x-cmd.root/bin"
-   fish_add_path "$HOME/.x-cmd.root/bin"
+for _p in "$HOME/.local/bin" "$HOME/.local/libexec/rg-git-shim"
+    if test -d "$_p"
+        if set -l _idx (contains -i -- "$_p" $PATH)
+            set -e PATH[$_idx]
+        end
+        set -gx PATH $_p $PATH
+    end
 end
-fish_add_path --move --prepend "$HOME/.local/bin"
-if command -q pixi
-   fish_add_path "$HOME/.pixi/bin"
-end
-if test -d "$HOME/.local/libexec/rg-git-shim"
-   fish_add_path --move --prepend "$HOME/.local/libexec/rg-git-shim"
-end
+set -e _p _idx

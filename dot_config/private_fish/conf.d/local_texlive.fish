@@ -9,5 +9,7 @@
 set -l texlive_dirs $HOME/.local/share/texlive-*/bin/x86_64-linux
 
 if set -q texlive_dirs[1]; and test -d $texlive_dirs[1]
-    fish_add_path $texlive_dirs[1]
+    if not contains -- $texlive_dirs[1] $PATH
+        set -gx PATH $texlive_dirs[1] $PATH
+    end
 end

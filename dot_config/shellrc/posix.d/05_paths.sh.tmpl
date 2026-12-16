@@ -2,32 +2,34 @@
 
 # Path Additions
 ##################
+# Guard every optional directory with `[ -d ... ]` so missing toolchain dirs
+# do not bloat PATH and add wasted stat()/execve() misses on every command.
 
 # Linuxbrew
-export PATH=$HOME/.linuxbrew/bin:$PATH
+[ -d "$HOME/.linuxbrew/bin" ] && export PATH="$HOME/.linuxbrew/bin:$PATH"
 
 {{- if .tex_date }}
 {{- $tex_arch := .chezmoi.arch }}
 {{- if eq $tex_arch "amd64" }}{{- $tex_arch = "x86_64" }}{{- else if eq $tex_arch "arm64" }}{{- $tex_arch = "aarch64" }}{{- end }}
 # TeX Live: arch/os resolved at template render time (zero forks per shell).
-export PATH="$HOME/.local/share/texlive-{{ .tex_date }}/bin/{{ $tex_arch }}-{{ .chezmoi.os }}:$PATH"
+[ -d "$HOME/.local/share/texlive-{{ .tex_date }}/bin/{{ $tex_arch }}-{{ .chezmoi.os }}" ] && \
+    export PATH="$HOME/.local/share/texlive-{{ .tex_date }}/bin/{{ $tex_arch }}-{{ .chezmoi.os }}:$PATH"
 {{- end }}
 
 # Poetry
-export PATH="$HOME/.poetry/bin:$PATH"
+[ -d "$HOME/.poetry/bin" ] && export PATH="$HOME/.poetry/bin:$PATH"
 
 # Doom
-export PATH=$PATH:$HOME/.emacs.d/bin
+[ -d "$HOME/.emacs.d/bin" ] && export PATH="$PATH:$HOME/.emacs.d/bin"
 
 # Rust
-export PATH=$PATH:$HOME/.cargo/bin
+[ -d "$HOME/.cargo/bin" ] && export PATH="$PATH:$HOME/.cargo/bin"
 
 # Bun (omp and friends)
-export PATH="$HOME/.bun/bin:$PATH"
+[ -d "$HOME/.bun/bin" ] && export PATH="$HOME/.bun/bin:$PATH"
 
-# OpenCode ships its own launcher dir; absent on hosts that do not use it,
-# and a missing PATH entry is inert.
-export PATH="$HOME/.opencode/bin:$PATH"
+# OpenCode ships its own launcher dir; absent on hosts that do not use it.
+[ -d "$HOME/.opencode/bin" ] && export PATH="$HOME/.opencode/bin:$PATH"
 
 # x-cmd CLI shims and package sphere binaries (starship, atuin, zoxide, eza,
 # bat, delta, fzf, fd, uv, vale) without sourcing the ~2s x-cmd shell runtime.
@@ -42,15 +44,12 @@ x_load() { [ -f "$HOME/.x-cmd.root/X" ] && . "$HOME/.x-cmd.root/X"; }
 
 # For the bundled scripts
 export PATH="$HOME/.local/bin:$PATH"
-export PATH="$PATH:$HOME/.local/bin/cronDrivers"
-export PATH="$PATH:$HOME/.local/bin/cryptHelpers"
-export PATH="$PATH:$HOME/.local/bin/dockerHelpers"
-export PATH="$PATH:$HOME/.local/bin/droidHelpers"
-export PATH="$PATH:$HOME/.local/bin/fileHelpers"
-export PATH="$PATH:$HOME/.local/bin/gitHelpers"
-export PATH="$PATH:$HOME/.local/bin/installHelpers"
-export PATH="$PATH:$HOME/.local/bin/shellHelpers"
-export PATH="$PATH:$HOME/.local/bin/webHelpers"
+for _rg_helper_dir in \
+    cronDrivers cryptHelpers dockerHelpers droidHelpers fileHelpers \
+    gitHelpers installHelpers shellHelpers webHelpers; do
+    [ -d "$HOME/.local/bin/$_rg_helper_dir" ] && PATH="$PATH:$HOME/.local/bin/$_rg_helper_dir"
+done
+unset _rg_helper_dir
 
 # Go Paths
 ###########
@@ -59,19 +58,21 @@ export GOPATH=$HOME/.go
 export GOBIN=$HOME/.go/bin
 export GOCACHE=$HOME/.cache/go-build
 
-export PATH=$PATH:$GOBIN
+[ -d "$GOBIN" ] && export PATH="$PATH:$GOBIN"
 
 # Yarn Paths
 #############
-export PATH=$HOME/.yarn/bin:$PATH
+[ -d "$HOME/.yarn/bin" ] && export PATH="$HOME/.yarn/bin:$PATH"
 
 # Perl Paths
 #############
-PATH="$HOME/perl5/bin${PATH:+:${PATH}}"; export PATH;
-PERL5LIB="$HOME/perl5/lib/perl5${PERL5LIB:+:${PERL5LIB}}"; export PERL5LIB;
-PERL_LOCAL_LIB_ROOT="$HOME/perl5${PERL_LOCAL_LIB_ROOT:+:${PERL_LOCAL_LIB_ROOT}}"; export PERL_LOCAL_LIB_ROOT;
-PERL_MB_OPT="--install_base \"$HOME/perl5\""; export PERL_MB_OPT;
-PERL_MM_OPT="INSTALL_BASE=$HOME/perl5"; export PERL_MM_OPT;
+if [ -d "$HOME/perl5" ]; then
+    [ -d "$HOME/perl5/bin" ] && PATH="$HOME/perl5/bin${PATH:+:${PATH}}" && export PATH
+    PERL5LIB="$HOME/perl5/lib/perl5${PERL5LIB:+:${PERL5LIB}}"; export PERL5LIB
+    PERL_LOCAL_LIB_ROOT="$HOME/perl5${PERL_LOCAL_LIB_ROOT:+:${PERL_LOCAL_LIB_ROOT}}"; export PERL_LOCAL_LIB_ROOT
+    PERL_MB_OPT="--install_base \"$HOME/perl5\""; export PERL_MB_OPT
+    PERL_MM_OPT="INSTALL_BASE=$HOME/perl5"; export PERL_MM_OPT
+fi
 
 # Snap, Flatpak, and user XDG data dirs (preserve spec default /usr/local/share:/usr/share
 # when XDG_DATA_DIRS starts unset, and deduplicate across nested shells).

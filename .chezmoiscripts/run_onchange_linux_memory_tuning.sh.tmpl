@@ -118,6 +118,13 @@ EARLYOOM_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linux_memor
 EARLYOOM_ARGS="-r 60 -m 30,20 -s 15,8 --avoid ^(init|systemd|Xorg|sway|sshd|dbus|herdr|tmux|emacs|foot|kanata|pipewire|wireplumber)$ --prefer ^(grok|rust-analyzer|rust-analyzer-proc|rustc|cargo|clangd|node|chrome|electron)$ -n --syslog"
 '
 
+# Transparent Huge Pages: `madvise` prevents 2 MiB AnonHugePages bloat in small
+# UI daemons (e.g. swaybar holding 137 MiB AnonHugePages) and reduces kswapd0
+# compaction stalls, while still letting allocators that opt in via MADV_HUGEPAGE use THP.
+THP_TMPFILES_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linux_memory_tuning.sh.tmpl)
+w /sys/kernel/mm/transparent_hugepage/enabled - - - - madvise
+'
+
 # Ensure zram-generator + playerctl on Arch hosts. playerctl is used by
 # browser-media-watchdog.service to detect active MPRIS playback and
 # raise browser.slice MemoryHigh so video/music does not get throttled.
@@ -137,6 +144,7 @@ SYSCTL_CHANGED=0
 ZRAM_CHANGED=0
 OOMD_CHANGED=0
 EARLYOOM_CHANGED=0
+THP_CHANGED=0
 write_if_diff /etc/sysctl.d/99-memory.conf                     "$SYSCTL_CONTENT"         && SYSCTL_CHANGED=1 || true
 # Retire unowned laptop.conf now that vm.laptop_mode lives in 99-memory.conf.
 if sudo test -e /etc/sysctl.d/laptop.conf; then
@@ -153,6 +161,10 @@ sudo install -d -m 0755 /etc/systemd/zram-generator.conf.d 2>/dev/null || true
 write_if_diff /etc/systemd/oomd.conf.d/aggressive.conf         "$OOMD_CONF_CONTENT"      && OOMD_CHANGED=1   || true
 write_if_diff /etc/systemd/system/user-.slice.d/50-oomd.conf   "$USER_SLICE_OOMD_CONTENT" && OOMD_CHANGED=1   || true
 write_if_diff /etc/default/earlyoom                            "$EARLYOOM_CONTENT"       && EARLYOOM_CHANGED=1 || true
+write_if_diff /etc/tmpfiles.d/99-rg-thp.conf                   "$THP_TMPFILES_CONTENT"   && THP_CHANGED=1 || true
+if [ "$THP_CHANGED" = "1" ] || ! grep -q '\[madvise\]' /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null; then
+    sudo systemd-tmpfiles --create /etc/tmpfiles.d/99-rg-thp.conf >/dev/null 2>&1 || true
+fi
 {{- if eq .chezmoi.hostname "rglat5340" }}
 write_if_diff /etc/systemd/zram-generator.conf.d/20-rglat5340.conf "$RGLAT_ZRAM_CONTENT" && ZRAM_CHANGED=1 || true
 # Overflow swap behind zram so swap never fills: a nested subvolume keeps

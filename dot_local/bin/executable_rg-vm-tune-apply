@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Managed by chezmoi (dot_local/bin/executable_rg-vm-tune-apply).
+#
+# Single idempotent root helper to apply the 2026-12-16 workstation speed &
+# memory tuning changes that require root privileges:
+#   1. Replace Python ananicy 2.2.1 (~15% CPU) with Arch ananicy-cpp (<0.1% CPU)
+#   2. Install Arch chezmoi (2.75+, built-in Go age) and shadow stale x-cmd v2.45
+#   3. Set Transparent Huge Pages to `madvise` (persisted via /etc/tmpfiles.d)
+#   4. Raise Meta oomd polling interval from 1s -> 10s (cuts ~1.5% continuous CPU)
+#
+# Usage: sudo ~/.local/bin/rg-vm-tune-apply
+
+set -euo pipefail
+
+if [ "$(id -u)" -ne 0 ]; then
+    printf 'rg-vm-tune-apply: must run as root (run: sudo %s)\n' "$0" >&2
+    exit 1
+fi
+
+target_user="${SUDO_USER:-rgoswami}"
+target_home="$(getent passwd "$target_user" | cut -d: -f6)"
+
+echo "==> [1/4] Installing ananicy-cpp and Arch chezmoi"
+if command -v pacman >/dev/null 2>&1; then
+    pacman -S --needed --noconfirm ananicy-cpp chezmoi
+fi
+
+echo "==> [2/4] Switching ananicy (Python) -> ananicy-cpp (C++)"
+if systemctl list-unit-files ananicy.service >/dev/null 2>&1; then
+    systemctl disable --now ananicy.service >/dev/null 2>&1 || true
+fi
+if systemctl list-unit-files ananicy-cpp.service >/dev/null 2>&1; then
+    systemctl enable --now ananicy-cpp.service
+fi
+
+if [ -x /usr/bin/chezmoi ] && [ -n "$target_home" ] && [ -d "$target_home/.local/bin" ]; then
+    # ~/.local/bin sits ahead of x-cmd sphere on PATH, so this ensures Arch
+    # chezmoi wins over any stale x-cmd chezmoi binary without altering x-cmd.
+    ln -sfn /usr/bin/chezmoi "$target_home/.local/bin/chezmoi"
+    chown -h "$target_user:$target_user" "$target_home/.local/bin/chezmoi"
+fi
+
+echo "==> [3/4] Setting Transparent Huge Pages to madvise"
+install -d -m 0755 /etc/tmpfiles.d
+cat >/etc/tmpfiles.d/99-rg-thp.conf <<'EOF'
+# Managed by chezmoi (.chezmoiscripts/run_onchange_linux_memory_tuning.sh.tmpl)
+w /sys/kernel/mm/transparent_hugepage/enabled - - - - madvise
+EOF
+chmod 0644 /etc/tmpfiles.d/99-rg-thp.conf
+systemd-tmpfiles --create /etc/tmpfiles.d/99-rg-thp.conf
+
+echo "==> [4/4] Setting Meta oomd polling interval to 10s"
+install -d -m 0755 /etc/systemd/system/oomd.service.d
+cat >/etc/systemd/system/oomd.service.d/10-rg-protection.conf <<'EOF'
+[Service]
+# Raise polling interval from 1s to 10s (cuts ~1.5% continuous CPU polling 7k+ tasks/s)
+# while preserving hostcritical.slice reservation and protection rules.
+ExecStart=
+ExecStart=/usr/bin/oomd --interval 10 --config /etc/oomd/oomd.json
+Slice=hostcritical.slice
+MemoryMin=64M
+MemoryLow=64M
+CPUWeight=200
+IOWeight=200
+EOF
+chmod 0644 /etc/systemd/system/oomd.service.d/10-rg-protection.conf
+systemctl daemon-reload
+if systemctl list-unit-files oomd.service >/dev/null 2>&1; then
+    systemctl restart oomd.service
+fi
+
+echo "==> Verification"
+printf '  THP enabled:     %s\n' "$(cat /sys/kernel/mm/transparent_hugepage/enabled)"
+printf '  ananicy-cpp:     %s\n' "$(systemctl is-active ananicy-cpp.service 2>/dev/null || echo inactive)"
+printf '  ananicy (old):   %s\n' "$(systemctl is-active ananicy.service 2>/dev/null || echo inactive)"
+printf '  oomd ExecStart:  %s\n' "$(systemctl show oomd.service -p ExecStart --value 2>/dev/null || echo missing)"
+printf '  chezmoi version: %s\n' "$(/usr/bin/chezmoi --version 2>/dev/null || echo missing)"
