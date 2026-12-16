@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Managed by chezmoi (dot_local/bin/executable_rg-omp-cursor).
+#
+# Run omp on the Cursor model catalog through the same fenced door, egress
+# check, locale profile and git shim as rg-cursor.
+#
+#   rg-omp-cursor                      default model, interactive
+#   rg-omp-cursor -m grok-4.7@256k     any id from `rg-omp-cursor models`
+#   rg-omp-cursor models               list the catalog ids
+#
+# The key is read from pass into this process's environment only. It is not
+# written to ~/.omp/.env, not put on a command line, and not printed.
+#
+# Requires omp 19.2 or newer with the omp-cursor-sdk plugin installed.
+set -euo pipefail
+
+entry="${RG_OMP_CURSOR_PASS_ENTRY:-api/cursor/grokauto}"
+rg_cursor="${RG_OMP_CURSOR_LAUNCHER:-$HOME/.local/bin/rg-cursor}"
+omp_bin="$(command -v omp || true)"
+
+die() {
+    echo "rg-omp-cursor: $*" >&2
+    exit 2
+}
+
+[ -x "$rg_cursor" ] || die "rg-cursor is missing at $rg_cursor"
+[ -n "$omp_bin" ] || die "omp is not on PATH"
+
+key="$(pass show "$entry" 2>/dev/null | head -n 1 || true)"
+[ -n "$key" ] || die "pass entry $entry is empty or unreadable"
+export CURSOR_API_KEY="$key"
+unset key
+
+# rg-cursor honours RG_CURSOR_BIN, so the door, US-exit check, locale profile
+# and git shim all apply to omp unchanged.
+export RG_CURSOR_BIN="$omp_bin"
+
+if [ "${1:-}" = "models" ]; then
+    shift
+    exec "$rg_cursor" models cursor-sdk "$@"
+fi
+
+# Bare model ids are expanded to the plugin's provider.
+args=()
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -m|--model)
+            [ "$#" -ge 2 ] || die "$1 needs a model id"
+            case "$2" in
+                */*) args+=("$1" "$2") ;;
+                *) args+=("$1" "cursor-sdk/$2") ;;
+            esac
+            shift 2
+            ;;
+        *)
+            args+=("$1")
+            shift
+            ;;
+    esac
+done
+
+exec "$rg_cursor" "${args[@]}"
