@@ -179,5 +179,19 @@ case "$out" in *shim*) pass "git resolves to the shim" ;; *) bad "git inside: $o
 case "$out" in *"/.config/git/hooks"*) pass "shared hooks path configured" ;; *) bad "hooks path missing: $out" ;; esac
 case "$out" in *false*) pass "signing off inside (key absent)" ;; *) bad "signing state: $out" ;; esac
 
+# Cursor-family commands automatically use the grund-only door (11082) and carry
+# the Cursor grund-pin & bridge-disable env vars into the sandbox.
+out="$(PI_CURSOR_PI_TOOL_BRIDGE=0 CURSOR_CURL_PROXY=http://127.0.0.1:11082 RG_CURSOR_ACTIVE=1 RG_CURSOR_GRUND_PINNED=1 \
+    sbx_run --net none -- bash -c 'printf "bridge=%s curl=%s active=%s pinned=%s\n" "${PI_CURSOR_PI_TOOL_BRIDGE:-}" "${CURSOR_CURL_PROXY:-}" "${RG_CURSOR_ACTIVE:-}" "${RG_CURSOR_GRUND_PINNED:-}"' 2>&1)"
+case "$out" in
+    *"bridge=0 curl=http://127.0.0.1:11082 active=1 pinned=1"*) pass "cursor grund-pin and bridge=0 env vars pass through" ;;
+    *) bad "cursor env passthrough: $out" ;;
+esac
+dry_cursor="$(RG_AGENT_SANDBOX_DRY_RUN=1 sbx_run --net door -- rg-cursor --version 2>/dev/null || true)"
+case "$dry_cursor" in
+    *"11082"*) pass "cursor command auto-selects grund-only door port 11082" ;;
+    *) bad "cursor command door selection: $dry_cursor" ;;
+esac
+
 [ "$fail" -eq 0 ] && echo ok
 exit "$fail"

@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+# Managed by chezmoi (dot_local/bin/executable_omp).
+#
+# Guard direct `omp` invocations (scripts, fish, nushell, herdr, non-interactive
+# shells) so any run targeting cursor-sdk goes through rg-omp-cursor -> rg-cursor
+# -> grund and defaults PI_CURSOR_PI_TOOL_BRIDGE=0 (Cursor-native tools + MCP).
+set -euo pipefail
+
+export PI_CURSOR_PI_TOOL_BRIDGE="${PI_CURSOR_PI_TOOL_BRIDGE:-0}"
+
+_rg_cursor_session_pinned() {
+    [ "${RG_CURSOR_ACTIVE:-0}" = "1" ] || return 1
+    [ -n "${HTTPS_PROXY:-}" ] && [ -n "${ALL_PROXY:-}" ] || return 1
+    if [ "${RG_CURSOR_ALLOW_ANY_US:-0}" = "1" ]; then
+        return 0
+    fi
+    [ "${RG_CURSOR_GRUND_PINNED:-0}" = "1" ] || return 1
+    case "${HTTPS_PROXY:-} ${ALL_PROXY:-}" in
+        *127.0.0.1:11081*|*localhost:11081*|*127.0.0.1:1088*|*localhost:1088*|*10.201.0.2:1080*|*127.0.0.1:1085*|*localhost:1085*|*127.0.0.1:1086*|*localhost:1086*|*127.0.0.1:1090*|*localhost:1090*|*127.0.0.1:1055*|*localhost:1055*|*127.0.0.1:1056*|*localhost:1056*|*127.0.0.1:1065*|*localhost:1065*)
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+_omp_targets_cursor_sdk() {
+    if [ "$#" -eq 1 ]; then
+        case "$1" in
+            --help|-h|--version|-v|-V) return 1 ;;
+        esac
+    fi
+    local model_arg="" provider_arg="" expect_model=0 expect_provider=0 expect_aux=0 arg
+    for arg in \
+        "${PI_DEFAULT_MODEL:-}" "${PI_ADVISOR_MODEL:-}" "${PI_SMOL_MODEL:-}" \
+        "${PI_SLOW_MODEL:-}" "${PI_PLAN_MODEL:-}" "${PI_TASK_MODEL:-}" \
+        "${PI_COMMIT_MODEL:-}" "${PI_FALLBACK_MODEL:-}" "${PI_VISION_MODEL:-}"; do
+        case "$arg" in
+            cursor-sdk/*|cursor/*) return 0 ;;
+        esac
+    done
+    for arg in "$@"; do
+        if [ "$expect_model" -eq 1 ]; then
+            model_arg="$arg"
+            expect_model=0
+            continue
+        fi
+        if [ "$expect_provider" -eq 1 ]; then
+            provider_arg="$arg"
+            expect_provider=0
+            continue
+        fi
+        if [ "$expect_aux" -eq 1 ]; then
+            expect_aux=0
+            case "$arg" in
+                *cursor-sdk/*|*cursor/*|cursor-sdk|cursor) return 0 ;;
+            esac
+            continue
+        fi
+        case "$arg" in
+            -m|--model) expect_model=1 ;;
+            --model=*) model_arg="${arg#--model=}" ;;
+            -m?*) model_arg="${arg#-m}" ;;
+            --provider) expect_provider=1 ;;
+            --provider=*) provider_arg="${arg#--provider=}" ;;
+            --smol|--slow|--plan|--advisor-model|--prewalk-into|--plan-yolo-into|--models) expect_aux=1 ;;
+            --smol=*|--slow=*|--plan=*|--advisor-model=*|--prewalk-into=*|--plan-yolo-into=*|--models=*)
+                case "${arg#*=}" in
+                    *cursor-sdk/*|*cursor/*|cursor-sdk|cursor) return 0 ;;
+                esac
+                ;;
+            cursor-sdk|cursor-sdk/*|cursor|cursor/*) return 0 ;;
+        esac
+    done
+    if [ -n "$provider_arg" ]; then
+        case "$provider_arg" in
+            cursor-sdk|cursor) return 0 ;;
+            *) return 1 ;;
+        esac
+    fi
+    local role="default"
+    if [ -n "$model_arg" ]; then
+        case "$model_arg" in
+            cursor-sdk/*|cursor/*) return 0 ;;
+            */*) return 1 ;;
+            *) role="$model_arg" ;;
+        esac
+    fi
+    local cfg="$HOME/.omp/agent/config.yml"
+    [ -r "$cfg" ] || return 1
+    awk -v role="$role" '
+        /^modelRoles:[[:space:]]*$/ { in_roles = 1; next }
+        in_roles && /^[^[:space:]]/ { in_roles = 0 }
+        in_roles && /^[[:space:]]+[A-Za-z0-9_.-]+:[[:space:]]*/ {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+            colon = index(line, ":")
+            k = substr(line, 1, colon - 1)
+            v = substr(line, colon + 1)
+            sub(/^[[:space:]]+/, "", v)
+            gsub(/^["'\'']|["'\'']$/, "", v)
+            if (k == role) {
+                role_seen = 1
+                if (v ~ /^(cursor-sdk|cursor)\//) role_is_cursor = 1
+            }
+            if (k == "default" && v ~ /^(cursor-sdk|cursor)\//) {
+                default_is_cursor = 1
+            }
+        }
+        END {
+            if (role_seen) exit(role_is_cursor ? 0 : 1)
+            exit(default_is_cursor ? 0 : 1)
+        }
+    ' "$cfg"
+}
+
+if ! _rg_cursor_session_pinned && _omp_targets_cursor_sdk "$@"; then
+    rg_omp_cursor="${RG_OMP_CURSOR_BIN:-$HOME/.local/bin/rg-omp-cursor}"
+    if [ -x "$rg_omp_cursor" ]; then
+        exec "$rg_omp_cursor" "$@"
+    elif [ -x "$HOME/.local/bin/rg-cursor" ] || [ -d "$HOME/.config/rg-us-egress" ]; then
+        echo "omp: refusing to run cursor/cursor-sdk outside $rg_omp_cursor" >&2
+        exit 2
+    fi
+fi
+
+# Never expose CURSOR_API_KEY to a non-Cursor omp invocation running outside
+# a grund-pinned rg-cursor session, so sub-roles or startup model discovery
+# cannot contact Cursor off the grund door.
+if ! _rg_cursor_session_pinned; then
+    unset CURSOR_API_KEY
+fi
+
+# Keep ~/.bun/bin ahead of x-cmd's stale bun, while keeping managed shims and
+# ~/.local/bin ahead of ~/.bun/bin.
+_rg_ensure_bun_path() {
+    local bun_bin="$HOME/.bun/bin"
+    [ -d "$bun_bin" ] || return 0
+    local out="" inserted=0 entry rest="${PATH:-}:"
+    while [ -n "$rest" ]; do
+        entry="${rest%%:*}"
+        rest="${rest#*:}"
+        [ -n "$entry" ] || continue
+        [ "$entry" = "$bun_bin" ] && continue
+        case "$entry" in
+            "$HOME/.local/libexec/rg-"*|"$HOME/.local/bin")
+                out="${out:+$out:}$entry"
+                ;;
+            *)
+                if [ "$inserted" -eq 0 ]; then
+                    out="${out:+$out:}$bun_bin"
+                    inserted=1
+                fi
+                out="${out:+$out:}$entry"
+                ;;
+        esac
+    done
+    [ "$inserted" -eq 1 ] || out="${out:+$out:}$bun_bin"
+    export PATH="$out"
+}
+_rg_ensure_bun_path
+
+real_omp="${RG_OMP_REAL_BIN:-$HOME/.bun/bin/omp}"
+if [ ! -x "$real_omp" ]; then
+    self="$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")"
+    real_omp=""
+    IFS=':' read -ra dirs <<<"${PATH:-}"
+    for d in "${dirs[@]}"; do
+        [ -n "$d" ] || continue
+        cand="$d/omp"
+        [ -x "$cand" ] || continue
+        cand_real="$(readlink -f "$cand" 2>/dev/null || printf '%s' "$cand")"
+        if [ "$cand_real" != "$self" ]; then
+            real_omp="$cand"
+            break
+        fi
+    done
+fi
+
+[ -n "$real_omp" ] && [ -x "$real_omp" ] || {
+    echo "omp: real omp binary not found (expected $HOME/.bun/bin/omp)" >&2
+    exit 127
+}
+
+exec "$real_omp" "$@"

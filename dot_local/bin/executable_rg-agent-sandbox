@@ -57,7 +57,14 @@ allow_paths=()
 extra_env=()
 net_mode="isolated"
 workdir="$PWD"
-door_port="${RG_AGENT_SANDBOX_DOOR_PORT:-11081}"
+if [ -n "${RG_AGENT_SANDBOX_DOOR_PORT:-}" ]; then
+    door_port="$RG_AGENT_SANDBOX_DOOR_PORT"
+elif [ "${RG_CURSOR_ACTIVE:-0}" = "1" ] \
+    || [[ "${HTTPS_PROXY:-}${ALL_PROXY:-}" == *":11082"* ]]; then
+    door_port="11082"
+else
+    door_port="11081"
+fi
 seat_home=1
 
 while [ $# -gt 0 ]; do
@@ -100,6 +107,14 @@ while [ $# -gt 0 ]; do
             ;;
     esac
 done
+
+if [ -z "${RG_AGENT_SANDBOX_DOOR_PORT:-}" ] && [ "$door_port" = "11081" ] && [ $# -gt 0 ]; then
+    case "$(basename -- "$1")" in
+        rg-cursor|rg-omp-cursor|cursor-agent|cursor-code|cursor-spend|omp)
+            door_port="11082"
+            ;;
+    esac
+fi
 
 [ $# -gt 0 ] || die "no command given (use -- COMMAND ...)"
 case "$net_mode" in
@@ -200,9 +215,33 @@ pass_env() {
 for name in PATH USER LOGNAME SHELL TERM COLORTERM LANG LANGUAGE TZ \
     EDITOR VISUAL PAGER NO_COLOR \
     HTTPS_PROXY HTTP_PROXY ALL_PROXY NO_PROXY https_proxy http_proxy all_proxy no_proxy \
+    NODE_USE_ENV_PROXY PI_CURSOR_PI_TOOL_BRIDGE CURSOR_CURL_PROXY RG_CURSOR_ACTIVE RG_CURSOR_GRUND_PINNED \
     DISABLE_TELEMETRY DISABLE_ERROR_REPORTING; do
+    if [ "$door_port" = "11082" ]; then
+        case "$name" in
+            HTTPS_PROXY|HTTP_PROXY|https_proxy|http_proxy)
+                case "${!name:-}" in
+                    *:11081|*:11081/*)
+                        args+=(--setenv "$name" "http://127.0.0.1:11082")
+                        continue
+                        ;;
+                esac
+                ;;
+            ALL_PROXY|all_proxy)
+                case "${!name:-}" in
+                    *:11081|*:11081/*)
+                        args+=(--setenv "$name" "socks5h://127.0.0.1:11082")
+                        continue
+                        ;;
+                esac
+                ;;
+        esac
+    fi
     pass_env "$name"
 done
+if [ "$net_mode" = "door" ] || [ "$net_mode" = "isolated" ]; then
+    args+=(--setenv RG_AGENT_SANDBOX_DOOR_PORT "$door_port")
+fi
 while IFS= read -r name; do
     pass_env "$name"
 done < <(compgen -e | grep -E '^(LC_[A-Z_]+|GROK_[A-Z0-9_]+|RG_GROK_[A-Z0-9_]+)$' || true)
@@ -253,6 +292,7 @@ ro_if_present "$home/.nvm"
 # /etc/grok holds the root-pinned requirements that keep uploads and telemetry
 # off. Without them the CLI is missing inside, or runs unpinned.
 ro_if_present /opt/grok-build
+ro_if_present /opt/cursor-agent
 ro_if_present /etc/grok
 # Where the tools are actually installed. A launcher on PATH is usually a
 # symlink into a versioned directory elsewhere, and binding the link without its

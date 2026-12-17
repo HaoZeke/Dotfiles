@@ -15,13 +15,41 @@
 set -euo pipefail
 
 # omp's launcher is `#!/usr/bin/env bun` and the package needs Bun >= 1.4.4.
-# An older Bun elsewhere on PATH shadows the current one and the bundle then
-# fails to parse, so put the Bun that omp was installed with first.
-export PATH="$HOME/.bun/bin:$PATH"
+# Place ~/.bun/bin ahead of x-cmd's older Bun while keeping managed shims and
+# ~/.local/bin (including ~/.local/bin/omp and rg-git-shim) ahead of ~/.bun/bin.
+_rg_ensure_bun_path() {
+    local bun_bin="$HOME/.bun/bin"
+    [ -d "$bun_bin" ] || return 0
+    local out="" inserted=0 entry rest="${PATH:-}:"
+    while [ -n "$rest" ]; do
+        entry="${rest%%:*}"
+        rest="${rest#*:}"
+        [ -n "$entry" ] || continue
+        [ "$entry" = "$bun_bin" ] && continue
+        case "$entry" in
+            "$HOME/.local/libexec/rg-"*|"$HOME/.local/bin")
+                out="${out:+$out:}$entry"
+                ;;
+            *)
+                if [ "$inserted" -eq 0 ]; then
+                    out="${out:+$out:}$bun_bin"
+                    inserted=1
+                fi
+                out="${out:+$out:}$entry"
+                ;;
+        esac
+    done
+    [ "$inserted" -eq 1 ] || out="${out:+$out:}$bun_bin"
+    export PATH="$out"
+}
+_rg_ensure_bun_path
 
 entry="${RG_OMP_CURSOR_PASS_ENTRY:-api/cursor/grokauto}"
 rg_cursor="${RG_OMP_CURSOR_LAUNCHER:-$HOME/.local/bin/rg-cursor}"
-omp_bin="$(command -v omp || true)"
+omp_bin="${RG_OMP_REAL_BIN:-$HOME/.bun/bin/omp}"
+if [ ! -x "$omp_bin" ]; then
+    omp_bin="$(command -v omp || true)"
+fi
 
 die() {
     echo "rg-omp-cursor: $*" >&2
@@ -31,13 +59,26 @@ die() {
 [ -x "$rg_cursor" ] || die "rg-cursor is missing at $rg_cursor"
 [ -n "$omp_bin" ] || die "omp is not on PATH"
 
-key="$(pass show "$entry" 2>/dev/null | head -n 1 || true)"
+key="$(env -u LD_PRELOAD -u PROXYCHAINS_CONF_FILE -u PROXYCHAINS_QUIET_MODE pass show "$entry" 2>/dev/null | head -n 1 || true)"
 [ -n "$key" ] || die "pass entry $entry is empty or unreadable"
 export CURSOR_API_KEY="$key"
 unset key
 
-# rg-cursor honours RG_CURSOR_BIN, so the door, US-exit check, locale profile
-# and git shim all apply to omp unchanged.
+# Never inherit a non-grund or unfenced door override into the grund-only launcher.
+if [ "${RG_CURSOR_ALLOW_ANY_US:-0}" != "1" ]; then
+    case "${RG_CURSOR_DOOR:-}" in
+        socks5h://127.0.0.1:11081|socks5h://localhost:11081|socks5h://127.0.0.1:1088|socks5h://localhost:1088|socks5h://10.201.0.2:1080|socks5h://127.0.0.1:1085|socks5h://localhost:1085|socks5h://127.0.0.1:1086|socks5h://localhost:1086|socks5h://127.0.0.1:1090|socks5h://localhost:1090|socks5h://127.0.0.1:1055|socks5h://localhost:1055|socks5h://127.0.0.1:1056|socks5h://localhost:1056|socks5h://127.0.0.1:1065|socks5h://localhost:1065)
+            unset RG_CURSOR_DOOR
+            ;;
+    esac
+fi
+
+# Prefer Cursor's native tools and ~/.cursor/mcp.json directly instead of the
+# legacy pi__* loopback MCP bridge (override with PI_CURSOR_PI_TOOL_BRIDGE=1).
+export PI_CURSOR_PI_TOOL_BRIDGE="${PI_CURSOR_PI_TOOL_BRIDGE:-0}"
+
+# rg-cursor honours RG_CURSOR_BIN, so the grund-only door, exit-IP check,
+# locale profile and git shim all apply to omp unchanged.
 export RG_CURSOR_BIN="$omp_bin"
 
 if [ "${1:-}" = "models" ]; then
@@ -45,17 +86,52 @@ if [ "${1:-}" = "models" ]; then
     exec "$rg_cursor" models cursor-sdk "$@"
 fi
 
-# Bare model ids are expanded to the plugin's provider.
+_is_omp_role() {
+    local want=$1 cfg="$HOME/.omp/agent/config.yml"
+    [ -r "$cfg" ] || return 1
+    awk -v role="$want" '
+        /^modelRoles:[[:space:]]*$/ { in_roles = 1; next }
+        in_roles && /^[^[:space:]]/ { in_roles = 0 }
+        in_roles && /^[[:space:]]+[A-Za-z0-9_.-]+:[[:space:]]*/ {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+            k = substr(line, 1, index(line, ":") - 1)
+            if (k == role) { found = 1; exit }
+        }
+        END { exit(found ? 0 : 1) }
+    ' "$cfg"
+}
+
+_expand_model_id() {
+    local val=$1
+    case "$val" in
+        */*) printf '%s' "$val" ;;
+        *)
+            if _is_omp_role "$val"; then
+                printf '%s' "$val"
+            else
+                printf 'cursor-sdk/%s' "$val"
+            fi
+            ;;
+    esac
+}
+
+# Bare model ids (not modelRoles aliases) are expanded to the plugin's provider.
 args=()
 while [ "$#" -gt 0 ]; do
     case "$1" in
         -m|--model)
             [ "$#" -ge 2 ] || die "$1 needs a model id"
-            case "$2" in
-                */*) args+=("$1" "$2") ;;
-                *) args+=("$1" "cursor-sdk/$2") ;;
-            esac
+            args+=("$1" "$(_expand_model_id "$2")")
             shift 2
+            ;;
+        --model=*)
+            args+=("--model=$(_expand_model_id "${1#--model=}")")
+            shift
+            ;;
+        -m?*)
+            args+=("-m" "$(_expand_model_id "${1#-m}")")
+            shift
             ;;
         *)
             args+=("$1")

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Managed by chezmoi (dot_local/bin/executable_rg-cursor-selftest).
 #
-# Browser, location and proxy checks for rg-cursor. The CLI, the exit check,
-# the profile and proxychains are stand-ins; nothing leaves the machine.
+# Browser, location, grund exit pinning, atomic proxychains config, and proxy
+# checks for rg-cursor. The CLI, the exit check, the profile and proxychains
+# are stand-ins; nothing leaves the machine.
 set -euo pipefail
 
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -27,7 +28,7 @@ trap 'rm -rf -- "$tmp"' EXIT
 cat >"$tmp/cursor" <<'SH'
 #!/bin/sh
 echo "reached-cli $*"
-env | grep -E '^(HTTPS_PROXY|HTTP_PROXY|ALL_PROXY|NO_PROXY|BROWSER|TZ|LANG|RG_LOCATION_NAME|RG_LOCATION_LAT|LIBVA_DRIVER_NAME|NODE_USE_ENV_PROXY|RG_CURSOR_PROFILE)=' | sort
+env | grep -E '^(HTTPS_PROXY|HTTP_PROXY|ALL_PROXY|NO_PROXY|BROWSER|TZ|LANG|RG_LOCATION_NAME|RG_LOCATION_LAT|LIBVA_DRIVER_NAME|NODE_USE_ENV_PROXY|RG_CURSOR_PROFILE|RG_CURSOR_ACTIVE|RG_CURSOR_GRUND_PINNED|PI_CURSOR_PI_TOOL_BRIDGE|CURSOR_CURL_PROXY|LD_PRELOAD|PROXYCHAINS_CONF_FILE)=' | sort
 echo "PATH0=${PATH%%:*}"
 SH
 cat >"$tmp/profile" <<'SH'
@@ -45,8 +46,9 @@ if [ "$1" = env ]; then
 fi
 echo "profile $*"
 SH
-printf 'import sys\nprint("US")\n' >"$tmp/geo-us"
-printf 'import sys\nprint("DE")\n' >"$tmp/geo-de"
+printf 'import json\nprint(json.dumps({"country": "US", "ip": "198.51.100.94"}))\n' >"$tmp/geo-grund"
+printf 'import json\nprint(json.dumps({"country": "US", "ip": "198.51.100.77"}))\n' >"$tmp/geo-wrong-us"
+printf 'import json\nprint(json.dumps({"country": "DE", "ip": "203.0.113.5"}))\n' >"$tmp/geo-de"
 printf 'import sys\nsys.exit(3)\n' >"$tmp/geo-fail"
 cat >"$tmp/proxychains" <<'SH'
 #!/bin/sh
@@ -58,7 +60,15 @@ shift
 echo "CONF $(grep -E '^(socks5|localnet) ' "$conf" | tr '\n' ' ')"
 exec "$@"
 SH
-mkdir -p "$tmp/bin" "$tmp/shims"
+mkdir -p "$tmp/bin" "$tmp/shims" "$tmp/.config/rg-us-egress"
+cat >"$tmp/.config/rg-us-egress/grund-livingston.conf" <<'EOF'
+[Interface]
+PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+Address = 10.66.77.3/32
+[Peer]
+PublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
+Endpoint = 198.51.100.94:51820
+EOF
 for name in git xdg-open gio vivaldi vivaldi-stable; do
     printf '#!/bin/sh\nexit 0\n' >"$tmp/shims/$name"
 done
@@ -72,7 +82,7 @@ fail=0
 run() {
     env -i HOME="$tmp" PATH="$tmp/bin:/usr/bin:/bin" \
         RG_CURSOR_BIN="$tmp/cursor" RG_CURSOR_PROFILE="$tmp/profile" \
-        RG_CURSOR_DOOR="socks5h://127.0.0.1:9" RG_EGRESS_GEO="$tmp/geo-us" \
+        RG_CURSOR_DOOR="socks5h://127.0.0.1:9" RG_EGRESS_GEO="$tmp/geo-grund" \
         RG_CURSOR_SHIM="$tmp/shims" RG_CURSOR_PROXYCHAINS="$tmp/proxychains" \
         "$@" "$script" --flag 2>&1
 }
@@ -85,16 +95,19 @@ refused() {
     elif [[ "$out" == *reached-cli* ]]; then
         printf 'FAIL %s reached the CLI\n' "$label" >&2
         fail=1
+    elif [[ "$out" != rg-cursor:* ]]; then
+        printf 'FAIL %s crashed instead of refusing cleanly: %s\n' "$label" "$out" >&2
+        fail=1
     else
         printf 'ok   %s refused: %s\n' "$label" "${out%%$'\n'*}"
     fi
 }
 
-out="$(run)" || { printf 'FAIL US exit did not launch: %s\n' "$out" >&2; fail=1; }
+out="$(run)" || { printf 'FAIL grund US exit did not launch: %s\n' "$out" >&2; fail=1; }
 check() {
     if [[ "$out" == *"$1"* ]]; then printf 'ok   %s\n' "$2"; else printf 'FAIL %s: %s\n' "$2" "$out" >&2; fail=1; fi
 }
-check "reached-cli --flag" "US exit launches the CLI with its arguments"
+check "reached-cli --flag" "grund US exit launches the CLI with its arguments"
 check "HTTPS_PROXY=http://127.0.0.1:9" "HTTPS_PROXY is the door's HTTP CONNECT port"
 check "HTTP_PROXY=http://127.0.0.1:9" "HTTP_PROXY is the door's HTTP CONNECT port"
 check "ALL_PROXY=socks5h://127.0.0.1:9" "ALL_PROXY is the SOCKS door"
@@ -105,13 +118,36 @@ check "RG_LOCATION_NAME=Dallas, Texas" "location name from the profile"
 check "RG_LOCATION_LAT=32.9537" "location latitude from the profile"
 check "LIBVA_DRIVER_NAME=iHD" "VA-API driver from the profile"
 check "NODE_USE_ENV_PROXY=1" "Node fetch uses the env proxy"
+check "RG_CURSOR_ACTIVE=1" "RG_CURSOR_ACTIVE marker exported"
+check "RG_CURSOR_GRUND_PINNED=1" "RG_CURSOR_GRUND_PINNED marker exported"
+check "PI_CURSOR_PI_TOOL_BRIDGE=0" "PI_CURSOR_PI_TOOL_BRIDGE defaults to 0"
+check "CURSOR_CURL_PROXY=http://127.0.0.1:9" "CURSOR_CURL_PROXY pinned to the door"
 check "PATH0=$tmp/shims" "the browser shim directory is first on PATH"
 check "socks5 127.0.0.1 9" "proxychains uses the same door"
 check "localnet 127.0.0.0/255.0.0.0" "proxychains leaves loopback alone"
 [[ "$out" == *IGNORED* ]] && { echo "FAIL profile env outside the allow list was exported" >&2; fail=1; }
 
+# Inherited LD_PRELOAD / PROXYCHAINS_CONF_FILE from an older session must be stripped.
+out_nested="$(run LD_PRELOAD="/nonexistent/old-proxychains.so" PROXYCHAINS_CONF_FILE="/nonexistent/old.conf")" \
+    || { printf 'FAIL nested proxychains env blocked launch: %s\n' "$out_nested" >&2; fail=1; }
+if [[ "$out_nested" == *"LD_PRELOAD="* ]] || [[ "$out_nested" == *"PROXYCHAINS_CONF_FILE="* ]]; then
+    printf 'FAIL inherited proxychains env was not stripped: %s\n' "$out_nested" >&2
+    fail=1
+else
+    printf 'ok   inherited LD_PRELOAD and PROXYCHAINS_CONF_FILE stripped before preflight and exec\n'
+fi
+
+refused "non-grund US exit (e.g. Windscribe)" RG_EGRESS_GEO="$tmp/geo-wrong-us"
+refused "multi-outbound US door :11081" RG_CURSOR_DOOR="socks5h://127.0.0.1:11081"
+refused "multi-outbound US selector :1088" RG_CURSOR_DOOR="socks5h://127.0.0.1:1088"
+refused "raw Livingston netns SOCKS :1080" RG_CURSOR_DOOR="socks5h://10.201.0.2:1080"
+refused "Iceland door :1085" RG_CURSOR_DOOR="socks5h://127.0.0.1:1085"
+refused "Iceland HTTP door :1086" RG_CURSOR_DOOR="socks5h://127.0.0.1:1086"
+refused "unfenced sing-box grund inbound :1090" RG_CURSOR_DOOR="socks5h://127.0.0.1:1090"
+refused "tailscale SOCKS :1056" RG_CURSOR_DOOR="socks5h://127.0.0.1:1056"
 refused "non-US exit" RG_EGRESS_GEO="$tmp/geo-de"
 refused "exit check failing" RG_EGRESS_GEO="$tmp/geo-fail"
+refused "unpinned egress dir missing grund conf" RG_CURSOR_EGRESS_DIR="$tmp/empty-egress" RG_CURSOR_REQUIRE_EXPECTED_IP=1
 refused "missing profile" RG_CURSOR_PROFILE="$tmp/nonexistent"
 refused "missing CLI" RG_CURSOR_BIN="$tmp/nonexistent"
 refused "door that is not socks5h" RG_CURSOR_DOOR="http://127.0.0.1:9"
@@ -119,6 +155,30 @@ refused "missing browser shim" RG_CURSOR_SHIM="$tmp/empty-shims"
 printf '#!/bin/sh\nexit 4\n' >"$tmp/profile-broken"
 chmod 755 "$tmp/profile-broken"
 refused "profile env failing" RG_CURSOR_PROFILE="$tmp/profile-broken"
+
+# Fallback discovery from grund-tls443.json when WG conf is absent.
+mkdir -p "$tmp/tls-only"
+printf '{"server":"grund.example.invalid","server_ip":"198.51.100.94","server_port":443}\n' >"$tmp/tls-only/grund-tls443.json"
+out_tls="$(run RG_CURSOR_EGRESS_DIR="$tmp/tls-only")" \
+    || { printf 'FAIL tls-only grund discovery failed: %s\n' "$out_tls" >&2; fail=1; }
+[[ "$out_tls" == *"reached-cli --flag"* ]] \
+    && printf 'ok   grund-tls443.json fallback pins expected IP\n' \
+    || { printf 'FAIL tls-only discovery: %s\n' "$out_tls" >&2; fail=1; }
+
+# Concurrent launches must never leave proxychains.conf truncated/empty.
+pids=()
+for i in 1 2 3 4 5 6; do
+    run RG_CURSOR_DOOR="socks5h://127.0.0.1:$((9000 + i))" >/dev/null &
+    pids+=($!)
+done
+for p in "${pids[@]}"; do wait "$p" || fail=1; done
+conf_file="$tmp/.local/state/rg-cursor/proxychains.conf"
+if [ -s "$conf_file" ] && grep -q '^socks5 127\.0\.0\.1 ' "$conf_file"; then
+    printf 'ok   concurrent launches keep proxychains.conf valid and non-empty\n'
+else
+    printf 'FAIL concurrent launches corrupted proxychains.conf\n' >&2
+    fail=1
+fi
 
 expect() {
     local label=$1 want=$2 code_want=$3 out code
@@ -155,6 +215,143 @@ expect "xdg-open passes a file through" "real xdg-open /tmp/file.pdf" 0 \
     env RG_CURSOR_PROFILE="$tmp/missing" bash "$tmp/xdg-open-shim" /tmp/file.pdf
 expect "gio passes a non-open command through" "real gio info /tmp" 0 \
     env RG_CURSOR_PROFILE="$tmp/missing" bash "$tmp/gio-shim" info /tmp
+
+# executable_omp wrapper: routes cursor/cursor-sdk through rg-omp-cursor,
+# strips CURSOR_API_KEY on non-Cursor runs outside rg-cursor, sets
+# PI_CURSOR_PI_TOOL_BRIDGE=0, and keeps shims + ~/.local/bin ahead of ~/.bun/bin.
+omp_wrapper=""
+for c in "$here/omp" "$here/executable_omp"; do
+    [ -f "$c" ] && { omp_wrapper="$c"; break; }
+done
+if [ -n "$omp_wrapper" ]; then
+    mkdir -p "$tmp/omp-home/.local/libexec/rg-git-shim" "$tmp/omp-home/.local/bin" \
+        "$tmp/omp-home/.bun/bin" "$tmp/omp-home/.x-cmd.root/bin" "$tmp/omp-home/.omp/agent"
+    cat >"$tmp/omp-home/.local/bin/rg-omp-cursor" <<'SH'
+#!/bin/sh
+echo "VIA_RG_OMP_CURSOR bridge=${PI_CURSOR_PI_TOOL_BRIDGE:-unset} args=$*"
+SH
+    cat >"$tmp/omp-home/.bun/bin/omp" <<'SH'
+#!/bin/sh
+echo "VIA_REAL_OMP bridge=${PI_CURSOR_PI_TOOL_BRIDGE:-unset} key=${CURSOR_API_KEY:-unset} path=$PATH args=$*"
+SH
+    cat >"$tmp/omp-home/.omp/agent/config.yml" <<'YAML'
+modelRoles:
+  default: cursor-sdk/gemini-4-neon@300k
+  smol: cursor-sdk/grok-4.7@500k@fast:xhigh
+  surf: surf-ai-hub/openai/gpt-oss-120b
+YAML
+    chmod 755 "$tmp/omp-home/.local/bin/rg-omp-cursor" "$tmp/omp-home/.bun/bin/omp"
+    omp_path="$tmp/omp-home/.local/libexec/rg-git-shim:$tmp/omp-home/.local/bin:$tmp/omp-home/.x-cmd.root/bin:/usr/bin:/bin"
+
+    expect "omp routes default cursor-sdk config via rg-omp-cursor" \
+        "VIA_RG_OMP_CURSOR bridge=0 args=-p hi" 0 \
+        env -i HOME="$tmp/omp-home" PATH="$omp_path" bash "$omp_wrapper" -p hi
+    expect "omp routes explicit cursor/* provider via rg-omp-cursor" \
+        "VIA_RG_OMP_CURSOR bridge=0 args=-m cursor/composer-2-5" 0 \
+        env -i HOME="$tmp/omp-home" PATH="$omp_path" bash "$omp_wrapper" -m cursor/composer-2-5
+    expect "omp routes attached -mcursor-sdk/* via rg-omp-cursor" \
+        "VIA_RG_OMP_CURSOR bridge=0 args=-mcursor-sdk/grok-4.7" 0 \
+        env -i HOME="$tmp/omp-home" PATH="$omp_path" bash "$omp_wrapper" -mcursor-sdk/grok-4.7
+    expect "omp routes cursor-backed role alias (-m smol) via rg-omp-cursor" \
+        "VIA_RG_OMP_CURSOR bridge=0 args=-m smol" 0 \
+        env -i HOME="$tmp/omp-home" PATH="$omp_path" bash "$omp_wrapper" -m smol
+    expect "omp routes --smol=cursor-sdk/* via rg-omp-cursor even with non-Cursor main model" \
+        "VIA_RG_OMP_CURSOR bridge=0 args=-m surf --smol=cursor-sdk/grok-4.7" 0 \
+        env -i HOME="$tmp/omp-home" PATH="$omp_path" bash "$omp_wrapper" -m surf --smol=cursor-sdk/grok-4.7
+    expect "omp routes PI_SMOL_MODEL=cursor-sdk/* via rg-omp-cursor" \
+        "VIA_RG_OMP_CURSOR bridge=0 args=-m surf -p hi" 0 \
+        env -i HOME="$tmp/omp-home" PATH="$omp_path" PI_SMOL_MODEL="cursor-sdk/grok-4.7" \
+        bash "$omp_wrapper" -m surf -p hi
+    expect "omp routes PI_ADVISOR_MODEL=cursor-sdk/* via rg-omp-cursor" \
+        "VIA_RG_OMP_CURSOR bridge=0 args=-m surf -p hi" 0 \
+        env -i HOME="$tmp/omp-home" PATH="$omp_path" PI_ADVISOR_MODEL="cursor-sdk/gemini-4-carbon@300k" \
+        bash "$omp_wrapper" -m surf -p hi
+    expect "omp routes --advisor-model=cursor-sdk/* via rg-omp-cursor" \
+        "VIA_RG_OMP_CURSOR bridge=0 args=-m surf --advisor-model=cursor-sdk/gemini-4-carbon@300k" 0 \
+        env -i HOME="$tmp/omp-home" PATH="$omp_path" \
+        bash "$omp_wrapper" -m surf --advisor-model=cursor-sdk/gemini-4-carbon@300k
+    expect "omp re-gates legacy RG_CURSOR_ACTIVE=1 without RG_CURSOR_GRUND_PINNED=1" \
+        "VIA_RG_OMP_CURSOR bridge=0 args=-p hi" 0 \
+        env -i HOME="$tmp/omp-home" PATH="$omp_path" RG_CURSOR_ACTIVE=1 bash "$omp_wrapper" -p hi
+    expect "omp re-gates RG_CURSOR_GRUND_PINNED=1 when proxy env is missing" \
+        "VIA_RG_OMP_CURSOR bridge=0 args=-p hi" 0 \
+        env -i HOME="$tmp/omp-home" PATH="$omp_path" RG_CURSOR_ACTIVE=1 RG_CURSOR_GRUND_PINNED=1 \
+        bash "$omp_wrapper" -p hi
+    expect "omp re-gates RG_CURSOR_GRUND_PINNED=1 when proxy points at :11081" \
+        "VIA_RG_OMP_CURSOR bridge=0 args=-p hi" 0 \
+        env -i HOME="$tmp/omp-home" PATH="$omp_path" RG_CURSOR_ACTIVE=1 RG_CURSOR_GRUND_PINNED=1 \
+        HTTPS_PROXY="http://127.0.0.1:11081" ALL_PROXY="socks5h://127.0.0.1:11081" \
+        bash "$omp_wrapper" -p hi
+    expect "omp runs directly inside verified grund-pinned rg-cursor session" \
+        "VIA_REAL_OMP bridge=0 key=pinned-key" 0 \
+        env -i HOME="$tmp/omp-home" PATH="$omp_path" RG_CURSOR_ACTIVE=1 RG_CURSOR_GRUND_PINNED=1 \
+        HTTPS_PROXY="http://127.0.0.1:11082" ALL_PROXY="socks5h://127.0.0.1:11082" \
+        CURSOR_API_KEY="pinned-key" \
+        bash "$omp_wrapper" -p hi
+    expect "omp allows non-Cursor role alias (-m surf) directly without CURSOR_API_KEY" \
+        "VIA_REAL_OMP bridge=0 key=unset" 0 \
+        env -i HOME="$tmp/omp-home" PATH="$omp_path" CURSOR_API_KEY="secret-test" \
+        bash "$omp_wrapper" -m surf -p hi
+    expect "omp strips CURSOR_API_KEY on non-Cursor model outside rg-cursor" \
+        "VIA_REAL_OMP bridge=0 key=unset" 0 \
+        env -i HOME="$tmp/omp-home" PATH="$omp_path" CURSOR_API_KEY="secret-test" \
+        bash "$omp_wrapper" -m surf-ai-hub/openai/gpt-oss-120b -p hi
+    expect "omp preserves rg-git-shim and ~/.local/bin ahead of ~/.bun/bin" \
+        "path=$tmp/omp-home/.local/libexec/rg-git-shim:$tmp/omp-home/.local/bin:$tmp/omp-home/.bun/bin:$tmp/omp-home/.x-cmd.root/bin:" 0 \
+        env -i HOME="$tmp/omp-home" PATH="$omp_path" \
+        bash "$omp_wrapper" -m surf-ai-hub/openai/gpt-oss-120b --version
+    expect "omp --version runs locally without Cursor key or door round-trip" \
+        "VIA_REAL_OMP bridge=0 key=unset" 0 \
+        env -i HOME="$tmp/omp-home" PATH="$omp_path" CURSOR_API_KEY="secret-test" \
+        bash "$omp_wrapper" --version
+fi
+
+# executable_rg-omp-cursor: expands bare model ids (including --model= and -m<id>)
+# while preserving modelRoles aliases like smol, and drops stale :11081 doors.
+rg_omp_cursor_src=""
+for c in "$here/rg-omp-cursor" "$here/executable_rg-omp-cursor"; do
+    [ -f "$c" ] && { rg_omp_cursor_src="$c"; break; }
+done
+if [ -n "$rg_omp_cursor_src" ]; then
+    mkdir -p "$tmp/roc-home/.omp/agent" "$tmp/roc-bin"
+    cat >"$tmp/roc-home/.omp/agent/config.yml" <<'YAML'
+modelRoles:
+  smol: cursor-sdk/grok-4.7@500k@fast:xhigh
+YAML
+    cat >"$tmp/roc-bin/pass" <<'SH'
+#!/bin/sh
+echo "fake-cursor-key"
+SH
+    cat >"$tmp/roc-bin/fake-rg-cursor" <<'SH'
+#!/bin/sh
+echo "RG_CURSOR door=${RG_CURSOR_DOOR:-default} bridge=${PI_CURSOR_PI_TOOL_BRIDGE:-unset} args=$*"
+SH
+    cat >"$tmp/roc-bin/fake-omp" <<'SH'
+#!/bin/sh
+exit 0
+SH
+    chmod 755 "$tmp/roc-bin/pass" "$tmp/roc-bin/fake-rg-cursor" "$tmp/roc-bin/fake-omp"
+    expect "rg-omp-cursor expands --model=bare and strips stale :11081 door" \
+        "RG_CURSOR door=default bridge=0 args=--model=cursor-sdk/grok-4.7@256k" 0 \
+        env -i HOME="$tmp/roc-home" PATH="$tmp/roc-bin:/usr/bin:/bin" \
+        RG_CURSOR_DOOR="socks5h://127.0.0.1:11081" \
+        RG_OMP_CURSOR_LAUNCHER="$tmp/roc-bin/fake-rg-cursor" \
+        RG_OMP_REAL_BIN="$tmp/roc-bin/fake-omp" \
+        bash "$rg_omp_cursor_src" --model=grok-4.7@256k
+    expect "rg-omp-cursor preserves modelRoles alias (-m smol)" \
+        "RG_CURSOR door=default bridge=0 args=-m smol" 0 \
+        env -i HOME="$tmp/roc-home" PATH="$tmp/roc-bin:/usr/bin:/bin" \
+        RG_OMP_CURSOR_LAUNCHER="$tmp/roc-bin/fake-rg-cursor" \
+        RG_OMP_REAL_BIN="$tmp/roc-bin/fake-omp" \
+        bash "$rg_omp_cursor_src" -m smol
+    expect "rg-omp-cursor strips stale netns :1080 door" \
+        "RG_CURSOR door=default bridge=0 args=-m smol" 0 \
+        env -i HOME="$tmp/roc-home" PATH="$tmp/roc-bin:/usr/bin:/bin" \
+        RG_CURSOR_DOOR="socks5h://10.201.0.2:1080" \
+        RG_OMP_CURSOR_LAUNCHER="$tmp/roc-bin/fake-rg-cursor" \
+        RG_OMP_REAL_BIN="$tmp/roc-bin/fake-omp" \
+        bash "$rg_omp_cursor_src" -m smol
+fi
 
 [ "$fail" -eq 0 ] && echo ok
 exit "$fail"

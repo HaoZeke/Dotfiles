@@ -9,7 +9,7 @@ for _p in \
         set -gx PATH $_p $PATH
     end
 end
-for _p in "$HOME/.local/bin" "$HOME/.local/libexec/rg-git-shim"
+for _p in "$HOME/.bun/bin" "$HOME/.local/bin" "$HOME/.local/libexec/rg-git-shim"
     if test -d "$_p"
         if set -l _idx (contains -i -- "$_p" $PATH)
             set -e PATH[$_idx]

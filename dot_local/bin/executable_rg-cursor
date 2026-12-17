@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Managed by chezmoi (dot_local/bin/executable_rg-cursor).
 #
-# Run the Cursor CLI through the same Livingston protections as rg-grok and
-# rg-grok-bot.
+# Run the Cursor CLI / SDK through the dedicated grund-only Livingston door,
+# locale profile, browser shim, and git shim.
 #
 #   rg-cursor [agent args...]     e.g. rg-cursor, rg-cursor login, rg-cursor models
 #
@@ -17,13 +17,19 @@
 # the launch rather than running on the host timezone.
 #
 # Proxy. The CLI's HTTP client rejects a socks:// URL, so HTTPS_PROXY and
-# HTTP_PROXY are the HTTP CONNECT form of the fenced door on
-# 127.0.0.1:11081 (the same door rg-grok uses). That door upstreams to the
-# sing-box US selector on :1088 and refuses storage buckets, AWS, Mixpanel
-# and address literals. ALL_PROXY stays socks5h:// for children that speak
-# SOCKS. proxychains sends any other TCP through that same SOCKS door;
-# loopback is excluded so the CONNECT to the door is not wrapped again.
-# The exit country is checked before launch. A non-US exit refuses.
+# HTTP_PROXY are the HTTP CONNECT form of the dedicated fenced grund-only
+# door on 127.0.0.1:11082 (rg-cursor-door.service -> sing-box :1090 ->
+# us-grund). That door never uses ControlD direct, never fails over to
+# Windscribe, and refuses storage buckets, AWS, Mixpanel and address literals.
+# ALL_PROXY stays socks5h:// for children that speak SOCKS. proxychains sends
+# any other TCP through that same SOCKS door; loopback is excluded so the
+# CONNECT to the door is not wrapped again.
+#
+# Egress gate. Both the exit country (US) and the exit IPv4 address are
+# verified before launch. When grund WireGuard/TLS configs exist under
+# ~/.config/rg-us-egress (or RG_CURSOR_EXPECTED_IP is set), the observed IPv4
+# must match the grund exit exactly; Windscribe, ControlD, or local host
+# egress refuses closed.
 #
 # The real binary is /opt/cursor-agent when the package is installed, else
 # the newest tree under ~/.local/share/cursor-agent. The CLI's own updater
@@ -36,7 +42,7 @@
 # before gitguard and the hooks run.
 set -euo pipefail
 
-door="${RG_CURSOR_DOOR:-socks5h://127.0.0.1:11081}"
+door="${RG_CURSOR_DOOR:-socks5h://127.0.0.1:11082}"
 profile="${RG_CURSOR_PROFILE:-$HOME/.local/bin/rg-livingston-profile}"
 install_root="$HOME/.local/share/cursor-agent"
 shim_dir="${RG_CURSOR_SHIM:-$HOME/.local/libexec/rg-cursor-shim}"
@@ -47,6 +53,53 @@ die() {
         notify-send -u critical "Cursor CLI blocked" "$*" >/dev/null 2>&1 || true
     fi
     exit 2
+}
+
+is_ipv4() {
+    local ip="${1:-}"
+    [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]
+}
+
+resolve_expected_grund_ip() {
+    if [ -n "${RG_CURSOR_EXPECTED_IP:-}" ]; then
+        printf '%s\n' "$RG_CURSOR_EXPECTED_IP"
+        return 0
+    fi
+    local eg_dir="${RG_CURSOR_EGRESS_DIR:-$HOME/.config/rg-us-egress}"
+    local conf line ep host
+    for conf in \
+        "${RG_CURSOR_GRUND_CONF:-$eg_dir/grund-livingston.conf}" \
+        "$eg_dir/grund-houston.conf"; do
+        [ -r "$conf" ] || continue
+        line="$(grep -E '^[[:space:]]*Endpoint[[:space:]]*=' "$conf" 2>/dev/null | head -n 1 || true)"
+        [ -n "$line" ] || continue
+        ep="${line#*=}"
+        ep="${ep//[[:space:]]/}"
+        host="${ep%:*}"
+        if is_ipv4 "$host"; then
+            printf '%s\n' "$host"
+            return 0
+        fi
+    done
+    local tls_conf="${RG_CURSOR_GRUND_TLS_CONF:-$eg_dir/grund-tls443.json}"
+    if [ -r "$tls_conf" ]; then
+        host="$(python3 -I - "$tls_conf" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+    ip = (d.get("server_ip") or "").strip()
+    if ip:
+        print(ip)
+except Exception:
+    pass
+PY
+)"
+        if is_ipv4 "$host"; then
+            printf '%s\n' "$host"
+            return 0
+        fi
+    fi
+    return 0
 }
 
 cursor_bin="${RG_CURSOR_BIN:-}"
@@ -94,18 +147,37 @@ esac
 case "$door_port" in
     ""|*[!0-9]*) die "door '$door' is not socks5h://host:port" ;;
 esac
-http_proxy="http://${door_host}:${door_port}"
+door_http_proxy="http://${door_host}:${door_port}"
 
 [ -x "$profile" ] || die "rg-livingston-profile is not executable at $profile"
 for name in git xdg-open gio vivaldi vivaldi-stable; do
     [ -x "$shim_dir/$name" ] || die "shim missing at $shim_dir/$name"
 done
 
-if [ "$door" = "socks5h://127.0.0.1:11081" ] && command -v systemctl >/dev/null 2>&1; then
-    if ! systemctl --user is-active --quiet rg-cli-door.service 2>/dev/null; then
-        systemctl --user start rg-cli-door.service >/dev/null 2>&1 || true
+case "${door_host}:${door_port}" in
+    127.0.0.1:11081|localhost:11081|127.0.0.1:1088|localhost:1088|10.201.0.2:1080|127.0.0.1:1085|localhost:1085|127.0.0.1:1086|localhost:1086|127.0.0.1:1090|localhost:1090|127.0.0.1:1055|localhost:1055|127.0.0.1:1056|localhost:1056|127.0.0.1:1065|localhost:1065)
+        if [ "${RG_CURSOR_ALLOW_ANY_US:-0}" != "1" ]; then
+            die "door '$door' is not the fenced grund-only Cursor door (can fail over off grund or bypass host fencing); use socks5h://127.0.0.1:11082"
+        fi
+        ;;
+esac
+
+# Strip any inherited proxychains preload or stale proxy env (for example when
+# launched from an older :11081 proxychains4 session) before running host
+# preflight checks or re-wrapping with our own proxychains4 config.
+unset LD_PRELOAD PROXYCHAINS_CONF_FILE PROXYCHAINS_QUIET_MODE \
+    HTTPS_PROXY HTTP_PROXY ALL_PROXY https_proxy http_proxy all_proxy || true
+
+door_unit=""
+case "$door" in
+    socks5h://127.0.0.1:11082) door_unit="rg-cursor-door.service" ;;
+    socks5h://127.0.0.1:11081) door_unit="rg-cli-door.service" ;;
+esac
+if [ -n "$door_unit" ] && command -v systemctl >/dev/null 2>&1; then
+    if ! systemctl --user is-active --quiet "$door_unit" 2>/dev/null; then
+        systemctl --user start "$door_unit" >/dev/null 2>&1 || true
         for _ in 1 2 3 4 5; do
-            systemctl --user is-active --quiet rg-cli-door.service 2>/dev/null && break
+            systemctl --user is-active --quiet "$door_unit" 2>/dev/null && break
             sleep 0.2
         done
     fi
@@ -113,10 +185,41 @@ fi
 
 geo="${RG_EGRESS_GEO:-$HOME/.local/bin/rg-egress-geo}"
 [ -f "$geo" ] || die "rg-egress-geo is missing at $geo"
-country="$(python3 -I "$geo" --proxy "$http_proxy" country 2>/dev/null || true)"
-country="${country//$'\r'/}"
-country="${country//$'\n'/}"
-[ "$country" = "US" ] || die "egress through $http_proxy is not a US exit (got '${country:-none}'); raise it with: rg-net livingston up"
+
+expected_ip="$(resolve_expected_grund_ip)"
+eg_dir="${RG_CURSOR_EGRESS_DIR:-$HOME/.config/rg-us-egress}"
+if [ "${RG_CURSOR_ALLOW_ANY_US:-0}" != "1" ] && [ -z "$expected_ip" ] \
+    && { [ "${RG_CURSOR_REQUIRE_EXPECTED_IP:-0}" = "1" ] || [ -d "$eg_dir" ]; }; then
+    die "cannot resolve expected grund exit IP from $eg_dir (refusing to launch unpinned)"
+fi
+
+geo_json="$(python3 -I "$geo" -4 --proxy "$door_http_proxy" json 2>/dev/null || true)"
+country=""
+exit_ip=""
+if [ -n "$geo_json" ]; then
+    IFS=$'\t' read -r country exit_ip <<<"$(python3 -I - "$geo_json" <<'PY' 2>/dev/null || true
+import json, sys
+raw = sys.argv[1].strip()
+try:
+    d = json.loads(raw)
+    if isinstance(d, dict):
+        print(f"{(d.get('country') or '').strip().upper()}\t{(d.get('ip') or '').strip()}")
+    else:
+        print("\t")
+except Exception:
+    # Back-compat for minimal test stubs that print a bare 2-letter country code.
+    if len(raw) == 2 and raw.isalpha():
+        print(f"{raw.upper()}\t")
+    else:
+        print("\t")
+PY
+)"
+fi
+[ "$country" = "US" ] || die "egress through $door_http_proxy is not a US exit (got '${country:-none}'); raise it with: rg-net livingston up"
+if [ "${RG_CURSOR_ALLOW_ANY_US:-0}" != "1" ] && [ -n "$expected_ip" ]; then
+    [ "$exit_ip" = "$expected_ip" ] \
+        || die "egress through $door_http_proxy exited via '${exit_ip:-unknown}', expected grund '${expected_ip}'; check rg-singbox.service and rg-cursor-door.service"
+fi
 
 if ! profile_env="$("$profile" env 2>/dev/null)"; then
     die "rg-livingston-profile env failed; refusing to launch on the host timezone and locale"
@@ -135,11 +238,19 @@ while IFS= read -r line; do
 done <<<"$profile_env"
 [ "$tz_set" = 1 ] || die "rg-livingston-profile env did not set TZ; refusing to launch on the host timezone"
 
+export RG_CURSOR_ACTIVE=1
+if [ "${RG_CURSOR_ALLOW_ANY_US:-0}" = "1" ]; then
+    unset RG_CURSOR_GRUND_PINNED
+else
+    export RG_CURSOR_GRUND_PINNED=1
+fi
 export RG_CURSOR_PROFILE="$profile"
 export BROWSER="$profile vivaldi"
 export NODE_USE_ENV_PROXY=1
+export PI_CURSOR_PI_TOOL_BRIDGE="${PI_CURSOR_PI_TOOL_BRIDGE:-0}"
+export CURSOR_CURL_PROXY="$door_http_proxy"
 for key in HTTPS_PROXY HTTP_PROXY https_proxy http_proxy; do
-    export "$key=$http_proxy"
+    export "$key=$door_http_proxy"
 done
 for key in ALL_PROXY all_proxy; do
     export "$key=$door"
@@ -152,7 +263,7 @@ unset GLOBAL_AGENT_HTTP_PROXY GLOBAL_AGENT_HTTPS_PROXY GLOBAL_AGENT_NO_PROXY || 
 conf_dir="${XDG_STATE_HOME:-$HOME/.local/state}/rg-cursor"
 mkdir -p "$conf_dir"
 conf="$conf_dir/proxychains.conf"
-cat >"$conf" <<EOF
+conf_body="$(cat <<EOF
 strict_chain
 proxy_dns
 localnet 127.0.0.0/255.0.0.0
@@ -162,6 +273,13 @@ tcp_connect_time_out 8000
 [ProxyList]
 socks5 ${door_host} ${door_port}
 EOF
+)"
+if [ ! -f "$conf" ] || [ "$(cat "$conf" 2>/dev/null || true)" != "$conf_body" ]; then
+    tmp_conf="$(mktemp "$conf_dir/.proxychains.conf.XXXXXX")"
+    printf '%s\n' "$conf_body" >"$tmp_conf"
+    chmod 600 "$tmp_conf"
+    mv -f "$tmp_conf" "$conf"
+fi
 
 proxychains_bin="${RG_CURSOR_PROXYCHAINS:-proxychains4}"
 command -v "$proxychains_bin" >/dev/null 2>&1 || die "proxychains4 is not installed"
