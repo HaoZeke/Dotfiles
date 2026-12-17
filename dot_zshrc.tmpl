@@ -57,15 +57,24 @@ fi
 # Rebuilt when the binary is newer than the cache, which is a builtin test, so
 # an upgrade picks itself up and a normal shell forks nothing.
 () {
-    local dir="${XDG_CACHE_HOME:-$HOME/.cache}/shell-init" prog bin cache
+    local dir="${XDG_CACHE_HOME:-$HOME/.cache}/shell-init" prog bin cache scfg p2 p2_line
+    scfg="${STARSHIP_CONFIG:-$HOME/.config/starship.toml}"
     for prog in starship zoxide; do
         bin=${commands[$prog]} || continue
         [[ -n $bin ]] || continue
         cache="$dir/$prog.zsh"
-        if [[ ! -s $cache || $bin -nt $cache ]]; then
+        if [[ ! -s $cache || $bin -nt $cache || "$HOME/.zshrc" -nt $cache \
+              || ( $prog == starship && -f $scfg && $scfg -nt $cache ) ]]; then
             [[ -d $dir ]] || mkdir -p "$dir"
             case $prog in
-                starship) "$bin" init zsh --print-full-init >|"$cache" ;;
+                starship)
+                    p2="$(STARSHIP_SHELL=zsh TERM=xterm-256color "$bin" prompt --continuation 2>/dev/null || printf '> ')"
+                    p2_line="PROMPT2=${(qq)p2}"
+                    "$bin" init zsh --print-full-init | _P2_LINE="$p2_line" awk '
+                        /^PROMPT2="\$\(.*starship.* prompt --continuation\)"$/ { print ENVIRON["_P2_LINE"]; next }
+                        { print }
+                    ' >|"$cache"
+                    ;;
                 zoxide) "$bin" init zsh --cmd Z >|"$cache" ;;
             esac
         fi

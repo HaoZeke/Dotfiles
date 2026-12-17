@@ -11,11 +11,16 @@ autoload -Uz colors && colors
 # or more than 24 hours old, and trust it for every shell in between.
 autoload -Uz compinit
 _zcompdump="${ZDOTDIR:-$HOME}/.zcompdump"
-if [[ ! -s "$_zcompdump" || -n $_zcompdump(#qN.mh+24) ]]; then
+# Evaluate the glob qualifier outside `[[ ... ]]`: inside `[[ ]]` zsh does not
+# expand filename globs, so `-n $_zcompdump(#qN.mh+24)` was always true and ran
+# full `compinit -u` + `compaudit` on every startup.
+_zcompdump_stale=($_zcompdump(N.mh+24))
+if [[ ! -s "$_zcompdump" || ${#_zcompdump_stale} -gt 0 ]]; then
     compinit -u -d "$_zcompdump"
 else
     compinit -C -d "$_zcompdump"
 fi
+unset _zcompdump_stale
 if [[ -s "$_zcompdump" && ( ! -s "${_zcompdump}.zwc" || "$_zcompdump" -nt "${_zcompdump}.zwc" ) ]]; then
     zcompile "$_zcompdump" &!
 fi
