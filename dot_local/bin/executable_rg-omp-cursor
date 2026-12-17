@@ -140,4 +140,11 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
+# Run the agent inside agent.slice (low CPU weight, no kill) so it yields to
+# the desktop and browsers under pressure; fall back to a plain exec when the
+# user manager is unreachable.
+if systemctl --user is-active default.target >/dev/null 2>&1; then
+    exec systemd-run --user --scope --quiet --slice=agent.slice \
+        --unit="omp-cursor-$$" -- "$rg_cursor" "${args[@]}"
+fi
 exec "$rg_cursor" "${args[@]}"
