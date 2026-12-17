@@ -143,7 +143,10 @@ done
 # Run the agent inside agent.slice (low CPU weight, no kill) so it yields to
 # the desktop and browsers under pressure; fall back to a plain exec when the
 # user manager is unreachable.
-if systemctl --user is-active default.target >/dev/null 2>&1; then
+# The probe matters: attaching to the slice can fail with EUCLEAN, and a failed
+# scope start exits non-zero with no message, which looked like a silent exit 1.
+if systemctl --user is-active default.target >/dev/null 2>&1 \
+    && systemd-run --user --scope --quiet --slice=agent.slice --unit="omp-probe-$$" -- true >/dev/null 2>&1; then
     exec systemd-run --user --scope --quiet --slice=agent.slice \
         --unit="omp-cursor-$$" -- "$rg_cursor" "${args[@]}"
 fi
