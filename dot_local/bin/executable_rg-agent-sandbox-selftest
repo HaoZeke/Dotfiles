@@ -192,6 +192,25 @@ case "$dry_cursor" in
     *"11082"*) pass "cursor command auto-selects grund-only door port 11082" ;;
     *) bad "cursor command door selection: $dry_cursor" ;;
 esac
+for cursor_cmd in rg-opencode-cursor rg-hermes-cursor rg-pi-cursor rg-any-cursor rg-smelt-cursor rg-maki-cursor rg-jcode-cursor rg-goose-cursor rg-rpi-cursor rg-pi-rust-cursor rg-crush-cursor rg-cursor-gateway; do
+    dry_cmd="$(RG_AGENT_SANDBOX_DRY_RUN=1 sbx_run --net door -- "$cursor_cmd" --help 2>/dev/null || true)"
+    case "$dry_cmd" in
+        *"11082"*) pass "$cursor_cmd auto-selects grund-only door port 11082" ;;
+        *) bad "$cursor_cmd door selection: $dry_cmd" ;;
+    esac
+done
+if [ -d /dev/shm ] && [ -w /dev/shm ] && [ "$(stat -f -c '%T' /dev/shm 2>/dev/null || true)" = "tmpfs" ]; then
+    sbx_gw_rt="$(mktemp -d /dev/shm/rg-sbx-gw-test.XXXXXX)"
+    chmod 700 "$sbx_gw_rt"
+    printf 'GW_PID=%s\nGW_PORT=41234\nGW_KEY=rg-gw-0123456789abcdef0123456789abcdef\nGW_GRUND_PINNED=1\nGW_PASS_ENTRY=api/cursor/grokauto\n' "$$" >"$sbx_gw_rt/session.env"
+    chmod 600 "$sbx_gw_rt/session.env"
+    dry_gw="$(RG_CURSOR_NO_SLICE=1 RG_CURSOR_GATEWAY_RUNTIME_DIR="$sbx_gw_rt" RG_AGENT_SANDBOX_DRY_RUN=1 sbx_run --net door -- rg-smelt-cursor --version 2>/dev/null || true)"
+    case "$dry_gw" in
+        *"RG_AGENT_SANDBOX_GATEWAY_BRIDGED"*"RG_AGENT_SANDBOX_GATEWAY_PORT 41234"*) pass "gateway-backed cursor cmd bridges verified host daemon port into sandbox" ;;
+        *) bad "gateway bridge dry-run missing bridged env: $dry_gw" ;;
+    esac
+    rm -rf -- "$sbx_gw_rt"
+fi
 
 [ "$fail" -eq 0 ] && echo ok
 exit "$fail"

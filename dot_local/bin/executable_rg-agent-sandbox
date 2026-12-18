@@ -108,10 +108,19 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-if [ -z "${RG_AGENT_SANDBOX_DOOR_PORT:-}" ] && [ "$door_port" = "11081" ] && [ $# -gt 0 ]; then
+_needs_cursor_gw=0
+if [ $# -gt 0 ]; then
     case "$(basename -- "$1")" in
-        rg-cursor|rg-omp-cursor|cursor-agent|cursor-code|cursor-spend|omp)
-            door_port="11082"
+        rg-cursor|rg-*-cursor|rg-cursor-gateway|cursor-agent|cursor-code|cursor-spend|omp)
+            if [ -z "${RG_AGENT_SANDBOX_DOOR_PORT:-}" ] && [ "$door_port" = "11081" ]; then
+                door_port="11082"
+            fi
+            ;;
+    esac
+    case "$(basename -- "$1")" in
+        rg-omp-cursor|rg-opencode-cursor|rg-hermes-cursor|rg-pi-cursor|rg-cursor|cursor-agent|cursor-code|cursor-spend|omp) ;;
+        rg-cursor-gateway|rg-*-cursor)
+            _needs_cursor_gw=1
             ;;
     esac
 fi
@@ -219,9 +228,9 @@ for name in PATH USER LOGNAME SHELL TERM COLORTERM LANG LANGUAGE TZ \
     DISABLE_TELEMETRY DISABLE_ERROR_REPORTING; do
     if [ "$door_port" = "11082" ]; then
         case "$name" in
-            HTTPS_PROXY|HTTP_PROXY|https_proxy|http_proxy)
+            HTTPS_PROXY|HTTP_PROXY|https_proxy|http_proxy|CURSOR_CURL_PROXY)
                 case "${!name:-}" in
-                    *:11081|*:11081/*)
+                    *:11081|*:11081/*|*:1088|*:1088/*|*:1085|*:1085/*|*:1086|*:1086/*|*:1090|*:1090/*|*:1055|*:1055/*|*:1056|*:1056/*|*:1065|*:1065/*|10.201.0.2:1080|*:1080|*:1080/*)
                         args+=(--setenv "$name" "http://127.0.0.1:11082")
                         continue
                         ;;
@@ -229,7 +238,7 @@ for name in PATH USER LOGNAME SHELL TERM COLORTERM LANG LANGUAGE TZ \
                 ;;
             ALL_PROXY|all_proxy)
                 case "${!name:-}" in
-                    *:11081|*:11081/*)
+                    *:11081|*:11081/*|*:1088|*:1088/*|*:1085|*:1085/*|*:1086|*:1086/*|*:1090|*:1090/*|*:1055|*:1055/*|*:1056|*:1056/*|*:1065|*:1065/*|*:1080|*:1080/*)
                         args+=(--setenv "$name" "socks5h://127.0.0.1:11082")
                         continue
                         ;;
@@ -288,6 +297,14 @@ ro_if_present "$home/.local/bin"
 ro_if_present "$home/.bun"
 ro_if_present "$home/.npm-global"
 ro_if_present "$home/.nvm"
+ro_if_present "$home/.opencode"
+ro_if_present "$home/.local/share/rg-cursor-gateway"
+ro_if_present "$home/.local/share/rg-rust-harnesses"
+for _rg_cur_dir in "$home"/.local/share/rg-*-cursor; do
+    if [ -d "$_rg_cur_dir/node_modules" ] || [ -d "$_rg_cur_dir/plugins" ]; then
+        ro_if_present "$_rg_cur_dir"
+    fi
+done
 # System-installed agent builds: rg-grok runs /opt/grok-build/*.real, and
 # /etc/grok holds the root-pinned requirements that keep uploads and telemetry
 # off. Without them the CLI is missing inside, or runs unpinned.
@@ -452,7 +469,7 @@ if [ -n "$target" ]; then
             # dotfiles source and keyrings: bind the command alone then.
             if tool_bind_ok "$project" \
                 && checked="$(checked_path "command project" "$project" 2>/dev/null)"; then
-                printf '%s\n' "${resolved_allow[@]:-}" | grep -qxF "$checked" 2>/dev/null \
+                grep -qxF "$checked" < <(printf '%s\n' "${resolved_allow[@]:-}") 2>/dev/null \
                     || args+=(--ro-bind "$checked" "$checked")
             else
                 ro_if_present "$real"
@@ -465,6 +482,156 @@ fi
 # implied: ssh keys, gpg keys, the password store, the dotfiles vault, mail,
 # browser profiles, and every repository other than the working directory.
 
+_sbx_is_ipv4() {
+    [[ "${1:-}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]
+}
+
+_sbx_resolve_grund_ip() {
+    if [ -n "${RG_CURSOR_EXPECTED_IP:-}" ]; then
+        printf '%s' "$RG_CURSOR_EXPECTED_IP"
+        return 0
+    fi
+    local eg_dir="${RG_CURSOR_EGRESS_DIR:-$home/.config/rg-us-egress}"
+    local conf line ep host tls_conf
+    for conf in \
+        "${RG_CURSOR_GRUND_CONF:-$eg_dir/grund-livingston.conf}" \
+        "$eg_dir/grund-houston.conf"; do
+        [ -r "$conf" ] || continue
+        while IFS= read -r line; do
+            [[ "$line" =~ ^[[:space:]]*Endpoint[[:space:]]*= ]] || continue
+            ep="${line#*=}"
+            ep="${ep//[[:space:]]/}"
+            host="${ep%:*}"
+            if _sbx_is_ipv4 "$host"; then
+                printf '%s' "$host"
+                return 0
+            fi
+            break
+        done <"$conf"
+    done
+    tls_conf="${RG_CURSOR_GRUND_TLS_CONF:-$eg_dir/grund-tls443.json}"
+    if [ -r "$tls_conf" ]; then
+        host="$(python3 -I - "$tls_conf" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if isinstance(data, dict):
+        print(str(data.get("server_ip") or "").strip())
+except Exception:
+    pass
+PY
+)"
+        if _sbx_is_ipv4 "$host"; then
+            printf '%s' "$host"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+if [ "$door_port" = "11082" ]; then
+    ro_if_present /etc/rg-location-lock.persona
+    if [ "$net_mode" = "door" ] || [ "$net_mode" = "isolated" ]; then
+        _sbx_grund_ip="$(_sbx_resolve_grund_ip || true)"
+        if [ -n "$_sbx_grund_ip" ]; then
+            args+=(--setenv RG_CURSOR_EXPECTED_IP "$_sbx_grund_ip")
+        fi
+    fi
+fi
+
+# Bridge the host warm rg-cursor-gateway daemon (loopback port + secret-free
+# session.env without GW_PID or CURSOR_API_KEY) into door/isolated sandboxes so
+# gateway-backed harnesses work without exposing ~/.password-store or ~/.gnupg.
+gw_bridge_port=""
+gw_bridge_key=""
+gw_bridge_pinned=""
+gw_bridge_entry=""
+gw_bridge_dir=""
+_sbx_is_tmpfs() {
+    local p="$1" fstype=""
+    [ -e "$p" ] || return 1
+    fstype="$(stat -f -c '%T' -- "$p" 2>/dev/null || true)"
+    [ "$fstype" = "tmpfs" ]
+}
+_sbx_probe_host_gw() {
+    gw_bridge_port=""
+    gw_bridge_key=""
+    gw_bridge_pinned=""
+    gw_bridge_entry=""
+    local gw_rt="${RG_CURSOR_GATEWAY_RUNTIME_DIR:-$runtime/rg-cursor-gateway}"
+    local sf="$gw_rt/session.env" mode_oct line k v pid=""
+    [ -d "$gw_rt" ] && [ ! -L "$gw_rt" ] && [ -O "$gw_rt" ] && _sbx_is_tmpfs "$gw_rt" || return 1
+    [ -f "$sf" ] && [ ! -L "$sf" ] && [ -O "$sf" ] && _sbx_is_tmpfs "$sf" || return 1
+    mode_oct="$(stat -c '%a' -- "$sf" 2>/dev/null || true)"
+    [ "$mode_oct" = "600" ] || return 1
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        k="${line%%=*}"
+        v="${line#*=}"
+        [ "$k" != "$line" ] || continue
+        case "$k" in
+            GW_PID) pid="$v" ;;
+            GW_PORT) gw_bridge_port="$v" ;;
+            GW_KEY) gw_bridge_key="$v" ;;
+            GW_GRUND_PINNED) gw_bridge_pinned="$v" ;;
+            GW_PASS_ENTRY) gw_bridge_entry="$v" ;;
+        esac
+    done <"$sf"
+    [[ "$pid" =~ ^[0-9]+$ ]] && [ -d "/proc/$pid" ] && [ -O "/proc/$pid" ] && kill -0 "$pid" 2>/dev/null || return 1
+    if [ "${RG_CURSOR_NO_SLICE:-0}" != "1" ]; then
+        [ -r "/proc/$pid/cgroup" ] && [[ "$(< "/proc/$pid/cgroup")" =~ /(agent|campaign)\.slice(/|$) ]] || return 1
+    fi
+    [[ "$gw_bridge_port" =~ ^[0-9]+$ ]] && [ "$gw_bridge_port" -ge 1024 ] && [ "$gw_bridge_port" -le 65535 ] || return 1
+    [[ "$gw_bridge_key" =~ ^rg-gw-[0-9a-f]{32}$ ]] || return 1
+    [ "$gw_bridge_pinned" = "1" ] || return 1
+    [ -n "$gw_bridge_entry" ] || return 1
+    return 0
+}
+
+if [ "$_needs_cursor_gw" -eq 1 ] \
+    && { [ "$net_mode" = "door" ] || [ "$net_mode" = "isolated" ]; } \
+    && [ "${RG_AGENT_SANDBOX_BRIDGE_GATEWAY:-1}" != "0" ]; then
+    if ! _sbx_probe_host_gw \
+        && [ "${RG_AGENT_SANDBOX_DRY_RUN:-0}" != "1" ] \
+        && [ -x "$home/.local/bin/rg-cursor-gateway" ]; then
+        "$home/.local/bin/rg-cursor-gateway" daemon start >/dev/null 2>&1 || true
+        _sbx_probe_host_gw || true
+    fi
+    if [ -n "$gw_bridge_port" ] && [ -n "$gw_bridge_key" ]; then
+        if [ "${RG_AGENT_SANDBOX_DRY_RUN:-0}" = "1" ]; then
+            args+=(
+                --setenv RG_AGENT_SANDBOX_GATEWAY_BRIDGED 1
+                --setenv RG_AGENT_SANDBOX_GATEWAY_PORT "$gw_bridge_port"
+            )
+        else
+            _gw_tmp_base="$runtime"
+            if [ ! -d "$_gw_tmp_base" ] || [ ! -w "$_gw_tmp_base" ] || ! _sbx_is_tmpfs "$_gw_tmp_base"; then
+                _gw_tmp_base="/dev/shm"
+            fi
+            gw_bridge_dir="$(mktemp -d "$_gw_tmp_base/rg-sbx-gw.XXXXXX")"
+            chmod 700 "$gw_bridge_dir"
+            (
+                umask 077
+                printf 'GW_PORT=%s\nGW_KEY=%s\nGW_GRUND_PINNED=%s\nGW_PASS_ENTRY=%s\nGW_SANDBOX_BRIDGE=1\n' \
+                    "$gw_bridge_port" "$gw_bridge_key" "$gw_bridge_pinned" "$gw_bridge_entry" \
+                    >"$gw_bridge_dir/session.env"
+            )
+            chmod 600 "$gw_bridge_dir/session.env"
+            _gw_src_models="${RG_CURSOR_GATEWAY_RUNTIME_DIR:-$runtime/rg-cursor-gateway}/models.cache"
+            if [ -f "$_gw_src_models" ] && [ ! -L "$_gw_src_models" ] && [ -O "$_gw_src_models" ] \
+                && _sbx_is_tmpfs "$_gw_src_models" \
+                && [ "$(stat -c '%a' -- "$_gw_src_models" 2>/dev/null || true)" = "600" ]; then
+                cp -- "$_gw_src_models" "$gw_bridge_dir/models.cache" 2>/dev/null && chmod 600 "$gw_bridge_dir/models.cache" 2>/dev/null || true
+            fi
+            args+=(
+                --ro-bind "$gw_bridge_dir" "$runtime/rg-cursor-gateway"
+                --setenv RG_AGENT_SANDBOX_GATEWAY_BRIDGED 1
+            )
+        fi
+    fi
+fi
+
 if [ "${RG_AGENT_SANDBOX_DRY_RUN:-0}" = "1" ]; then
     printf '%q ' bwrap "${args[@]}" --chdir "$workdir" -- "$@"
     printf '\n'
@@ -472,8 +639,9 @@ if [ "${RG_AGENT_SANDBOX_DRY_RUN:-0}" = "1" ]; then
 fi
 
 # Campaign jails are disposable. Move this process into campaign.slice
-# before bwrap so the jail inherits the cap. A transient systemd unit
-# drops the caller's cwd and environment and the jail exits at once.
+# before bwrap so the jail inherits the cap. Daily sandbox runs move into
+# agent.slice (throttle, never kill) before bwrap, because bwrap hides D-Bus
+# and /sys/fs/cgroup from the child.
 if [ "$seat_home" = 0 ]; then
     systemctl --user start campaign.slice >/dev/null 2>&1 \
         || die "cannot start campaign.slice"
@@ -481,6 +649,21 @@ if [ "$seat_home" = 0 ]; then
     [ -n "$cg" ] || die "campaign.slice has no cgroup"
     echo "$BASHPID" >"/sys/fs/cgroup${cg}/cgroup.procs" \
         || die "cannot enter campaign.slice"
+elif [ "${RG_CURSOR_NO_SLICE:-0}" != "1" ] \
+    && ! { [ -r /proc/self/cgroup ] && [[ "$(< /proc/self/cgroup)" =~ /(agent|campaign)\.slice(/|$) ]]; }; then
+    _sbx_uid="${EUID:-$(id -u)}"
+    _sbx_fast_cg="/sys/fs/cgroup/user.slice/user-${_sbx_uid}.slice/user@${_sbx_uid}.service/agent.slice/cgroup.procs"
+    if [ -w "$_sbx_fast_cg" ]; then
+        printf '%s\n' "$BASHPID" >"$_sbx_fast_cg" 2>/dev/null || true
+    fi
+    if ! { [ -r /proc/self/cgroup ] && [[ "$(< /proc/self/cgroup)" =~ /(agent|campaign)\.slice(/|$) ]]; } \
+        && command -v systemctl >/dev/null 2>&1 && systemctl --user is-active default.target >/dev/null 2>&1; then
+        systemctl --user start agent.slice >/dev/null 2>&1 || true
+        cg="$(systemctl --user show -p ControlGroup --value agent.slice 2>/dev/null || true)"
+        if [ -n "$cg" ] && [ -w "/sys/fs/cgroup${cg}/cgroup.procs" ]; then
+            printf '%s\n' "$BASHPID" >"/sys/fs/cgroup${cg}/cgroup.procs" 2>/dev/null || true
+        fi
+    fi
 fi
 
 if [ "$net_mode" = "door" ]; then
@@ -542,21 +725,51 @@ else:
 PY
     python3 -I "$bridge/pump.py" host "$bridge/door.sock" "$door_port" &
     host_pump=$!
-    trap 'kill "$host_pump" 2>/dev/null; rm -rf -- "$bridge"' EXIT
+    gw_host_pump=""
+    if [ -n "$gw_bridge_dir" ] && [ -n "$gw_bridge_port" ]; then
+        python3 -I "$bridge/pump.py" host "$bridge/gw.sock" "$gw_bridge_port" &
+        gw_host_pump=$!
+    fi
+    trap 'kill "$host_pump" ${gw_host_pump:+"$gw_host_pump"} 2>/dev/null || true; rm -rf -- "$bridge" ${gw_bridge_dir:+"$gw_bridge_dir"}' EXIT
     for _ in $(seq 50); do [ -S "$bridge/door.sock" ] && break; sleep 0.05; done
     [ -S "$bridge/door.sock" ] || die "the door bridge did not start"
+    if [ -n "$gw_host_pump" ]; then
+        for _ in $(seq 50); do [ -S "$bridge/gw.sock" ] && break; sleep 0.05; done
+        [ -S "$bridge/gw.sock" ] || die "the gateway bridge did not start"
+    fi
     status=0
     bwrap "${args[@]}" --bind "$bridge" /run/rg-sandbox-door --chdir "$workdir" -- \
-        /bin/sh -c 'python3 -I /run/rg-sandbox-door/pump.py inner /run/rg-sandbox-door/door.sock "$1" /tmp/.rg-door-ready &
+        /bin/sh -c 'door_p="$1"; gw_p="$2"; shift 2
+            python3 -I /run/rg-sandbox-door/pump.py inner /run/rg-sandbox-door/door.sock "$door_p" /tmp/.rg-door-ready &
             i=0; while [ ! -e /tmp/.rg-door-ready ] && [ "$i" -lt 100 ]; do sleep 0.02; i=$((i + 1)); done
-            shift; exec "$@"' rg-agent-sandbox "$door_port" "$@" || status=$?
+            if [ -n "$gw_p" ] && [ -S /run/rg-sandbox-door/gw.sock ]; then
+                python3 -I /run/rg-sandbox-door/pump.py inner /run/rg-sandbox-door/gw.sock "$gw_p" /tmp/.rg-gw-ready &
+                i=0; while [ ! -e /tmp/.rg-gw-ready ] && [ "$i" -lt 100 ]; do sleep 0.02; i=$((i + 1)); done
+            fi
+            exec "$@"' rg-agent-sandbox "$door_port" "${gw_bridge_port:-}" "$@" || status=$?
     exit "$status"
 fi
 
 if [ "$net_mode" = "isolated" ]; then
     # --no-map-gw: the gateway address is not the host. -T forwards the
-    # namespace's loopback port to the host's, for the egress door only.
-    exec pasta --config-net --quiet --no-map-gw -T "$door_port" -- \
+    # namespace's loopback port to the host's, for the egress door (and
+    # bridged warm gateway when active) only.
+    pasta_ports=(-T "$door_port")
+    if [ -n "$gw_bridge_dir" ] && [ -n "$gw_bridge_port" ]; then
+        pasta_ports+=(-T "$gw_bridge_port")
+        trap 'rm -rf -- "$gw_bridge_dir"' EXIT
+        status=0
+        pasta --config-net --quiet --no-map-gw "${pasta_ports[@]}" -- \
+            bwrap "${args[@]}" --chdir "$workdir" -- "$@" || status=$?
+        exit "$status"
+    fi
+    exec pasta --config-net --quiet --no-map-gw "${pasta_ports[@]}" -- \
         bwrap "${args[@]}" --chdir "$workdir" -- "$@"
+fi
+if [ -n "$gw_bridge_dir" ]; then
+    trap 'rm -rf -- "$gw_bridge_dir"' EXIT
+    status=0
+    bwrap "${args[@]}" --chdir "$workdir" -- "$@" || status=$?
+    exit "$status"
 fi
 exec bwrap "${args[@]}" --chdir "$workdir" -- "$@"
