@@ -11,13 +11,42 @@ set -euo pipefail
 if command -v ananicy-cpp >/dev/null 2>&1; then
     if ! sudo -n true 2>/dev/null; then
         printf '%s\n' \
-            'chezmoi: no cached sudo credentials; skipping ananicy-cpp unit switch' >&2
+            'chezmoi: no cached sudo credentials; skipping ananicy-cpp unit switch and cgroup-preserve rules' >&2
         exit 0
     fi
     if systemctl is-active --quiet ananicy.service 2>/dev/null || systemctl is-enabled --quiet ananicy.service 2>/dev/null; then
         sudo systemctl disable --now ananicy.service >/dev/null 2>&1 || true
     fi
+
+    # Prevent ananicy-cpp's default BG_CPUIO rule (cgroup: cpu80) from evicting
+    # node and local tool runtimes out of systemd user agent.slice / campaign.slice.
+    tmp_types=$(mktemp --suffix=.types)
+    tmp_rules=$(mktemp --suffix=.rules)
+    trap 'rm -f -- "$tmp_types" "$tmp_rules"' EXIT
+    cat >"$tmp_types" <<'TYPES'
+# Preserve systemd slice cgroup placement while retaining background nice/ionice.
+{ "type": "RG_BG_NO_CGROUP", "nice": 19, "ioclass": "idle", "sched": "idle" }
+TYPES
+    cat >"$tmp_rules" <<'RULES'
+# Override 00-default/node.rules so systemd slice accounting is preserved.
+{ "name": "node", "type": "RG_BG_NO_CGROUP" }
+{ "name": "bun", "type": "RG_BG_NO_CGROUP" }
+RULES
+    rules_changed=0
+    if ! sudo cmp -s "$tmp_types" /etc/ananicy.d/99-rg-slice-preserve.types 2>/dev/null; then
+        sudo install -D -m 0644 -o root -g root \
+            "$tmp_types" /etc/ananicy.d/99-rg-slice-preserve.types
+        rules_changed=1
+    fi
+    if ! sudo cmp -s "$tmp_rules" /etc/ananicy.d/99-rg-slice-preserve.rules 2>/dev/null; then
+        sudo install -D -m 0644 -o root -g root \
+            "$tmp_rules" /etc/ananicy.d/99-rg-slice-preserve.rules
+        rules_changed=1
+    fi
     sudo systemctl enable --now ananicy-cpp.service >/dev/null 2>&1 || true
+    if [ "$rules_changed" -eq 1 ]; then
+        sudo systemctl restart ananicy-cpp.service >/dev/null 2>&1 || true
+    fi
     exit 0
 fi
 
