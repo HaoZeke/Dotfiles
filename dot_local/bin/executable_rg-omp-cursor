@@ -67,10 +67,11 @@ key="$(env -u LD_PRELOAD -u PROXYCHAINS_CONF_FILE -u PROXYCHAINS_QUIET_MODE pass
 export CURSOR_API_KEY="$key"
 unset key
 
-# Never inherit a non-grund or unfenced door override into the grund-only launcher.
-if [ "${RG_CURSOR_ALLOW_ANY_US:-0}" != "1" ]; then
-    case "${RG_CURSOR_DOOR:-}" in
-        socks5h://127.0.0.1:11081|socks5h://localhost:11081|socks5h://127.0.0.1:1088|socks5h://localhost:1088|socks5h://10.201.0.2:1080|socks5h://127.0.0.1:1085|socks5h://localhost:1085|socks5h://127.0.0.1:1086|socks5h://localhost:1086|socks5h://127.0.0.1:1090|socks5h://localhost:1090|socks5h://127.0.0.1:1055|socks5h://localhost:1055|socks5h://127.0.0.1:1056|socks5h://localhost:1056|socks5h://127.0.0.1:1065|socks5h://localhost:1065)
+# Never inherit a non-grund, non-loopback, or unfenced door override into the grund-only launcher.
+if [ -n "${RG_CURSOR_DOOR:-}" ] && [ "${RG_CURSOR_ALLOW_ANY_US:-0}" != "1" ] && [ "${RG_CURSOR_ALLOW_TEST_LOOPBACK_PORT:-0}" != "1" ]; then
+    case "$RG_CURSOR_DOOR" in
+        socks5h://127.0.0.1:11082|socks5h://127.0.0.1:11082/*|socks5h://localhost:11082|socks5h://localhost:11082/*) ;;
+        *)
             unset RG_CURSOR_DOOR
             ;;
     esac
@@ -144,13 +145,35 @@ while [ "$#" -gt 0 ]; do
 done
 
 # Run the agent inside agent.slice (low CPU weight, no kill) so it yields to
-# the desktop and browsers under pressure; fall back to a plain exec when the
-# user manager is unreachable.
-# The probe matters: attaching to the slice can fail with EUCLEAN, and a failed
-# scope start exits non-zero with no message, which looked like a silent exit 1.
-if systemctl --user is-active default.target >/dev/null 2>&1 \
-    && systemd-run --user --scope --quiet --slice=agent.slice --unit="omp-probe-$$" -- true >/dev/null 2>&1; then
-    exec systemd-run --user --scope --quiet --slice=agent.slice \
-        --unit="omp-cursor-$$" -- "$rg_cursor" "${args[@]}"
+# the desktop and browsers under pressure; preserve an existing agent.slice or
+# campaign.slice cgroup, and fall back to direct cgroup.procs attach if
+# systemd-run --scope hits EUCLEAN.
+_in_managed_slice() {
+    [ -r /proc/self/cgroup ] || return 1
+    [[ "$(< /proc/self/cgroup)" =~ /(agent|campaign)\.slice(/|$) ]]
+}
+
+if [ "${RG_CURSOR_NO_SLICE:-0}" != "1" ] && ! _in_managed_slice; then
+    _uid="${EUID:-$(id -u)}"
+    _fast_cg="/sys/fs/cgroup/user.slice/user-${_uid}.slice/user@${_uid}.service/agent.slice/cgroup.procs"
+    if [ -w "$_fast_cg" ]; then
+        printf '%s\n' "$$" >"$_fast_cg" 2>/dev/null || true
+    fi
+    if ! _in_managed_slice && command -v systemctl >/dev/null 2>&1 && systemctl --user is-active default.target >/dev/null 2>&1; then
+        systemctl --user start agent.slice >/dev/null 2>&1 || true
+        cg="$(systemctl --user show -p ControlGroup --value agent.slice 2>/dev/null || true)"
+        if [ -n "$cg" ] && [ -w "/sys/fs/cgroup${cg}/cgroup.procs" ]; then
+            printf '%s\n' "$$" >"/sys/fs/cgroup${cg}/cgroup.procs" 2>/dev/null || true
+        fi
+        if ! _in_managed_slice \
+            && [ "$(cat "/sys/fs/cgroup${cg}/cgroup.type" 2>/dev/null || true)" != "domain threaded" ] \
+            && command -v systemd-run >/dev/null 2>&1; then
+            exec systemd-run --user --scope --quiet --collect --slice=agent.slice \
+                --unit="omp-cursor-$$" -- "$rg_cursor" "${args[@]}"
+        fi
+    fi
+    if [ "${RG_CURSOR_REQUIRE_SLICE:-0}" = "1" ] && ! _in_managed_slice; then
+        die "failed to enter agent.slice cgroup (RG_CURSOR_REQUIRE_SLICE=1)"
+    fi
 fi
 exec "$rg_cursor" "${args[@]}"

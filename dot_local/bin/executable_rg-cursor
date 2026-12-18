@@ -71,15 +71,17 @@ resolve_expected_grund_ip() {
         "${RG_CURSOR_GRUND_CONF:-$eg_dir/grund-livingston.conf}" \
         "$eg_dir/grund-houston.conf"; do
         [ -r "$conf" ] || continue
-        line="$(grep -E '^[[:space:]]*Endpoint[[:space:]]*=' "$conf" 2>/dev/null | head -n 1 || true)"
-        [ -n "$line" ] || continue
-        ep="${line#*=}"
-        ep="${ep//[[:space:]]/}"
-        host="${ep%:*}"
-        if is_ipv4 "$host"; then
-            printf '%s\n' "$host"
-            return 0
-        fi
+        while IFS= read -r line; do
+            [[ "$line" =~ ^[[:space:]]*Endpoint[[:space:]]*= ]] || continue
+            ep="${line#*=}"
+            ep="${ep//[[:space:]]/}"
+            host="${ep%:*}"
+            if is_ipv4 "$host"; then
+                printf '%s\n' "$host"
+                return 0
+            fi
+            break
+        done <"$conf"
     done
     local tls_conf="${RG_CURSOR_GRUND_TLS_CONF:-$eg_dir/grund-tls443.json}"
     if [ -r "$tls_conf" ]; then
@@ -103,6 +105,7 @@ PY
 }
 
 cursor_bin="${RG_CURSOR_BIN:-}"
+unset RG_CURSOR_BIN || true
 if [ -z "$cursor_bin" ] && [ -x /opt/cursor-agent/cursor-agent ]; then
     cursor_bin=/opt/cursor-agent/cursor-agent
 fi
@@ -154,17 +157,49 @@ for name in git xdg-open gio vivaldi vivaldi-stable; do
     [ -x "$shim_dir/$name" ] || die "shim missing at $shim_dir/$name"
 done
 
-case "${door_host}:${door_port}" in
-    127.0.0.1:11081|localhost:11081|127.0.0.1:1088|localhost:1088|10.201.0.2:1080|127.0.0.1:1085|localhost:1085|127.0.0.1:1086|localhost:1086|127.0.0.1:1090|localhost:1090|127.0.0.1:1055|localhost:1055|127.0.0.1:1056|localhost:1056|127.0.0.1:1065|localhost:1065)
-        if [ "${RG_CURSOR_ALLOW_ANY_US:-0}" != "1" ]; then
+if [ "$door_host" = "0.0.0.0" ]; then
+    die "door '$door' uses unspecified address 0.0.0.0; use socks5h://127.0.0.1:11082"
+fi
+
+if [ "${RG_CURSOR_ALLOW_ANY_US:-0}" != "1" ]; then
+    case "$door_host" in
+        127.0.0.1|localhost) ;;
+        *)
+            die "door '$door' is not a loopback Cursor door; use socks5h://127.0.0.1:11082"
+            ;;
+    esac
+    case "${door_host}:${door_port}" in
+        *:11082) ;;
+        *:11081|*:1088|*:1080|*:1085|*:1086|*:1090|*:1055|*:1056|*:1065)
             die "door '$door' is not the fenced grund-only Cursor door (can fail over off grund or bypass host fencing); use socks5h://127.0.0.1:11082"
-        fi
-        ;;
-esac
+            ;;
+        *)
+            if [ "${RG_CURSOR_ALLOW_TEST_LOOPBACK_PORT:-0}" != "1" ]; then
+                die "door '$door' is not the fenced grund-only Cursor door :11082; use socks5h://127.0.0.1:11082"
+            fi
+            ;;
+    esac
+fi
+
+# Enforce host location-lock US persona when present so a switch to nl/is
+# fails closed immediately rather than leaking mismatched host geolocation.
+_loc_persona_file="${RG_CURSOR_LOCATION_PERSONA_FILE:-/etc/rg-location-lock.persona}"
+_loc_geoloc_file="${RG_CURSOR_LOCATION_GEOLOC_FILE:-/etc/geolocation}"
+if [ "${RG_CURSOR_ALLOW_ANY_US:-0}" != "1" ] \
+    && [ "${RG_CURSOR_SKIP_LOCATION_LOCK:-0}" != "1" ] \
+    && [ -r "$_loc_persona_file" ]; then
+    IFS= read -r _loc_persona <"$_loc_persona_file" || _loc_persona=""
+    _loc_persona="${_loc_persona//[[:space:]]/}"
+    if [ "$_loc_persona" != "us" ]; then
+        die "rg-location-lock persona is '${_loc_persona:-empty}', expected 'us'; run: sudo rg-location-lock set us"
+    fi
+fi
 
 # Strip any inherited proxychains preload or stale proxy env (for example when
 # launched from an older :11081 proxychains4 session) before running host
 # preflight checks or re-wrapping with our own proxychains4 config.
+_had_preload=0
+[ -n "${LD_PRELOAD:-}" ] && _had_preload=1
 unset LD_PRELOAD PROXYCHAINS_CONF_FILE PROXYCHAINS_QUIET_MODE \
     HTTPS_PROXY HTTP_PROXY ALL_PROXY https_proxy http_proxy all_proxy || true
 
@@ -173,14 +208,170 @@ case "$door" in
     socks5h://127.0.0.1:11082) door_unit="rg-cursor-door.service" ;;
     socks5h://127.0.0.1:11081) door_unit="rg-cli-door.service" ;;
 esac
-if [ -n "$door_unit" ] && command -v systemctl >/dev/null 2>&1; then
-    if ! systemctl --user is-active --quiet "$door_unit" 2>/dev/null; then
-        systemctl --user start "$door_unit" >/dev/null 2>&1 || true
+
+systemctl_bin="${RG_CURSOR_SYSTEMCTL:-systemctl}"
+declare -A _ST_FS=()
+declare -A _ST_SIG=()
+declare -A _ST_MODE=()
+
+_dirname_of() {
+    local p="$1"
+    case "$p" in
+        */*)
+            p="${p%/*}"
+            printf '%s' "${p:-/}"
+            ;;
+        *)
+            printf '.'
+            ;;
+    esac
+}
+
+_is_tmpfs_path() {
+    local p="$1" fstype=""
+    [ -e "$p" ] || return 1
+    if [ -n "${_ST_FS[$p]+x}" ]; then
+        [ "${_ST_FS[$p]}" = "tmpfs" ] && return 0
+        return 1
+    fi
+    if command -v stat >/dev/null 2>&1; then
+        fstype="$(stat -f -c '%T' -- "$p" 2>/dev/null || true)"
+        _ST_FS["$p"]="$fstype"
+        [ "$fstype" = "tmpfs" ] && return 0
+    fi
+    return 1
+}
+
+_stat_sig() {
+    local p="$1"
+    if [ -n "${_ST_SIG[$p]+x}" ]; then
+        printf '%s' "${_ST_SIG[$p]}"
+        return 0
+    fi
+    if [ -r "$p" ]; then
+        stat -c '%Y:%s' -- "$p" 2>/dev/null || printf 'missing' 2>/dev/null || true
+    else
+        printf 'missing' 2>/dev/null || true
+    fi
+}
+
+_stat_mode() {
+    local p="$1"
+    if [ -n "${_ST_MODE[$p]+x}" ]; then
+        printf '%s' "${_ST_MODE[$p]}"
+        return 0
+    fi
+    stat -c '%a' -- "$p" 2>/dev/null || true
+}
+
+_preload_stat_batch() {
+    command -v stat >/dev/null 2>&1 || return 0
+    local -a fs_paths=() stat_paths=()
+    local -A seen_fs=() seen_st=()
+    local mode="fs" p line path val rest sig perms
+    for p in "$@"; do
+        if [ "$p" = "--" ]; then
+            mode="st"
+            continue
+        fi
+        [ -n "$p" ] || continue
+        if [ "$mode" = "fs" ]; then
+            [ -e "$p" ] || continue
+            [ -n "${seen_fs[$p]+x}" ] && continue
+            seen_fs["$p"]=1
+            fs_paths+=("$p")
+        else
+            [ -r "$p" ] || continue
+            [ -n "${seen_st[$p]+x}" ] && continue
+            seen_st["$p"]=1
+            stat_paths+=("$p")
+        fi
+    done
+    if [ "${#fs_paths[@]}" -gt 0 ]; then
+        while IFS= read -r line; do
+            path="${line%|*}"
+            val="${line##*|}"
+            [ "$path" != "$line" ] && [ -n "$path" ] && _ST_FS["$path"]="$val"
+        done < <(stat -f -c '%n|%T' -- "${fs_paths[@]}" 2>/dev/null || true)
+    fi
+    if [ "${#stat_paths[@]}" -gt 0 ]; then
+        while IFS= read -r line; do
+            perms="${line##*|}"
+            rest="${line%|*}"
+            sig="${rest##*|}"
+            path="${rest%|*}"
+            if [ "$path" != "$rest" ] && [ "$rest" != "$line" ] && [ -n "$path" ]; then
+                _ST_SIG["$path"]="$sig"
+                _ST_MODE["$path"]="$perms"
+            fi
+        done < <(stat -c '%n|%Y:%s|%a' -- "${stat_paths[@]}" 2>/dev/null || true)
+    fi
+}
+
+_door_tcp_alive() {
+    # Opening bash /dev/tcp inside a process that already has libproxychains4.so
+    # mapped triggers SIGABRT in glibc/proxychains4; spawn a clean bash child
+    # when LD_PRELOAD was present on entry.
+    if [ "${_had_preload:-0}" -eq 1 ]; then
+        timeout 1 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$door_host" "$door_port" 2>/dev/null
+        return $?
+    fi
+    case "$door_host" in
+        127.*|localhost)
+            (exec 3<>"/dev/tcp/$door_host/$door_port") 2>/dev/null
+            ;;
+        *)
+            timeout 1 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$door_host" "$door_port" 2>/dev/null
+            ;;
+    esac
+}
+
+door_active=""
+door_inv=""
+singbox_active=""
+singbox_inv=""
+_read_grund_units() {
+    local block=0 line k v
+    door_active=""
+    door_inv=""
+    singbox_active=""
+    singbox_inv=""
+    while IFS= read -r line; do
+        if [ -z "$line" ]; then
+            block=$((block + 1))
+            continue
+        fi
+        k="${line%%=*}"
+        v="${line#*=}"
+        case "${block}:${k}" in
+            0:ActiveState) door_active="$v" ;;
+            0:InvocationID) door_inv="$v" ;;
+            1:ActiveState) singbox_active="$v" ;;
+            1:InvocationID) singbox_inv="$v" ;;
+        esac
+    done < <("$systemctl_bin" --user show -p ActiveState,InvocationID rg-cursor-door.service rg-singbox.service 2>/dev/null || true)
+}
+
+if [ "$door_unit" = "rg-cursor-door.service" ] && command -v "$systemctl_bin" >/dev/null 2>&1; then
+    _read_grund_units
+    if [ "$door_active" != "active" ]; then
+        "$systemctl_bin" --user start "$door_unit" >/dev/null 2>&1 || true
         for _ in 1 2 3 4 5; do
-            systemctl --user is-active --quiet "$door_unit" 2>/dev/null && break
+            _read_grund_units
+            [ "$door_active" = "active" ] && break
             sleep 0.2
         done
     fi
+elif [ -n "$door_unit" ] && command -v "$systemctl_bin" >/dev/null 2>&1; then
+    if ! "$systemctl_bin" --user is-active --quiet "$door_unit" 2>/dev/null; then
+        "$systemctl_bin" --user start "$door_unit" >/dev/null 2>&1 || true
+        for _ in 1 2 3 4 5; do
+            "$systemctl_bin" --user is-active --quiet "$door_unit" 2>/dev/null && break
+            sleep 0.2
+        done
+    fi
+elif [ -n "${RG_CURSOR_EGRESS_LEASE_FILE:-}" ] && command -v "$systemctl_bin" >/dev/null 2>&1; then
+    _read_grund_units
 fi
 
 geo="${RG_EGRESS_GEO:-$HOME/.local/bin/rg-egress-geo}"
@@ -193,11 +384,115 @@ if [ "${RG_CURSOR_ALLOW_ANY_US:-0}" != "1" ] && [ -z "$expected_ip" ] \
     die "cannot resolve expected grund exit IP from $eg_dir (refusing to launch unpinned)"
 fi
 
-geo_json="$(python3 -I "$geo" -4 --proxy "$door_http_proxy" json 2>/dev/null || true)"
+_read_valid_egress_lease() {
+    local f="$1" want_fp="$2" want_ip="$3" ttl="$4"
+    local f_dir mode_oct saved_epoch="" saved_fp="" saved_country="" saved_ip="" now_epoch
+    f_dir="$(_dirname_of "$f")"
+    [ -d "$f_dir" ] && [ ! -L "$f_dir" ] && [ -O "$f_dir" ] || return 1
+    _is_tmpfs_path "$f_dir" || return 1
+    [ -f "$f" ] && [ ! -L "$f" ] && [ -O "$f" ] || return 1
+    _is_tmpfs_path "$f" || return 1
+    mode_oct="$(_stat_mode "$f")"
+    [ "$mode_oct" = "600" ] || return 1
+    IFS=$'\t' read -r saved_epoch saved_fp saved_country saved_ip <"$f" || return 1
+    [[ "$saved_epoch" =~ ^[0-9]+$ ]] || return 1
+    printf -v now_epoch '%(%s)T' -1
+    [ $((now_epoch - saved_epoch)) -ge 0 ] && [ $((now_epoch - saved_epoch)) -lt "$ttl" ] || return 1
+    [ "$saved_fp" = "$want_fp" ] || return 1
+    [ "$saved_country" = "US" ] || return 1
+    [ "$saved_ip" = "$want_ip" ] || return 1
+    _door_tcp_alive || return 1
+    return 0
+}
+
+_write_egress_lease() {
+    local f="$1" fp="$2" c="$3" ip="$4" f_dir tmp_f now_epoch
+    f_dir="$(_dirname_of "$f")"
+    mkdir -p "$f_dir" 2>/dev/null || return 0
+    chmod 700 "$f_dir" 2>/dev/null || true
+    [ -d "$f_dir" ] && [ ! -L "$f_dir" ] && [ -O "$f_dir" ] || return 0
+    _is_tmpfs_path "$f_dir" || return 0
+    tmp_f="$(mktemp "$f_dir/.egress.lease.XXXXXX" 2>/dev/null || true)"
+    [ -n "$tmp_f" ] || return 0
+    chmod 600 "$tmp_f" 2>/dev/null || { rm -f -- "$tmp_f"; return 0; }
+    printf -v now_epoch '%(%s)T' -1
+    printf '%s\t%s\t%s\t%s\n' "$now_epoch" "$fp" "$c" "$ip" >"$tmp_f" \
+        && mv -f "$tmp_f" "$f" \
+        || rm -f -- "$tmp_f"
+}
+
+# Verified grund-only egress lease on tmpfs: keyed to both rg-cursor-door and
+# rg-singbox InvocationIDs, sing-box/grund config signatures, Livingston netns
+# veth state, expected_ip, and a live TCP connect to the door. Any restart,
+# config change, TTL expiry, or RG_CURSOR_EGRESS_LEASE_TTL=0 forces a live probe.
+lease_ttl="${RG_CURSOR_EGRESS_LEASE_TTL:-180}"
+lease_file="${RG_CURSOR_EGRESS_LEASE_FILE:-}"
+profile_cache_file="${RG_CURSOR_PROFILE_CACHE_FILE:-}"
+sb_conf="${RG_CURSOR_SINGBOX_CONF:-$HOME/.config/rg-net/sing-box.json}"
+sb_redir="${RG_CURSOR_SINGBOX_REDIRECT_CONF:-$HOME/.config/rg-net/sing-box-redirect.json}"
+_lock_path="${RG_LOCATION_LOCK:-$HOME/.local/bin/rg-location-lock}"
+_grund_liv_conf="${RG_CURSOR_GRUND_CONF:-$eg_dir/grund-livingston.conf}"
+_grund_hou_conf="$eg_dir/grund-houston.conf"
+_grund_tls_conf="${RG_CURSOR_GRUND_TLS_CONF:-$eg_dir/grund-tls443.json}"
+
+_cand_lease_file="${lease_file:-${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/rg-cursor/egress.lease}}"
+_cand_prof_file="${profile_cache_file:-${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/rg-cursor/profile.env}}"
+_cand_lease_dir=""
+_cand_prof_dir=""
+[ -n "$_cand_lease_file" ] && _cand_lease_dir="$(_dirname_of "$_cand_lease_file")"
+[ -n "$_cand_prof_file" ] && _cand_prof_dir="$(_dirname_of "$_cand_prof_file")"
+if [[ "$lease_ttl" =~ ^[0-9]+$ ]] && [ "$lease_ttl" -gt 0 ]; then
+    _preload_stat_batch \
+        "${XDG_RUNTIME_DIR:-}" "$_cand_lease_dir" "$_cand_lease_file" "$_cand_prof_dir" "$_cand_prof_file" \
+        -- \
+        "$sb_conf" "$sb_redir" "$_grund_liv_conf" "$_grund_hou_conf" "$_grund_tls_conf" \
+        "$profile" "$_lock_path" "$_loc_persona_file" "$_loc_geoloc_file" \
+        "$_cand_lease_file" "$_cand_prof_file"
+fi
+
+lease_eligible=0
+lease_fp=""
+if [ "${RG_CURSOR_ALLOW_ANY_US:-0}" != "1" ] \
+    && [ -n "$expected_ip" ] \
+    && [[ "$lease_ttl" =~ ^[0-9]+$ ]] && [ "$lease_ttl" -gt 0 ] \
+    && [ "$door_active" = "active" ] && [ -n "$door_inv" ] \
+    && [ "$singbox_active" = "active" ] && [ -n "$singbox_inv" ]; then
+    if [ -n "$lease_file" ]; then
+        lease_eligible=1
+    elif [ "$door" = "socks5h://127.0.0.1:11082" ] \
+        && [ -z "${RG_EGRESS_GEO:-}" ] \
+        && [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ] \
+        && [ ! -L "$XDG_RUNTIME_DIR" ] && [ -O "$XDG_RUNTIME_DIR" ] \
+        && _is_tmpfs_path "$XDG_RUNTIME_DIR"; then
+        lease_file="$XDG_RUNTIME_DIR/rg-cursor/egress.lease"
+        lease_eligible=1
+    fi
+fi
+
+if [ "$lease_eligible" -eq 1 ]; then
+    sysfs_net="${RG_CURSOR_SYSFS_NET:-/sys/class/net}"
+    liv_if=""
+    liv_op=""
+    [ -r "$sysfs_net/rg-liv-vh/ifindex" ] && IFS= read -r liv_if <"$sysfs_net/rg-liv-vh/ifindex" || true
+    [ -r "$sysfs_net/rg-liv-vh/operstate" ] && IFS= read -r liv_op <"$sysfs_net/rg-liv-vh/operstate" || true
+    lease_fp="${door}|${expected_ip}|${door_inv}|${singbox_inv}|${_ST_SIG[$sb_conf]:-missing}|${_ST_SIG[$sb_redir]:-missing}|${_ST_SIG[$_grund_liv_conf]:-missing}|${_ST_SIG[$_grund_hou_conf]:-missing}|${_ST_SIG[$_grund_tls_conf]:-missing}|${liv_if}:${liv_op}"
+fi
+
 country=""
 exit_ip=""
-if [ -n "$geo_json" ]; then
-    IFS=$'\t' read -r country exit_ip <<<"$(python3 -I - "$geo_json" <<'PY' 2>/dev/null || true
+lease_hit=0
+if [ "$lease_eligible" -eq 1 ] && [ "${RG_CURSOR_EGRESS_LEASE_REFRESH:-0}" != "1" ]; then
+    if _read_valid_egress_lease "$lease_file" "$lease_fp" "$expected_ip" "$lease_ttl"; then
+        country="US"
+        exit_ip="$expected_ip"
+        lease_hit=1
+    fi
+fi
+
+if [ "$lease_hit" -eq 0 ]; then
+    geo_json="$(python3 -I "$geo" -4 --proxy "$door_http_proxy" json 2>/dev/null || true)"
+    if [ -n "$geo_json" ]; then
+        IFS=$'\t' read -r country exit_ip <<<"$(python3 -I - "$geo_json" <<'PY' 2>/dev/null || true
 import json, sys
 raw = sys.argv[1].strip()
 try:
@@ -214,15 +509,96 @@ except Exception:
         print("\t")
 PY
 )"
+    fi
 fi
 [ "$country" = "US" ] || die "egress through $door_http_proxy is not a US exit (got '${country:-none}'); raise it with: rg-net livingston up"
 if [ "${RG_CURSOR_ALLOW_ANY_US:-0}" != "1" ] && [ -n "$expected_ip" ]; then
     [ "$exit_ip" = "$expected_ip" ] \
         || die "egress through $door_http_proxy exited via '${exit_ip:-unknown}', expected grund '${expected_ip}'; check rg-singbox.service and rg-cursor-door.service"
+    if [ "$lease_eligible" -eq 1 ] && [ "$lease_hit" -eq 0 ]; then
+        _write_egress_lease "$lease_file" "$lease_fp" "$country" "$exit_ip"
+    fi
 fi
 
-if ! profile_env="$("$profile" env 2>/dev/null)"; then
-    die "rg-livingston-profile env failed; refusing to launch on the host timezone and locale"
+profile_cache_eligible=0
+profile_cache_fp=""
+if [[ "$lease_ttl" =~ ^[0-9]+$ ]] && [ "$lease_ttl" -gt 0 ]; then
+    if [ -n "$profile_cache_file" ]; then
+        profile_cache_eligible=1
+    elif { [ -z "${RG_CURSOR_PROFILE:-}" ] || [ "$RG_CURSOR_PROFILE" = "$HOME/.local/bin/rg-livingston-profile" ]; } \
+        && { [ -z "${RG_LOCATION_LOCK:-}" ] || [ "$RG_LOCATION_LOCK" = "$HOME/.local/bin/rg-location-lock" ]; } \
+        && [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ] \
+        && [ ! -L "$XDG_RUNTIME_DIR" ] && [ -O "$XDG_RUNTIME_DIR" ] \
+        && _is_tmpfs_path "$XDG_RUNTIME_DIR"; then
+        profile_cache_file="$XDG_RUNTIME_DIR/rg-cursor/profile.env"
+        profile_cache_eligible=1
+    fi
+fi
+
+if [ "$profile_cache_eligible" -eq 1 ]; then
+    profile_cache_fp="${profile}|${_ST_SIG[$profile]:-missing}|${_lock_path}|${_ST_SIG[$_lock_path]:-missing}|${_ST_SIG[$_loc_persona_file]:-missing}|${_ST_SIG[$_loc_geoloc_file]:-missing}"
+fi
+
+_read_valid_profile_cache() {
+    local f="$1" want_fp="$2" f_dir mode_oct first_line=""
+    f_dir="$(_dirname_of "$f")"
+    [ -d "$f_dir" ] && [ ! -L "$f_dir" ] && [ -O "$f_dir" ] || return 1
+    _is_tmpfs_path "$f_dir" || return 1
+    [ -f "$f" ] && [ ! -L "$f" ] && [ -O "$f" ] || return 1
+    _is_tmpfs_path "$f" || return 1
+    mode_oct="$(_stat_mode "$f")"
+    [ "$mode_oct" = "600" ] || return 1
+    IFS= read -r first_line <"$f" || return 1
+    [ "$first_line" = "#fp=$want_fp" ] || return 1
+    profile_env="$(< "$f")"
+    [[ "$profile_env" == *$'\n'* ]] || return 1
+    profile_env="${profile_env#*$'\n'}"
+    [[ "$profile_env" == *TZ=* ]] || return 1
+    return 0
+}
+
+_write_profile_cache() {
+    local f="$1" fp="$2" body="$3" f_dir tmp_f
+    f_dir="$(_dirname_of "$f")"
+    mkdir -p "$f_dir" 2>/dev/null || return 0
+    chmod 700 "$f_dir" 2>/dev/null || true
+    [ -d "$f_dir" ] && [ ! -L "$f_dir" ] && [ -O "$f_dir" ] || return 0
+    _is_tmpfs_path "$f_dir" || return 0
+    tmp_f="$(mktemp "$f_dir/.profile.env.XXXXXX" 2>/dev/null || true)"
+    [ -n "$tmp_f" ] || return 0
+    chmod 600 "$tmp_f" 2>/dev/null || { rm -f -- "$tmp_f"; return 0; }
+    printf '#fp=%s\n%s\n' "$fp" "$body" >"$tmp_f" \
+        && mv -f "$tmp_f" "$f" \
+        || rm -f -- "$tmp_f"
+}
+
+profile_env=""
+profile_cache_hit=0
+if [ "$profile_cache_eligible" -eq 1 ] && [ "${RG_CURSOR_EGRESS_LEASE_REFRESH:-0}" != "1" ]; then
+    if _read_valid_profile_cache "$profile_cache_file" "$profile_cache_fp"; then
+        profile_cache_hit=1
+    fi
+fi
+
+if [ "$profile_cache_hit" -eq 0 ]; then
+    _lock_check_bin="${RG_LOCATION_LOCK:-$HOME/.local/bin/rg-location-lock}"
+    if [ "${RG_CURSOR_ALLOW_ANY_US:-0}" != "1" ] \
+        && [ "${RG_CURSOR_SKIP_LOCATION_LOCK:-0}" != "1" ] \
+        && [ -r "$_loc_persona_file" ] \
+        && [ -r "$_loc_geoloc_file" ] \
+        && [ -x "$_lock_check_bin" ]; then
+        _lock_status="$("$_lock_check_bin" status 2>/dev/null || true)"
+        case "$_lock_status" in
+            *"persona=us"*"state=active"*|*"state=active"*"persona=us"*) ;;
+            "") ;;
+            *)
+                die "rg-location-lock is not active for US (${_lock_status}); run: sudo rg-location-lock set us"
+                ;;
+        esac
+    fi
+    if ! profile_env="$("$profile" env 2>/dev/null)"; then
+        die "rg-livingston-profile env failed; refusing to launch on the host timezone and locale"
+    fi
 fi
 tz_set=0
 while IFS= read -r line; do
@@ -231,12 +607,15 @@ while IFS= read -r line; do
     [ "$key" = "$line" ] && continue
     case "$key" in
         TZ|LANG|LANGUAGE|LIBVA_DRIVER_NAME|LC_*|RG_LOCATION_*)
-            export "$line"
+            export "${key}=${line#*=}"
             [ "$key" = "TZ" ] && tz_set=1
             ;;
     esac
 done <<<"$profile_env"
 [ "$tz_set" = 1 ] || die "rg-livingston-profile env did not set TZ; refusing to launch on the host timezone"
+if [ "$profile_cache_eligible" -eq 1 ] && [ "$profile_cache_hit" -eq 0 ]; then
+    _write_profile_cache "$profile_cache_file" "$profile_cache_fp" "$profile_env"
+fi
 
 export RG_CURSOR_ACTIVE=1
 if [ "${RG_CURSOR_ALLOW_ANY_US:-0}" = "1" ]; then
@@ -261,20 +640,10 @@ done
 unset GLOBAL_AGENT_HTTP_PROXY GLOBAL_AGENT_HTTPS_PROXY GLOBAL_AGENT_NO_PROXY || true
 
 conf_dir="${XDG_STATE_HOME:-$HOME/.local/state}/rg-cursor"
-mkdir -p "$conf_dir"
+[ -d "$conf_dir" ] || mkdir -p "$conf_dir"
 conf="$conf_dir/proxychains.conf"
-conf_body="$(cat <<EOF
-strict_chain
-proxy_dns
-localnet 127.0.0.0/255.0.0.0
-localnet ::1/128
-tcp_read_time_out 20000
-tcp_connect_time_out 8000
-[ProxyList]
-socks5 ${door_host} ${door_port}
-EOF
-)"
-if [ ! -f "$conf" ] || [ "$(cat "$conf" 2>/dev/null || true)" != "$conf_body" ]; then
+printf -v conf_body 'strict_chain\nproxy_dns\nlocalnet 127.0.0.0/255.0.0.0\nlocalnet ::1/128\ntcp_read_time_out 20000\ntcp_connect_time_out 8000\n[ProxyList]\nsocks5 %s %s' "$door_host" "$door_port"
+if [ ! -r "$conf" ] || [ "$(< "$conf")" != "$conf_body" ]; then
     tmp_conf="$(mktemp "$conf_dir/.proxychains.conf.XXXXXX")"
     printf '%s\n' "$conf_body" >"$tmp_conf"
     chmod 600 "$tmp_conf"
@@ -284,5 +653,33 @@ fi
 proxychains_bin="${RG_CURSOR_PROXYCHAINS:-proxychains4}"
 command -v "$proxychains_bin" >/dev/null 2>&1 || die "proxychains4 is not installed"
 
+_in_managed_slice() {
+    [ -r /proc/self/cgroup ] || return 1
+    [[ "$(< /proc/self/cgroup)" =~ /(agent|campaign)\.slice(/|$) ]]
+}
+
 export PATH="$shim_dir:$PATH"
+if [ "${RG_CURSOR_NO_SLICE:-0}" != "1" ] && ! _in_managed_slice; then
+    _uid="${EUID:-$(id -u)}"
+    _fast_cg="/sys/fs/cgroup/user.slice/user-${_uid}.slice/user@${_uid}.service/agent.slice/cgroup.procs"
+    if [ -w "$_fast_cg" ]; then
+        printf '%s\n' "$$" >"$_fast_cg" 2>/dev/null || true
+    fi
+    if ! _in_managed_slice && command -v systemctl >/dev/null 2>&1 && systemctl --user is-active default.target >/dev/null 2>&1; then
+        systemctl --user start agent.slice >/dev/null 2>&1 || true
+        cg="$(systemctl --user show -p ControlGroup --value agent.slice 2>/dev/null || true)"
+        if [ -n "$cg" ] && [ -w "/sys/fs/cgroup${cg}/cgroup.procs" ]; then
+            printf '%s\n' "$$" >"/sys/fs/cgroup${cg}/cgroup.procs" 2>/dev/null || true
+        fi
+        if ! _in_managed_slice \
+            && [ "$(cat "/sys/fs/cgroup${cg}/cgroup.type" 2>/dev/null || true)" != "domain threaded" ] \
+            && command -v systemd-run >/dev/null 2>&1; then
+            exec systemd-run --user --scope --quiet --collect --slice=agent.slice \
+                --unit="rg-cursor-$$" -- "$proxychains_bin" -q -f "$conf" "$cursor_bin" "$@"
+        fi
+    fi
+    if [ "${RG_CURSOR_REQUIRE_SLICE:-0}" = "1" ] && ! _in_managed_slice; then
+        die "failed to enter agent.slice cgroup (RG_CURSOR_REQUIRE_SLICE=1)"
+    fi
+fi
 exec "$proxychains_bin" -q -f "$conf" "$cursor_bin" "$@"
