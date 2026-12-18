@@ -22,10 +22,13 @@ _rg_cursor_session_pinned() {
         return 0
     fi
     [ "${RG_CURSOR_GRUND_PINNED:-0}" = "1" ] || return 1
-    case "${HTTPS_PROXY:-} ${ALL_PROXY:-}" in
-        *127.0.0.1:11081*|*localhost:11081*|*127.0.0.1:1088*|*localhost:1088*|*10.201.0.2:1080*|*127.0.0.1:1085*|*localhost:1085*|*127.0.0.1:1086*|*localhost:1086*|*127.0.0.1:1090*|*localhost:1090*|*127.0.0.1:1055*|*localhost:1055*|*127.0.0.1:1056*|*localhost:1056*|*127.0.0.1:1065*|*localhost:1065*)
-            return 1
-            ;;
+    case "${HTTPS_PROXY:-}" in
+        http://127.0.0.1:11082|http://127.0.0.1:11082/|http://localhost:11082|http://localhost:11082/|http://\[::1\]:11082|http://\[::1\]:11082/) ;;
+        *) return 1 ;;
+    esac
+    case "${ALL_PROXY:-}" in
+        socks5h://127.0.0.1:11082|socks5h://127.0.0.1:11082/|socks5h://localhost:11082|socks5h://localhost:11082/|socks5h://\[::1\]:11082|socks5h://\[::1\]:11082/|http://127.0.0.1:11082|http://127.0.0.1:11082/|http://localhost:11082|http://localhost:11082/|http://\[::1\]:11082|http://\[::1\]:11082/) ;;
+        *) return 1 ;;
     esac
     return 0
 }
@@ -174,13 +177,96 @@ omp() {
         PATH="$run_path" command "$real_omp" --config <(printf 'mnemopi:\n  embeddingApiKey: "%s"\n' "$k") "$@"
     fi
 }
+_opencode_targets_cursor() {
+    local expect_model=0 saw_models=0 arg
+    for arg in "$@"; do
+        if [ "$expect_model" -eq 1 ]; then
+            expect_model=0
+            case "$arg" in
+                cursor/*|cursor-sdk/*) return 0 ;;
+            esac
+            continue
+        fi
+        if [ "$saw_models" -eq 1 ]; then
+            saw_models=0
+            case "$arg" in
+                cursor|cursor-sdk) return 0 ;;
+            esac
+            continue
+        fi
+        case "$arg" in
+            --) break ;;
+            models) saw_models=1 ;;
+            -m|--model) expect_model=1 ;;
+            --model=cursor/*|--model=cursor-sdk/*|-mcursor/*|-mcursor-sdk/*) return 0 ;;
+        esac
+    done
+    return 1
+}
+_hermes_targets_cursor() {
+    local expect_provider=0 expect_model=0 arg
+    for arg in "$@"; do
+        if [ "$expect_provider" -eq 1 ]; then
+            expect_provider=0
+            case "$arg" in
+                cursor|cursor-sdk|cursor-subscription) return 0 ;;
+            esac
+            continue
+        fi
+        if [ "$expect_model" -eq 1 ]; then
+            expect_model=0
+            case "$arg" in
+                cursor/*|cursor-sdk/*) return 0 ;;
+            esac
+            continue
+        fi
+        case "$arg" in
+            --) break ;;
+            --provider) expect_provider=1 ;;
+            --provider=cursor|--provider=cursor-sdk|--provider=cursor-subscription) return 0 ;;
+            -m|--model) expect_model=1 ;;
+            --model=cursor/*|--model=cursor-sdk/*|-mcursor/*|-mcursor-sdk/*) return 0 ;;
+        esac
+    done
+    return 1
+}
 opencode() {
+    if _opencode_targets_cursor "$@"; then
+        if ! _rg_cursor_session_pinned; then
+            if command -v rg-opencode-cursor >/dev/null 2>&1; then
+                rg-opencode-cursor "$@"
+                return $?
+            elif [ -x "$HOME/.local/bin/rg-cursor" ] || [ -d "$HOME/.config/rg-us-egress" ]; then
+                printf 'opencode: refusing to run cursor/* outside rg-opencode-cursor / rg-cursor\n' >&2
+                return 2
+            fi
+        fi
+    fi
     local bin
     bin=$(_willma_external_bin opencode) || { printf 'opencode: not found on PATH\n' >&2; return 127; }
-    willma-run "$bin" "$@"
+    if ! _rg_cursor_session_pinned; then
+        env -u CURSOR_API_KEY willma-run "$bin" "$@"
+    else
+        willma-run "$bin" "$@"
+    fi
 }
 hermes() {
+    if _hermes_targets_cursor "$@"; then
+        if ! _rg_cursor_session_pinned; then
+            if command -v rg-hermes-cursor >/dev/null 2>&1; then
+                rg-hermes-cursor "$@"
+                return $?
+            elif [ -x "$HOME/.local/bin/rg-cursor" ] || [ -d "$HOME/.config/rg-us-egress" ]; then
+                printf 'hermes: refusing to run cursor provider outside rg-hermes-cursor / rg-cursor\n' >&2
+                return 2
+            fi
+        fi
+    fi
     local bin
     bin=$(_willma_external_bin hermes) || { printf 'hermes: not found on PATH\n' >&2; return 127; }
-    willma-run "$bin" "$@"
+    if ! _rg_cursor_session_pinned; then
+        env -u CURSOR_API_KEY willma-run "$bin" "$@"
+    else
+        willma-run "$bin" "$@"
+    fi
 }

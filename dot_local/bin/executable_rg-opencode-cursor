@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+# Managed by chezmoi (dot_local/bin/executable_rg-opencode-cursor).
+#
+# Run opencode on the Cursor model catalog through the same fenced door, egress
+# check, locale profile and git shim as rg-cursor, backed by the official
+# @cursor/sdk plugin (@stablekernel/opencode-cursor).
+#
+#   rg-opencode-cursor                      default model, interactive TUI
+#   rg-opencode-cursor -m grok-4.7          any id from `rg-opencode-cursor models`
+#   rg-opencode-cursor run -m grok-4.7 hi   non-interactive run
+#   rg-opencode-cursor models               list the catalog ids
+#
+# The key is read from pass into this process's environment only. It is not
+# written to opencode.json, not put on a command line, and not printed.
+# Daily ~/.config/opencode/opencode.json is left untouched; an isolated overlay
+# config is passed via OPENCODE_CONFIG.
+set -euo pipefail
+
+entry="${RG_OPENCODE_CURSOR_PASS_ENTRY:-api/cursor/grokauto}"
+rg_cursor="${RG_OPENCODE_CURSOR_LAUNCHER:-$HOME/.local/bin/rg-cursor}"
+opencode_bin="${RG_OPENCODE_REAL_BIN:-$HOME/.opencode/bin/opencode}"
+if [ ! -x "$opencode_bin" ]; then
+    opencode_bin="$(command -v opencode || true)"
+fi
+plugin_dir="${RG_OPENCODE_CURSOR_PLUGIN_DIR:-$HOME/.local/share/rg-opencode-cursor/node_modules/@stablekernel/opencode-cursor}"
+plugin_dir="${plugin_dir%/}"
+state_dir="${RG_OPENCODE_CURSOR_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/rg-opencode-cursor}"
+default_model="${RG_OPENCODE_CURSOR_DEFAULT_MODEL:-cursor/default}"
+
+die() {
+    echo "rg-opencode-cursor: $*" >&2
+    exit 2
+}
+
+[ -x "$rg_cursor" ] || die "rg-cursor is missing at $rg_cursor"
+[ -n "$opencode_bin" ] && [ -x "$opencode_bin" ] || die "opencode is not installed or not executable"
+[ -f "$plugin_dir/dist/provider/index.js" ] || die "missing @stablekernel/opencode-cursor at $plugin_dir"
+
+# Never inherit a non-grund, non-loopback, or unfenced door override into the grund-only launcher.
+if [ -n "${RG_CURSOR_DOOR:-}" ] && [ "${RG_CURSOR_ALLOW_ANY_US:-0}" != "1" ] && [ "${RG_CURSOR_ALLOW_TEST_LOOPBACK_PORT:-0}" != "1" ]; then
+    case "$RG_CURSOR_DOOR" in
+        socks5h://127.0.0.1:11082|socks5h://127.0.0.1:11082/*|socks5h://localhost:11082|socks5h://localhost:11082/*) ;;
+        *)
+            unset RG_CURSOR_DOOR
+            ;;
+    esac
+fi
+
+mkdir -p "$state_dir"
+chmod 700 "$state_dir"
+cfg_path="$state_dir/opencode.json"
+fp_path="$state_dir/.opencode.fp"
+oc_bin_sig="$(stat -L -c '%Y:%s' -- "$opencode_bin" 2>/dev/null || printf 'unknown')"
+oc_fp="${opencode_bin}|${oc_bin_sig}|${default_model}|${plugin_dir}"
+if [ "${RG_OPENCODE_REFRESH_CONFIG:-0}" = "1" ] \
+    || [ ! -f "$cfg_path" ] || [ -L "$cfg_path" ] || [ ! -O "$cfg_path" ] \
+    || [ ! -f "$fp_path" ] || [ -L "$fp_path" ] || [ ! -O "$fp_path" ] \
+    || [ "$(< "$fp_path")" != "$oc_fp" ]; then
+    # Detect opencode v1 ("plugin") vs v2 ("plugins") key BEFORE reading
+    # CURSOR_API_KEY so the key is never exposed to an unfenced --version probe.
+    oc_ver="$(env -u CURSOR_API_KEY "$opencode_bin" --version 2>/dev/null | head -n 1 || true)"
+    plugin_key="plugin"
+    case "$oc_ver" in
+        2.*) plugin_key="plugins" ;;
+    esac
+    tmp_cfg="$(mktemp "$state_dir/opencode.json.XXXXXX")"
+    chmod 600 "$tmp_cfg"
+    env -u LD_PRELOAD -u PROXYCHAINS_CONF_FILE -u PROXYCHAINS_QUIET_MODE \
+        python3 -I - "$tmp_cfg" "$default_model" "$plugin_key" "$plugin_dir" <<'PY'
+import json, sys
+out_path, default_model, plugin_key, plugin_dir = sys.argv[1:5]
+cfg = {
+    "$schema": "https://opencode.ai/config.json",
+    "model": default_model,
+    plugin_key: [f"file://{plugin_dir}"],
+    "provider": {
+        "cursor": {
+            "npm": f"file://{plugin_dir}/dist/provider/index.js",
+            "name": "Cursor",
+            "options": {"session": "auto"},
+        }
+    },
+}
+with open(out_path, "w", encoding="utf-8") as fh:
+    json.dump(cfg, fh, indent=2)
+    fh.write("\n")
+PY
+    mv -f "$tmp_cfg" "$cfg_path"
+    tmp_fp="$(mktemp "$state_dir/.opencode.fp.XXXXXX")"
+    chmod 600 "$tmp_fp"
+    printf '%s\n' "$oc_fp" >"$tmp_fp"
+    mv -f "$tmp_fp" "$fp_path"
+fi
+
+key="$(env -u LD_PRELOAD -u PROXYCHAINS_CONF_FILE -u PROXYCHAINS_QUIET_MODE pass show "$entry" 2>/dev/null | head -n 1 || true)"
+[ -n "$key" ] || die "pass entry $entry is empty or unreadable"
+export CURSOR_API_KEY="$key"
+unset key
+
+export OPENCODE_CONFIG="$cfg_path"
+# OpenCode's compiled Bun runtime stalls on in-process http1 SSE through the
+# fenced proxy; the Node sidecar respects NODE_USE_ENV_PROXY=1 reliably.
+export OPENCODE_CURSOR_TRANSPORT="${OPENCODE_CURSOR_TRANSPORT:-sidecar}"
+export NO_UPDATE_NOTIFIER=1
+export DO_NOT_TRACK=1
+export RG_CURSOR_BIN="$opencode_bin"
+
+if [ "${1:-}" = "models" ]; then
+    shift
+    exec "$rg_cursor" models cursor "$@"
+fi
+
+_expand_model_id() {
+    local val=$1
+    case "$val" in
+        */*) printf '%s' "$val" ;;
+        *) printf 'cursor/%s' "$val" ;;
+    esac
+}
+
+args=()
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --)
+            args+=("$@")
+            break
+            ;;
+        -m|--model)
+            [ "$#" -ge 2 ] || die "$1 needs a model id"
+            args+=("$1" "$(_expand_model_id "$2")")
+            shift 2
+            ;;
+        --model=*)
+            args+=("--model=$(_expand_model_id "${1#--model=}")")
+            shift
+            ;;
+        -m?*)
+            args+=("-m" "$(_expand_model_id "${1#-m}")")
+            shift
+            ;;
+        *)
+            args+=("$1")
+            shift
+            ;;
+    esac
+done
+
+_in_managed_slice() {
+    [ -r /proc/self/cgroup ] || return 1
+    [[ "$(< /proc/self/cgroup)" =~ /(agent|campaign)\.slice(/|$) ]]
+}
+
+if [ "${RG_CURSOR_NO_SLICE:-0}" != "1" ] && ! _in_managed_slice; then
+    _uid="${EUID:-$(id -u)}"
+    _fast_cg="/sys/fs/cgroup/user.slice/user-${_uid}.slice/user@${_uid}.service/agent.slice/cgroup.procs"
+    if [ -w "$_fast_cg" ]; then
+        printf '%s\n' "$$" >"$_fast_cg" 2>/dev/null || true
+    fi
+    if ! _in_managed_slice && command -v systemctl >/dev/null 2>&1 && systemctl --user is-active default.target >/dev/null 2>&1; then
+        systemctl --user start agent.slice >/dev/null 2>&1 || true
+        cg="$(systemctl --user show -p ControlGroup --value agent.slice 2>/dev/null || true)"
+        if [ -n "$cg" ] && [ -w "/sys/fs/cgroup${cg}/cgroup.procs" ]; then
+            printf '%s\n' "$$" >"/sys/fs/cgroup${cg}/cgroup.procs" 2>/dev/null || true
+        fi
+        if ! _in_managed_slice \
+            && [ "$(cat "/sys/fs/cgroup${cg}/cgroup.type" 2>/dev/null || true)" != "domain threaded" ] \
+            && command -v systemd-run >/dev/null 2>&1; then
+            exec systemd-run --user --scope --quiet --collect --slice=agent.slice \
+                --unit="opencode-cursor-$$" -- "$rg_cursor" "${args[@]}"
+        fi
+    fi
+    if [ "${RG_CURSOR_REQUIRE_SLICE:-0}" = "1" ] && ! _in_managed_slice; then
+        die "failed to enter agent.slice cgroup (RG_CURSOR_REQUIRE_SLICE=1)"
+    fi
+fi
+exec "$rg_cursor" "${args[@]}"

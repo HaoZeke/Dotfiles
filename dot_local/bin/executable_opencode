@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# Managed by chezmoi (dot_local/bin/executable_opencode).
+#
+# Guard direct `opencode` invocations (scripts, fish, nushell, herdr,
+# non-interactive shells) so any run targeting cursor/* goes through
+# rg-opencode-cursor -> rg-cursor -> grund, and non-Cursor runs never see
+# CURSOR_API_KEY outside a grund-pinned session.
+set -euo pipefail
+
+_rg_cursor_session_pinned() {
+    [ "${RG_CURSOR_ACTIVE:-0}" = "1" ] || return 1
+    [ -n "${HTTPS_PROXY:-}" ] && [ -n "${ALL_PROXY:-}" ] || return 1
+    if [ "${RG_CURSOR_ALLOW_ANY_US:-0}" = "1" ]; then
+        return 0
+    fi
+    [ "${RG_CURSOR_GRUND_PINNED:-0}" = "1" ] || return 1
+    case "${HTTPS_PROXY:-}" in
+        http://127.0.0.1:11082|http://127.0.0.1:11082/|http://localhost:11082|http://localhost:11082/|http://\[::1\]:11082|http://\[::1\]:11082/) ;;
+        *) return 1 ;;
+    esac
+    case "${ALL_PROXY:-}" in
+        socks5h://127.0.0.1:11082|socks5h://127.0.0.1:11082/|socks5h://localhost:11082|socks5h://localhost:11082/|socks5h://\[::1\]:11082|socks5h://\[::1\]:11082/|http://127.0.0.1:11082|http://127.0.0.1:11082/|http://localhost:11082|http://localhost:11082/|http://\[::1\]:11082|http://\[::1\]:11082/) ;;
+        *) return 1 ;;
+    esac
+    return 0
+}
+
+_opencode_targets_cursor() {
+    if [ "$#" -eq 1 ]; then
+        case "$1" in
+            --help|-h|--version|-v|-V) return 1 ;;
+        esac
+    fi
+    local expect_model=0 saw_models=0 arg
+    for arg in "$@"; do
+        if [ "$expect_model" -eq 1 ]; then
+            expect_model=0
+            case "$arg" in
+                cursor/*|cursor-sdk/*) return 0 ;;
+            esac
+            continue
+        fi
+        if [ "$saw_models" -eq 1 ]; then
+            saw_models=0
+            case "$arg" in
+                cursor|cursor-sdk) return 0 ;;
+            esac
+            continue
+        fi
+        case "$arg" in
+            --) break ;;
+            models) saw_models=1 ;;
+            -m|--model) expect_model=1 ;;
+            --model=cursor/*|--model=cursor-sdk/*|-mcursor/*|-mcursor-sdk/*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+if ! _rg_cursor_session_pinned && _opencode_targets_cursor "$@"; then
+    rg_oc_cursor="${RG_OPENCODE_CURSOR_BIN:-$HOME/.local/bin/rg-opencode-cursor}"
+    if [ -x "$rg_oc_cursor" ]; then
+        exec "$rg_oc_cursor" "$@"
+    elif [ -x "$HOME/.local/bin/rg-cursor" ] || [ -d "$HOME/.config/rg-us-egress" ]; then
+        echo "opencode: refusing to run cursor/* outside $rg_oc_cursor" >&2
+        exit 2
+    fi
+fi
+
+# Never expose CURSOR_API_KEY to a non-Cursor opencode invocation outside a
+# grund-pinned rg-cursor session.
+if ! _rg_cursor_session_pinned; then
+    unset CURSOR_API_KEY
+fi
+
+real_oc="${RG_OPENCODE_REAL_BIN:-$HOME/.opencode/bin/opencode}"
+if [ ! -x "$real_oc" ]; then
+    self="$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")"
+    real_oc=""
+    IFS=':' read -ra dirs <<<"${PATH:-}"
+    for d in "${dirs[@]}"; do
+        [ -n "$d" ] || continue
+        cand="$d/opencode"
+        [ -x "$cand" ] || continue
+        cand_real="$(readlink -f "$cand" 2>/dev/null || printf '%s' "$cand")"
+        if [ "$cand_real" != "$self" ]; then
+            real_oc="$cand"
+            break
+        fi
+    done
+fi
+
+[ -n "$real_oc" ] && [ -x "$real_oc" ] || {
+    echo "opencode: real opencode binary not found (expected $HOME/.opencode/bin/opencode)" >&2
+    exit 127
+}
+
+exec "$real_oc" "$@"

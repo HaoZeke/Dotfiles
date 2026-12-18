@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# Managed by chezmoi (dot_local/bin/executable_rg-pi-cursor).
+#
+# Run Pi (@earendil-works/pi-coding-agent) on the Cursor model catalog through
+# the same fenced door, egress check, locale profile and git shim as rg-cursor,
+# backed by the official @cursor/sdk extension (pi-cursor-sdk).
+#
+#   rg-pi-cursor                        default model (cursor/default), interactive
+#   rg-pi-cursor -m grok-4.7 -p "hi"    non-interactive run on a catalog model
+#   rg-pi-cursor models [search]        list the catalog ids
+#
+# The key is read from pass into this process's environment only. It is not
+# written to ~/.pi/agent/auth.json, not put on a command line, and not printed.
+# Daily ~/.pi/agent/settings.json is left untouched.
+set -euo pipefail
+
+entry="${RG_PI_CURSOR_PASS_ENTRY:-api/cursor/grokauto}"
+rg_cursor="${RG_PI_CURSOR_LAUNCHER:-$HOME/.local/bin/rg-cursor}"
+root="${RG_PI_CURSOR_ROOT:-$HOME/.local/share/rg-pi-cursor}"
+pi_bin="${RG_PI_REAL_BIN:-$root/node_modules/.bin/pi}"
+pi_ext="${RG_PI_CURSOR_EXT:-$root/node_modules/pi-cursor-sdk/dist/index.js}"
+default_model="${RG_PI_CURSOR_DEFAULT_MODEL:-cursor/default}"
+
+die() {
+    echo "rg-pi-cursor: $*" >&2
+    exit 2
+}
+
+[ -x "$rg_cursor" ] || die "rg-cursor is missing at $rg_cursor"
+[ -x "$pi_bin" ] || die "pi runtime is missing at $pi_bin"
+[ -f "$pi_ext" ] || die "pi-cursor-sdk extension is missing at $pi_ext"
+
+key="$(env -u LD_PRELOAD -u PROXYCHAINS_CONF_FILE -u PROXYCHAINS_QUIET_MODE pass show "$entry" 2>/dev/null | head -n 1 || true)"
+[ -n "$key" ] || die "pass entry $entry is empty or unreadable"
+export CURSOR_API_KEY="$key"
+unset key
+
+# Never inherit a non-grund, non-loopback, or unfenced door override into the grund-only launcher.
+if [ -n "${RG_CURSOR_DOOR:-}" ] && [ "${RG_CURSOR_ALLOW_ANY_US:-0}" != "1" ] && [ "${RG_CURSOR_ALLOW_TEST_LOOPBACK_PORT:-0}" != "1" ]; then
+    case "$RG_CURSOR_DOOR" in
+        socks5h://127.0.0.1:11082|socks5h://127.0.0.1:11082/*|socks5h://localhost:11082|socks5h://localhost:11082/*) ;;
+        *)
+            unset RG_CURSOR_DOOR
+            ;;
+    esac
+fi
+
+# Prefer Cursor's native tools and ~/.cursor/mcp.json directly (override with 1).
+export PI_CURSOR_PI_TOOL_BRIDGE="${PI_CURSOR_PI_TOOL_BRIDGE:-0}"
+export RG_CURSOR_BIN="$pi_bin"
+
+if [ "${1:-}" = "models" ]; then
+    shift
+    if [ "$#" -gt 0 ]; then
+        exec "$rg_cursor" -e "$pi_ext" --list-models "$@"
+    fi
+    exec "$rg_cursor" -e "$pi_ext" --list-models cursor
+fi
+
+_expand_model_id() {
+    local val=$1
+    case "$val" in
+        */*) printf '%s' "$val" ;;
+        *) printf 'cursor/%s' "$val" ;;
+    esac
+}
+
+args=()
+has_model=0
+skip_default_model=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --)
+            args+=("$@")
+            break
+            ;;
+        -m|--model)
+            [ "$#" -ge 2 ] || die "$1 needs a model id"
+            args+=(--model "$(_expand_model_id "$2")")
+            has_model=1
+            shift 2
+            ;;
+        --model=*)
+            args+=("--model=$(_expand_model_id "${1#--model=}")")
+            has_model=1
+            shift
+            ;;
+        -m?*)
+            args+=(--model "$(_expand_model_id "${1#-m}")")
+            has_model=1
+            shift
+            ;;
+        --list-models|--help|-h|--version|-v)
+            skip_default_model=1
+            args+=("$1")
+            shift
+            ;;
+        *)
+            args+=("$1")
+            shift
+            ;;
+    esac
+done
+
+case "${args[0]:-}" in
+    install|remove|uninstall|update|list|config|auth|mcp)
+        skip_default_model=1
+        ;;
+esac
+
+final_args=(-e "$pi_ext")
+if [ "$has_model" -eq 0 ] && [ "$skip_default_model" -eq 0 ]; then
+    final_args+=(--model "$default_model")
+fi
+final_args+=("${args[@]}")
+
+_in_managed_slice() {
+    [ -r /proc/self/cgroup ] || return 1
+    [[ "$(< /proc/self/cgroup)" =~ /(agent|campaign)\.slice(/|$) ]]
+}
+
+if [ "${RG_CURSOR_NO_SLICE:-0}" != "1" ] && ! _in_managed_slice; then
+    _uid="${EUID:-$(id -u)}"
+    _fast_cg="/sys/fs/cgroup/user.slice/user-${_uid}.slice/user@${_uid}.service/agent.slice/cgroup.procs"
+    if [ -w "$_fast_cg" ]; then
+        printf '%s\n' "$$" >"$_fast_cg" 2>/dev/null || true
+    fi
+    if ! _in_managed_slice && command -v systemctl >/dev/null 2>&1 && systemctl --user is-active default.target >/dev/null 2>&1; then
+        systemctl --user start agent.slice >/dev/null 2>&1 || true
+        cg="$(systemctl --user show -p ControlGroup --value agent.slice 2>/dev/null || true)"
+        if [ -n "$cg" ] && [ -w "/sys/fs/cgroup${cg}/cgroup.procs" ]; then
+            printf '%s\n' "$$" >"/sys/fs/cgroup${cg}/cgroup.procs" 2>/dev/null || true
+        fi
+        if ! _in_managed_slice \
+            && [ "$(cat "/sys/fs/cgroup${cg}/cgroup.type" 2>/dev/null || true)" != "domain threaded" ] \
+            && command -v systemd-run >/dev/null 2>&1; then
+            exec systemd-run --user --scope --quiet --collect --slice=agent.slice \
+                --unit="pi-cursor-$$" -- "$rg_cursor" "${final_args[@]}"
+        fi
+    fi
+    if [ "${RG_CURSOR_REQUIRE_SLICE:-0}" = "1" ] && ! _in_managed_slice; then
+        die "failed to enter agent.slice cgroup (RG_CURSOR_REQUIRE_SLICE=1)"
+    fi
+fi
+exec "$rg_cursor" "${final_args[@]}"

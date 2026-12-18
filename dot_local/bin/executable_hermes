@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# Managed by chezmoi (dot_local/bin/executable_hermes).
+#
+# Guard direct `hermes` invocations (scripts, fish, nushell, herdr,
+# non-interactive shells) so any run targeting --provider cursor or
+# -m cursor/* goes through rg-hermes-cursor -> rg-cursor -> grund, and
+# non-Cursor runs never see CURSOR_API_KEY outside a grund-pinned session.
+set -euo pipefail
+
+_rg_cursor_session_pinned() {
+    [ "${RG_CURSOR_ACTIVE:-0}" = "1" ] || return 1
+    [ -n "${HTTPS_PROXY:-}" ] && [ -n "${ALL_PROXY:-}" ] || return 1
+    if [ "${RG_CURSOR_ALLOW_ANY_US:-0}" = "1" ]; then
+        return 0
+    fi
+    [ "${RG_CURSOR_GRUND_PINNED:-0}" = "1" ] || return 1
+    case "${HTTPS_PROXY:-}" in
+        http://127.0.0.1:11082|http://127.0.0.1:11082/|http://localhost:11082|http://localhost:11082/|http://\[::1\]:11082|http://\[::1\]:11082/) ;;
+        *) return 1 ;;
+    esac
+    case "${ALL_PROXY:-}" in
+        socks5h://127.0.0.1:11082|socks5h://127.0.0.1:11082/|socks5h://localhost:11082|socks5h://localhost:11082/|socks5h://\[::1\]:11082|socks5h://\[::1\]:11082/|http://127.0.0.1:11082|http://127.0.0.1:11082/|http://localhost:11082|http://localhost:11082/|http://\[::1\]:11082|http://\[::1\]:11082/) ;;
+        *) return 1 ;;
+    esac
+    return 0
+}
+
+_hermes_targets_cursor() {
+    if [ "$#" -eq 1 ]; then
+        case "$1" in
+            --help|-h|--version|-v|-V) return 1 ;;
+        esac
+    fi
+    local expect_provider=0 expect_model=0 arg
+    for arg in "$@"; do
+        if [ "$expect_provider" -eq 1 ]; then
+            expect_provider=0
+            case "$arg" in
+                cursor|cursor-sdk|cursor-subscription) return 0 ;;
+            esac
+            continue
+        fi
+        if [ "$expect_model" -eq 1 ]; then
+            expect_model=0
+            case "$arg" in
+                cursor/*|cursor-sdk/*) return 0 ;;
+            esac
+            continue
+        fi
+        case "$arg" in
+            --) break ;;
+            --provider) expect_provider=1 ;;
+            --provider=cursor|--provider=cursor-sdk|--provider=cursor-subscription) return 0 ;;
+            -m|--model) expect_model=1 ;;
+            --model=cursor/*|--model=cursor-sdk/*|-mcursor/*|-mcursor-sdk/*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+if ! _rg_cursor_session_pinned && _hermes_targets_cursor "$@"; then
+    rg_hermes_cursor="${RG_HERMES_CURSOR_BIN:-$HOME/.local/bin/rg-hermes-cursor}"
+    if [ -x "$rg_hermes_cursor" ]; then
+        exec "$rg_hermes_cursor" "$@"
+    elif [ -x "$HOME/.local/bin/rg-cursor" ] || [ -d "$HOME/.config/rg-us-egress" ]; then
+        echo "hermes: refusing to run cursor provider outside $rg_hermes_cursor" >&2
+        exit 2
+    fi
+fi
+
+# Never expose CURSOR_API_KEY to a non-Cursor hermes invocation outside a
+# grund-pinned rg-cursor session.
+if ! _rg_cursor_session_pinned; then
+    unset CURSOR_API_KEY
+fi
+
+real_hermes="${RG_HERMES_REAL_BIN:-$HOME/.local/share/uv/tools/hermes-agent/bin/hermes}"
+if [ ! -x "$real_hermes" ]; then
+    self="$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")"
+    real_hermes=""
+    IFS=':' read -ra dirs <<<"${PATH:-}"
+    for d in "${dirs[@]}"; do
+        [ -n "$d" ] || continue
+        cand="$d/hermes"
+        [ -x "$cand" ] || continue
+        cand_real="$(readlink -f "$cand" 2>/dev/null || printf '%s' "$cand")"
+        if [ "$cand_real" != "$self" ]; then
+            real_hermes="$cand"
+            break
+        fi
+    done
+fi
+
+[ -n "$real_hermes" ] && [ -x "$real_hermes" ] || {
+    echo "hermes: real hermes binary not found (expected $HOME/.local/share/uv/tools/hermes-agent/bin/hermes)" >&2
+    exit 127
+}
+
+exec "$real_hermes" "$@"

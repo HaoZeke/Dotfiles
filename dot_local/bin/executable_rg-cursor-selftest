@@ -82,7 +82,8 @@ fail=0
 run() {
     env -i HOME="$tmp" PATH="$tmp/bin:/usr/bin:/bin" \
         RG_CURSOR_BIN="$tmp/cursor" RG_CURSOR_PROFILE="$tmp/profile" \
-        RG_CURSOR_DOOR="socks5h://127.0.0.1:9" RG_EGRESS_GEO="$tmp/geo-grund" \
+        RG_CURSOR_DOOR="socks5h://127.0.0.1:9" RG_CURSOR_ALLOW_TEST_LOOPBACK_PORT=1 \
+        RG_EGRESS_GEO="$tmp/geo-grund" \
         RG_CURSOR_SHIM="$tmp/shims" RG_CURSOR_PROXYCHAINS="$tmp/proxychains" \
         "$@" "$script" --flag 2>&1
 }
@@ -144,6 +145,8 @@ refused "raw Livingston netns SOCKS :1080" RG_CURSOR_DOOR="socks5h://10.201.0.2:
 refused "Iceland door :1085" RG_CURSOR_DOOR="socks5h://127.0.0.1:1085"
 refused "Iceland HTTP door :1086" RG_CURSOR_DOOR="socks5h://127.0.0.1:1086"
 refused "unfenced sing-box grund inbound :1090" RG_CURSOR_DOOR="socks5h://127.0.0.1:1090"
+refused "unfenced sing-box grund inbound 0.0.0.0:1090" RG_CURSOR_DOOR="socks5h://0.0.0.0:1090"
+refused "multi-outbound US door 0.0.0.0:11081" RG_CURSOR_DOOR="socks5h://0.0.0.0:11081"
 refused "tailscale SOCKS :1056" RG_CURSOR_DOOR="socks5h://127.0.0.1:1056"
 refused "non-US exit" RG_EGRESS_GEO="$tmp/geo-de"
 refused "exit check failing" RG_EGRESS_GEO="$tmp/geo-fail"
@@ -351,6 +354,671 @@ SH
         RG_OMP_CURSOR_LAUNCHER="$tmp/roc-bin/fake-rg-cursor" \
         RG_OMP_REAL_BIN="$tmp/roc-bin/fake-omp" \
         bash "$rg_omp_cursor_src" -m smol
+fi
+
+_find_bin_src() {
+    local name=$1 c
+    for c in "$here/$name" "$here/executable_$name"; do
+        [ -f "$c" ] && { printf '%s' "$c"; return 0; }
+    done
+    return 1
+}
+
+# Common stand-in pass + rg-cursor for Cursor harness launcher checks.
+mkdir -p "$tmp/fleet-bin" "$tmp/fleet-home/.hermes"
+cat >"$tmp/fleet-bin/pass" <<'SH'
+#!/bin/sh
+echo "fake-cursor-secret-key"
+SH
+cat >"$tmp/fleet-bin/fake-rg-cursor" <<'SH'
+#!/bin/sh
+echo "RG_CURSOR bin=${RG_CURSOR_BIN:-unset} door=${RG_CURSOR_DOOR:-default} bridge=${PI_CURSOR_PI_TOOL_BRIDGE:-unset} transport=${OPENCODE_CURSOR_TRANSPORT:-unset} cfg=${OPENCODE_CONFIG:-unset} hhome=${HERMES_HOME:-unset} key=${CURSOR_API_KEY:-unset} args=$*"
+SH
+chmod 755 "$tmp/fleet-bin/pass" "$tmp/fleet-bin/fake-rg-cursor"
+
+# executable_rg-opencode-cursor: local file:// overlay config, v1/v2 plugin key,
+# bare model expansion, secret-free config, stale door stripping.
+rg_oc_src="$(_find_bin_src rg-opencode-cursor || true)"
+if [ -n "$rg_oc_src" ]; then
+    mkdir -p "$tmp/oc-plugin/dist/provider" "$tmp/oc-state-v1" "$tmp/oc-state-v2"
+    : >"$tmp/oc-plugin/dist/provider/index.js"
+    cat >"$tmp/fleet-bin/fake-opencode-v1" <<'SH'
+#!/bin/sh
+[ "${1:-}" = "--version" ] && { echo "1.18.31"; exit 0; }
+exit 0
+SH
+    cat >"$tmp/fleet-bin/fake-opencode-v2" <<'SH'
+#!/bin/sh
+[ "${1:-}" = "--version" ] && { echo "2.0.1"; exit 0; }
+exit 0
+SH
+    chmod 755 "$tmp/fleet-bin/fake-opencode-v1" "$tmp/fleet-bin/fake-opencode-v2"
+
+    expect "rg-opencode-cursor expands bare -m, sets sidecar transport, strips stale :11081 door" \
+        "door=default bridge=unset transport=sidecar" 0 \
+        env -i HOME="$tmp/fleet-home" PATH="$tmp/fleet-bin:/usr/bin:/bin" \
+        RG_CURSOR_DOOR="socks5h://127.0.0.1:11081" \
+        RG_OPENCODE_CURSOR_LAUNCHER="$tmp/fleet-bin/fake-rg-cursor" \
+        RG_OPENCODE_REAL_BIN="$tmp/fleet-bin/fake-opencode-v1" \
+        RG_OPENCODE_CURSOR_PLUGIN_DIR="$tmp/oc-plugin" \
+        RG_OPENCODE_CURSOR_STATE_DIR="$tmp/oc-state-v1" \
+        bash "$rg_oc_src" run -m grok-4.7 hi
+    expect "rg-opencode-cursor rewrites -m grok-4.7 to cursor/grok-4.7" \
+        "args=run -m cursor/grok-4.7 hi" 0 \
+        env -i HOME="$tmp/fleet-home" PATH="$tmp/fleet-bin:/usr/bin:/bin" \
+        RG_OPENCODE_CURSOR_LAUNCHER="$tmp/fleet-bin/fake-rg-cursor" \
+        RG_OPENCODE_REAL_BIN="$tmp/fleet-bin/fake-opencode-v1" \
+        RG_OPENCODE_CURSOR_PLUGIN_DIR="$tmp/oc-plugin" \
+        RG_OPENCODE_CURSOR_STATE_DIR="$tmp/oc-state-v1" \
+        bash "$rg_oc_src" run -m grok-4.7 hi
+    expect "rg-opencode-cursor models routes to models cursor" \
+        "args=models cursor" 0 \
+        env -i HOME="$tmp/fleet-home" PATH="$tmp/fleet-bin:/usr/bin:/bin" \
+        RG_OPENCODE_CURSOR_LAUNCHER="$tmp/fleet-bin/fake-rg-cursor" \
+        RG_OPENCODE_REAL_BIN="$tmp/fleet-bin/fake-opencode-v1" \
+        RG_OPENCODE_CURSOR_PLUGIN_DIR="$tmp/oc-plugin" \
+        RG_OPENCODE_CURSOR_STATE_DIR="$tmp/oc-state-v1" \
+        bash "$rg_oc_src" models
+    if grep -q '"plugin":' "$tmp/oc-state-v1/opencode.json" \
+        && grep -q "file://$tmp/oc-plugin/dist/provider/index.js" "$tmp/oc-state-v1/opencode.json" \
+        && ! grep -q "fake-cursor-secret-key" "$tmp/oc-state-v1/opencode.json"; then
+        printf 'ok   %s\n' "rg-opencode-cursor writes secret-free v1 overlay config with local file:// plugin"
+    else
+        printf 'FAIL %s: %s\n' "rg-opencode-cursor v1 config invalid" "$(cat "$tmp/oc-state-v1/opencode.json")" >&2
+        fail=1
+    fi
+    env -i HOME="$tmp/fleet-home" PATH="$tmp/fleet-bin:/usr/bin:/bin" \
+        RG_OPENCODE_CURSOR_LAUNCHER="$tmp/fleet-bin/fake-rg-cursor" \
+        RG_OPENCODE_REAL_BIN="$tmp/fleet-bin/fake-opencode-v2" \
+        RG_OPENCODE_CURSOR_PLUGIN_DIR="$tmp/oc-plugin" \
+        RG_OPENCODE_CURSOR_STATE_DIR="$tmp/oc-state-v2" \
+        bash "$rg_oc_src" --version >/dev/null
+    if grep -q '"plugins":' "$tmp/oc-state-v2/opencode.json"; then
+        printf 'ok   %s\n' "rg-opencode-cursor emits plugins key for opencode v2"
+    else
+        printf 'FAIL %s: %s\n' "rg-opencode-cursor v2 config missing plugins key" "$(cat "$tmp/oc-state-v2/opencode.json")" >&2
+        fail=1
+    fi
+    oc_ver_cnt="$tmp/oc-ver-count"
+    : >"$oc_ver_cnt"
+    cat >"$tmp/fleet-bin/fake-opencode-counting" <<SH
+#!/bin/sh
+if [ "\${1:-}" = "--version" ]; then
+    echo hit >>"$oc_ver_cnt"
+    echo "1.18.31"
+    exit 0
+fi
+exit 0
+SH
+    chmod 755 "$tmp/fleet-bin/fake-opencode-counting"
+    mkdir -p "$tmp/oc-state-cache"
+    env -i HOME="$tmp/fleet-home" PATH="$tmp/fleet-bin:/usr/bin:/bin" \
+        RG_OPENCODE_CURSOR_LAUNCHER="$tmp/fleet-bin/fake-rg-cursor" \
+        RG_OPENCODE_REAL_BIN="$tmp/fleet-bin/fake-opencode-counting" \
+        RG_OPENCODE_CURSOR_PLUGIN_DIR="$tmp/oc-plugin" \
+        RG_OPENCODE_CURSOR_STATE_DIR="$tmp/oc-state-cache" \
+        bash "$rg_oc_src" -m grok-4.7 >/dev/null
+    env -i HOME="$tmp/fleet-home" PATH="$tmp/fleet-bin:/usr/bin:/bin" \
+        RG_OPENCODE_CURSOR_LAUNCHER="$tmp/fleet-bin/fake-rg-cursor" \
+        RG_OPENCODE_REAL_BIN="$tmp/fleet-bin/fake-opencode-counting" \
+        RG_OPENCODE_CURSOR_PLUGIN_DIR="$tmp/oc-plugin" \
+        RG_OPENCODE_CURSOR_STATE_DIR="$tmp/oc-state-cache" \
+        bash "$rg_oc_src" -m grok-4.7 >/dev/null
+    if [ "$(wc -l <"$oc_ver_cnt" | tr -d ' ')" = "1" ]; then
+        printf 'ok   %s\n' "rg-opencode-cursor caches opencode.json stamp and skips repeat --version/python3"
+    else
+        printf 'FAIL %s: hits=%s\n' "rg-opencode-cursor did not reuse cached opencode.json stamp" "$(wc -l <"$oc_ver_cnt")" >&2
+        fail=1
+    fi
+fi
+
+# executable_rg-hermes-cursor: isolated secret-free HERMES_HOME, SOUL symlink,
+# cursor/* model prefix normalization, stale door stripping, models via python.
+rg_hc_src="$(_find_bin_src rg-hermes-cursor || true)"
+if [ -n "$rg_hc_src" ]; then
+    printf 'daily-soul\n' >"$tmp/fleet-home/.hermes/SOUL.md"
+    printf 'model:\n  provider: custom:willma\n' >"$tmp/fleet-home/.hermes/config.yaml"
+    cat >"$tmp/fleet-bin/fake-hermes" <<'SH'
+#!/bin/sh
+exit 0
+SH
+    cat >"$tmp/fleet-bin/fake-py" <<'SH'
+#!/bin/sh
+exit 0
+SH
+    chmod 755 "$tmp/fleet-bin/fake-hermes" "$tmp/fleet-bin/fake-py"
+    mkdir -p "$tmp/fake-hermes-plugin"
+    printf 'name: cursor-provider\nkind: model-provider\n' >"$tmp/fake-hermes-plugin/plugin.yaml"
+    : >"$tmp/fake-hermes-plugin/__init__.py"
+
+    expect "rg-hermes-cursor strips cursor/ prefix and stale :11081 door" \
+        "door=default" 0 \
+        env -i HOME="$tmp/fleet-home" PATH="$tmp/fleet-bin:/usr/bin:/bin" \
+        RG_CURSOR_DOOR="socks5h://127.0.0.1:11081" \
+        RG_HERMES_CURSOR_LAUNCHER="$tmp/fleet-bin/fake-rg-cursor" \
+        RG_HERMES_REAL_BIN="$tmp/fleet-bin/fake-hermes" \
+        RG_HERMES_CURSOR_PYTHON="$tmp/fleet-bin/fake-py" \
+        RG_HERMES_CURSOR_PLUGIN="$tmp/fake-hermes-plugin" \
+        RG_HERMES_CURSOR_HOME="$tmp/hermes-iso-home" \
+        bash "$rg_hc_src" -m cursor/grok-4.7 -z hi
+    expect "rg-hermes-cursor normalizes -m cursor/grok-4.7 to -m grok-4.7" \
+        "args=-m grok-4.7 -z hi" 0 \
+        env -i HOME="$tmp/fleet-home" PATH="$tmp/fleet-bin:/usr/bin:/bin" \
+        RG_HERMES_CURSOR_LAUNCHER="$tmp/fleet-bin/fake-rg-cursor" \
+        RG_HERMES_REAL_BIN="$tmp/fleet-bin/fake-hermes" \
+        RG_HERMES_CURSOR_PYTHON="$tmp/fleet-bin/fake-py" \
+        RG_HERMES_CURSOR_PLUGIN="$tmp/fake-hermes-plugin" \
+        RG_HERMES_CURSOR_HOME="$tmp/hermes-iso-home" \
+        bash "$rg_hc_src" -m cursor/grok-4.7 -z hi
+    expect "rg-hermes-cursor models uses hermes python inside rg-cursor" \
+        "bin=$tmp/fleet-bin/fake-py" 0 \
+        env -i HOME="$tmp/fleet-home" PATH="$tmp/fleet-bin:/usr/bin:/bin" \
+        RG_HERMES_CURSOR_LAUNCHER="$tmp/fleet-bin/fake-rg-cursor" \
+        RG_HERMES_REAL_BIN="$tmp/fleet-bin/fake-hermes" \
+        RG_HERMES_CURSOR_PYTHON="$tmp/fleet-bin/fake-py" \
+        RG_HERMES_CURSOR_PLUGIN="$tmp/fake-hermes-plugin" \
+        RG_HERMES_CURSOR_HOME="$tmp/hermes-iso-home" \
+        bash "$rg_hc_src" models grok
+    if grep -q 'provider: cursor' "$tmp/hermes-iso-home/config.yaml" \
+        && grep -q '_config_version: 59' "$tmp/hermes-iso-home/config.yaml" \
+        && ! grep -q 'fake-cursor-secret-key' "$tmp/hermes-iso-home/config.yaml" \
+        && [ -L "$tmp/hermes-iso-home/SOUL.md" ] \
+        && [ -L "$tmp/hermes-iso-home/plugins/cursor-provider" ] \
+        && [ "$(readlink "$tmp/hermes-iso-home/plugins/cursor-provider")" = "$tmp/fake-hermes-plugin" ] \
+        && grep -q 'custom:willma' "$tmp/fleet-home/.hermes/config.yaml"; then
+        printf 'ok   %s\n' "rg-hermes-cursor initializes isolated secret-free HERMES_HOME and preserves daily config"
+    else
+        printf 'FAIL %s\n' "rg-hermes-cursor home setup invalid" >&2
+        fail=1
+    fi
+
+    # Subreaper regression: when Hermes exits via os._exit(), orphaned
+    # cursor-sdk-bridge grandchildren and their runtime-* workspaces must be
+    # terminated and removed before rg-hermes-cursor returns.
+    hermes_orphan_pidfile="$tmp/hermes-orphan.pid"
+    hermes_orphan_ws="$tmp/hermes-iso-home/cache/cursor-sdk/runtime-selftest01"
+    rm -rf "$hermes_orphan_ws" "$hermes_orphan_pidfile"
+    cat >"$tmp/fleet-bin/fake-hermes-reap-launcher" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p "$HERMES_ORPHAN_WS"
+python3 -I -c '
+import os, sys, time
+pf = sys.argv[1]
+with open(pf, "w", encoding="utf-8") as fh:
+    fh.write(f"{os.getpid()}\n")
+time.sleep(60)
+' "$HERMES_ORPHAN_PIDFILE" --workspace "$HERMES_ORPHAN_WS" >/dev/null 2>&1 &
+i=0
+while [ "$i" -lt 100 ] && [ ! -s "$HERMES_ORPHAN_PIDFILE" ]; do
+    sleep 0.02
+    i=$((i + 1))
+done
+exit 0
+SH
+    chmod 755 "$tmp/fleet-bin/fake-hermes-reap-launcher"
+    env -i HOME="$tmp/fleet-home" PATH="$tmp/fleet-bin:/usr/bin:/bin" \
+        HERMES_ORPHAN_WS="$hermes_orphan_ws" \
+        HERMES_ORPHAN_PIDFILE="$hermes_orphan_pidfile" \
+        RG_HERMES_CURSOR_LAUNCHER="$tmp/fleet-bin/fake-hermes-reap-launcher" \
+        RG_HERMES_REAL_BIN="$tmp/fleet-bin/fake-hermes" \
+        RG_HERMES_CURSOR_PYTHON="$tmp/fleet-bin/fake-py" \
+        RG_HERMES_CURSOR_PLUGIN="$tmp/fake-hermes-plugin" \
+        RG_HERMES_CURSOR_HOME="$tmp/hermes-iso-home" \
+        bash "$rg_hc_src" -z hi >/dev/null 2>&1 || true
+    orphan_pid="$(cat "$hermes_orphan_pidfile" 2>/dev/null || true)"
+    if [ -n "$orphan_pid" ] && ! kill -0 "$orphan_pid" 2>/dev/null && [ ! -e "$hermes_orphan_ws" ]; then
+        printf 'ok   %s\n' "rg-hermes-cursor subreaper kills orphaned bridge child and cleans runtime-* workspace"
+    else
+        kill -KILL "$orphan_pid" 2>/dev/null || true
+        printf 'FAIL %s\n' "rg-hermes-cursor leaked orphan pid=${orphan_pid:-none} or workspace $hermes_orphan_ws" >&2
+        fail=1
+    fi
+fi
+
+# executable_rg-pi-cursor: injects -e extension, defaults to cursor/default,
+# expands bare -m, sets PI_CURSOR_PI_TOOL_BRIDGE=0, strips stale door.
+rg_pi_src="$(_find_bin_src rg-pi-cursor || true)"
+if [ -n "$rg_pi_src" ]; then
+    cat >"$tmp/fleet-bin/fake-pi" <<'SH'
+#!/bin/sh
+exit 0
+SH
+    chmod 755 "$tmp/fleet-bin/fake-pi"
+    : >"$tmp/fake-pi-ext.js"
+
+    expect "rg-pi-cursor injects extension and default cursor/default model" \
+        "bridge=0" 0 \
+        env -i HOME="$tmp/fleet-home" PATH="$tmp/fleet-bin:/usr/bin:/bin" \
+        RG_CURSOR_DOOR="socks5h://127.0.0.1:11081" \
+        RG_PI_CURSOR_LAUNCHER="$tmp/fleet-bin/fake-rg-cursor" \
+        RG_PI_REAL_BIN="$tmp/fleet-bin/fake-pi" \
+        RG_PI_CURSOR_EXT="$tmp/fake-pi-ext.js" \
+        bash "$rg_pi_src" -p hi
+    expect "rg-pi-cursor defaults model to cursor/default when omitted" \
+        "args=-e $tmp/fake-pi-ext.js --model cursor/default -p hi" 0 \
+        env -i HOME="$tmp/fleet-home" PATH="$tmp/fleet-bin:/usr/bin:/bin" \
+        RG_PI_CURSOR_LAUNCHER="$tmp/fleet-bin/fake-rg-cursor" \
+        RG_PI_REAL_BIN="$tmp/fleet-bin/fake-pi" \
+        RG_PI_CURSOR_EXT="$tmp/fake-pi-ext.js" \
+        bash "$rg_pi_src" -p hi
+    expect "rg-pi-cursor expands -m grok-4.7 to --model cursor/grok-4.7" \
+        "args=-e $tmp/fake-pi-ext.js --model cursor/grok-4.7 -p hi" 0 \
+        env -i HOME="$tmp/fleet-home" PATH="$tmp/fleet-bin:/usr/bin:/bin" \
+        RG_PI_CURSOR_LAUNCHER="$tmp/fleet-bin/fake-rg-cursor" \
+        RG_PI_REAL_BIN="$tmp/fleet-bin/fake-pi" \
+        RG_PI_CURSOR_EXT="$tmp/fake-pi-ext.js" \
+        bash "$rg_pi_src" -m grok-4.7 -p hi
+    expect "rg-pi-cursor models routes to --list-models cursor" \
+        "args=-e $tmp/fake-pi-ext.js --list-models cursor" 0 \
+        env -i HOME="$tmp/fleet-home" PATH="$tmp/fleet-bin:/usr/bin:/bin" \
+        RG_PI_CURSOR_LAUNCHER="$tmp/fleet-bin/fake-rg-cursor" \
+        RG_PI_REAL_BIN="$tmp/fleet-bin/fake-pi" \
+        RG_PI_CURSOR_EXT="$tmp/fake-pi-ext.js" \
+        bash "$rg_pi_src" models
+fi
+
+# 08_willma.sh: opencode/hermes shell guards route explicit cursor targets to
+# rg-opencode-cursor / rg-hermes-cursor and strip CURSOR_API_KEY on Willma runs.
+willma_sh="$here/../../dot_config/shellrc/posix.d/08_willma.sh"
+if [ -r "$willma_sh" ]; then
+    mkdir -p "$tmp/willma-bin"
+    cat >"$tmp/willma-bin/rg-opencode-cursor" <<'SH'
+#!/bin/sh
+echo "VIA_RG_OPENCODE_CURSOR args=$*"
+SH
+    cat >"$tmp/willma-bin/rg-hermes-cursor" <<'SH'
+#!/bin/sh
+echo "VIA_RG_HERMES_CURSOR args=$*"
+SH
+    cat >"$tmp/willma-bin/willma-run" <<'SH'
+#!/bin/sh
+echo "VIA_WILLMA key=${CURSOR_API_KEY:-unset} args=$*"
+SH
+    cat >"$tmp/willma-bin/opencode" <<'SH'
+#!/bin/sh
+exit 0
+SH
+    cat >"$tmp/willma-bin/hermes" <<'SH'
+#!/bin/sh
+exit 0
+SH
+    chmod 755 "$tmp/willma-bin/rg-opencode-cursor" "$tmp/willma-bin/rg-hermes-cursor" \
+        "$tmp/willma-bin/willma-run" "$tmp/willma-bin/opencode" "$tmp/willma-bin/hermes"
+    expect "08_willma opencode -m cursor/* routes via rg-opencode-cursor" \
+        "VIA_RG_OPENCODE_CURSOR args=-m cursor/grok-4.7" 0 \
+        env -i HOME="$tmp/fleet-home" PATH="$tmp/willma-bin:/usr/bin:/bin" \
+        bash -c '. "$1"; opencode -m cursor/grok-4.7' _ "$willma_sh"
+    expect "08_willma opencode non-Cursor strips CURSOR_API_KEY" \
+        "VIA_WILLMA key=unset" 0 \
+        env -i HOME="$tmp/fleet-home" PATH="$tmp/willma-bin:/usr/bin:/bin" \
+        CURSOR_API_KEY="secret" \
+        bash -c '. "$1"; opencode -m willma/openai/gpt-oss-120b' _ "$willma_sh"
+    expect "08_willma hermes --provider cursor routes via rg-hermes-cursor" \
+        "VIA_RG_HERMES_CURSOR args=--provider cursor -z hi" 0 \
+        env -i HOME="$tmp/fleet-home" PATH="$tmp/willma-bin:/usr/bin:/bin" \
+        bash -c '. "$1"; hermes --provider cursor -z hi' _ "$willma_sh"
+    expect "08_willma hermes non-Cursor strips CURSOR_API_KEY" \
+        "VIA_WILLMA key=unset" 0 \
+        env -i HOME="$tmp/fleet-home" PATH="$tmp/willma-bin:/usr/bin:/bin" \
+        CURSOR_API_KEY="secret" \
+        bash -c '. "$1"; hermes -z hi' _ "$willma_sh"
+    expect "08_willma rejects unvetted proxy :9999 even with RG_CURSOR_GRUND_PINNED=1" \
+        "VIA_RG_OPENCODE_CURSOR args=-m cursor/grok-4.7" 0 \
+        env -i HOME="$tmp/fleet-home" PATH="$tmp/willma-bin:/usr/bin:/bin" \
+        RG_CURSOR_ACTIVE=1 RG_CURSOR_GRUND_PINNED=1 \
+        HTTPS_PROXY="http://127.0.0.1:9999" ALL_PROXY="socks5h://127.0.0.1:9999" \
+        bash -c '. "$1"; opencode -m cursor/grok-4.7' _ "$willma_sh"
+fi
+
+# executable_opencode: PATH shim guards non-interactive shells (fish, nushell,
+# scripts, subagents) just like executable_omp.
+oc_shim_src="$(_find_bin_src opencode || true)"
+if [ -n "$oc_shim_src" ]; then
+    mkdir -p "$tmp/oc-shim-bin"
+    cat >"$tmp/oc-shim-bin/fake-real-opencode" <<'SH'
+#!/bin/sh
+echo "REAL_OPENCODE key=${CURSOR_API_KEY:-unset} args=$*"
+SH
+    cat >"$tmp/oc-shim-bin/fake-rg-opencode-cursor" <<'SH'
+#!/bin/sh
+echo "RG_OC_CURSOR args=$*"
+SH
+    chmod 755 "$tmp/oc-shim-bin/fake-real-opencode" "$tmp/oc-shim-bin/fake-rg-opencode-cursor"
+    expect "opencode PATH shim routes -m cursor/* via rg-opencode-cursor" \
+        "RG_OC_CURSOR args=-m cursor/grok-4.7" 0 \
+        env -i HOME="$tmp/fleet-home" PATH="/usr/bin:/bin" \
+        RG_OPENCODE_REAL_BIN="$tmp/oc-shim-bin/fake-real-opencode" \
+        RG_OPENCODE_CURSOR_BIN="$tmp/oc-shim-bin/fake-rg-opencode-cursor" \
+        bash "$oc_shim_src" -m cursor/grok-4.7
+    expect "opencode PATH shim routes models cursor via rg-opencode-cursor" \
+        "RG_OC_CURSOR args=models cursor" 0 \
+        env -i HOME="$tmp/fleet-home" PATH="/usr/bin:/bin" \
+        RG_OPENCODE_REAL_BIN="$tmp/oc-shim-bin/fake-real-opencode" \
+        RG_OPENCODE_CURSOR_BIN="$tmp/oc-shim-bin/fake-rg-opencode-cursor" \
+        bash "$oc_shim_src" models cursor
+    expect "opencode PATH shim strips CURSOR_API_KEY on non-Cursor model" \
+        "REAL_OPENCODE key=unset args=-m willma/openai/gpt-oss-120b" 0 \
+        env -i HOME="$tmp/fleet-home" PATH="/usr/bin:/bin" \
+        CURSOR_API_KEY="secret" \
+        RG_OPENCODE_REAL_BIN="$tmp/oc-shim-bin/fake-real-opencode" \
+        RG_OPENCODE_CURSOR_BIN="$tmp/oc-shim-bin/fake-rg-opencode-cursor" \
+        bash "$oc_shim_src" -m willma/openai/gpt-oss-120b
+    expect "opencode PATH shim re-gates stale :11081 proxy" \
+        "RG_OC_CURSOR args=--model=cursor/grok-4.7" 0 \
+        env -i HOME="$tmp/fleet-home" PATH="/usr/bin:/bin" \
+        RG_CURSOR_ACTIVE=1 RG_CURSOR_GRUND_PINNED=1 \
+        HTTPS_PROXY="http://127.0.0.1:11081" ALL_PROXY="socks5h://127.0.0.1:11081" \
+        RG_OPENCODE_REAL_BIN="$tmp/oc-shim-bin/fake-real-opencode" \
+        RG_OPENCODE_CURSOR_BIN="$tmp/oc-shim-bin/fake-rg-opencode-cursor" \
+        bash "$oc_shim_src" --model=cursor/grok-4.7
+    expect "opencode PATH shim runs directly inside verified grund-pinned session" \
+        "REAL_OPENCODE key=pinned-ok args=-m cursor/grok-4.7" 0 \
+        env -i HOME="$tmp/fleet-home" PATH="/usr/bin:/bin" \
+        CURSOR_API_KEY="pinned-ok" \
+        RG_CURSOR_ACTIVE=1 RG_CURSOR_GRUND_PINNED=1 \
+        HTTPS_PROXY="http://127.0.0.1:11082" ALL_PROXY="socks5h://127.0.0.1:11082" \
+        RG_OPENCODE_REAL_BIN="$tmp/oc-shim-bin/fake-real-opencode" \
+        RG_OPENCODE_CURSOR_BIN="$tmp/oc-shim-bin/fake-rg-opencode-cursor" \
+        bash "$oc_shim_src" -m cursor/grok-4.7
+    expect "opencode PATH shim passes --version through without routing" \
+        "REAL_OPENCODE key=unset args=--version" 0 \
+        env -i HOME="$tmp/fleet-home" PATH="/usr/bin:/bin" \
+        CURSOR_API_KEY="secret" \
+        RG_OPENCODE_REAL_BIN="$tmp/oc-shim-bin/fake-real-opencode" \
+        RG_OPENCODE_CURSOR_BIN="$tmp/oc-shim-bin/fake-rg-opencode-cursor" \
+        bash "$oc_shim_src" --version
+fi
+
+# executable_hermes: PATH shim guards non-interactive shells (fish, nushell,
+# scripts, subagents) just like executable_omp and executable_opencode.
+hm_shim_src="$(_find_bin_src hermes || true)"
+if [ -n "$hm_shim_src" ]; then
+    mkdir -p "$tmp/hm-shim-bin"
+    cat >"$tmp/hm-shim-bin/fake-real-hermes" <<'SH'
+#!/bin/sh
+echo "REAL_HERMES key=${CURSOR_API_KEY:-unset} args=$*"
+SH
+    cat >"$tmp/hm-shim-bin/fake-rg-hermes-cursor" <<'SH'
+#!/bin/sh
+echo "RG_HM_CURSOR args=$*"
+SH
+    chmod 755 "$tmp/hm-shim-bin/fake-real-hermes" "$tmp/hm-shim-bin/fake-rg-hermes-cursor"
+    expect "hermes PATH shim routes --provider cursor via rg-hermes-cursor" \
+        "RG_HM_CURSOR args=--provider cursor -z hi" 0 \
+        env -i HOME="$tmp/fleet-home" PATH="/usr/bin:/bin" \
+        RG_HERMES_REAL_BIN="$tmp/hm-shim-bin/fake-real-hermes" \
+        RG_HERMES_CURSOR_BIN="$tmp/hm-shim-bin/fake-rg-hermes-cursor" \
+        bash "$hm_shim_src" --provider cursor -z hi
+    expect "hermes PATH shim routes -m cursor/* via rg-hermes-cursor" \
+        "RG_HM_CURSOR args=-m cursor/grok-4.7 -z hi" 0 \
+        env -i HOME="$tmp/fleet-home" PATH="/usr/bin:/bin" \
+        RG_HERMES_REAL_BIN="$tmp/hm-shim-bin/fake-real-hermes" \
+        RG_HERMES_CURSOR_BIN="$tmp/hm-shim-bin/fake-rg-hermes-cursor" \
+        bash "$hm_shim_src" -m cursor/grok-4.7 -z hi
+    expect "hermes PATH shim strips CURSOR_API_KEY on non-Cursor model" \
+        "REAL_HERMES key=unset args=-z hi" 0 \
+        env -i HOME="$tmp/fleet-home" PATH="/usr/bin:/bin" \
+        CURSOR_API_KEY="secret" \
+        RG_HERMES_REAL_BIN="$tmp/hm-shim-bin/fake-real-hermes" \
+        RG_HERMES_CURSOR_BIN="$tmp/hm-shim-bin/fake-rg-hermes-cursor" \
+        bash "$hm_shim_src" -z hi
+    expect "hermes PATH shim re-gates stale :11081 proxy" \
+        "RG_HM_CURSOR args=--provider=cursor -z hi" 0 \
+        env -i HOME="$tmp/fleet-home" PATH="/usr/bin:/bin" \
+        RG_CURSOR_ACTIVE=1 RG_CURSOR_GRUND_PINNED=1 \
+        HTTPS_PROXY="http://127.0.0.1:11081" ALL_PROXY="socks5h://127.0.0.1:11081" \
+        RG_HERMES_REAL_BIN="$tmp/hm-shim-bin/fake-real-hermes" \
+        RG_HERMES_CURSOR_BIN="$tmp/hm-shim-bin/fake-rg-hermes-cursor" \
+        bash "$hm_shim_src" --provider=cursor -z hi
+    expect "hermes PATH shim runs directly inside verified grund-pinned session" \
+        "REAL_HERMES key=pinned-ok args=--provider cursor -z hi" 0 \
+        env -i HOME="$tmp/fleet-home" PATH="/usr/bin:/bin" \
+        CURSOR_API_KEY="pinned-ok" \
+        RG_CURSOR_ACTIVE=1 RG_CURSOR_GRUND_PINNED=1 \
+        HTTPS_PROXY="http://127.0.0.1:11082" ALL_PROXY="socks5h://127.0.0.1:11082" \
+        RG_HERMES_REAL_BIN="$tmp/hm-shim-bin/fake-real-hermes" \
+        RG_HERMES_CURSOR_BIN="$tmp/hm-shim-bin/fake-rg-hermes-cursor" \
+        bash "$hm_shim_src" --provider cursor -z hi
+    expect "hermes PATH shim passes --version through without routing" \
+        "REAL_HERMES key=unset args=--version" 0 \
+        env -i HOME="$tmp/fleet-home" PATH="/usr/bin:/bin" \
+        CURSOR_API_KEY="secret" \
+        RG_HERMES_REAL_BIN="$tmp/hm-shim-bin/fake-real-hermes" \
+        RG_HERMES_CURSOR_BIN="$tmp/hm-shim-bin/fake-rg-hermes-cursor" \
+        bash "$hm_shim_src" --version
+fi
+
+# Verified grund-only egress lease on tmpfs (/dev/shm)
+if [ -d /dev/shm ] && [ -w /dev/shm ] && [ "$(stat -f -c '%T' /dev/shm 2>/dev/null || true)" = "tmpfs" ]; then
+    lease_dir="$(mktemp -d /dev/shm/rg-cursor-lease-test.XXXXXX)"
+    chmod 700 "$lease_dir"
+    lease_path="$lease_dir/egress.lease"
+    lease_sb_conf="$tmp/sing-box.json"
+    printf '{"inbounds":[]}\n' >"$lease_sb_conf"
+    lease_cnt="$tmp/lease-geo-count"
+    : >"$lease_cnt"
+
+    cat >"$tmp/geo-counting" <<PY
+import json, os
+with open("$lease_cnt", "a", encoding="utf-8") as fh:
+    fh.write("hit\n")
+print(json.dumps({"country": "US", "ip": os.environ.get("TEST_GEO_IP", "198.51.100.94")}))
+PY
+
+    cat >"$tmp/fake-systemctl" <<'SH'
+#!/bin/sh
+cat <<EOF
+ActiveState=active
+InvocationID=${TEST_DOOR_INV:-door-inv-1}
+
+ActiveState=active
+InvocationID=${TEST_SB_INV:-sb-inv-1}
+EOF
+SH
+    chmod 755 "$tmp/fake-systemctl"
+
+    lease_port_file="$tmp/lease-listener-port"
+    python3 -I - "$lease_port_file" <<'PY' >/dev/null 2>&1 &
+import socket, sys, time
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+s.listen(8)
+with open(sys.argv[1], "w", encoding="utf-8") as fh:
+    fh.write(str(s.getsockname()[1]))
+s.settimeout(0.2)
+deadline = time.time() + 15
+while time.time() < deadline:
+    try:
+        c, _ = s.accept()
+        c.close()
+    except socket.timeout:
+        pass
+    except Exception:
+        break
+s.close()
+PY
+    lease_srv_pid=$!
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        [ -s "$lease_port_file" ] && break
+        sleep 0.05
+    done
+    lease_port="$(cat "$lease_port_file" 2>/dev/null || true)"
+    if [ -n "$lease_port" ]; then
+        _run_lease() {
+            run RG_CURSOR_NO_SLICE=1 \
+                RG_CURSOR_DOOR="socks5h://127.0.0.1:$lease_port" \
+                RG_EGRESS_GEO="$tmp/geo-counting" \
+                RG_CURSOR_SYSTEMCTL="$tmp/fake-systemctl" \
+                RG_CURSOR_SINGBOX_CONF="$lease_sb_conf" \
+                RG_CURSOR_EGRESS_LEASE_FILE="$lease_path" \
+                RG_CURSOR_EGRESS_LEASE_TTL=180 \
+                "$@"
+        }
+        _lease_hits() {
+            wc -l <"$lease_cnt" | tr -d ' '
+        }
+
+        if _run_lease >/dev/null 2>&1 && [ "$(_lease_hits)" = "1" ] && [ "$(stat -c '%a' "$lease_path" 2>/dev/null || true)" = "600" ]; then
+            printf 'ok   %s\n' "rg-cursor egress lease writes mode 600 lease on tmpfs after live verification"
+        else
+            printf 'FAIL %s (hits=%s)\n' "rg-cursor egress lease initial write failed" "$(_lease_hits)" >&2
+            fail=1
+        fi
+
+        if _run_lease >/dev/null 2>&1 && [ "$(_lease_hits)" = "1" ]; then
+            printf 'ok   %s\n' "rg-cursor egress lease hit skips repeat network geo probe"
+        else
+            printf 'FAIL %s (hits=%s)\n' "rg-cursor egress lease did not reuse valid lease" "$(_lease_hits)" >&2
+            fail=1
+        fi
+
+        if _run_lease TEST_SB_INV="sb-inv-2" >/dev/null 2>&1 && [ "$(_lease_hits)" = "2" ]; then
+            printf 'ok   %s\n' "rg-cursor egress lease invalidates when rg-singbox InvocationID changes"
+        else
+            printf 'FAIL %s (hits=%s)\n' "rg-cursor egress lease missed singbox restart" "$(_lease_hits)" >&2
+            fail=1
+        fi
+
+        printf '{"inbounds":["changed"]}\n' >"$lease_sb_conf"
+        if _run_lease TEST_SB_INV="sb-inv-2" >/dev/null 2>&1 && [ "$(_lease_hits)" = "3" ]; then
+            printf 'ok   %s\n' "rg-cursor egress lease invalidates when sing-box.json changes"
+        else
+            printf 'FAIL %s (hits=%s)\n' "rg-cursor egress lease missed sing-box.json edit" "$(_lease_hits)" >&2
+            fail=1
+        fi
+
+        if _run_lease TEST_SB_INV="sb-inv-2" RG_CURSOR_EGRESS_LEASE_REFRESH=1 >/dev/null 2>&1 && [ "$(_lease_hits)" = "4" ]; then
+            printf 'ok   %s\n' "rg-cursor egress lease refresh forces live probe"
+        else
+            printf 'FAIL %s (hits=%s)\n' "rg-cursor RG_CURSOR_EGRESS_LEASE_REFRESH=1 failed" "$(_lease_hits)" >&2
+            fail=1
+        fi
+
+        if _run_lease TEST_SB_INV="sb-inv-2" RG_CURSOR_EGRESS_LEASE_TTL=0 >/dev/null 2>&1 && [ "$(_lease_hits)" = "5" ]; then
+            printf 'ok   %s\n' "rg-cursor RG_CURSOR_EGRESS_LEASE_TTL=0 disables lease cache"
+        else
+            printf 'FAIL %s (hits=%s)\n' "rg-cursor RG_CURSOR_EGRESS_LEASE_TTL=0 failed" "$(_lease_hits)" >&2
+            fail=1
+        fi
+
+        chmod 644 "$lease_path"
+        if _run_lease TEST_SB_INV="sb-inv-2" >/dev/null 2>&1 && [ "$(_lease_hits)" = "6" ]; then
+            printf 'ok   %s\n' "rg-cursor rejects world/group-readable lease file and re-verifies"
+        else
+            printf 'FAIL %s (hits=%s)\n' "rg-cursor accepted loose lease permissions" "$(_lease_hits)" >&2
+            fail=1
+        fi
+
+        kill "$lease_srv_pid" 2>/dev/null || true
+        wait "$lease_srv_pid" 2>/dev/null || true
+        lease_srv_pid=""
+        if ! _run_lease TEST_SB_INV="sb-inv-2" TEST_GEO_IP="198.51.100.77" >/dev/null 2>&1 && [ "$(_lease_hits)" = "7" ]; then
+            printf 'ok   %s\n' "rg-cursor invalidates lease when door TCP listener dies and refuses non-grund IP"
+        else
+            printf 'FAIL %s (hits=%s)\n' "rg-cursor failed to invalidate lease on dead door TCP listener" "$(_lease_hits)" >&2
+            fail=1
+        fi
+    fi
+    if [ -n "${lease_srv_pid:-}" ]; then
+        kill "$lease_srv_pid" 2>/dev/null || true
+        wait "$lease_srv_pid" 2>/dev/null || true
+    fi
+    rm -rf -- "$lease_dir"
+fi
+
+# Unspecified 0.0.0.0 and non-loopback door hosts are refused closed
+expect "rg-cursor refuses 0.0.0.0 door even when RG_CURSOR_ALLOW_ANY_US=1" \
+    "unspecified address 0.0.0.0" 2 \
+    run RG_CURSOR_NO_SLICE=1 RG_CURSOR_ALLOW_ANY_US=1 RG_CURSOR_DOOR="socks5h://0.0.0.0:11082"
+
+expect "rg-cursor refuses non-loopback door when grund-pinned" \
+    "not a loopback Cursor door" 2 \
+    run RG_CURSOR_NO_SLICE=1 RG_CURSOR_DOOR="socks5h://203.0.113.9:11082"
+
+expect "rg-cursor refuses unvetted loopback port :9999 when grund-pinned" \
+    "not the fenced grund-only Cursor door :11082" 2 \
+    run RG_CURSOR_NO_SLICE=1 RG_CURSOR_ALLOW_TEST_LOOPBACK_PORT=0 RG_CURSOR_DOOR="socks5h://127.0.0.1:9999"
+
+printf 'nl\n' >"$tmp/persona-nl"
+expect "rg-cursor refuses non-US rg-location-lock persona" \
+    "rg-location-lock persona is 'nl', expected 'us'" 2 \
+    run RG_CURSOR_NO_SLICE=1 RG_CURSOR_LOCATION_PERSONA_FILE="$tmp/persona-nl"
+
+printf 'us\n' >"$tmp/persona-us"
+printf '32.984786\n-96.858594\n' >"$tmp/geoloc-us"
+cat >"$tmp/fake-lock-stale" <<'SH'
+#!/bin/sh
+echo "persona=us state=stale"
+exit 1
+SH
+chmod 755 "$tmp/fake-lock-stale"
+expect "rg-cursor refuses stale rg-location-lock status" \
+    "rg-location-lock is not active for US" 2 \
+    run RG_CURSOR_NO_SLICE=1 \
+    RG_CURSOR_LOCATION_PERSONA_FILE="$tmp/persona-us" \
+    RG_CURSOR_LOCATION_GEOLOC_FILE="$tmp/geoloc-us" \
+    RG_LOCATION_LOCK="$tmp/fake-lock-stale"
+
+# Verified Livingston profile env cache on tmpfs (/dev/shm)
+if [ -d /dev/shm ] && [ -w /dev/shm ] && [ "$(stat -f -c '%T' /dev/shm 2>/dev/null || true)" = "tmpfs" ]; then
+    pcache_dir="$(mktemp -d /dev/shm/rg-cursor-pcache-test.XXXXXX)"
+    chmod 700 "$pcache_dir"
+    pcache_path="$pcache_dir/profile.env"
+    pcache_cnt="$tmp/pcache-prof-count"
+    : >"$pcache_cnt"
+    cat >"$tmp/profile-counting" <<SH
+#!/bin/sh
+if [ "\$1" = "env" ]; then
+    echo hit >>"$pcache_cnt"
+    cat <<'ENV'
+TZ=America/Chicago
+LANG=en_US.UTF-8
+LANGUAGE=en_US:en
+LC_TIME=en_US.UTF-8
+RG_LOCATION_NAME=Livingston
+ENV
+    exit 0
+fi
+exit 0
+SH
+    chmod 755 "$tmp/profile-counting"
+    _run_pcache() {
+        run RG_CURSOR_NO_SLICE=1 \
+            RG_CURSOR_PROFILE="$tmp/profile-counting" \
+            RG_CURSOR_PROFILE_CACHE_FILE="$pcache_path" \
+            RG_CURSOR_EGRESS_LEASE_TTL=180
+    }
+    _pcache_hits() {
+        wc -l <"$pcache_cnt" | tr -d ' '
+    }
+    if _run_pcache >/dev/null 2>&1 && [ "$(_pcache_hits)" = "1" ] && [ "$(stat -c '%a' "$pcache_path" 2>/dev/null || true)" = "600" ]; then
+        printf 'ok   %s\n' "rg-cursor profile cache writes mode 600 cache on tmpfs"
+    else
+        printf 'FAIL %s (hits=%s)\n' "rg-cursor profile cache initial write failed" "$(_pcache_hits)" >&2
+        fail=1
+    fi
+    if _run_pcache >/dev/null 2>&1 && [ "$(_pcache_hits)" = "1" ]; then
+        printf 'ok   %s\n' "rg-cursor profile cache hit skips repeat rg-livingston-profile env"
+    else
+        printf 'FAIL %s (hits=%s)\n' "rg-cursor profile cache did not reuse valid cache" "$(_pcache_hits)" >&2
+        fail=1
+    fi
+    printf '# bump\n' >>"$tmp/profile-counting"
+    if _run_pcache >/dev/null 2>&1 && [ "$(_pcache_hits)" = "2" ]; then
+        printf 'ok   %s\n' "rg-cursor profile cache invalidates when profile script changes"
+    else
+        printf 'FAIL %s (hits=%s)\n' "rg-cursor profile cache missed profile script edit" "$(_pcache_hits)" >&2
+        fail=1
+    fi
+    chmod 644 "$pcache_path"
+    if _run_pcache >/dev/null 2>&1 && [ "$(_pcache_hits)" = "3" ]; then
+        printf 'ok   %s\n' "rg-cursor profile cache rejects loose permissions and refreshes"
+    else
+        printf 'FAIL %s (hits=%s)\n' "rg-cursor profile cache accepted loose permissions" "$(_pcache_hits)" >&2
+        fail=1
+    fi
+    rm -rf -- "$pcache_dir"
 fi
 
 [ "$fail" -eq 0 ] && echo ok

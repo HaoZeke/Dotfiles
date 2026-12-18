@@ -1,0 +1,355 @@
+#!/usr/bin/env bash
+# Managed by chezmoi (dot_local/bin/executable_rg-hermes-cursor).
+#
+# Run Hermes Agent on the Cursor model catalog through the same fenced door,
+# egress check, locale profile and git shim as rg-cursor, backed by the
+# official Python cursor-sdk plugin (anpicasso/hermes-cursor-provider).
+#
+#   rg-hermes-cursor                          default model (auto), interactive
+#   rg-hermes-cursor -m grok-4.7 -z "hi"      one-shot query on a catalog model
+#   rg-hermes-cursor models [filter]          list the catalog ids
+#
+# The key is read from pass into this process's environment only. It is not
+# written to config.yaml or .env, not put on a command line, and not printed.
+# Daily ~/.hermes (SURF Willma) stays untouched; an isolated HERMES_HOME is
+# used under $XDG_STATE_HOME/rg-hermes-cursor/home with shared non-secret
+# persona and skills symlinked from ~/.hermes when present.
+set -euo pipefail
+
+entry="${RG_HERMES_CURSOR_PASS_ENTRY:-api/cursor/grokauto}"
+rg_cursor="${RG_HERMES_CURSOR_LAUNCHER:-$HOME/.local/bin/rg-cursor}"
+root="${RG_HERMES_CURSOR_ROOT:-$HOME/.local/share/rg-hermes-cursor}"
+hermes_bin="${RG_HERMES_REAL_BIN:-$root/hermes-agent/.venv/bin/hermes}"
+py_bin="${RG_HERMES_CURSOR_PYTHON:-$root/hermes-agent/.venv/bin/python}"
+plugin_src="${RG_HERMES_CURSOR_PLUGIN:-$root/plugins/cursor-provider/provider}"
+hermes_home="${RG_HERMES_CURSOR_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/rg-hermes-cursor/home}"
+default_model="${RG_HERMES_CURSOR_DEFAULT_MODEL:-}"
+
+die() {
+    echo "rg-hermes-cursor: $*" >&2
+    exit 2
+}
+
+[ -x "$rg_cursor" ] || die "rg-cursor is missing at $rg_cursor"
+[ -x "$hermes_bin" ] || die "hermes-agent runtime is missing at $hermes_bin"
+[ -f "$plugin_src/plugin.yaml" ] && [ -f "$plugin_src/__init__.py" ] \
+    || die "cursor provider plugin is missing at $plugin_src"
+
+key="$(env -u LD_PRELOAD -u PROXYCHAINS_CONF_FILE -u PROXYCHAINS_QUIET_MODE pass show "$entry" 2>/dev/null | head -n 1 || true)"
+[ -n "$key" ] || die "pass entry $entry is empty or unreadable"
+export CURSOR_API_KEY="$key"
+unset key
+
+# Never inherit a non-grund, non-loopback, or unfenced door override into the grund-only launcher.
+if [ -n "${RG_CURSOR_DOOR:-}" ] && [ "${RG_CURSOR_ALLOW_ANY_US:-0}" != "1" ] && [ "${RG_CURSOR_ALLOW_TEST_LOOPBACK_PORT:-0}" != "1" ]; then
+    case "$RG_CURSOR_DOOR" in
+        socks5h://127.0.0.1:11082|socks5h://127.0.0.1:11082/*|socks5h://localhost:11082|socks5h://localhost:11082/*) ;;
+        *)
+            unset RG_CURSOR_DOOR
+            ;;
+    esac
+fi
+
+mkdir -p "$hermes_home"
+chmod 700 "$hermes_home"
+# Hermes discovers a model-provider only when plugin.yaml sits at
+# $HERMES_HOME/plugins/<name>/, not inside the git checkout's provider/ subdir.
+plugins_dir="$hermes_home/plugins"
+mkdir -p "$plugins_dir"
+link="$plugins_dir/cursor-provider"
+if [ -e "$link" ] && [ ! -L "$link" ]; then
+    die "refusing to replace $link (not a symlink)"
+fi
+ln -sfn "$plugin_src" "$link"
+cfg_path="$hermes_home/config.yaml"
+if [ ! -e "$cfg_path" ]; then
+    tmp_cfg="$(mktemp "$hermes_home/config.yaml.XXXXXX")"
+    chmod 600 "$tmp_cfg"
+    # Schema stamp matches the bundled Hermes Agent (v1.0.6 knows up to 59).
+    # An older stamp makes the first launch run an interactive migration.
+    cat >"$tmp_cfg" <<'EOF'
+_config_version: 59
+model:
+  provider: cursor
+  default: auto
+EOF
+    mv -f "$tmp_cfg" "$cfg_path"
+fi
+
+# Share non-secret persona/skills/memories from daily ~/.hermes without ever
+# touching ~/.hermes/config.yaml, .env, auth.json, or gateway sockets.
+for item in SOUL.md HOUSE.md skills memories; do
+    if [ -e "$HOME/.hermes/$item" ] && [ ! -e "$hermes_home/$item" ] && [ ! -L "$hermes_home/$item" ]; then
+        ln -s "$HOME/.hermes/$item" "$hermes_home/$item"
+    fi
+done
+
+export HERMES_HOME="$hermes_home"
+export HERMES_NO_UPDATE_CHECK=1
+export DO_NOT_TRACK=1
+
+_exec_reaped() {
+    # Hermes exits one-shot runs via os._exit(), skipping Python atexit so
+    # hermes-cursor-provider never closes its cursor-sdk-bridge.js node child
+    # or its runtime-* workspace directory. Act as a Linux CHILD_SUBREAPER
+    # around rg-cursor so any orphaned descendants are reparented here, killed
+    # on exit, and their runtime-* workspaces removed while preserving TTY/signals.
+    if [ "${RG_HERMES_CURSOR_NO_SUBREAPER:-0}" != "1" ] && command -v python3 >/dev/null 2>&1; then
+        local _reaper_py
+        read -r -d '' _reaper_py <<'PY' || true
+import ctypes
+import glob
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+hermes_home = os.path.realpath(sys.argv[1])
+cmd = sys.argv[2:]
+cache_root = os.path.realpath(os.path.join(hermes_home, "cache", "cursor-sdk"))
+before_runtimes = set()
+if os.path.isdir(cache_root):
+    for entry in os.listdir(cache_root):
+        if entry.startswith("runtime-"):
+            before_runtimes.add(os.path.realpath(os.path.join(cache_root, entry)))
+
+PR_SET_CHILD_SUBREAPER = 36
+try:
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+        os.execvp(cmd[0], cmd)
+except Exception:
+    os.execvp(cmd[0], cmd)
+
+def _direct_children():
+    pids = set()
+    for path in glob.glob("/proc/self/task/*/children"):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                for tok in fh.read().split():
+                    if tok.isdigit():
+                        pids.add(int(tok))
+        except OSError:
+            pass
+    return sorted(pids)
+
+def _record_runtime_workspaces(pids, out):
+    prefix = cache_root + os.sep + "runtime-"
+    for pid in pids:
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                parts = [p.decode("utf-8", "replace") for p in fh.read().split(b"\0") if p]
+        except OSError:
+            continue
+        for idx, tok in enumerate(parts):
+            cand = ""
+            if tok == "--workspace" and idx + 1 < len(parts):
+                cand = parts[idx + 1]
+            elif tok.startswith("--workspace="):
+                cand = tok.split("=", 1)[1]
+            if cand and not os.path.islink(cand):
+                real = os.path.realpath(cand)
+                if real.startswith(prefix):
+                    out.add(real)
+
+def _reap_zombies():
+    while True:
+        try:
+            pid, _ = os.waitpid(-1, os.WNOHANG)
+            if pid == 0:
+                break
+        except ChildProcessError:
+            break
+        except OSError:
+            break
+
+def _cleanup_orphans():
+    workspaces = set()
+    for _ in range(8):
+        _reap_zombies()
+        kids = _direct_children()
+        if not kids:
+            break
+        _record_runtime_workspaces(kids, workspaces)
+        for pid in kids:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            _reap_zombies()
+            if not _direct_children():
+                break
+            time.sleep(0.02)
+        for pid in _direct_children():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        _reap_zombies()
+    if os.path.isdir(cache_root):
+        new_dirs = []
+        for entry in os.listdir(cache_root):
+            if not entry.startswith("runtime-"):
+                continue
+            full = os.path.join(cache_root, entry)
+            if os.path.islink(full) or not os.path.isdir(full):
+                continue
+            real = os.path.realpath(full)
+            if real not in before_runtimes:
+                new_dirs.append(real)
+        if new_dirs:
+            active_cmds = []
+            for pdir in glob.glob("/proc/[0-9]*/cmdline"):
+                try:
+                    with open(pdir, "rb") as fh:
+                        raw = fh.read()
+                    if b"runtime-" in raw:
+                        active_cmds.append(raw.decode("utf-8", "replace"))
+                except OSError:
+                    continue
+            for real in new_dirs:
+                if not any(real in cmdline for cmdline in active_cmds):
+                    workspaces.add(real)
+    for ws in sorted(workspaces):
+        if os.path.isdir(ws) and not os.path.islink(ws):
+            shutil.rmtree(ws, ignore_errors=True)
+
+child_pid = None
+def _forward(signum, _frame):
+    if child_pid is not None:
+        try:
+            os.kill(child_pid, signum)
+        except OSError:
+            pass
+
+signal.signal(signal.SIGINT, lambda *_: None)
+signal.signal(signal.SIGTERM, _forward)
+signal.signal(signal.SIGHUP, _forward)
+
+proc = subprocess.Popen(cmd)
+child_pid = proc.pid
+rc = 1
+try:
+    while True:
+        try:
+            rc = proc.wait()
+            break
+        except KeyboardInterrupt:
+            continue
+finally:
+    _cleanup_orphans()
+
+sys.exit(rc if rc >= 0 else 128 + (-rc))
+PY
+        exec env -u LD_PRELOAD -u PROXYCHAINS_CONF_FILE -u PROXYCHAINS_QUIET_MODE \
+            python3 -I -c "$_reaper_py" "$hermes_home" "$@"
+    fi
+    exec "$@"
+}
+
+if [ "${1:-}" = "models" ]; then
+    shift
+    [ -x "$py_bin" ] || die "hermes-agent python is missing at $py_bin"
+    export RG_CURSOR_BIN="$py_bin"
+    filter="${1:-}"
+    _exec_reaped "$rg_cursor" -c '
+import os, sys
+from providers import get_provider_profile
+profile = get_provider_profile("cursor")
+if profile is None:
+    sys.stderr.write("rg-hermes-cursor: cursor provider plugin not registered\n")
+    sys.exit(2)
+models = profile.fetch_models(api_key=os.environ.get("CURSOR_API_KEY", ""), timeout=30.0)
+if not models:
+    sys.stderr.write("rg-hermes-cursor: failed to list Cursor models\n")
+    sys.exit(1)
+needle = sys.argv[1].lower() if len(sys.argv) > 1 else ""
+for m in models:
+    if not needle or needle in m.lower():
+        print(m)
+' "$filter"
+fi
+
+export RG_CURSOR_BIN="$hermes_bin"
+
+_normalize_model_id() {
+    local val=$1
+    case "$val" in
+        cursor/*) printf '%s' "${val#cursor/}" ;;
+        cursor-sdk/*) printf '%s' "${val#cursor-sdk/}" ;;
+        *) printf '%s' "$val" ;;
+    esac
+}
+
+args=()
+has_model=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --)
+            args+=("$@")
+            break
+            ;;
+        -m|--model)
+            [ "$#" -ge 2 ] || die "$1 needs a model id"
+            args+=("$1" "$(_normalize_model_id "$2")")
+            has_model=1
+            shift 2
+            ;;
+        --model=*)
+            args+=("--model=$(_normalize_model_id "${1#--model=}")")
+            has_model=1
+            shift
+            ;;
+        -m?*)
+            args+=("-m" "$(_normalize_model_id "${1#-m}")")
+            has_model=1
+            shift
+            ;;
+        *)
+            args+=("$1")
+            shift
+            ;;
+    esac
+done
+
+if [ "$has_model" -eq 0 ] && [ -n "$default_model" ]; then
+    case "${args[0]:-}" in
+        ""|-*|chat)
+            args=(-m "$(_normalize_model_id "$default_model")" "${args[@]}")
+            ;;
+    esac
+fi
+
+_in_managed_slice() {
+    [ -r /proc/self/cgroup ] || return 1
+    [[ "$(< /proc/self/cgroup)" =~ /(agent|campaign)\.slice(/|$) ]]
+}
+
+if [ "${RG_CURSOR_NO_SLICE:-0}" != "1" ] && ! _in_managed_slice; then
+    _uid="${EUID:-$(id -u)}"
+    _fast_cg="/sys/fs/cgroup/user.slice/user-${_uid}.slice/user@${_uid}.service/agent.slice/cgroup.procs"
+    if [ -w "$_fast_cg" ]; then
+        printf '%s\n' "$$" >"$_fast_cg" 2>/dev/null || true
+    fi
+    if ! _in_managed_slice && command -v systemctl >/dev/null 2>&1 && systemctl --user is-active default.target >/dev/null 2>&1; then
+        systemctl --user start agent.slice >/dev/null 2>&1 || true
+        cg="$(systemctl --user show -p ControlGroup --value agent.slice 2>/dev/null || true)"
+        if [ -n "$cg" ] && [ -w "/sys/fs/cgroup${cg}/cgroup.procs" ]; then
+            printf '%s\n' "$$" >"/sys/fs/cgroup${cg}/cgroup.procs" 2>/dev/null || true
+        fi
+        if ! _in_managed_slice \
+            && [ "$(cat "/sys/fs/cgroup${cg}/cgroup.type" 2>/dev/null || true)" != "domain threaded" ] \
+            && command -v systemd-run >/dev/null 2>&1; then
+            _exec_reaped systemd-run --user --scope --quiet --collect --slice=agent.slice \
+                --unit="hermes-cursor-$$" -- "$rg_cursor" "${args[@]}"
+        fi
+    fi
+    if [ "${RG_CURSOR_REQUIRE_SLICE:-0}" = "1" ] && ! _in_managed_slice; then
+        die "failed to enter agent.slice cgroup (RG_CURSOR_REQUIRE_SLICE=1)"
+    fi
+fi
+_exec_reaped "$rg_cursor" "${args[@]}"
