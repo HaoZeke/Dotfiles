@@ -42,10 +42,51 @@ export userid="${EUID:-$(id -u)}"
 export groupid="${EGID:-${GROUPS[0]:-$(id -g)}}"
 
 # For Key signatures
-# tty(1) is a process, and a nested shell already has the answer in the
-# environment. .bashrc used to run this a second time; it does not any more.
+# tty(1) is a process. A nested shell already has the answer in the
+# environment, and .bashrc used to run this a second time. zsh stores the
+# same path in $TTY. bash has no such parameter; on Linux the controlling
+# terminal number in /proc/self/stat names a device node, and test -ef checks
+# it is stdin with no exec. macOS, and a stdin tty that is not that node,
+# still fall back to tty(1).
 if [ -z "${GPG_TTY:-}" ] && [ -t 0 ]; then
-	export GPG_TTY=$(tty)
+	if [ -n "${ZSH_VERSION:-}" ] && [ -n "${TTY:-}" ] \
+		&& { [ ! -e /proc/self/fd/0 ] || [ "$TTY" -ef /proc/self/fd/0 ]; }; then
+		GPG_TTY=$TTY
+	elif [ -r /proc/self/stat ]; then
+		IFS= read -r _rg_stat < /proc/self/stat || true
+		_rg_rest=${_rg_stat##*) }
+		if [ -n "${_rg_rest}" ] && [ "${_rg_rest}" != "${_rg_stat}" ]; then
+			_rg_tty_nr=${_rg_rest}
+			_rg_tty_nr=${_rg_tty_nr#* }
+			_rg_tty_nr=${_rg_tty_nr#* }
+			_rg_tty_nr=${_rg_tty_nr#* }
+			_rg_tty_nr=${_rg_tty_nr#* }
+			_rg_tty_nr=${_rg_tty_nr%% *}
+			case ${_rg_tty_nr} in
+				''|*[!0-9]*) _rg_tty_nr=0 ;;
+			esac
+			if [ "${_rg_tty_nr}" -gt 0 ]; then
+				_rg_major=$(( (_rg_tty_nr >> 8) & 4095 ))
+				_rg_minor=$(( (_rg_tty_nr & 255) | ((_rg_tty_nr >> 12) & 1048320) ))
+				_rg_dev=
+				if [ "${_rg_major}" -eq 136 ]; then
+					_rg_dev=/dev/pts/${_rg_minor}
+				elif [ "${_rg_major}" -eq 4 ]; then
+					_rg_dev=/dev/tty${_rg_minor}
+				elif [ "${_rg_major}" -eq 5 ] && [ "${_rg_minor}" -eq 1 ]; then
+					_rg_dev=/dev/console
+				fi
+				if [ -n "${_rg_dev}" ] && [ /proc/self/fd/0 -ef "${_rg_dev}" ]; then
+					GPG_TTY=${_rg_dev}
+				fi
+			fi
+		fi
+	fi
+	if [ -z "${GPG_TTY:-}" ]; then
+		GPG_TTY=$(tty)
+	fi
+	export GPG_TTY
+	unset _rg_stat _rg_rest _rg_tty_nr _rg_major _rg_minor _rg_dev
 fi
 
 # Preserve native terminfo (foot, tmux-256color, screen-256color, dumb);
@@ -77,7 +118,8 @@ fi
 if [ -z "${VISSUE_ROOT:-}" ]; then
     _issue_root="${XDG_CONFIG_HOME:-$HOME/.config}/vissue/root"
     if [ -r "$_issue_root" ]; then
-        VISSUE_ROOT=$(sed -n '1p' "$_issue_root")
+        # First line only, same bytes as `sed -n 1p`, without forking on startup.
+        IFS= read -r VISSUE_ROOT < "$_issue_root" || true
         export VISSUE_ROOT
     fi
     unset _issue_root

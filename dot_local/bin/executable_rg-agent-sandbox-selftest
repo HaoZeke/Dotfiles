@@ -18,7 +18,8 @@ pass() { printf 'ok   %s\n' "$1"; }
 bad() { printf 'FAIL %s\n' "$1" >&2; fail=1; }
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/rg-agent-sandbox-selftest.XXXXXX")"
-trap 'rm -rf -- "$work"' EXIT
+git_home=
+trap 'rm -rf -- "$work" ${git_home:+"$git_home"}' EXIT
 cd "$work"
 
 refused() {
@@ -87,9 +88,12 @@ for link in "$HOME/.local/bin"/*; do
         d="$(dirname -- "$d")"
     done
 done
+# Literal "~/.local" in the status text. A quoted "~/..." is not expanded,
+# and shellcheck correctly flags it; the message itself must stay this shape.
+_tilde='~'
 case "$dry" in
-    *"--ro-bind $(printf '%q' "$HOME/.local") "*) bad "~/.local bound whole" ;;
-    *) pass "~/.local not bound whole" ;;
+    *"--ro-bind $(printf '%q' "$HOME/.local") "*) bad "${_tilde}/.local bound whole" ;;
+    *) pass "${_tilde}/.local not bound whole" ;;
 esac
 dry_cmd="$(RG_AGENT_SANDBOX_DRY_RUN=1 sbx_run -- rg-agent-sandbox --help 2>/dev/null || true)"
 case "$dry_cmd" in
@@ -169,12 +173,27 @@ leftover="$( (ls -d "$work"/rg-agent-sandbox-door.* 2>/dev/null || true) | wc -l
 
 # The git gates come along: the shim is first on PATH and the shared hooks
 # path is configured, with signing off because the key is absent.
+# The fixture home is the whole check. A developer machine's real shim and
+# gitconfig are not required, and nothing is written under the caller's $HOME.
+# Not inside the working directory: the sandbox refuses a workdir that contains $HOME.
+git_home="$(mktemp -d "${TMPDIR:-/tmp}/rg-agent-sandbox-githome.XXXXXX")"
+mkdir -p "$git_home/.local/libexec/rg-git-shim" "$git_home/.config/git/hooks"
+real_git=$(command -v git)
+cat > "$git_home/.local/libexec/rg-git-shim/git" << EOF
+#!/bin/sh
+exec $(printf '%q' "$real_git") "\$@"
+EOF
+chmod 755 "$git_home/.local/libexec/rg-git-shim/git"
+cat > "$git_home/.gitconfig" << EOF
+[core]
+	hooksPath = $git_home/.config/git/hooks
+EOF
 gitprobe='
 case "$(command -v git)" in *rg-git-shim/git|*rg-grok-shim/git) echo shim ;; *) echo "bare $(command -v git)" ;; esac
 command git config --get core.hooksPath || echo "no-hooks-path"
 command git config --get commit.gpgsign
 '
-out="$(PATH="$HOME/.local/libexec/rg-git-shim:$PATH" sbx_run --net none -- bash -c "$gitprobe" 2>&1)"
+out="$(HOME="$git_home" PATH="$git_home/.local/libexec/rg-git-shim:$PATH" sbx_run --net none -- bash -c "$gitprobe" 2>&1 || true)"
 case "$out" in *shim*) pass "git resolves to the shim" ;; *) bad "git inside: $out" ;; esac
 case "$out" in *"/.config/git/hooks"*) pass "shared hooks path configured" ;; *) bad "hooks path missing: $out" ;; esac
 case "$out" in *false*) pass "signing off inside (key absent)" ;; *) bad "signing state: $out" ;; esac

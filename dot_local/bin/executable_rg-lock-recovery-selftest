@@ -11,7 +11,7 @@ cleanup() {
     if [ -r "$tmp/locker.pid" ]; then
         kill "$(cat "$tmp/locker.pid")" 2>/dev/null || true
     fi
-    HOME="$cleanup_home" XDG_DATA_HOME="$cleanup_data" rtrash -rf "$tmp"
+    HOME="$cleanup_home" XDG_DATA_HOME="$cleanup_data" rtrash -rf "$tmp" >/dev/null 2>&1 || rm -rf "$tmp"
 }
 trap cleanup EXIT
 mkdir -p "$tmp/bin" "$tmp/home" "$tmp/runtime"
@@ -59,7 +59,7 @@ if "$locker" --prepare-sleep >"$tmp/lock.log" 2>&1; then
 fi
 [ "$((SECONDS - start))" -le 4 ] || { echo 'FAIL: sleep preparation did not stop promptly' >&2; exit 1; }
 [ ! -e "$tmp/starts" ] || { echo 'FAIL: stalled preparation spawned a locker' >&2; exit 1; }
-rtrash "$tmp/stall"
+rm -f "$tmp/stall"
 
 touch "$tmp/stall-command"
 start=$SECONDS
@@ -68,7 +68,7 @@ if "$rearm" --socket "$SWAYSOCK" >"$tmp/command.log" 2>&1; then
     exit 1
 fi
 [ "$((SECONDS - start))" -le 4 ] || { echo 'FAIL: stalled input command did not stop promptly' >&2; exit 1; }
-rtrash "$tmp/stall-command"
+rm -f "$tmp/stall-command"
 
 "$locker" --prepare-sleep &
 first=$!

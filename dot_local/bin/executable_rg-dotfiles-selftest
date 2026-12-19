@@ -179,8 +179,21 @@ vt_name="vault"$'-'"tools"
 run_sh "$REPO/dot_local/bin/executable_${vt_name}-selftest" "$REPO/dot_local/bin/executable_${vt_name}"
 run_sh "$REPO/dot_local/bin/executable_rg-vale-project-vocab-selftest" "$REPO"
 run_sh "$REPO/dot_local/bin/executable_rg-system-health-guard-selftest" "$REPO/dot_local/bin/executable_rg-system-health-guard"
-run_sh "$REPO/dot_local/bin/executable_rg-git-shim-selftest"
-run_sh "$REPO/dot_local/bin/executable_rg-grok-bot-shim-selftest"
+# The shims live in libexec, which is not in a clean public checkout.
+# The selftests still fail if invoked directly with neither copy present.
+if [ -f "$HOME/.local/libexec/rg-git-shim/git" ] \
+    || [ -f "$HOME/.local/bin/rg-git-shim" ] \
+    || [ -f "$REPO/dot_local/libexec/rg-git-shim/executable_git" ]; then
+    run_sh "$REPO/dot_local/bin/executable_rg-git-shim-selftest"
+else
+    printf '==> skip (git shim absent)\n'
+fi
+if [ -d "$HOME/.local/libexec/rg-grok-bot-shim" ] \
+    || [ -d "$REPO/dot_local/libexec/rg-grok-bot-shim" ]; then
+    run_sh "$REPO/dot_local/bin/executable_rg-grok-bot-shim-selftest"
+else
+    printf '==> skip (grok-bot shim absent)\n'
+fi
 run_sh "$REPO/dot_local/bin/executable_rg-grok-purge-vault-sessions-selftest" "$REPO/dot_local/bin/executable_rg-grok-purge-vault-sessions"
 run_sh "$REPO/dot_local/bin/executable_rg-fractal-toggle-selftest" "$REPO"
 run_sh "$REPO/dot_local/bin/executable_rg-tlp-baseline-selftest" "$REPO"
@@ -198,22 +211,27 @@ run_sh "$REPO/dot_local/bin/executable_rg-uvc-camera-check-selftest" "$REPO"
 run_sh "$REPO/dot_local/bin/executable_rg-vivaldi-surf-bypass-selftest"
 run_sh "$REPO/dot_local/bin/executable_rg-zram-preservation-selftest"
 run_sh "$REPO/dot_local/bin/executable_rg-zswap-tune-selftest" "$REPO"
-run_sh "$REPO/dot_local/bin/executable_rg-linux-rg-cool-sync-selftest"
+run_sh "$REPO/dot_local/bin/executable_rg-linux-rg-cool-sync-selftest" "$REPO"
 run_sh "$REPO/dot_local/bin/executable_rg-captive-selftest" "$REPO/dot_local/bin/executable_rg-captive"
 run_sh "$REPO/dot_local/bin/executable_rg-terra-profile-selftest" "$REPO"
 run_sh "$REPO/dot_local/bin/executable_rg-surf-profile-selftest" "$REPO"
 run_sh "$REPO/dot_local/bin/executable_rg-kanata-watchdog-selftest"
 run_sh "$REPO/dot_local/bin/executable_rg-lock-recovery-selftest"
 run_sh "$REPO/dot_local/bin/executable_rg-terra-slurm-reaper-selftest"
-run_sh "$REPO/dot_local/bin/executable_rg-x1gen11-profile-selftest"
-run_sh "$REPO/dot_local/bin/executable_rg-yazi-systemd-selftest"
-run_sh "$REPO/dot_local/bin/executable_rg-damon-reclaim-selftest"
-run_sh "$REPO/dot_local/bin/executable_rg-bench-matrix-selftest"
-run_sh "$REPO/dot_local/bin/executable_rg-hibernate-resume-config-selftest"
-run_sh "$REPO/dot_local/bin/executable_rg-linux-rg-finish-userspace-gates-selftest"
-run_sh "$REPO/dot_local/bin/executable_rg-linux-rg-postboot-check-selftest"
-run_sh "$REPO/dot_local/bin/executable_rg-linux-rg-userspace-root-setup-selftest"
-run_sh "$REPO/dot_local/bin/executable_rg-matrix-notifier-selftest"
+run_sh "$REPO/dot_local/bin/executable_rg-x1gen11-profile-selftest" "$REPO"
+run_sh "$REPO/dot_local/bin/executable_rg-yazi-systemd-selftest" "$REPO"
+run_sh "$REPO/dot_local/bin/executable_rg-damon-reclaim-selftest" "$REPO"
+run_sh "$REPO/dot_local/bin/executable_rg-bench-matrix-selftest" "$REPO"
+run_sh "$REPO/dot_local/bin/executable_rg-hibernate-resume-config-selftest" "$REPO"
+run_sh "$REPO/dot_local/bin/executable_rg-linux-rg-finish-userspace-gates-selftest" "$REPO"
+run_sh "$REPO/dot_local/bin/executable_rg-linux-rg-postboot-check-selftest" "$REPO"
+run_sh "$REPO/dot_local/bin/executable_rg-linux-rg-userspace-root-setup-selftest" "$REPO"
+run_sh "$REPO/dot_local/bin/executable_rg-matrix-notifier-selftest" "$REPO"
+# Offline: mocked openvpn, no network. The hook file is in the tree; the
+# installed path under $HOME is not on a clean checkout.
+run_sh "$REPO/dot_local/bin/executable_rg-surf-vpn-run-selftest"
+run_sh "$REPO/dot_local/bin/executable_git-attribution-selftest" \
+    "$REPO/dot_config/git/hooks/private_executable_commit-msg"
 
 # Private overlay selftests (run when unsealed; skipped on clean checkouts)
 run_if_present "$REPO/dot_local/bin/executable_rg-wide-net-collect" \
@@ -483,15 +501,37 @@ if command -v shellcheck >/dev/null 2>&1; then
         "$REPO/dot_local/bin/executable_turtleback-push"
     (
         shopt -s nullglob
-        overlay_bins=(
-            "$REPO"/dot_local/bin/executable_rg-cursor-gateway
-            "$REPO"/dot_local/bin/executable_rg-cursor-fleet-selftest
+        overlay_bins=()
+        for f in \
+            "$REPO"/dot_local/bin/executable_rg-cursor-gateway \
+            "$REPO"/dot_local/bin/executable_rg-cursor-fleet-selftest \
             "$REPO"/dot_local/bin/executable_rg-*-cursor
-        )
+        do
+            [ -f "$f" ] || continue
+            overlay_bins+=("$f")
+        done
         if [ "${#overlay_bins[@]}" -gt 0 ]; then
             run shellcheck -x -S warning "${overlay_bins[@]}"
         fi
     )
+    # The explicit list above is a sample. Every public shell script in
+    # dot_local/bin is checked too, so a new executable_* cannot skip it.
+    # Templates and age ciphertext are not scripts.
+    extra=()
+    for f in "$REPO"/dot_local/bin/executable_*; do
+        [ -f "$f" ] || continue
+        case "$f" in
+            *.tmpl|*.age) continue ;;
+        esac
+        IFS= read -r first_line < "$f" || first_line=""
+        if [[ "$first_line" =~ ^#!.*(sh|bash|zsh|ksh) ]]; then
+            extra+=("$f")
+        fi
+    done
+    if [ "${#extra[@]}" -gt 0 ]; then
+        printf '==> shellcheck -x -S warning (%s public bin scripts)\n' "${#extra[@]}"
+        shellcheck -x -S warning "${extra[@]}"
+    fi
 fi
 
 printf 'ok\n'

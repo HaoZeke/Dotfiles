@@ -36,7 +36,9 @@ chmod 755 "$tmp/bin/rg-grok"
 
 fail=0
 check() {
-    if eval "$1"; then printf 'ok   %s\n' "$2"; else printf 'FAIL %s\n' "$2" >&2; fail=1; fi
+    local label=$1
+    shift
+    if "$@"; then printf 'ok   %s\n' "$label"; else printf 'FAIL %s\n' "$label" >&2; fail=1; fi
 }
 
 set +e
@@ -44,14 +46,18 @@ out="$(HOME="$tmp/home" PATH="$tmp/bin:/usr/bin:/bin" bash "$script" 2>&1)"
 code=$?
 set -e
 
-check '[ "$code" -ne 0 ]' "exits non-zero when a remote delete failed"
-check '[[ "$out" == *"1 session(s) could not be deleted remotely"* ]]' "names the count of kept sessions"
-check '[ -d "$lookalike_a/s-a" ]' "a repository whose name contains the configured one is left alone"
-check '[ -d "$lookalike_b/s-b" ]' "a path that merely contains the name is left alone"
-check '[ ! -e "$sub_dir" ]' "a session inside the configured repository is purged"
-check '[ ! -e "$repo_dir/s-ok" ]' "a session whose remote delete succeeded is removed"
-check '[ -d "$repo_dir/s-fail" ]' "a session whose remote delete failed is kept"
-check '[ -e "$repo_dir/prompt_history.jsonl" ]' "prompt history is kept while a session remains"
+check "exits non-zero when a remote delete failed" test "$code" -ne 0
+if [[ "$out" == *"1 session(s) could not be deleted remotely"* ]]; then
+    check "names the count of kept sessions" true
+else
+    check "names the count of kept sessions" false
+fi
+check "a repository whose name contains the configured one is left alone" test -d "$lookalike_a/s-a"
+check "a path that merely contains the name is left alone" test -d "$lookalike_b/s-b"
+check "a session inside the configured repository is purged" test ! -e "$sub_dir"
+check "a session whose remote delete succeeded is removed" test ! -e "$repo_dir/s-ok"
+check "a session whose remote delete failed is kept" test -d "$repo_dir/s-fail"
+check "prompt history is kept while a session remains" test -e "$repo_dir/prompt_history.jsonl"
 
 [ "$fail" -eq 0 ] && echo ok
 exit "$fail"

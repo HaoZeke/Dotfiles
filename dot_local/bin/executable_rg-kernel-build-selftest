@@ -287,8 +287,15 @@ else
         *) printf '%s\n' "$list_output" >&2; fail "launcher list does not report manifest patch selection" ;;
     esac
 fi
+# Policy asks for 9 jobs. bounded_jobs still clamps to 80% of online CPUs,
+# so a 12-thread host reports 9 and a smaller host reports the cap.
+_cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc)
+_cap=$((_cpus * 80 / 100))
+[ "$_cap" -ge 1 ] || _cap=1
+_jobs=9
+[ "$_jobs" -gt "$_cap" ] && _jobs=$_cap
 case "$list_output" in
-    *'jobs: 9 (80% local CPU cap)'*) ;;
+    *"jobs: ${_jobs} (80% local CPU cap)"*) ;;
     *) printf '%s\n' "$list_output" >&2; fail "launcher list does not report bounded jobs" ;;
 esac
 
@@ -297,9 +304,10 @@ test "$pkg_output" = "linux-rg" \
     || fail "package base is not linux-rg"
 
 case "$(RG_KERNEL_POLICY="$policy" "$launcher" jobs)" in
-    9) ;;
-    *) fail "bounded job calculation did not return 9" ;;
+    "$_jobs") ;;
+    *) fail "bounded job calculation did not return ${_jobs}" ;;
 esac
+unset _cpus _cap _jobs
 
 bad_src=$(mktemp -d /tmp/rg-kernel-bad-src.XXXXXX)
 bad_build_root=$(mktemp -d /tmp/rg-kernel-bad-build.XXXXXX)
