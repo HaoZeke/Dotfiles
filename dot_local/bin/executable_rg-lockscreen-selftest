@@ -61,6 +61,7 @@ out=$(
     WAYLAND_DISPLAY=wayland-1 \
     "$SCRIPT" --dry-run --daemonize
 )
+assert_contains "$out" "--ignore-empty-password" "empty password does not enter PAM"
 assert_contains "$out" "--image" "default static image mode"
 assert_contains "$out" "$tmp_home/Pictures/Walls/lockscreen.png" "default cat image path"
 assert_not_contains "$out" "--screenshots" "screenshot mode by default"
@@ -109,11 +110,13 @@ esac
 EOF
 chmod +x "$fake_bin/cat"
 
+mkdir -p "$tmp_home/runtime"
 PATH="$fake_bin:$PATH" \
 HOME="$tmp_home" \
 XDG_CONFIG_HOME="$tmp_home/.config" \
 XDG_DATA_HOME="$tmp_home/.local/share" \
 XDG_STATE_HOME="$tmp_home/.local/state" \
+XDG_RUNTIME_DIR="$tmp_home/runtime" \
 WAYLAND_DISPLAY=wayland-1 \
 RG_TEST_LOG="$log" \
 RG_TEST_PIDFILE="$pidfile" \
@@ -124,7 +127,10 @@ if [ -r "$pidfile" ]; then
 fi
 daemon_log="$(cat "$log")"
 assert_contains "$daemon_log" "systemd-run --user" "daemon lock transient scope"
-assert_contains "$daemon_log" "pgrep -n -x swaylock" "daemon lock readiness wait"
+assert_contains "$daemon_log" "--no-block" "daemon lock scope stays up"
+assert_not_contains "$daemon_log" "--daemonize" "daemonize is not passed into the scope"
+assert_contains "$daemon_log" "pgrep -u" "daemon lock readiness wait"
+assert_contains "$daemon_log" "-n -x swaylock" "daemon lock readiness wait"
 
 out=$(
     HOME="$tmp_home" \
@@ -174,5 +180,185 @@ assert_contains "$out" "(waited for first paint)" "prepare-sleep marker"
 assert_contains "$out" "swaymsg output \\* dpms on" "prepare-sleep dpms wake"
 assert_not_contains "$out" "--daemonize" "daemonize stripped under --prepare-sleep"
 assert_not_contains "$out" " -f " "short daemonize stripped under --prepare-sleep"
+
+# A config that still carries swaylock-effects keys must not be handed to
+# upstream swaylock: the first unknown key drops the rest of the theme.
+bad_cfg="$tmp_home/.config/swaylock/effects.conf"
+printf 'clock\neffect-blur=5x5\ngrace=3\ncolor=112233\nfont=Atkinson Hyperlegible\n' > "$bad_cfg"
+out=$(
+    HOME="$tmp_home" \
+    XDG_CONFIG_HOME="$tmp_home/.config" \
+    XDG_DATA_HOME="$tmp_home/.local/share" \
+    XDG_STATE_HOME="$tmp_home/.local/state" \
+    RG_LOCKSCREEN_CONFIG="$bad_cfg" \
+    WAYLAND_DISPLAY=wayland-1 \
+    "$SCRIPT" --dry-run --color-only
+)
+assert_contains "$out" "--color" "filtered config still sets a color"
+assert_contains "$out" "112233" "filtered config keeps the fallback color"
+assert_not_contains "$out" "$bad_cfg" "unsupported config is not passed through"
+filtered_cfg=$(printf '%s\n' "$out" | awk '{ for (i = 1; i <= NF; i++) if ($i == "-C") print $(i + 1) }')
+[ -n "$filtered_cfg" ] && [ -r "$filtered_cfg" ]
+assert_not_contains "$(cat "$filtered_cfg")" "clock" "clock stripped from generated config"
+assert_not_contains "$(cat "$filtered_cfg")" "effect-blur" "effect stripped from generated config"
+assert_not_contains "$(cat "$filtered_cfg")" "grace" "grace stripped from generated config"
+assert_contains "$(cat "$filtered_cfg")" "color=112233" "color kept in filtered config"
+assert_contains "$(cat "$filtered_cfg")" "font=Atkinson Hyperlegible" "font kept in filtered config"
+
+shot_bin="$tmp_home/shot-bin"
+mkdir -p "$shot_bin"
+cat > "$shot_bin/swaylock" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--help" ]; then
+    printf 'Usage: swaylock [options...]\n'
+    exit 0
+fi
+printf 'swaylock'
+printf ' %q' "$@"
+printf '\n'
+exit 0
+EOF
+chmod +x "$shot_bin/swaylock"
+touch "$tmp_home/Pictures/Walls/lockscreen.png"
+out=$(
+    PATH="$shot_bin:$PATH" \
+    HOME="$tmp_home" \
+    XDG_CONFIG_HOME="$tmp_home/.config" \
+    XDG_DATA_HOME="$tmp_home/.local/share" \
+    XDG_STATE_HOME="$tmp_home/.local/state" \
+    WAYLAND_DISPLAY=wayland-1 \
+    "$SCRIPT" --dry-run --screenshots
+)
+assert_not_contains "$out" "--screenshots" "unsupported screenshots flag is not passed"
+assert_contains "$out" "--image" "screenshot request falls back to the static image"
+
+# Scope teardown: a daemonized swaylock is the scope main process only until
+# it forks, and the scope then kills the locker. Two callers must still end
+# on one live locker, and the scoped command must not carry --daemonize.
+scope_bin="$tmp_home/scope-bin"
+scope_log="$tmp_home/scope.log"
+scope_pid="$tmp_home/scope.pid"
+scope_count="$tmp_home/scope.count"
+mkdir -p "$scope_bin" "$tmp_home/scope-runtime"
+: > "$scope_log"
+printf '0\n' > "$scope_count"
+cat > "$scope_bin/systemd-run" <<'EOF'
+#!/usr/bin/env bash
+{
+    printf 'systemd-run'
+    printf ' %q' "$@"
+    printf '\n'
+} >> "$RG_TEST_LOG"
+n=0
+if [ -r "$RG_TEST_COUNT" ]; then
+    n=$(cat "$RG_TEST_COUNT")
+fi
+printf '%s\n' "$((n + 1))" > "$RG_TEST_COUNT"
+joined=" $* "
+case "$joined" in
+    *' --no-block '*)
+        case "$joined" in
+            *' --daemonize '*|*' -f '*)
+                exit 0
+                ;;
+        esac
+        sleep 30 &
+        printf '%s\n' "$!" > "$RG_TEST_PIDFILE"
+        exit 0
+        ;;
+esac
+exit 0
+EOF
+cat > "$scope_bin/pgrep" <<'EOF'
+#!/usr/bin/env bash
+{
+    printf 'pgrep'
+    printf ' %q' "$@"
+    printf '\n'
+} >> "$RG_TEST_LOG"
+[ -r "$RG_TEST_PIDFILE" ] || exit 1
+cat "$RG_TEST_PIDFILE"
+EOF
+cat > "$scope_bin/cat" <<'EOF'
+#!/usr/bin/env bash
+case "$1" in
+    /proc/*/wchan)
+        printf 'poll_schedule_timeout\n'
+        ;;
+    *)
+        /usr/bin/cat "$@"
+        ;;
+esac
+EOF
+chmod +x "$scope_bin/"*
+PATH="$scope_bin:$PATH" \
+HOME="$tmp_home" \
+XDG_CONFIG_HOME="$tmp_home/.config" \
+XDG_DATA_HOME="$tmp_home/.local/share" \
+XDG_STATE_HOME="$tmp_home/.local/state" \
+XDG_RUNTIME_DIR="$tmp_home/scope-runtime" \
+WAYLAND_DISPLAY=wayland-1 \
+RG_TEST_LOG="$scope_log" \
+RG_TEST_PIDFILE="$scope_pid" \
+RG_TEST_COUNT="$scope_count" \
+RG_LOCKSCREEN_READY_TIMEOUT=1 \
+    "$SCRIPT" --daemonize &
+first=$!
+PATH="$scope_bin:$PATH" \
+HOME="$tmp_home" \
+XDG_CONFIG_HOME="$tmp_home/.config" \
+XDG_DATA_HOME="$tmp_home/.local/share" \
+XDG_STATE_HOME="$tmp_home/.local/state" \
+XDG_RUNTIME_DIR="$tmp_home/scope-runtime" \
+WAYLAND_DISPLAY=wayland-1 \
+RG_TEST_LOG="$scope_log" \
+RG_TEST_PIDFILE="$scope_pid" \
+RG_TEST_COUNT="$scope_count" \
+RG_LOCKSCREEN_READY_TIMEOUT=1 \
+    "$SCRIPT" --daemonize &
+second=$!
+wait "$first"
+wait "$second"
+if [ -r "$scope_pid" ]; then
+    kill "$(cat "$scope_pid")" 2>/dev/null || true
+fi
+scope_out=$(cat "$scope_log")
+assert_contains "$scope_out" "--no-block" "overlapping daemon locks use a non-blocking scope"
+assert_not_contains "$scope_out" "--daemonize" "overlapping daemon locks do not pass --daemonize"
+[ "$(cat "$scope_count")" -eq 1 ] || {
+    echo "FAIL: overlapping daemon locks started $(cat "$scope_count") scopes" >&2
+    exit 1
+}
+
+# A locker that exits before the session lock is held must fail the
+# before-sleep hook, so `rg-lockscreen --prepare-sleep && systemctl hibernate`
+# does not hibernate an unlocked desktop.
+die_bin="$tmp_home/die-bin"
+mkdir -p "$die_bin" "$tmp_home/die-runtime"
+cat > "$die_bin/swaylock" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+cat > "$die_bin/pgrep" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+cat > "$die_bin/swaymsg" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod +x "$die_bin/"*
+if PATH="$die_bin:$PATH" \
+    HOME="$tmp_home" \
+    XDG_CONFIG_HOME="$tmp_home/.config" \
+    XDG_DATA_HOME="$tmp_home/.local/share" \
+    XDG_STATE_HOME="$tmp_home/.local/state" \
+    XDG_RUNTIME_DIR="$tmp_home/die-runtime" \
+    WAYLAND_DISPLAY=wayland-1 \
+    "$SCRIPT" --prepare-sleep
+then
+    echo "FAIL: prepare-sleep succeeded after swaylock exited" >&2
+    exit 1
+fi
 
 echo "ok"

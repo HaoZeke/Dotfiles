@@ -18,15 +18,28 @@ fi
 # A block-mode idle inhibitor (rg-lock-awake, caffeine) means the machine is
 # meant to keep running while idle. Only idle is honoured here; sleep is never
 # blocked, so the critical-battery action still hibernates.
-if busctl --json=short call org.freedesktop.login1 /org/freedesktop/login1 \
-        org.freedesktop.login1.Manager ListInhibitors 2>/dev/null \
-    | jq -e '[.data[0][] | select((.[0] | split(":") | index("idle")) and .[3] == "block")] | length > 0' \
-        >/dev/null 2>&1; then
+# Fail closed: a dbus or jq error used to fall through into hibernate, which
+# is the wrong answer while caffeine's inhibitor is the thing we failed to read.
+if ! command -v busctl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
     exit 0
 fi
+if ! inhibitors=$(busctl --json=short call org.freedesktop.login1 /org/freedesktop/login1 \
+        org.freedesktop.login1.Manager ListInhibitors 2>/dev/null); then
+    exit 0
+fi
+inhibit_rc=0
+printf '%s\n' "$inhibitors" \
+    | jq -e '[.data[0][] | select((.[0] | split(":") | index("idle")) and .[3] == "block")] | length > 0' \
+        >/dev/null 2>&1 || inhibit_rc=$?
+case "$inhibit_rc" in
+    0) exit 0 ;;
+    1) ;;
+    *) exit 0 ;;
+esac
 
 online=0
-for f in /sys/class/power_supply/A{C,DP}*/online; do
+power_dir="${RG_IDLE_HIBERNATE_POWER_DIR:-/sys/class/power_supply}"
+for f in "$power_dir"/A{C,DP}*/online; do
     [ -r "$f" ] || continue
     if [ "$(cat "$f")" = "1" ]; then
         online=1

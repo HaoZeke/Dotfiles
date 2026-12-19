@@ -162,16 +162,97 @@ add_arg() {
     fi
 }
 
+# Upstream swaylock stops applying a config at the first unrecognized
+# key (clock, fade-in, effect-*, grace, screenshots, ...). Those lines
+# are swaylock-effects options; on upstream swaylock they also drop every
+# theme line after them. daemonize and ready-fd are stripped too: this
+# wrapper owns the process lifetime, and a config-file daemonize makes
+# the scoped locker exit and take the scope down with it.
+swaylock_config_key_ok() {
+    case "$1" in
+        color|debug|ignore-empty-password|image|disable-caps-lock-text|indicator-caps-lock|line-uses-inside|line-uses-ring|scaling|tiling|no-unlock-indicator|show-keyboard-layout|hide-keyboard-layout|show-failed-attempts|bs-hl-color|caps-lock-bs-hl-color|caps-lock-key-hl-color|font|font-size|indicator-idle-visible|indicator-radius|indicator-thickness|indicator-x-position|indicator-y-position|inside-color|inside-clear-color|inside-caps-lock-color|inside-ver-color|inside-wrong-color|key-hl-color|layout-bg-color|layout-border-color|layout-text-color|line-color|line-clear-color|line-caps-lock-color|line-ver-color|line-wrong-color|ring-color|ring-clear-color|ring-caps-lock-color|ring-ver-color|ring-wrong-color|separator-color|text-color|text-clear-color|text-caps-lock-color|text-ver-color|text-wrong-color)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+sanitize_swaylock_config() {
+    local src=$1 line key bad=0 dest
+    [ -r "$src" ] || { printf '%s\n' "$src"; return 0; }
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=${line%$'\r'}
+        case "$line" in
+            ''|\#*) continue ;;
+        esac
+        key=${line%%=*}
+        key=${key#"${key%%[![:space:]]*}"}
+        key=${key%"${key##*[![:space:]]}"}
+        if ! swaylock_config_key_ok "$key"; then
+            bad=1
+            break
+        fi
+    done < "$src"
+    if [ "$bad" = 0 ]; then
+        printf '%s\n' "$src"
+        return 0
+    fi
+    mkdir -p "$XDG_STATE_HOME/rg-lockscreen"
+    dest=$(mktemp "$XDG_STATE_HOME/rg-lockscreen/swaylock.XXXXXX")
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=${line%$'\r'}
+        case "$line" in
+            ''|\#*)
+                printf '%s\n' "$line" >> "$dest"
+                continue
+                ;;
+        esac
+        key=${line%%=*}
+        key=${key#"${key%%[![:space:]]*}"}
+        key=${key%"${key##*[![:space:]]}"}
+        if swaylock_config_key_ok "$key"; then
+            printf '%s\n' "$line" >> "$dest"
+        fi
+    done < "$src"
+    echo "rg-lockscreen: dropped unsupported swaylock options from $src" >&2
+    printf '%s\n' "$dest"
+}
+
+swaylock_has_screenshots() {
+    local bin help
+    bin=$(command -v swaylock 2>/dev/null || true)
+    [ -n "$bin" ] || return 0
+    help=$("$bin" --help 2>&1 || true)
+    case "$help" in
+        *--screenshots*) return 0 ;;
+    esac
+    return 1
+}
+
+current_swaylock_pid() {
+    pgrep -u "$(id -u)" -n -x swaylock 2>/dev/null || true
+}
+
+lock_runtime_dir() {
+    local dir=${XDG_RUNTIME_DIR:-}
+    if [ -z "$dir" ] || [ ! -d "$dir" ] || [ ! -w "$dir" ]; then
+        dir="$XDG_STATE_HOME/rg-lockscreen"
+    fi
+    mkdir -p "$dir"
+    printf '%s\n' "$dir"
+}
+
 wait_for_swaylock_ready() {
-    local timeout deadline pid wchan
+    local timeout deadline pid wchan seen=""
     timeout="${RG_LOCKSCREEN_READY_TIMEOUT:-3}"
     case "$timeout" in
         ''|*[!0-9]*) timeout=3 ;;
     esac
     deadline=$(( SECONDS + timeout ))
     while [ "$SECONDS" -lt "$deadline" ]; do
-        pid="$(pgrep -n -x swaylock 2>/dev/null || true)"
+        pid="$(current_swaylock_pid)"
         if [ -n "$pid" ]; then
+            seen=$pid
             wchan="$(cat "/proc/$pid/wchan" 2>/dev/null || true)"
             case "$wchan" in
                 *select*|*poll*) return 0 ;;
@@ -179,7 +260,11 @@ wait_for_swaylock_ready() {
         fi
         sleep 0.05
     done
-    return 0
+    if [ -n "$seen" ] && kill -0 "$seen" 2>/dev/null; then
+        return 0
+    fi
+    echo 'rg-lockscreen: swaylock did not become ready' >&2
+    return 1
 }
 
 while [ $# -gt 0 ]; do
@@ -223,12 +308,17 @@ if [ "$BG_MODE" = "auto" ]; then
     BG_MODE=static
 fi
 
-CONFIG_PATH="$(resolve_config_path)"
+CONFIG_PATH="$(sanitize_swaylock_config "$(resolve_config_path)")"
 PREFERRED_IMAGE="$(resolve_preferred_image)"
 if [ -r "$CONFIG_PATH" ]; then
     set -- swaylock -C "$CONFIG_PATH"
 else
     set -- swaylock
+fi
+
+if [ "$BG_MODE" = screenshots ] && ! swaylock_has_screenshots; then
+    echo 'rg-lockscreen: this swaylock has no --screenshots; using the static image' >&2
+    BG_MODE=static
 fi
 
 case "$BG_MODE" in
@@ -266,6 +356,19 @@ if [ -n "$EXTRA_ARGS" ]; then
     IFS=$OLDIFS
 fi
 
+# Empty Enter must not start a PAM conversation. pam_fprintd on the
+# swaylock stack races the external fingerprint helper for the sensor,
+# and a nullok password would unlock on that empty field.
+have_ignore=0
+for a in "$@"; do
+    if [ "$a" = "--ignore-empty-password" ]; then
+        have_ignore=1
+    fi
+done
+if [ "$have_ignore" = 0 ]; then
+    set -- "$@" --ignore-empty-password
+fi
+
 if [ "$DRY_RUN" = "1" ]; then
     if [ "$PREPARE_SLEEP" = "1" ]; then
         # Show what swaylock would be invoked with, after stripping the
@@ -295,14 +398,13 @@ log_lock_request() {
     logger -t rg-lockscreen -- "trigger=$trigger pid=$$ ppid=$PPID caffeine=$caffeine_mode" 2>/dev/null || true
 }
 
-# Serialize background startup through the point where swaylock is visible
-# to the other callers. The locker must not inherit the startup lock.
-if [ "$PREPARE_SLEEP" = "1" ] || [[ " $* " == *' --daemonize '* ]] || [[ " $* " == *' -f '* ]]; then
-    startup_dir="${XDG_RUNTIME_DIR:-$XDG_STATE_HOME/rg-lockscreen}"
-    mkdir -p "$startup_dir"
-    exec 9>"$startup_dir/rg-lockscreen-start.lock"
-    flock -w 5 9 || { echo 'rg-lockscreen: lock startup is busy' >&2; exit 1; }
-fi
+# Serialize every startup through the point where swaylock is visible.
+# A plain " $* " match treated any argument containing " -f " as daemonize
+# and skipped the lock for a foreground caller, so two locks could both
+# pass pgrep and both exec. The locker must not inherit the startup lock.
+startup_dir="$(lock_runtime_dir)"
+exec 9>"$startup_dir/rg-lockscreen-start.lock"
+flock -w 5 9 || { echo 'rg-lockscreen: lock startup is busy' >&2; exit 1; }
 
 wake_outputs() {
     if command -v swaymsg >/dev/null 2>&1; then
@@ -332,7 +434,7 @@ if [ "$PREPARE_SLEEP" = "1" ]; then
     # before-sleep hook): a swaylock holds the ext-session-lock, so a
     # second one only stacks a redundant process. Force a live scanout so
     # the hibernate image captures the existing lock surface, then return.
-    if pgrep -x swaylock >/dev/null 2>&1; then
+    if [ -n "$(current_swaylock_pid)" ]; then
         wake_outputs
         exit 0
     fi
@@ -353,19 +455,30 @@ if [ "$PREPARE_SLEEP" = "1" ]; then
     # frame, and is now waiting on the Wayland fd.
     deadline=$(( SECONDS + 3 ))
     while [ "$SECONDS" -lt "$deadline" ]; do
-        kill -0 "$swl_pid" 2>/dev/null || break
+        if ! kill -0 "$swl_pid" 2>/dev/null; then
+            echo 'rg-lockscreen: swaylock exited before the lock was ready' >&2
+            exit 1
+        fi
         wchan=$(cat "/proc/$swl_pid/wchan" 2>/dev/null) || break
         case "$wchan" in
             *select*|*poll*) break ;;
         esac
         sleep 0.05
     done
+    if ! kill -0 "$swl_pid" 2>/dev/null; then
+        echo 'rg-lockscreen: swaylock exited before the lock was ready' >&2
+        exit 1
+    fi
     # Frame-pacing buffer: queuing the first frame is not the same as
     # the GPU having scanned it out. A short fixed wait covers texture
     # upload + composite + present for the lockscreen image on the
     # integrated GPU; the cycle that follows (kernel hibernate write)
     # is several seconds, so the added latency is invisible.
     sleep 0.7
+    if ! kill -0 "$swl_pid" 2>/dev/null; then
+        echo 'rg-lockscreen: swaylock exited before the lock was ready' >&2
+        exit 1
+    fi
     exit 0
 fi
 
@@ -388,27 +501,58 @@ if [ "$DAEMONIZE" = "1" ]; then
     # systemd-oomd kill, which takes swayidle down and makes Restart= re-arm
     # the whole idle ladder -- the "random double fire". If a lock is up,
     # this is a no-op.
-    if pgrep -x swaylock >/dev/null 2>&1; then
+    if [ -n "$(current_swaylock_pid)" ]; then
         exit 0
     fi
     log_lock_request daemonize
 
-    # Launch the lock daemon in its own transient scope so it does not
-    # inherit the caller's cgroup. Keeping swaylock out of swayidle.service
-    # means its memory never counts against that cgroup, so a heavy lock
-    # surface cannot trip oomd and cascade-kill the idle manager.
+    # Launch the locker in its own transient scope, in the foreground.
+    # swaylock --daemonize inside a scope exits the scope's main process
+    # as soon as the child forks; the scope's default KillMode then signals
+    # the cgroup and the locker dies. A second caller sees no swaylock and
+    # starts another one. --no-block returns after the scope is queued, and
+    # the locker stays the scope main process until unlock.
+    filtered=()
+    for a in "$@"; do
+        case "$a" in
+            --daemonize|-f) ;;
+            *) filtered+=("$a") ;;
+        esac
+    done
     if command -v systemd-run >/dev/null 2>&1; then
-        if systemd-run --user --scope --quiet --collect \
-            --unit="rg-lockscreen-$$" -- "$@" 9>&-; then
+        if systemd-run --user --scope --quiet --collect --no-block \
+            --unit="rg-lockscreen-$$" -- "${filtered[@]}" 9>&-; then
             # swayidle -w keeps the idle ladder stable only when this
             # wrapper stays alive until swaylock is running.
             wait_for_swaylock_ready
-            exit 0
+            exit $?
         fi
     fi
+    "$@" 9>&- &
+    disown "$!" 2>/dev/null || true
+    wait_for_swaylock_ready
+    exit $?
 fi
 
-if [ "$DAEMONIZE" = "0" ]; then
-    log_lock_request foreground
+existing="$(current_swaylock_pid)"
+if [ -n "$existing" ]; then
+    # A foreground caller (rg-lockscreen && systemctl hibernate) must wait
+    # for the lock that is already up instead of stacking a second swaylock.
+    exec 9>&-
+    tail --pid="$existing" -f /dev/null
+    exit 0
 fi
-exec "$@" 9>&-
+log_lock_request foreground
+"$@" 9>&- &
+swl_pid=$!
+if ! wait_for_swaylock_ready; then
+    if kill -0 "$swl_pid" 2>/dev/null; then
+        exec 9>&-
+        wait "$swl_pid"
+        exit $?
+    fi
+    exit 1
+fi
+exec 9>&-
+wait "$swl_pid"
+exit $?

@@ -10,9 +10,16 @@ After=graphical-session.target
 ConditionEnvironment=WAYLAND_DISPLAY
 
 [Service]
-Type=simple
-ExecStart=/usr/bin/systemd-inhibit --what=idle --mode=block --who=rg-caffeine "--why=Block idle sleep while caffeine is enabled" /usr/bin/sleep infinity
+# Type=simple reports the unit started as soon as systemd-inhibit is
+# forked, before the inhibitor fd exists. swayidle can still fire the
+# idle lock in that window, and a 3s RestartSec leaves the same hole
+# after a crash (swayidle re-arms and immediately fires timeouts that
+# the seat has already overrun). Notify only once the command
+# systemd-inhibit execs is running, which is after the inhibitor is held.
+Type=notify
+NotifyAccess=all
+ExecStart=/usr/bin/systemd-inhibit --what=idle --mode=block --who=rg-caffeine --why=Block idle sleep while caffeine is enabled /bin/sh -c 'systemd-notify --ready && exec sleep infinity'
 Restart=on-failure
-RestartSec=3
+RestartSec=1
 OOMScoreAdjust=-500
 ManagedOOMPreference=avoid

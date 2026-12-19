@@ -1,0 +1,239 @@
+#!/usr/bin/env bash
+# Checks for the desktop lock, caffeine, and foot regressions.
+set -euo pipefail
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+repo=$(cd -- "$here/../.." && pwd)
+
+fail() {
+    printf 'FAIL: %s\n' "$*" >&2
+    exit 1
+}
+
+unit() {
+    printf '%s\n' "$repo/dot_config/systemd/user/$1"
+}
+
+for name in foot-ms.service foot-subfloat.service; do
+    file=$(unit "$name")
+    rg -q 'WantedBy=sway-session.target' "$file" \
+        || fail "$name is not wanted by the sway session"
+    if rg -q 'WantedBy=default\.target' "$file"; then
+        fail "$name still starts from default.target"
+    fi
+    rg -q 'Slice=desktop-app.slice' "$file" \
+        || fail "$name is not in desktop-app.slice"
+    rg -q 'rg-foot-socket wait' "$file" \
+        || fail "$name does not wait for a live foot socket"
+    rg -q 'ConditionEnvironment=WAYLAND_DISPLAY' "$file" \
+        || fail "$name can start without a Wayland session"
+    rg -q 'PartOf=sway-session.target' "$file" \
+        || fail "$name is not stopped with the sway session"
+done
+
+server=$(unit foot-server.service)
+rg -q 'After=graphical-session.target' "$server" \
+    || fail "foot-server is not ordered after the graphical session"
+if rg -q 'After=graphical\.target$' "$server"; then
+    fail "foot-server still orders after the system graphical.target"
+fi
+rg -q 'RestartSec=1' "$server" \
+    || fail "foot-server restarts without a delay"
+rg -q 'rg-foot-socket reap' "$server" \
+    || fail "foot-server does not drop a stale socket"
+rg -q 'StartLimitBurst=10' "$server" \
+    || fail "foot-server can restart without a burst limit"
+if rg -q '^Slice=desktop-app.slice$' "$server"; then
+    fail "foot-server is inside the client memory slice"
+fi
+
+yazi=$(unit foot-yazi.service)
+rg -q 'rg-foot-socket wait' "$yazi" \
+    || fail "foot-yazi treats a stale socket name as a live server"
+rg -q 'Slice=desktop-app.slice' "$yazi" \
+    || fail "foot-yazi left desktop-app.slice"
+
+caffeine=$(unit rg-caffeine-idle-inhibit.service)
+rg -q '^Type=notify$' "$caffeine" \
+    || fail "caffeine idle inhibit reports ready before the inhibitor exists"
+rg -q '^NotifyAccess=all$' "$caffeine" \
+    || fail "caffeine idle inhibit cannot see the child readiness signal"
+rg -q 'systemd-notify --ready && exec sleep infinity' "$caffeine" \
+    || fail "caffeine idle inhibit sleeps before announcing the inhibitor"
+rg -q '^RestartSec=1$' "$caffeine" \
+    || fail "caffeine idle inhibit keeps a multi-second restart gap"
+
+scratch="$repo/dot_config/sway/conf.d/scratchpads"
+rg -q "swaymsg '\[app_id=\"mS\"\] scratchpad show'" "$scratch" \
+    || fail "main scratchpad criteria is not quoted"
+rg -q "swaymsg '\[app_id=\"subFloat\"\] scratchpad show'" "$scratch" \
+    || fail "secondary scratchpad criteria is not quoted"
+rg -q "swaymsg '\[app_id=\"yazi\"\] scratchpad show'" "$scratch" \
+    || fail "yazi scratchpad criteria is not quoted"
+if rg -n 'exec swaymsg \[app_id=' "$scratch"; then
+    fail "an unquoted swaymsg criteria remains in scratchpads"
+fi
+
+sway_cfg="$repo/dot_config/sway/config.tmpl"
+rg -q '\[ -p "\$WOBSOCK" \]' "$sway_cfg" \
+    || fail "volume feedback tests an unquoted wob socket"
+
+for theme in \
+    "$repo/dot_config/swaylock/config.local" \
+    "$repo/.chezmoiscripts/run_onchange_rg-theme-1-palettes.sh.tmpl"
+do
+    rg -q '^ignore-empty-password$' "$theme" \
+        || fail "missing ignore-empty-password in $theme"
+    if rg -n '^(clock|timestr=|datestr=|fade-in=|grace=|screenshots|effect-)' "$theme"; then
+        fail "unsupported swaylock option remains in $theme"
+    fi
+done
+
+socket="$repo/dot_local/bin/executable_rg-foot-socket"
+test -x "$socket" || fail "rg-foot-socket is not executable"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+python3 - "$tmp/stale.sock" <<'PY'
+import os
+import socket
+import sys
+path = sys.argv[1]
+if os.path.exists(path):
+    os.unlink(path)
+client = socket.socket(socket.AF_UNIX)
+client.bind(path)
+client.close()
+PY
+"$socket" reap "$tmp/stale.sock"
+if [ -e "$tmp/stale.sock" ]; then
+    fail "stale foot socket was not removed"
+fi
+
+python3 - "$tmp/live.sock" <<'PY' &
+import os
+import socket
+import sys
+import time
+path = sys.argv[1]
+if os.path.exists(path):
+    os.unlink(path)
+server = socket.socket(socket.AF_UNIX)
+server.bind(path)
+server.listen(8)
+time.sleep(30)
+PY
+live_pid=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    [ -S "$tmp/live.sock" ] && break
+    sleep 0.05
+done
+[ -S "$tmp/live.sock" ] || fail "live foot socket did not appear"
+"$socket" wait "$tmp/live.sock" 2
+"$socket" reap "$tmp/live.sock"
+if [ ! -S "$tmp/live.sock" ]; then
+    fail "reap removed a live foot socket"
+fi
+kill "$live_pid" 2>/dev/null || true
+wait "$live_pid" 2>/dev/null || true
+if "$socket" wait "$tmp/missing.sock" 1; then
+    fail "wait succeeded for a missing foot socket"
+fi
+
+hibernate="$repo/dot_local/bin/executable_rg-idle-hibernate"
+mkdir -p "$tmp/bin" "$tmp/home" "$tmp/power"
+cat > "$tmp/bin/systemctl" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "$RG_TEST_LOG"
+EOF
+cat > "$tmp/bin/busctl" <<'EOF'
+#!/bin/sh
+if [ -n "${RG_BUSCTL_OUT:-}" ]; then
+    printf '%s\n' "$RG_BUSCTL_OUT"
+    exit 0
+fi
+exit 1
+EOF
+chmod +x "$tmp/bin/"*
+log="$tmp/hibernate.log"
+: > "$log"
+PATH="$tmp/bin:$PATH" HOME="$tmp/home" RG_TEST_LOG="$log" \
+    RG_IDLE_HIBERNATE_POWER_DIR="$tmp/power" \
+    bash "$hibernate"
+if [ -s "$log" ]; then
+    fail "hibernate ran when the inhibitor query failed"
+fi
+: > "$log"
+PATH="$tmp/bin:$PATH" HOME="$tmp/home" RG_TEST_LOG="$log" \
+    RG_IDLE_HIBERNATE_POWER_DIR="$tmp/power" \
+    RG_BUSCTL_OUT='{"type":"a(sssssu)","data":[[["idle","rg-caffeine","why","block",1000,1]]]}' \
+    bash "$hibernate"
+if [ -s "$log" ]; then
+    fail "hibernate ran while a block idle inhibitor was held"
+fi
+: > "$log"
+PATH="$tmp/bin:$PATH" HOME="$tmp/home" RG_TEST_LOG="$log" \
+    RG_IDLE_HIBERNATE_POWER_DIR="$tmp/power" \
+    RG_BUSCTL_OUT='{"type":"a(sssssu)","data":[[]]}' \
+    bash "$hibernate"
+rg -q '^hibernate$' "$log" \
+    || fail "hibernate did not run when no idle inhibitor was held"
+mkdir -p "$tmp/power/AC"
+printf '1\n' > "$tmp/power/AC/online"
+: > "$log"
+PATH="$tmp/bin:$PATH" HOME="$tmp/home" RG_TEST_LOG="$log" \
+    RG_IDLE_HIBERNATE_POWER_DIR="$tmp/power" \
+    RG_BUSCTL_OUT='{"type":"a(sssssu)","data":[[]]}' \
+    bash "$hibernate"
+if [ -s "$log" ]; then
+    fail "hibernate ran while AC power was online"
+fi
+
+fingerprint="$repo/dot_local/bin/executable_rg-lock-fingerprint"
+mkdir -p "$tmp/fp"
+cp /bin/sleep "$tmp/fp/swaylock"
+"$tmp/fp/swaylock" 30 &
+locker=$!
+disown "$locker" 2>/dev/null || true
+[ "$(cat "/proc/$locker/comm")" = "swaylock" ] || fail "test locker comm is not swaylock"
+cat > "$tmp/fp/fprintd-verify" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+cat > "$tmp/fp/logger" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "$RG_FP_LOG"
+EOF
+chmod +x "$tmp/fp/fprintd-verify" "$tmp/fp/logger"
+fp_log="$tmp/fp.log"
+: > "$fp_log"
+PATH="$tmp/fp:$PATH" RG_FP_LOG="$fp_log" RG_LOCK_FP_VERIFY="$tmp/fp/fprintd-verify" \
+    bash "$fingerprint" --once
+rg -q "unlocked swaylock $locker" "$fp_log" \
+    || fail "fingerprint match did not signal the swaylock pid"
+kill "$locker" 2>/dev/null || true
+wait "$locker" 2>/dev/null || true
+
+sleep 30 &
+victim=$!
+disown "$victim" 2>/dev/null || true
+cat > "$tmp/fp/pgrep" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$RG_FP_VICTIM"
+exit 0
+EOF
+chmod +x "$tmp/fp/pgrep"
+: > "$fp_log"
+if PATH="$tmp/fp:$PATH" RG_FP_LOG="$fp_log" RG_FP_VICTIM="$victim" \
+    RG_LOCK_FP_VERIFY="$tmp/fp/fprintd-verify" \
+    bash "$fingerprint" --once
+then
+    fail "fingerprint signaled a process that is not swaylock"
+fi
+if [ -s "$fp_log" ]; then
+    fail "fingerprint logged an unlock for a process that is not swaylock"
+fi
+kill "$victim" 2>/dev/null || true
+wait "$victim" 2>/dev/null || true
+
+printf 'ok\n'

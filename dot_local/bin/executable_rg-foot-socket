@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Managed by chezmoi (dot_local/bin/executable_rg-foot-socket).
+#
+# foot --server binds a filesystem socket and only unlinks it on a clean
+# exit. A crashed server leaves the name behind. Older foot then fails
+# the next bind with EADDRINUSE and the unit restarts in a tight loop.
+# A live listener must be left in place; a name that refuses connections
+# is stale and is removed.
+#
+#   rg-foot-socket reap SOCK
+#   rg-foot-socket wait SOCK [seconds]
+set -eu
+
+usage() {
+    echo "usage: rg-foot-socket wait|reap SOCK [seconds]" >&2
+    exit 2
+}
+
+socket_accepts() {
+    local sock=$1
+    [ -S "$sock" ] || return 1
+    if ! command -v python3 >/dev/null 2>&1; then
+        return 0
+    fi
+    python3 - "$sock" <<'PY'
+import socket
+import sys
+
+path = sys.argv[1]
+client = socket.socket(socket.AF_UNIX)
+client.settimeout(0.2)
+try:
+    client.connect(path)
+except OSError:
+    sys.exit(1)
+finally:
+    client.close()
+PY
+}
+
+[ "$#" -ge 2 ] || usage
+cmd=$1
+sock=$2
+
+case "$cmd" in
+    reap)
+        if [ -S "$sock" ] && ! socket_accepts "$sock"; then
+            rm -f "$sock"
+        fi
+        ;;
+    wait)
+        timeout=${3:-20}
+        case "$timeout" in
+            ''|*[!0-9]*) timeout=20 ;;
+        esac
+        deadline=$((SECONDS + timeout))
+        while [ "$SECONDS" -lt "$deadline" ]; do
+            if socket_accepts "$sock"; then
+                exit 0
+            fi
+            sleep 0.2
+        done
+        echo "foot server socket did not appear after ${timeout}s" >&2
+        exit 1
+        ;;
+    *)
+        usage
+        ;;
+esac

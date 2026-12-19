@@ -22,16 +22,38 @@ verify="${RG_LOCK_FP_VERIFY:-fprintd-verify}"
 once=0
 [ "${1:-}" = "--once" ] && once=1
 
-swaylock_pid() { pgrep -u "$(id -u)" -n -x swaylock 2>/dev/null; }
+swaylock_pid() { pgrep -u "$(id -u)" -n -x swaylock 2>/dev/null || true; }
+
+# SIGUSR1 unlocks swaylock, and it also unlocks whatever now owns a recycled
+# pid. Only signal a process whose comm is still swaylock.
+signal_if_swaylock() {
+    local pid=$1 comm
+    [ -n "$pid" ] || return 1
+    comm=$(cat "/proc/$pid/comm" 2>/dev/null || true)
+    [ "$comm" = "swaylock" ] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    kill -USR1 "$pid" 2>/dev/null
+}
 
 attempt() {
-    local pid="$1" out
+    local pid="$1" out signaled=1 one
     # One verify; fprintd-verify exits 0 only on verify-match.
     if out=$("$verify" 2>&1); then
-        if kill -0 "$pid" 2>/dev/null; then
-            kill -USR1 "$pid" 2>/dev/null && logger -t rg-lock-fingerprint -- "unlocked swaylock $pid by fingerprint" 2>/dev/null
+        if signal_if_swaylock "$pid"; then
+            signaled=0
+            logger -t rg-lock-fingerprint -- "unlocked swaylock $pid by fingerprint" 2>/dev/null || true
         fi
-        return 0
+        while read -r one; do
+            [ -n "$one" ] || continue
+            [ "$one" = "$pid" ] && continue
+            if signal_if_swaylock "$one"; then
+                signaled=0
+                logger -t rg-lock-fingerprint -- "unlocked swaylock $one by fingerprint" 2>/dev/null || true
+            fi
+        done <<EOF
+$(pgrep -u "$(id -u)" -x swaylock 2>/dev/null || true)
+EOF
+        return "$signaled"
     fi
     case "$out" in
         *verify-no-match*|*verify-retry*) return 1 ;;
