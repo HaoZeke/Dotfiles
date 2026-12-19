@@ -76,9 +76,9 @@ require_host() {
 
 latest_run() {
     local latest
-    latest=$(find "$STATE_DIR" -mindepth 2 -maxdepth 2 -name manifest.env -printf '%T@ %p\n' 2>/dev/null |
+    latest=$(find "$STATE_DIR" -mindepth 2 -maxdepth 2 -name manifest.env -printf '%T@\t%p\n' 2>/dev/null |
         sort -nr |
-        awk 'NR == 1 {print $2}')
+        awk 'NR == 1 { sub(/^[^\t]*\t/, ""); print; exit }')
     if [ -z "$latest" ]; then
         die "no run directory; use: rg-bench-matrix new"
     fi
@@ -116,15 +116,15 @@ cmd_new() {
     run_dir="$STATE_DIR/$run_id"
     mkdir -p "$run_dir"
     kernel=$(uname -r)
-    cat >"$run_dir/manifest.env" <<EOF
-RUN_ID='$run_id'
-RUN_DIR='$run_dir'
-HOSTNAME='$(hostname 2>/dev/null || echo unknown)'
-KERNEL='$kernel'
-UNAME='$(uname -a)'
-CREATED_UTC='$ts'
-QUICK='$QUICK'
-EOF
+    {
+        printf 'RUN_ID=%q\n' "$run_id"
+        printf 'RUN_DIR=%q\n' "$run_dir"
+        printf 'HOSTNAME=%q\n' "$(hostname 2>/dev/null || echo unknown)"
+        printf 'KERNEL=%q\n' "$kernel"
+        printf 'UNAME=%q\n' "$(uname -a)"
+        printf 'CREATED_UTC=%q\n' "$ts"
+        printf 'QUICK=%q\n' "$QUICK"
+    } >"$run_dir/manifest.env"
     printf '%s\n' "$run_dir"
 }
 

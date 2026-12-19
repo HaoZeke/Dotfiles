@@ -15,22 +15,22 @@
 # are read, so history written by others goes through untouched.
 set -u
 
+unset LD_PRELOAD LD_AUDIT; for _h in $(compgen -e || true); do case $_h in PROXYCHAINS_*) unset "$_h";; esac; done; unset _h
+
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 remote="${1-}"
 
-# The push list arrives once on standard input; the ljos block below reads
-# the same copy.
-_ljos_in="$(mktemp 2>/dev/null || true)"
-if [ -n "$_ljos_in" ]; then
-    trap 'rm -f "$_ljos_in"' EXIT
-    cat >"$_ljos_in" || true
-fi
+# Fail closed: without this copy the attribution scan does not run.
+_ljos_in="$(mktemp)" || { echo "pre-push: cannot store push list; nothing was pushed." >&2; exit 1; }
+trap 'rm -f "$_ljos_in"' EXIT
+cat >"$_ljos_in" || { echo "pre-push: cannot read push list; nothing was pushed." >&2; exit 1; }
 
 if [ ! -r "$here/commit-msg" ]; then
     echo "pre-push: $here/commit-msg is missing, so messages cannot be checked; nothing was pushed." >&2
     exit 1
 fi
-# shellcheck source=/dev/null
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=private_executable_commit-msg
 . "$here/commit-msg"
 
 me="$(git config user.email 2>/dev/null || true)"
@@ -91,7 +91,7 @@ root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
 [ -f "$root/.ttech-sync.toml" ] || exit 0
 bin=$(command -v tt || true)
 [ -z "$bin" ] && [ -x "$HOME/.local/bin/tt" ] && bin="$HOME/.local/bin/tt"
-cd "$root" || exit 1
+cd -- "$root" || exit 1
 mkdir -p "$root/.ttech-sync"
 
 # The ref lines were read above.

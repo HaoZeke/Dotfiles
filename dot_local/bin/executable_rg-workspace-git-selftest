@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -euo pipefail
+d=$(cd "$(dirname "$0")" && pwd)
+r=$(cd "$d/../.." && pwd)
+t=$(mktemp -d)
+trap 'rm -rf "$t"' EXIT
+fail() { printf 'FAIL %s\n' "$*" >&2; exit 1; }
+mkdir -p "$t/b" "$t/p"
+cat >"$t/b/uname" <<EOF
+#!/bin/sh
+case "\${1:-}" in -r) echo 6;; *) echo "X o'brien'; touch $t/P; echo '";; esac
+EOF
+chmod +x "$t/b/uname"
+q=$(PATH="$t/b:$PATH" RG_BENCH_DIR=$t/q "$d/executable_rg-bench-matrix" new 2>/dev/null)
+PATH="$t/b:$PATH" RG_BENCH_DIR=$t/q "$d/executable_rg-bench-matrix" report "$q" >/dev/null 2>&1 || fail manifest
+test ! -e "$t/P" || fail exec
+vs=$r/dot_config/vale/styles
+vc=$r/dot_config/vale/.vale.ini
+v() { XDG_STATE_HOME=$t/s XDG_DATA_HOME=$t/a RG_VALE_GLOBAL_CONFIG=$vc RG_VALE_STYLES_PATH=$vs "$d/executable_rg-vale-project-vocab" --root "$t/p" "$@"; }
+v accept K >/dev/null
+mkdir -p "$t/a/vale/styles/config/Z"
+echo k >"$t/a/vale/styles/config/Z/f"
+sqlite3 "$t/s/rg-vale-vocab/registry.sqlite" "INSERT INTO projects (hash,slug,vocab,root,hash_source) VALUES ('deadbeefdead','e','../Z','/no','x');"
+v prune >/dev/null
+test -f "$t/a/vale/styles/config/Z/f" || fail prune
+awk 'NR>1 && $0 !~ /^\{\{- end/' "$d/executable_tt-mirror.tmpl" >"$t/m"
+chmod +x "$t/m"
+mkdir -p "$t/h/.config/ttech"
+ln -s "$t/stolen" "$t/h/.config/ttech/mirror-ro"
+set +e; HOME=$t/h "$t/m" >/dev/null 2>&1; c=$?; set -e
+test "$c" = 75 && test ! -e "$t/stolen" || fail symlink
+mkdir -p "$t/k" "$t/f"
+cp "$r/dot_config/git/hooks/private_executable_pre-push" "$t/k/pre-push"
+cp "$r/dot_config/git/hooks/private_executable_commit-msg" "$t/k/commit-msg"
+chmod +x "$t/k/pre-push"
+printf '#!/bin/sh\nexit 1\n' >"$t/f/mktemp"
+chmod +x "$t/f/mktemp"
+if PATH="$t/f:$PATH" "$t/k/pre-push" origin </dev/null >"$t/o" 2>"$t/e"; then fail open; fi
+grep -q 'nothing was pushed' "$t/e" || fail silent
+printf 'ok 4\n'

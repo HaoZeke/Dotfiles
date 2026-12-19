@@ -5,16 +5,30 @@
 # The read-only prefix key lives in a 0600 file. pass is only the seed for
 # that file, and only while the agent cache is warm.
 set -euo pipefail
+unset LD_PRELOAD LD_AUDIT; for _h in $(compgen -e || true); do case $_h in PROXYCHAINS_*) unset "$_h";; esac; done; unset _h
 cred=${TT_MIRROR_CRED:-$HOME/.config/ttech/mirror-ro}
+if [ -L "$cred" ]; then
+    printf '%(%F %T)T tt-mirror: refusing symlink credential path\n' -1 >&2
+    exit 75
+fi
 if [ ! -f "$cred" ]; then
     if ! entry=$(timeout 15 pass show turtletech/backblaze/tardigrade-mirror-ro </dev/null 2>/dev/null); then
         printf '%(%F %T)T tt-mirror: mirror key file absent and key store locked; skipped until the next slot\n' -1 >&2
         exit 75
     fi
-    mkdir -p -- "$(dirname -- "$cred")"
+    cred_dir=$(dirname -- "$cred")
+    mkdir -p -- "$cred_dir"
     umask 077
-    printf '%s\n' "$entry" >"$cred"
-    chmod 600 "$cred"
+    cred_tmp=$(mktemp "$cred_dir/.mirror-ro.XXXXXX")
+    # shellcheck disable=SC2064
+    trap "rm -f -- $(printf '%q' "$cred_tmp")" EXIT
+    printf '%s\n' "$entry" >"$cred_tmp"
+    chmod 600 "$cred_tmp"
+    if ! mv -n -- "$cred_tmp" "$cred"; then
+        rm -f -- "$cred_tmp"
+        printf '%(%F %T)T tt-mirror: credential path appeared during write; skipped\n' -1 >&2
+        exit 75
+    fi
     unset entry
 fi
 key=$(sed -n '1p' "$cred")
@@ -23,7 +37,7 @@ bucket=$(awk '/^bucket:/{print $2; exit}' "$cred")
 prefix=$(awk '/^prefix:/{print $2; exit}' "$cred")
 dest=${TT_MIRROR_DIR:-$HOME/Backups/tardigrade/${prefix%/}}
 export RCLONE_CONFIG_TTMIRROR_TYPE=b2 RCLONE_CONFIG_TTMIRROR_ACCOUNT="$kid" RCLONE_CONFIG_TTMIRROR_KEY="$key"
-mkdir -p "$dest"
+mkdir -p -- "$dest"
 printf '%(%F %T)T tt-mirror: %s/%s -> %s\n' -1 "$bucket" "$prefix" "$dest"
 rclone copy --transfers 8 --checkers 8 --stats 5m --stats-one-line "ttmirror:$bucket/${prefix%/}/tardigrade" "$dest/tardigrade"
 printf '%(%F %T)T tt-mirror: done, %s objects\n' -1 "$(find "$dest/tardigrade" -type f | wc -l)"

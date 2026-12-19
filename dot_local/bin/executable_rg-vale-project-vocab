@@ -354,12 +354,21 @@ materialize_terms() {
 }
 
 cleanup_data_vocab_dir() {
-    local target_dir=$1
-    [ -n "$target_dir" ] && [ -d "$target_dir" ] || return 0
+    local target_dir=$1 root_real target_real rel
+    [ -n "$target_dir" ] && [ -d "$target_dir" ] && [ ! -L "$target_dir" ] || return 0
+    [ -d "$data_vocab_root" ] || return 0
+    root_real=$(cd -- "$data_vocab_root" && pwd -P) || return 0
+    target_real=$(cd -- "$target_dir" && pwd -P) || return 0
+    [ "$target_real" = "$root_real" ] && return 0
+    rel=${target_real#"$root_real"/}
+    [ "$rel" = "$target_real" ] && return 0
+    case "$rel" in
+        */*) return 0 ;;
+    esac
     if command -v rtrash >/dev/null 2>&1; then
-        rtrash -rf "$target_dir" >/dev/null 2>&1 || rm -rf "$target_dir"
+        rtrash -rf -- "$target_dir" >/dev/null 2>&1 || rm -rf -- "$target_dir"
     else
-        rm -rf "$target_dir"
+        rm -rf -- "$target_dir"
     fi
 }
 
