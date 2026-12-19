@@ -16,9 +16,10 @@ alert() {
     logger -t rg-gmail-sync -- "$1"
 }
 
-# The braces keep 2>/dev/null on the open alone; on a bare exec it would
-# silence stderr for the rest of the run.
-{ exec 9>"$LOCK"; } 2>/dev/null || exit 0
+if ! { exec 9>"$LOCK"; } 2>/dev/null; then
+    alert "cannot open lock $LOCK; not syncing"
+    exit 1
+fi
 flock -n 9 || { echo "another run holds the lock; skipping"; exit 0; }
 
 failed=()
@@ -36,12 +37,22 @@ for cfg in "$STORES"/*/.gmailieer.json; do
     # waits; it never falls back to a direct connection.
     run=("$GMI" sync)
     if [ -e "$store/.proxychains" ]; then
-        pconf="$(head -n 1 "$store/.proxychains")"
+        pconf="$(head -n 1 -- "$store/.proxychains" 2>/dev/null || true)"
         pconf="${pconf/#\~/$HOME}"
-        door="$(awk '/^\[ProxyList\]/{f=1;next} f&&NF>=3{print $2":"$3; exit}' "$pconf" 2>/dev/null)"
-        if [ -z "$door" ] || ! timeout 5 bash -c "exec 3<>/dev/tcp/${door%:*}/${door#*:}" 2>/dev/null; then
+        case $pconf in ''|-*) pconf= ;; esac
+        door=""
+        if [ -f "$pconf" ]; then
+            door="$(awk '/^\[ProxyList\]/{f=1;next} f&&NF>=3{print $2":"$3; exit}' "$pconf" 2>/dev/null || true)"
+        fi
+        door_host="${door%%:*}"
+        door_port="${door##*:}"
+        case "$door_port" in
+            ''|*[!0-9]*) door_port="" ;;
+        esac
+        if [ -z "$door_host" ] || [ -z "$door_port" ] \
+            || ! timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$door_host" "$door_port" 2>/dev/null; then
             failed+=("$name")
-            alert "$name: proxy ${door:-unset} unreachable; not syncing without it"
+            alert "$name: proxy ${door_host:-unset}:${door_port:-unset} unreachable; not syncing without it"
             continue
         fi
         run=(proxychains4 -q -f "$pconf" "$GMI" sync)
@@ -54,7 +65,10 @@ for cfg in "$STORES"/*/.gmailieer.json; do
     fi
 done
 
-notmuch new
+if ! notmuch new; then
+    alert "notmuch new failed"
+    exit 1
+fi
 
 if [ "${#failed[@]}" -gt 0 ]; then
     echo "failed: ${failed[*]}"
