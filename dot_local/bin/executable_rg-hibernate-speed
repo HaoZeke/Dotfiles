@@ -31,13 +31,17 @@ set -euo pipefail
 tmpfiles="${RG_HIBERNATE_SPEED_TMPFILES:-/etc/tmpfiles.d/rg-hibernate-speed.conf}"
 param="${RG_HIBERNATE_SPEED_PARAM:-/sys/module/hibernate/parameters/compressor}"
 want="${RG_HIBERNATE_SPEED_COMPRESSOR:-lz4}"
+cmdline_file=${RG_HIBERNATE_CMDLINE:-/proc/cmdline}
+meminfo_file=${RG_HIBERNATE_MEMINFO:-/proc/meminfo}
+swaps_file=${RG_HIBERNATE_SWAPS:-/proc/swaps}
+image_size_file=${RG_HIBERNATE_IMAGE_SIZE:-/sys/power/image_size}
 
 die() { echo "rg-hibernate-speed: $*" >&2; exit 1; }
 
 # The mapper device hibernation resumes from, by name.
 resume_mapper() {
     local dev
-    dev="$(tr ' ' '\n' </proc/cmdline | sed -n 's|^resume=/dev/mapper/||p' | head -1)"
+    dev="$(tr ' ' '\n' <"$cmdline_file" | sed -n 's|^resume=/dev/mapper/||p' | head -1 || true)"
     [ -n "$dev" ] || die "no resume=/dev/mapper/NAME on the kernel command line"
     printf '%s\n' "$dev"
 }
@@ -50,25 +54,32 @@ resume_mapper() {
 # this log (a "Wrote"/"Read" line shows up only for a cycle that failed and
 # fell back before powering off).
 last_hibernation() {
-    local log entry alloc pages rates
+    local log entry alloc pages rates page_size
+    # grep exits 1 when a cycle has no Wrote/Read or pages line.
+    set +o pipefail
     printf 'last hibernation (kernel log):\n'
     log="$(journalctl -k --no-pager -q -o short-iso 2>/dev/null \
-        | grep -E 'PM: hibernation: (hibernation entry|Allocated [0-9]+ kbytes|Normal pages needed|(Wrote|Read) [0-9]+ kbytes)')"
+        | grep -E 'PM: hibernation: (hibernation entry|Allocated [0-9]+ kbytes|Normal pages needed|(Wrote|Read) [0-9]+ kbytes)' || true)"
     entry="$(printf '%s\n' "$log" | grep 'hibernation entry' | tail -1 | cut -d' ' -f1)"
     if [ -z "$entry" ]; then
         printf '  none in the retained kernel log\n'
+        set -o pipefail
         return 0
     fi
     alloc="$(printf '%s\n' "$log" | grep 'Allocated' | tail -1 | sed -E 's/.*Allocated ([0-9]+) kbytes in ([0-9.]+) seconds \(([0-9.]+) MB\/s\).*/\1 \2 \3/')"
-    pages="$(printf '%s\n' "$log" | grep 'Normal pages needed' | tail -1 | sed -E 's/.*needed: ([0-9]+) .*/\1/')"
+    pages="$(printf '%s\n' "$log" | grep 'Normal pages needed' | tail -1 | sed -E 's/.*needed: ([0-9]+).*/\1/')"
     printf '  entered:            %s\n' "$entry"
     if [ -n "$alloc" ]; then
         # shellcheck disable=SC2086
         set -- $alloc
         printf '  making room:        %s s for %s MiB (%s MB/s)\n' "$2" "$(($1 / 1024))" "$3"
     fi
-    [ -n "$pages" ] && printf '  image before compression: %s MiB\n' "$((pages * 4 / 1024))"
+    if [[ $pages =~ ^[0-9]+$ ]]; then
+        page_size=${RG_HIBERNATE_PAGE_SIZE:-$(getconf PAGE_SIZE 2>/dev/null || echo 4096)}
+        printf '  image before compression: %s MiB\n' "$((pages * page_size / 1048576))"
+    fi
     rates="$(printf '%s\n' "$log" | grep -E '(Wrote|Read) [0-9]+ kbytes' | tail -2 | sed 's/^/  /')"
+    set -o pipefail
     if [ -n "$rates" ]; then
         printf '%s\n' "$rates"
     else
@@ -83,16 +94,21 @@ last_hibernation() {
 # it too, so a loaded machine can lose the ability to hibernate at all.
 hibernate_room() {
     local can active_kb free_kb=0 resume_dev name size used _rest
+    set +o pipefail
     can="$(busctl call org.freedesktop.login1 /org/freedesktop/login1 \
         org.freedesktop.login1.Manager CanHibernate 2>/dev/null | awk '{gsub(/"/,"",$2); print $2}')"
-    active_kb="$(awk '/^Active:/{print $2}' /proc/meminfo)"
+    active_kb="$(awk '/^Active:/{print $2; exit}' "$meminfo_file" 2>/dev/null || true)"
+    [[ $active_kb =~ ^[0-9]+$ ]] || active_kb=0
     while read -r name _rest size used _rest; do
         case "$name" in
         /dev/zram*|Filename) continue ;;
         esac
+        [[ $size =~ ^[0-9]+$ && $used =~ ^[0-9]+$ ]] || continue
+        [ "$size" -ge "$used" ] || continue
         free_kb=$((free_kb + size - used))
         resume_dev="$name"
-    done </proc/swaps
+    done <"$swaps_file"
+    set -o pipefail
     printf 'hibernate possible now: %s\n' "${can:-unknown}"
     printf 'image swap free:        %s MiB on %s (active memory %s MiB)\n' \
         "$((free_kb / 1024))" "${resume_dev:-no disk swap}" "$((active_kb / 1024))"
@@ -107,7 +123,7 @@ status() {
     printf 'compressor (running):   %s\n' "$(cat "$param" 2>/dev/null || echo unknown)"
     printf 'compressor (at boot):   %s\n' \
         "$(sed -n 's|^w .*/compressor .* \([a-z0-9]*\)$|\1|p' "$tmpfiles" 2>/dev/null | head -1 | grep . || echo 'kernel default')"
-    printf 'image_size target:      %s MiB\n' "$(( $(cat /sys/power/image_size) / 1048576 ))"
+    printf 'image_size target:      %s MiB\n' "$(( $(tr -d '[:space:]' <"$image_size_file" 2>/dev/null || echo 0) / 1048576 ))"
     if [ "$(id -u)" = "0" ]; then
         flags="$(cryptsetup status "$name" 2>/dev/null | sed -n 's/^ *flags: *//p')"
         printf 'dm-crypt flags (%s): %s\n' "$name" "${flags:-none}"

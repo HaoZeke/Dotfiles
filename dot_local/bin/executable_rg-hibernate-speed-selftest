@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+d=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+s=$d/executable_rg-hibernate-speed
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+mkdir "$t/b"
+printf '#!/bin/sh\ncat "$J"\n' >"$t/b/journalctl"
+printf '#!/bin/sh\necho '\''s "no"'\''\n' >"$t/b/busctl"
+chmod +x "$t/b/journalctl" "$t/b/busctl"
+printf 'resume=/dev/mapper/cryptswap\n' >"$t/c"
+printf 'lz4\n' >"$t/p"
+printf '3145728\n' >"$t/i"
+printf 'x\n' >"$t/e"
+printf '%s\n' 'T h k: PM: hibernation: hibernation entry' \
+ 'T h k: PM: hibernation: Allocated 1024 kbytes in 1.00 seconds (1.00 MB/s)' \
+ 'T h k: PM: hibernation: Normal pages needed: 256' >"$t/y"
+go() {
+  J=$1 PATH=$t/b:$PATH RG_HIBERNATE_CMDLINE=$t/c RG_HIBERNATE_SPEED_PARAM=$t/p \
+  RG_HIBERNATE_SPEED_TMPFILES=$t/z RG_HIBERNATE_IMAGE_SIZE=$t/i \
+  RG_HIBERNATE_PAGE_SIZE=${2:-4096} "$s" status
+}
+go "$t/e" >"$t/o" || fail "empty journal"
+grep -q '3 MiB' "$t/o" || fail "image_size"
+grep -q 'none in the retained kernel log' "$t/o" || fail "empty text"
+go "$t/y" >"$t/o" || fail "no rate"
+grep -q 'compression: 1 MiB' "$t/o" || fail "4k pages"
+go "$t/y" 16384 >"$t/o" || fail "16k pages"
+grep -q 'compression: 4 MiB' "$t/o" || fail "page size"
+printf ok\\n

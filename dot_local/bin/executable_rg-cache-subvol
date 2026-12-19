@@ -26,16 +26,34 @@ CACHES=(
 log() { printf 'rg-cache-subvol: %s\n' "$*"; }
 die() { printf 'rg-cache-subvol: %s\n' "$*" >&2; exit 1; }
 
-command -v btrfs >/dev/null || die "btrfs-progs not installed"
-[[ $(findmnt -no FSTYPE --target "$HOME") == btrfs ]] || die "$HOME is not btrfs"
-
 is_subvol() {
   [[ -d $1 ]] && [[ $(stat -c %i "$1") -eq 256 ]]
 }
 
 busy() {
-  readlink /proc/[0-9]*/cwd /proc/[0-9]*/fd/* 2>/dev/null | grep -qF -- "$1"
+  local target=$1 pid fd link
+  [ -n "$target" ] || return 1
+  shopt -s nullglob
+  for pid in /proc/[0-9]*; do
+    link=$(readlink "$pid/cwd" 2>/dev/null || true)
+    link=${link% (deleted)}
+    case "$link" in "$target"|"$target"/*) shopt -u nullglob; return 0 ;; esac
+    for fd in "$pid"/fd/*; do
+      link=$(readlink "$fd" 2>/dev/null || true)
+      link=${link% (deleted)}
+      case "$link" in "$target"|"$target"/*) shopt -u nullglob; return 0 ;; esac
+    done
+  done
+  shopt -u nullglob
+  return 1
 }
+
+if [[ ${BASH_SOURCE[0]} != "$0" ]]; then
+  return 0 2>/dev/null || true
+fi
+
+command -v btrfs >/dev/null || die "btrfs-progs not installed"
+[[ $(findmnt -no FSTYPE --target "$HOME") == btrfs ]] || die "$HOME is not btrfs"
 
 for cache in "${CACHES[@]}"; do
   [[ -e $cache ]] || { log "skip $cache (absent)"; continue; }
