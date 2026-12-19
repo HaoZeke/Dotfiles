@@ -15,9 +15,10 @@ fi
 [ -f "$guard" ] || { printf 'FAIL: missing %s\n' "$guard" >&2; exit 1; }
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/rg-health-guard-selftest.XXXXXX")"
-trap 'rm -rf -- "$tmp"' EXIT
+trap 'rtrash put -rf -- "$tmp"' EXIT
+py=(uv run --offline --no-project python)
 
-human_out="$(XDG_RUNTIME_DIR="$tmp" python3 "$guard" status)"
+human_out="$(XDG_RUNTIME_DIR="$tmp" "${py[@]}" "$guard" status)"
 case "$human_out" in
     *"NoneC"*|*"None MiB"*|*"NoneMHz"*)
         printf 'FAIL: unformatted None in human output:\n%s\n' "$human_out" >&2
@@ -27,9 +28,12 @@ esac
 printf '%s\n' "$human_out" | rg -q '^thermal : CPU ' || { printf 'FAIL: missing thermal row\n' >&2; exit 1; }
 printf '%s\n' "$human_out" | rg -q '^storage : / ' || { printf 'FAIL: missing storage row\n' >&2; exit 1; }
 
-json_out="$(XDG_RUNTIME_DIR="$tmp" python3 "$guard" status --json)"
-python3 - "$json_out" <<'PY'
+json_out="$(XDG_RUNTIME_DIR="$tmp" "${py[@]}" "$guard" status --json)"
+"${py[@]}" - "$json_out" "$guard" <<'PY'
 import json, sys
+import runpy
+import subprocess
+from unittest.mock import patch
 
 data = json.loads(sys.argv[1])
 for key in ("ts", "thermal", "power", "load", "storage", "services", "warnings", "actions"):
@@ -38,6 +42,67 @@ assert "_rapl_uj" not in data["thermal"], "internal _rapl_uj leaked into JSON ou
 assert "_dir_sizes_at" not in data["storage"], "internal _dir_sizes_at leaked into JSON output"
 assert data["storage"]["root_total_gib"] > 0, "root_total_gib must be positive"
 assert data["load"]["mem_total_gib"] > 0, "mem_total_gib must be positive"
+assert "btrfs" in data["storage"]
+
+guard = runpy.run_path(sys.argv[2])
+probe = guard["read_btrfs_root"]
+gib = 1024**3
+mount = "btrfs 00000000-0000-0000-0000-000000000001\n"
+usage = "    Device unallocated:\t1052672\n    Free (estimated): 559419523072\n"
+values = dict(total_bytes=32*gib, bytes_used=round(0.9824*32*gib), bytes_pinned=0,
+              bytes_reserved=0, bytes_may_use=0, bytes_readonly=0, bytes_zone_unusable=0)
+
+def sample(root=mount, report=usage):
+    def run(argv, **kwargs):
+        assert kwargs["timeout"] <= 3 and kwargs["env"]["LC_ALL"] == "C"
+        if argv == ("findmnt", "-n", "-o", "FSTYPE,UUID", "--target", "/"):
+            return subprocess.CompletedProcess(argv, 0, root)
+        assert argv == ("btrfs", "filesystem", "usage", "-b", "/")
+        if report is None:
+            raise subprocess.TimeoutExpired(argv, 3)
+        return subprocess.CompletedProcess(argv, 0, report)
+
+    def read(path):
+        assert str(path.parent) == f"/sys/fs/btrfs/{mount.split()[1]}/allocation/metadata"
+        return str(values.get(path.name, ""))
+
+    with patch("subprocess.run", run), patch.dict(probe.__globals__, read_text=read):
+        return probe()
+
+assert sample("ext4 other") is None
+assert "error" in sample("btrfs ../wrong")
+pressure = sample()
+assert pressure["alert"] == "critical"
+assert pressure["device_unallocated_bytes"] == 1052672
+assert sample(report=None)["device_unallocated_bytes"] is None
+assert sample(report="Device unallocated: 4294967296")["alert"] == "normal"
+values["bytes_used"] = 22*gib
+assert sample()["alert"] is None
+values.update(bytes_may_use=4*gib, bytes_pinned=2*gib, bytes_reserved=2*gib)
+assert sample()["metadata_headroom_bytes"] == 2*gib and sample()["alert"] == "normal"
+values["bytes_readonly"] = 3*gib
+assert sample()["metadata_headroom_bytes"] == 0
+del values["bytes_reserved"]
+assert "error" in sample()
+
+# No real mitigation or desktop notifications are allowed in a synthetic run.
+data["storage"].update(btrfs=pressure, root_free_gib=521, drop_10m_gib=0, _dir_sizes_at=0)
+data["thermal"].update(cpu_c=51, nvme_c=35, max_fan_rpm=1500, _rapl_uj=0)
+data["load"].update(load1=1, mem_avail_gib=12)
+data["power"].update(rg_profile="default", hwp_dynamic_boost=0)
+data["services"].update(failed_system=[], failed_user=[])
+evaluate = guard["evaluate_and_act"]
+with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+     patch("subprocess.run") as run, patch("shutil.which", return_value=None):
+    warnings, actions, _ = evaluate(data, {}, False)
+    assert not actions and any("metadata headroom" in warning for warning in warnings)
+    run.assert_not_called()
+    _, actions, state = evaluate(data, {}, True)
+    assert not actions and run.call_count == 1
+    assert run.call_args.args[0][0] == "systemd-cat"
+    assert "btrfs-metadata-critical" in run.call_args.kwargs["input"]
+    evaluate(data, state, True)
+    assert run.call_count == 1
 PY
 
 printf 'ok\n'
