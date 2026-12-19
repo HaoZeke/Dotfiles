@@ -1,0 +1,386 @@
+#!/usr/bin/env bash
+# Managed by chezmoi (dot_local/bin/executable_rg-vivaldi-activate-selftest).
+#
+# Offline checks for windowless Vivaldi activation. Slack and Grok --app
+# launches must not gain about:blank. Existing fail " assertions in other
+# selftests are not modified by this file.
+
+set -euo pipefail
+
+if [ $# -gt 1 ]; then
+    printf 'usage: rg-vivaldi-activate-selftest [source-dir]\n' >&2
+    exit 2
+fi
+
+here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+if [ $# -eq 1 ]; then
+    REPO="$1"
+else
+    REPO="$(cd -- "$here/../.." && pwd)"
+fi
+
+fail() {
+    printf 'FAIL: %s\n' "$*" >&2
+    exit 1
+}
+
+SCRIPT="$REPO/dot_local/bin/executable_rg-vivaldi-activate"
+LAUNCHER="$REPO/dot_local/bin/executable_browser-launcher"
+DESKTOP="$REPO/dot_local/share/applications/vivaldi-wayland.desktop"
+SYMLINK="$REPO/dot_local/bin/symlink_vivaldi-stable"
+SURF_SELFTEST="$REPO/dot_local/bin/executable_rg-vivaldi-surf-bypass-selftest"
+
+[ -r "$SCRIPT" ] || fail "missing rg-vivaldi-activate"
+[ -r "$LAUNCHER" ] || fail "missing browser-launcher"
+[ -r "$DESKTOP" ] || fail "missing normal Vivaldi desktop entry"
+[ -r "$SYMLINK" ] || fail "missing vivaldi-stable symlink source"
+[ -r "$SURF_SELFTEST" ] || fail "missing vivaldi surf bypass selftest"
+
+# The surf-bypass selftest has no fail " assertions. Keep that file intact.
+surf_fail_n=$(grep -c 'fail "' "$SURF_SELFTEST" || true)
+[ "$surf_fail_n" -eq 0 ] || fail "vivaldi surf bypass selftest fail \" count changed: $surf_fail_n"
+
+plan() {
+    # shellcheck disable=SC2094
+    bash "$SCRIPT" --dry-run "$@"
+}
+
+field() {
+    local text="$1" key="$2" line
+    line=$(printf '%s\n' "$text" | grep -E "^${key}=" | head -n 1)
+    printf '%s\n' "${line#*=}"
+}
+
+args_of() {
+    local text="$1" line value joined=""
+    while IFS= read -r line; do
+        case "$line" in
+            arg=*)
+                value=${line#arg=}
+                if [ -n "$joined" ]; then
+                    joined+=" $value"
+                else
+                    joined=$value
+                fi
+                ;;
+        esac
+    done <<EOF
+$text
+EOF
+    printf '%s\n' "$joined"
+}
+
+assert_eq() {
+    local got="$1" want="$2" label="$3"
+    [ "$got" = "$want" ] || fail "$label: got [$got] want [$want]"
+}
+
+assert_args_have() {
+    local args="$1" needle="$2" label="$3"
+    case " $args " in
+        *" $needle "*) ;;
+        *) fail "$label: args missing $needle: $args" ;;
+    esac
+}
+
+assert_args_lack() {
+    local args="$1" needle="$2" label="$3"
+    case " $args " in
+        *" $needle "*) fail "$label: args unexpectedly contain $needle: $args" ;;
+    esac
+}
+
+count_word() {
+    local args="$1" needle="$2"
+    printf '%s\n' "$args" | tr ' ' '\n' | grep -c -x -F -- "$needle" || true
+}
+
+checks=0
+ok() {
+    checks=$((checks + 1))
+    printf 'ok   %s\n' "$1"
+}
+
+out=$(plan --window-state windowless)
+assert_eq "$(field "$out" window_state)" windowless "windowless state"
+assert_eq "$(field "$out" persona)" direct "windowless persona"
+assert_eq "$(field "$out" app)" 0 "windowless app bit"
+assert_eq "$(field "$out" inject_blank)" 1 "windowless inject_blank"
+assert_eq "$(field "$out" slice)" browser.slice "windowless slice"
+args=$(args_of "$out")
+assert_args_have "$args" --new-window "windowless normal needs --new-window"
+assert_args_have "$args" about:blank "windowless normal needs about:blank"
+assert_args_have "$args" --enable-features=UseOzonePlatform,WaylandWindowDecorations "windowless wayland features"
+assert_args_have "$args" --ozone-platform=wayland "windowless ozone platform"
+assert_args_have "$args" --ozone-platform-hint=auto "windowless ozone hint"
+assert_eq "$(count_word "$args" --new-window)" 1 "windowless --new-window once"
+assert_eq "$(count_word "$args" --enable-features=UseOzonePlatform,WaylandWindowDecorations)" 1 "enable-features once"
+case "$args" in
+    *about:blank) ;;
+    *) fail "about:blank must be the final argument: $args" ;;
+esac
+ok "windowless direct launch maps a window with about:blank"
+
+out=$(plan --window-state windowless https://example.com)
+assert_eq "$(field "$out" inject_blank)" 0 "url launch inject_blank"
+args=$(args_of "$out")
+assert_args_have "$args" --new-window "url launch --new-window"
+assert_args_have "$args" https://example.com "url launch keeps the url"
+assert_args_lack "$args" about:blank "url launch has no blank tab"
+ok "windowless launch with a URL does not add about:blank"
+
+out=$(plan --window-state mapped)
+assert_eq "$(field "$out" inject_blank)" 0 "mapped inject_blank"
+args=$(args_of "$out")
+assert_args_have "$args" --new-window "mapped still requests --new-window"
+assert_args_lack "$args" about:blank "mapped launch has no about:blank"
+ok "mapped singleton does not gain about:blank"
+
+out=$(plan --window-state absent)
+assert_eq "$(field "$out" inject_blank)" 0 "absent inject_blank"
+args=$(args_of "$out")
+assert_args_have "$args" --new-window "absent launch requests --new-window"
+assert_args_lack "$args" about:blank "absent launch has no about:blank"
+ok "absent singleton does not force about:blank"
+
+out=$(plan --window-state windowless -- --app=https://app.slack.com)
+assert_eq "$(field "$out" app)" 1 "slack app bit"
+assert_eq "$(field "$out" inject_blank)" 0 "slack inject_blank"
+assert_eq "$(field "$out" inject_new_window)" 0 "slack inject_new_window"
+args=$(args_of "$out")
+assert_args_have "$args" --app=https://app.slack.com "slack app url preserved"
+assert_args_lack "$args" about:blank "slack --app has no blank tab"
+assert_args_lack "$args" --new-window "slack --app has no --new-window"
+ok "Slack --app= launch does not gain a blank tab"
+
+out=$(plan --window-state windowless -- --app=https://grok.com)
+assert_eq "$(field "$out" app)" 1 "grok app bit"
+assert_eq "$(field "$out" inject_blank)" 0 "grok inject_blank"
+args=$(args_of "$out")
+assert_args_have "$args" --app=https://grok.com "grok app url preserved"
+assert_args_lack "$args" about:blank "grok --app has no blank tab"
+assert_args_lack "$args" --new-window "grok --app has no --new-window"
+ok "Grok --app= launch does not gain a blank tab"
+
+out=$(plan --window-state windowless -- --app https://grok.com/chat)
+assert_eq "$(field "$out" app)" 1 "split --app bit"
+assert_eq "$(field "$out" inject_blank)" 0 "split --app inject_blank"
+args=$(args_of "$out")
+assert_args_have "$args" --app "split --app flag"
+assert_args_have "$args" https://grok.com/chat "split --app url"
+assert_args_lack "$args" about:blank "split --app has no blank tab"
+ok "split --app URL launch does not gain a blank tab"
+
+desktop_args='--new-window --enable-features=UseOzonePlatform,WaylandWindowDecorations --ozone-platform=wayland --ozone-platform-hint=auto'
+# shellcheck disable=SC2086
+out=$(plan --window-state windowless $desktop_args)
+args=$(args_of "$out")
+assert_eq "$(field "$out" inject_blank)" 1 "desktop flag windowless blank"
+assert_eq "$(field "$out" inject_new_window)" 0 "desktop already passed --new-window"
+assert_eq "$(count_word "$args" --new-window)" 1 "desktop --new-window not duplicated"
+assert_eq "$(count_word "$args" --enable-features=UseOzonePlatform,WaylandWindowDecorations)" 1 "desktop enable-features not duplicated"
+assert_args_have "$args" about:blank "desktop windowless still gets about:blank"
+ok "normal desktop flags stay singular and still map a windowless singleton"
+
+# shellcheck disable=SC2086
+out=$(plan --window-state windowless $desktop_args https://example.com/path)
+args=$(args_of "$out")
+assert_eq "$(field "$out" inject_blank)" 0 "desktop url inject_blank"
+assert_args_have "$args" https://example.com/path "desktop url preserved"
+assert_args_lack "$args" about:blank "desktop url has no blank tab"
+ok "normal desktop URL launch does not add about:blank"
+
+profile_bin="$(mktemp)"
+printf '#!/bin/sh\nprintf "profile %%s\\n" "$*"\n' >"$profile_bin"
+chmod 755 "$profile_bin"
+trap 'rm -f "$profile_bin"' EXIT
+
+out=$(RG_LIVINGSTON_PROFILE="$profile_bin" plan --persona livingston --window-state windowless vivaldi)
+assert_eq "$(field "$out" persona)" livingston "livingston persona"
+assert_eq "$(field "$out" target)" vivaldi "livingston target"
+assert_eq "$(field "$out" delegate)" "$profile_bin" "livingston delegate"
+assert_eq "$(field "$out" inject_blank)" 1 "livingston windowless blank"
+args=$(args_of "$out")
+assert_eq "$args" "vivaldi --new-window about:blank" "livingston windowless argv"
+ok "Livingston vivaldi activation maps a windowless singleton"
+
+out=$(RG_LIVINGSTON_PROFILE="$profile_bin" plan --persona livingston --window-state windowless vivaldi https://example.com)
+args=$(args_of "$out")
+assert_eq "$(field "$out" inject_blank)" 0 "livingston url inject_blank"
+assert_eq "$args" "vivaldi --new-window https://example.com" "livingston url argv"
+ok "Livingston URL launch does not add about:blank"
+
+out=$(RG_LIVINGSTON_PROFILE="$profile_bin" plan --persona livingston --window-state windowless vivaldi --app=https://app.slack.com)
+assert_eq "$(field "$out" app)" 1 "livingston slack-via-vivaldi app"
+assert_eq "$(field "$out" inject_blank)" 0 "livingston slack-via-vivaldi blank"
+args=$(args_of "$out")
+assert_args_have "$args" --app=https://app.slack.com "livingston slack app url"
+assert_args_lack "$args" about:blank "livingston slack app has no blank tab"
+assert_args_lack "$args" --new-window "livingston slack app has no --new-window"
+ok "Livingston Vivaldi --app=Slack does not gain a blank tab"
+
+out=$(RG_LIVINGSTON_PROFILE="$profile_bin" plan --persona livingston --window-state windowless vivaldi --app=https://grok.com)
+assert_eq "$(field "$out" inject_blank)" 0 "livingston grok-via-vivaldi blank"
+args=$(args_of "$out")
+assert_args_have "$args" --app=https://grok.com "livingston grok app url"
+assert_args_lack "$args" about:blank "livingston grok app has no blank tab"
+ok "Livingston Vivaldi --app=Grok does not gain a blank tab"
+
+out=$(RG_LIVINGSTON_PROFILE="$profile_bin" plan --persona livingston --window-state windowless slack)
+assert_eq "$(field "$out" target)" slack "slack target"
+assert_eq "$(field "$out" app)" 1 "slack target is an app launch"
+assert_eq "$(field "$out" inject_blank)" 0 "slack target inject_blank"
+args=$(args_of "$out")
+assert_eq "$args" slack "slack target argv is the profile command"
+ok "Livingston slack command is not given about:blank"
+
+out=$(RG_LIVINGSTON_PROFILE="$profile_bin" plan --persona livingston --window-state windowless grok)
+assert_eq "$(field "$out" target)" grok "grok target"
+assert_eq "$(field "$out" inject_blank)" 0 "grok target inject_blank"
+args=$(args_of "$out")
+assert_eq "$args" grok "grok target argv is the profile command"
+ok "Livingston grok command is not given about:blank"
+
+out=$(RG_LIVINGSTON_PROFILE="$profile_bin" plan --persona livingston --window-state windowless chromium)
+assert_eq "$(field "$out" target)" chromium "chromium target"
+assert_eq "$(field "$out" inject_blank)" 1 "chromium windowless blank"
+args=$(args_of "$out")
+assert_eq "$args" "chromium --new-window about:blank" "chromium windowless argv"
+ok "Livingston chromium activation maps a windowless singleton"
+
+out=$(RG_LIVINGSTON_PROFILE="$profile_bin" plan --persona livingston --window-state mapped chromium)
+assert_eq "$(field "$out" inject_blank)" 0 "chromium mapped blank"
+args=$(args_of "$out")
+assert_eq "$args" "chromium --new-window" "chromium mapped argv"
+ok "Livingston chromium with a mapped window does not add about:blank"
+
+set +e
+refuse=$(RG_LIVINGSTON_PROFILE="/no/such/rg-livingston-profile" bash "$SCRIPT" --persona livingston --window-state windowless vivaldi 2>&1)
+refuse_code=$?
+set -e
+[ "$refuse_code" -eq 2 ] || fail "missing Livingston profile exited $refuse_code: $refuse"
+case "$refuse" in
+    *"refusing to open outside the Houston door"*) ;;
+    *) fail "missing Livingston profile did not refuse the Houston door: $refuse" ;;
+esac
+ok "missing Livingston profile refuses an unfenced launch"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp" "$profile_bin"' EXIT
+ln -s "testhost-$$" "$tmp/SingletonLock"
+printf '%s\n' '{"app_id":"other"}' >"$tmp/tree-empty.json"
+printf '%s\n' '{"app_id": "vivaldi-stable", "name": "Vivaldi"}' >"$tmp/tree-mapped.json"
+cat >"$tmp/swaymsg" <<'EOF'
+#!/bin/sh
+if [ "$1" = "-t" ] && [ "$2" = "get_tree" ]; then
+    cat "$RG_VIVALDI_FAKE_TREE"
+    exit 0
+fi
+exit 0
+EOF
+chmod 755 "$tmp/swaymsg"
+
+probe() {
+    env \
+        RG_VIVALDI_SKIP_PGREP=1 \
+        RG_VIVALDI_SINGLETON_LOCK="$tmp/SingletonLock" \
+        SWAYSOCK="$tmp/sway.sock" \
+        RG_VIVALDI_SWAYMSG="$tmp/swaymsg" \
+        RG_VIVALDI_FAKE_TREE="$1" \
+        bash "$SCRIPT" --dry-run
+}
+
+out=$(probe "$tmp/tree-empty.json")
+assert_eq "$(field "$out" window_state)" windowless "probed windowless state"
+assert_eq "$(field "$out" inject_blank)" 1 "probed windowless blank"
+ok "singleton lock plus empty Sway tree is windowless"
+
+out=$(probe "$tmp/tree-mapped.json")
+assert_eq "$(field "$out" window_state)" mapped "probed mapped state"
+assert_eq "$(field "$out" inject_blank)" 0 "probed mapped blank"
+ok "singleton lock plus a vivaldi-stable toplevel is mapped"
+
+out=$(
+    env RG_VIVALDI_SKIP_PGREP=1 RG_VIVALDI_SINGLETON_LOCK="$tmp/missing.lock" \
+        bash "$SCRIPT" --dry-run
+)
+assert_eq "$(field "$out" window_state)" absent "probed absent state"
+assert_eq "$(field "$out" inject_blank)" 0 "probed absent blank"
+ok "no singleton lock is absent and does not force about:blank"
+
+# Normal desktop entry: one Wayland feature flag, recoverable --new-window,
+# no static about:blank (that would also hit --app and URL launches).
+grep -q '^StartupNotify=true$' "$DESKTOP" || fail "normal desktop entry does not set StartupNotify"
+grep -q '^StartupWMClass=Vivaldi-stable$' "$DESKTOP" || fail "normal desktop entry lost StartupWMClass"
+grep -q '^TryExec=/usr/bin/systemd-run$' "$DESKTOP" || fail "normal desktop entry TryExec is not systemd-run"
+grep -q '^Terminal=false$' "$DESKTOP" || fail "normal desktop entry is not a GUI launcher"
+grep -F -q 'rg-vivaldi-activate' "$DESKTOP" || fail "normal desktop entry does not call rg-vivaldi-activate"
+grep -F -q -- '--new-window' "$DESKTOP" || fail "normal desktop entry dropped --new-window"
+grep -F -q -- '--ozone-platform=wayland' "$DESKTOP" || fail "normal desktop entry dropped ozone wayland"
+grep -F -q -- '--ozone-platform-hint=auto' "$DESKTOP" || fail "normal desktop entry dropped ozone hint"
+grep -F -q -- '--enable-features=UseOzonePlatform,WaylandWindowDecorations' "$DESKTOP" \
+    || fail "normal desktop entry does not combine Wayland feature flags"
+enable_n=$(grep -c -- '--enable-features=' "$DESKTOP" || true)
+[ "$enable_n" -eq 1 ] || fail "normal desktop entry has $enable_n --enable-features flags"
+if grep -F -q 'about:blank' "$DESKTOP"; then
+    fail "normal desktop entry hard-codes about:blank"
+fi
+if grep -E '^Exec=.*systemd-run' "$DESKTOP"; then
+    fail "normal desktop entry still inlines systemd-run in Exec"
+fi
+ok "normal Vivaldi desktop entry is statically recoverable"
+
+if command -v desktop-file-validate >/dev/null 2>&1; then
+    desktop-file-validate "$DESKTOP" || fail "desktop-file-validate rejected the normal Vivaldi entry"
+    ok "desktop-file-validate accepts the normal Vivaldi entry"
+    for name in vivaldi-livingston slack-livingston grok-livingston chromium-livingston; do
+        src="$REPO/dot_local/share/applications/${name}.desktop.tmpl"
+        [ -r "$src" ] || fail "missing $name desktop template"
+        sed 's|{{ .chezmoi.homeDir }}|/home/rgoswami|g' "$src" >"$tmp/${name}.desktop"
+        desktop-file-validate "$tmp/${name}.desktop" || fail "desktop-file-validate rejected rendered $name"
+    done
+    ok "rendered Livingston desktop entries validate"
+else
+    ok "desktop-file-validate is not installed; static checks still ran"
+fi
+
+liv_vivaldi="$REPO/dot_local/share/applications/vivaldi-livingston.desktop.tmpl"
+liv_slack="$REPO/dot_local/share/applications/slack-livingston.desktop.tmpl"
+liv_grok="$REPO/dot_local/share/applications/grok-livingston.desktop.tmpl"
+liv_chromium="$REPO/dot_local/share/applications/chromium-livingston.desktop.tmpl"
+grep -F -q 'rg-vivaldi-activate --persona livingston vivaldi %U' "$liv_vivaldi" \
+    || fail "Livingston Vivaldi desktop does not activate the profile vivaldi target"
+grep -F -q 'rg-vivaldi-activate --persona livingston slack' "$liv_slack" \
+    || fail "Livingston Slack desktop does not go through the activator"
+grep -F -q 'rg-vivaldi-activate --persona livingston grok' "$liv_grok" \
+    || fail "Livingston Grok desktop does not go through the activator"
+grep -F -q 'rg-vivaldi-activate --persona livingston chromium' "$liv_chromium" \
+    || fail "Livingston Chromium desktop does not go through the activator"
+for entry in "$liv_vivaldi" "$liv_slack" "$liv_grok" "$liv_chromium" "$DESKTOP"; do
+    if grep -F -q 'about:blank' "$entry"; then
+        fail "desktop entry hard-codes about:blank: $entry"
+    fi
+done
+ok "Livingston desktop entries delegate without a static blank tab"
+
+[ "$(cat "$SYMLINK")" = "browser-launcher" ] || fail "vivaldi-stable symlink no longer points at browser-launcher"
+grep -F -q 'rg-vivaldi-activate' "$LAUNCHER" || fail "browser-launcher does not delegate Vivaldi to rg-vivaldi-activate"
+grep -F -q 'vivaldi-stable' "$LAUNCHER" || fail "browser-launcher does not recognize the vivaldi-stable symlink"
+
+link="$tmp/vivaldi-stable"
+ln -s "$LAUNCHER" "$link"
+out=$(RG_VIVALDI_WINDOW_STATE=windowless bash "$link" --dry-run)
+assert_eq "$(field "$out" inject_blank)" 1 "symlink windowless blank"
+args=$(args_of "$out")
+assert_args_have "$args" about:blank "symlink windowless about:blank"
+assert_args_have "$args" --new-window "symlink windowless --new-window"
+out=$(RG_VIVALDI_WINDOW_STATE=windowless bash "$link" --dry-run -- --app=https://grok.com)
+assert_eq "$(field "$out" inject_blank)" 0 "symlink grok app blank"
+args=$(args_of "$out")
+assert_args_lack "$args" about:blank "symlink grok app has no blank tab"
+ok "vivaldi-stable symlink delegates window recovery and keeps --app clean"
+
+bash "$SURF_SELFTEST" || fail "vivaldi surf bypass selftest regressed"
+ok "vivaldi surf bypass selftest still passes"
+
+printf 'ok %s\n' "$checks"

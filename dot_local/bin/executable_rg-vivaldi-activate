@@ -1,0 +1,431 @@
+#!/usr/bin/env bash
+# Managed by chezmoi (dot_local/bin/executable_rg-vivaldi-activate).
+#
+# Map a Vivaldi window when the singleton is running with none.
+#
+# A second launch is handed to the running singleton. --new-window with no URL
+# does not create a window in that state. about:blank does. Slack and Grok
+# (--app / --app=URL, or the slack and grok profile commands) must not receive
+# about:blank, or the app gains a blank tab.
+#
+# Direct launches (the normal desktop entry and ~/.local/bin/vivaldi-stable)
+# exec the real binary inside browser.slice and supply the Wayland ozone flags
+# when the caller did not. Livingston launches exec rg-livingston-profile so
+# the Houston door stays in front of the browser: vivaldi and chromium receive
+# only the window-recovery arguments, and slack and grok are passed through.
+
+set -euo pipefail
+
+usage() {
+    cat <<'USAGE'
+usage: rg-vivaldi-activate [--dry-run] [--persona direct|livingston]
+                           [--window-state absent|mapped|windowless]
+                           [--bin PATH] [--] [target] [browser-args...]
+
+Personas:
+  direct       Launch Vivaldi. This is the normal desktop entry.
+  livingston   Launch through rg-livingston-profile. The optional target is
+               vivaldi (default), chromium, slack, or grok.
+
+--window-state overrides singleton detection. --dry-run prints the plan and
+does not exec. A windowless non-app launch with no URL appends about:blank.
+An --app launch never does.
+USAGE
+}
+
+die() {
+    printf 'rg-vivaldi-activate: %s\n' "$*" >&2
+    exit 2
+}
+
+has_exact() {
+    local want="$1"
+    shift
+    local arg
+    for arg in "$@"; do
+        [ "$arg" = "$want" ] && return 0
+    done
+    return 1
+}
+
+has_ozone_platform() {
+    local arg
+    for arg in "$@"; do
+        case "$arg" in
+            --ozone-platform-hint | --ozone-platform-hint=*) ;;
+            --ozone-platform | --ozone-platform=*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+has_ozone_hint() {
+    local arg
+    for arg in "$@"; do
+        case "$arg" in
+            --ozone-platform-hint | --ozone-platform-hint=*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+has_enable_features() {
+    local arg
+    for arg in "$@"; do
+        case "$arg" in
+            --enable-features | --enable-features=*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+singleton_running() {
+    local lock target pid
+    case "${RG_VIVALDI_SINGLETON_RUNNING:-auto}" in
+        0) return 1 ;;
+        1) return 0 ;;
+    esac
+
+    lock="${RG_VIVALDI_SINGLETON_LOCK:-${XDG_CONFIG_HOME:-$HOME/.config}/vivaldi/SingletonLock}"
+    if [ -L "$lock" ] || [ -e "$lock" ]; then
+        target=$(readlink -- "$lock" 2>/dev/null || true)
+        pid=${target##*-}
+        case "$pid" in
+            '' | *[!0-9]*) ;;
+            *)
+                if [ -d "/proc/$pid" ]; then
+                    return 0
+                fi
+                ;;
+        esac
+    fi
+
+    if [ "${RG_VIVALDI_SKIP_PGREP:-0}" = 1 ]; then
+        return 1
+    fi
+    if command -v pgrep >/dev/null 2>&1; then
+        if pgrep -x vivaldi-bin >/dev/null 2>&1; then
+            return 0
+        fi
+        if pgrep -x vivaldi >/dev/null 2>&1; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+read_sway_tree() {
+    local cmd
+    [ -n "${SWAYSOCK:-}" ] || return 1
+    cmd="${RG_VIVALDI_SWAYMSG:-swaymsg}"
+    if [ "$cmd" != "swaymsg" ]; then
+        [ -x "$cmd" ] || return 1
+    elif ! command -v swaymsg >/dev/null 2>&1; then
+        return 1
+    fi
+    "$cmd" -t get_tree
+}
+
+sway_tree_has_vivaldi() {
+    local tree="$1"
+    grep -Eq '"app_id"[[:space:]]*:[[:space:]]*"vivaldi|"class"[[:space:]]*:[[:space:]]*"Vivaldi' <<<"$tree"
+}
+
+detect_window_state() {
+    local override="$1" tree
+    if [ -n "$override" ]; then
+        printf '%s\n' "$override"
+        return 0
+    fi
+    if [ -n "${RG_VIVALDI_WINDOW_STATE:-}" ]; then
+        printf '%s\n' "$RG_VIVALDI_WINDOW_STATE"
+        return 0
+    fi
+    if ! singleton_running; then
+        printf '%s\n' absent
+        return 0
+    fi
+    if ! tree=$(read_sway_tree); then
+        printf '%s\n' windowless
+        return 0
+    fi
+    if sway_tree_has_vivaldi "$tree"; then
+        printf '%s\n' mapped
+        return 0
+    fi
+    printf '%s\n' windowless
+}
+
+classify_args() {
+    app=0
+    has_url=0
+    local arg
+    while [ $# -gt 0 ]; do
+        arg=$1
+        case "$arg" in
+            --)
+                shift
+                while [ $# -gt 0 ]; do
+                    [ -n "$1" ] && has_url=1
+                    shift
+                done
+                ;;
+            --app)
+                app=1
+                shift
+                if [ $# -gt 0 ]; then
+                    shift
+                fi
+                ;;
+            --app=*)
+                app=1
+                shift
+                ;;
+            -*)
+                shift
+                ;;
+            *)
+                [ -n "$arg" ] && has_url=1
+                shift
+                ;;
+        esac
+    done
+}
+
+resolve_vivaldi_bin() {
+    local cand resolved base
+    if [ -n "${RG_VIVALDI_BIN:-}" ]; then
+        printf '%s\n' "$RG_VIVALDI_BIN"
+        return 0
+    fi
+    for cand in /usr/bin/vivaldi-stable /usr/bin/vivaldi; do
+        [ -x "$cand" ] || continue
+        resolved=$(readlink -f -- "$cand" 2>/dev/null || printf '%s' "$cand")
+        base=$(basename -- "$resolved")
+        case "$base" in
+            browser-launcher | executable_browser-launcher | rg-vivaldi-activate | executable_rg-vivaldi-activate)
+                continue
+                ;;
+        esac
+        printf '%s\n' "$cand"
+        return 0
+    done
+    printf '%s\n' /usr/bin/vivaldi-stable
+}
+
+user_manager_up() {
+    if systemctl --user is-system-running >/dev/null 2>&1; then
+        return 0
+    fi
+    if systemctl --user is-active default.target >/dev/null 2>&1; then
+        return 0
+    fi
+    return 1
+}
+
+request_sway_focus() {
+    [ "$dry_run" -eq 1 ] && return 0
+    [ "$app" -eq 0 ] || return 0
+    [ "$state" = "windowless" ] || return 0
+    [ "$target" = "vivaldi" ] || return 0
+    [ -n "${SWAYSOCK:-}" ] || return 0
+    command -v swaymsg >/dev/null 2>&1 || return 0
+    command -v setsid >/dev/null 2>&1 || return 0
+    # The new toplevel is mapped by about:blank / the URL. Focus it once Sway
+    # can see vivaldi-stable; a windowless singleton has nothing to focus yet.
+    setsid -f sh -c 'i=0
+while [ "$i" -lt 25 ]; do
+  if swaymsg -t get_tree 2>/dev/null | grep -F "\"app_id\": \"vivaldi-stable\"" >/dev/null; then
+    swaymsg "[app_id=\"vivaldi-stable\"] focus" >/dev/null 2>&1 || true
+    exit 0
+  fi
+  i=$((i + 1))
+  sleep 0.2
+done
+exit 0' >/dev/null 2>&1 || true
+}
+
+build_final() {
+    final=()
+    inject_new_window=0
+    inject_blank=0
+    if [ "$app" -eq 0 ]; then
+        if ! has_exact --new-window "$@"; then
+            final+=(--new-window)
+            inject_new_window=1
+        fi
+    fi
+    if [ "$add_wayland" -eq 1 ]; then
+        if ! has_enable_features "$@"; then
+            final+=("--enable-features=UseOzonePlatform,WaylandWindowDecorations")
+        fi
+        if ! has_ozone_platform "$@"; then
+            final+=(--ozone-platform=wayland)
+        fi
+        if ! has_ozone_hint "$@"; then
+            final+=(--ozone-platform-hint=auto)
+        fi
+    fi
+    if [ $# -gt 0 ]; then
+        final+=("$@")
+    fi
+    if [ "$app" -eq 0 ] && [ "$state" = "windowless" ] && [ "$has_url" -eq 0 ]; then
+        final+=(about:blank)
+        inject_blank=1
+    fi
+}
+
+emit_plan() {
+    printf 'window_state=%s\n' "$state"
+    printf 'persona=%s\n' "$persona"
+    printf 'target=%s\n' "$target"
+    printf 'app=%s\n' "$app"
+    printf 'inject_blank=%s\n' "$inject_blank"
+    printf 'inject_new_window=%s\n' "$inject_new_window"
+    if [ "$persona" = "livingston" ]; then
+        printf 'delegate=%s\n' "$profile"
+        printf 'slice=\n'
+        printf 'bin=\n'
+    else
+        printf 'delegate=\n'
+        printf 'slice=browser.slice\n'
+        printf 'bin=%s\n' "$bin"
+    fi
+    local arg
+    if [ "${#plan_args[@]}" -eq 0 ]; then
+        return 0
+    fi
+    for arg in "${plan_args[@]}"; do
+        printf 'arg=%s\n' "$arg"
+    done
+}
+
+launch() {
+    if [ "$dry_run" -eq 1 ]; then
+        emit_plan
+        exit 0
+    fi
+    request_sway_focus
+    if [ "$persona" = "livingston" ]; then
+        [ -x "$profile" ] || die "rg-livingston-profile is not executable at $profile; refusing to open outside the Houston door"
+        exec "$profile" "${plan_args[@]}"
+    fi
+    [ -x "$bin" ] || die "Vivaldi binary is not executable at $bin"
+    if user_manager_up && command -v systemd-run >/dev/null 2>&1; then
+        exec systemd-run --user --scope --quiet \
+            --slice=browser.slice \
+            --unit="browser-vivaldi-$$" \
+            -- "$bin" "${plan_args[@]}"
+    fi
+    exec "$bin" "${plan_args[@]}"
+}
+
+dry_run=0
+persona=direct
+window_state_flag=""
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --dry-run)
+            dry_run=1
+            shift
+            ;;
+        --persona)
+            [ $# -ge 2 ] || die "--persona requires direct or livingston"
+            persona=$2
+            shift 2
+            ;;
+        --persona=*)
+            persona=${1#--persona=}
+            shift
+            ;;
+        --window-state)
+            [ $# -ge 2 ] || die "--window-state requires absent, mapped, or windowless"
+            window_state_flag=$2
+            shift 2
+            ;;
+        --window-state=*)
+            window_state_flag=${1#--window-state=}
+            shift
+            ;;
+        --bin)
+            [ $# -ge 2 ] || die "--bin requires a path"
+            RG_VIVALDI_BIN=$2
+            shift 2
+            ;;
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        --)
+            shift
+            break
+            ;;
+        --*)
+            break
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+case "$persona" in
+    direct | livingston) ;;
+    *) die "unknown persona: $persona" ;;
+esac
+
+case "$window_state_flag" in
+    '' | absent | mapped | windowless) ;;
+    *) die "invalid window state: $window_state_flag" ;;
+esac
+
+target=vivaldi
+if [ "$persona" = "livingston" ]; then
+    case "${1:-}" in
+        vivaldi | chromium | slack | grok)
+            target=$1
+            shift
+            ;;
+    esac
+fi
+
+app=0
+has_url=0
+classify_args "$@"
+case "$target" in
+    slack | grok) app=1 ;;
+esac
+
+state=$(detect_window_state "$window_state_flag")
+case "$state" in
+    absent | mapped | windowless) ;;
+    *) die "invalid window state: $state" ;;
+esac
+
+add_wayland=0
+if [ "$persona" = "direct" ]; then
+    add_wayland=1
+fi
+
+final=()
+inject_new_window=0
+inject_blank=0
+build_final "$@"
+
+profile="${RG_LIVINGSTON_PROFILE:-$HOME/.local/bin/rg-livingston-profile}"
+bin=""
+plan_args=()
+if [ "$persona" = "livingston" ]; then
+    plan_args=("$target")
+    if [ "${#final[@]}" -gt 0 ]; then
+        plan_args+=("${final[@]}")
+    fi
+else
+    bin=$(resolve_vivaldi_bin)
+    if [ "${#final[@]}" -gt 0 ]; then
+        plan_args=("${final[@]}")
+    fi
+fi
+
+launch

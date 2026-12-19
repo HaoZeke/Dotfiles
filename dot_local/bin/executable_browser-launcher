@@ -7,8 +7,36 @@
 #
 # Limits live in ~/.config/systemd/user/browser.slice.
 # Media-aware cap raise comes from browser-media-watchdog.service.
+#
+# vivaldi and vivaldi-stable delegate to rg-vivaldi-activate so a windowless
+# singleton maps a window. That helper keeps --app launches free of about:blank.
 
 set -u
+
+case "$(basename -- "$0")" in
+    vivaldi | vivaldi-stable)
+        _here=$(dirname -- "$0")
+        _target_dir=""
+        if [ -L "$0" ]; then
+            _target_dir=$(readlink -f -- "$0" 2>/dev/null || true)
+            _target_dir=$(dirname -- "${_target_dir:-.}")
+        fi
+        _activate=""
+        for _cand in \
+            "$_here/rg-vivaldi-activate" \
+            "$_here/executable_rg-vivaldi-activate" \
+            "$_target_dir/rg-vivaldi-activate" \
+            "$_target_dir/executable_rg-vivaldi-activate"; do
+            if [ -n "$_cand" ] && [ -r "$_cand" ]; then
+                _activate=$_cand
+                break
+            fi
+        done
+        if [ -n "$_activate" ]; then
+            exec bash "$_activate" "$@"
+        fi
+        ;;
+esac
 
 NAME=$(basename "$(readlink -f "$0")" 2>/dev/null)
 if [ "$NAME" = "browser-launcher" ]; then
