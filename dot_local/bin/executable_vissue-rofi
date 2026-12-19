@@ -42,17 +42,22 @@ case "${mode}" in
         chosen=$(pick_one "vissue ${mode} >" "${listing}")
         [ -z "${chosen}" ] && exit 0
         id=$(printf '%s' "${chosen}" | awk '{print $1}')
-        # `vissue show` prints `File: <path>:<from>-<to>`; pull path and line
+        # First `File: <path>:<from>-<to>` only. Later File lines are note text.
+        # `line` must be digits: vim runs `+!cmd` as a shell ex command.
         info=$(vissue show "${id}")
-        path=$(printf '%s' "${info}" | awk -F': *' '/^File:/ {print $2}' | awk -F: '{print $1}')
-        line=$(printf '%s' "${info}" | awk -F: '/^File:/ {n=split($NF,a,"-"); print a[1]}')
-        if [ -z "${path}" ]; then
+        file_line=$(printf '%s\n' "${info}" | awk '/^File: /{sub(/^File: /,""); print; exit}')
+        path=""
+        line=""
+        if [[ ${file_line} =~ ^(.+):([0-9]+)-([0-9]+)$ ]]; then
+            path="${BASH_REMATCH[1]}"
+            line="${BASH_REMATCH[2]}"
+        fi
+        if [ -z "${path}" ] || [ -z "${line}" ]; then
             notify-send "vissue" "could not resolve file for ${id}" 2>/dev/null || true
             exit 1
         fi
-        # Some terminals need an explicit emulator wrapper; assume $TERMINAL.
         term="${TERMINAL:-${TERM_PROGRAM:-x-terminal-emulator}}"
-        "${term}" -e "${editor}" "+${line}" "${path}"
+        "${term}" -e "${editor}" "+${line}" -- "${path}"
         ;;
     new)
         # Project picker first, then title.

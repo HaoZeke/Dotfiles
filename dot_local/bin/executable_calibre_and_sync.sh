@@ -29,9 +29,14 @@ calibre --with-library "$lib"
 # Setup and run sync
 notify "Start syncing"
 # An encrypted rclone.conf keeps its password in the keyring; a plain one needs none.
+# Argv, not sh -c: a quote in the library path must not be parsed, and the
+# password command is one argument (the inner shell was splitting it).
 pw=()
 if secret-tool lookup service rclone user calisync >/dev/null 2>&1; then
-    pw=(--ask-password=false --password-command='secret-tool lookup service rclone user calisync')
+    pw=(--ask-password=false "--password-command=secret-tool lookup service rclone user calisync")
 fi
-foot -- sh -c "rclone sync -P --bwlimit 2M --exclude '.calnotes/**' '$lib' '$remote' ${pw[*]}"
+if ! foot -- rclone sync -P --bwlimit 2M --exclude '.calnotes/**' "$lib" "$remote" "${pw[@]}"; then
+    notify "Sync failed"
+    exit 1
+fi
 notify "Sync completed"

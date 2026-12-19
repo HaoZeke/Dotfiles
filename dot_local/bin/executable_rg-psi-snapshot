@@ -78,8 +78,14 @@ cmd_watch() {
 cmd_bench() {
     local file=${1:-} seconds=${2:-}
     [ -n "$file" ] && [ -n "$seconds" ] || die "bench requires FILE SECONDS"
+    # Validate before truncating FILE. Bash arithmetic rejects decimals, and
+    # a failed $(( )) under set -e used to leave the previous CSV destroyed.
+    case "$seconds" in
+        ''|*[!0-9]*) die "SECONDS must be a whole number of seconds" ;;
+    esac
+    [ "$((10#$seconds))" -ge 1 ] || die "SECONDS must be a whole number of seconds"
     printf 'timestamp,cpu_some_avg10,memory_some_avg10,io_some_avg10\n' >"$file"
-    local end=$((SECONDS + seconds))
+    local end=$((SECONDS + 10#$seconds))
     while [ "$SECONDS" -lt "$end" ]; do
         snapshot_line >>"$file"
         sleep 1

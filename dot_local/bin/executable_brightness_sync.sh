@@ -22,13 +22,16 @@ LOCK_FILE="$CACHE_DIR/ddc.lock"
 # Always update on every press so the laptop feels responsive.
 NEW_BRIGHTNESS=$(brightnessctl set "$BRIGHTNESS_CHANGE" -m | cut -d, -f4 | tr -d '%')
 
-if [ -z "$NEW_BRIGHTNESS" ]; then
-    exit 1
-fi
+case "${NEW_BRIGHTNESS:-}" in
+    ''|*[!0-9]*)
+        exit 1
+        ;;
+esac
 
-# Update WOBSOCK immediately if it is the expected FIFO
-if [ -p "$WOBSOCK" ]; then
-    echo "$NEW_BRIGHTNESS" > "$WOBSOCK"
+# Opening a FIFO for write blocks until a reader exists. Cap that wait so a
+# dead wob socket cannot freeze the brightness key.
+if [ -n "${WOBSOCK:-}" ] && [ -p "$WOBSOCK" ]; then
+    timeout 0.2 bash -c 'printf "%s\n" "$1" >"$2"' _ "$NEW_BRIGHTNESS" "$WOBSOCK" || true
 fi
 
 # 2. External monitors via DDC/CI: serialize with a non-blocking flock.
