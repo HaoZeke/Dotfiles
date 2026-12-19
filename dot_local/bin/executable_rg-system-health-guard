@@ -15,6 +15,7 @@ import argparse
 import glob
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -231,6 +232,68 @@ def read_load_and_psi() -> dict[str, Any]:
     }
 
 
+def read_btrfs_root() -> dict[str, Any] | None:
+    """Separate headroom inside metadata chunks from space for new chunks."""
+    def probe(*argv: str) -> str:
+        try:
+            return subprocess.run(
+                argv, capture_output=True, text=True, check=True, timeout=3,
+                env={**os.environ, "LC_ALL": "C"},
+            ).stdout
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            return ""
+
+    mount = probe("findmnt", "-n", "-o", "FSTYPE,UUID", "--target", "/").split()
+    if mount[:1] != ["btrfs"]:
+        return None
+    if len(mount) != 2 or not re.fullmatch(r"[a-fA-F0-9-]{36}", mount[1]):
+        return {"error": "root filesystem UUID unavailable"}
+
+    base = Path("/sys/fs/btrfs") / mount[1] / "allocation" / "metadata"
+    counters = {}
+    for name in ("total_bytes", "bytes_used", "bytes_reserved", "bytes_may_use",
+                 "bytes_pinned", "bytes_readonly", "bytes_zone_unusable"):
+        raw = read_text(base / name)
+        if not raw or not raw.isdecimal():
+            return {"error": f"metadata counter {name} unavailable"}
+        counters[name] = int(raw)
+    total = counters["total_bytes"]
+    if total == 0:
+        return {"error": "no separate metadata allocation"}
+
+    usage = probe("btrfs", "filesystem", "usage", "-b", "/")
+    match = re.search(r"(?m)^[ \t]*Device unallocated:[ \t]*([0-9]+)[ \t]*$", usage)
+    unallocated = int(match[1]) if match else None
+    # Reservations and pinned extents compete with new writes. These counters
+    # are sampled separately and can briefly sum to more than the allocation.
+    committed = sum(value for name, value in counters.items() if name.startswith("bytes_"))
+    headroom = max(0, total - committed)
+    # A typical 1 GiB DUP metadata chunk needs 2 GiB of device space.
+    scarce = unallocated is None or unallocated < 2 * GiB
+    alert = None
+    if headroom * 100 <= total * 3:
+        alert = "critical" if scarce else "normal"
+    elif scarce and headroom * 10 <= total:
+        alert = "normal"
+    return {
+        "metadata": counters,
+        "metadata_headroom_bytes": headroom,
+        "device_unallocated_bytes": unallocated,
+        "alert": alert,
+    }
+
+
+def describe_btrfs(info: dict[str, Any]) -> str:
+    if "error" in info:
+        return info["error"]
+    spare = info["device_unallocated_bytes"]
+    device = f"{spare / MiB:.1f} MiB" if spare is not None else "unknown"
+    return (
+        f"metadata headroom {info['metadata_headroom_bytes'] / MiB:.1f} MiB "
+        f"of {info['metadata']['total_bytes'] / MiB:.1f} MiB, device unallocated {device}"
+    )
+
+
 def read_storage(prev_state: dict[str, Any], now: float) -> dict[str, Any]:
     root_u = shutil.disk_usage("/")
     boot_u = shutil.disk_usage("/boot") if Path("/boot").is_mount() else None
@@ -281,6 +344,7 @@ def read_storage(prev_state: dict[str, Any], now: float) -> dict[str, Any]:
 
     return {
         "root_total_gib": round(root_u.total / GiB, 2),
+        "btrfs": read_btrfs_root(),
         "root_used_gib": round(root_u.used / GiB, 2),
         "root_free_gib": round(free_gib, 2),
         "root_used_pct": round(used_pct, 1),
@@ -578,6 +642,17 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
         )
 
     # 3. Storage threshold & sudden growth spike check
+    btrfs = snap["storage"].get("btrfs")
+    if btrfs and ("error" in btrfs or btrfs["alert"]):
+        detail = describe_btrfs(btrfs)
+        warnings.append(f"Btrfs: {detail}")
+        if mutate and btrfs.get("alert"):
+            key = "btrfs-metadata-" + btrfs["alert"]
+            if now - alerts_sent.get(key, 0) >= ALERT_COOLDOWN_S:
+                log_and_notify(
+                    key, btrfs["alert"], "Btrfs metadata pressure",
+                    detail, alerts_sent, now,
+                )
     if drop_10m >= STORAGE_DROP_ALERT_GIB:
         top = sorted(
             snap["storage"]["hotspots_gib"].items(), key=lambda kv: kv[1], reverse=True
@@ -684,6 +759,8 @@ def format_human(snap: dict[str, Any], warnings: list[str], actions: list[str]) 
         f"hotspots: {hotspots or 'none'}",
         f"daemons : oomd={svc['oomd']} systemd-oomd={svc['systemd_oomd']} tlp={svc['tlp']} mesh={svc['mesh']}",
     ]
+    if s.get("btrfs"):
+        lines.append("btrfs   : " + describe_btrfs(s["btrfs"]))
     if actions:
         lines.append("actions : " + "; ".join(actions))
     if warnings:
