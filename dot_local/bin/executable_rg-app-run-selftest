@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Offline launcher checks: a dead user manager and a rejected slice must
+# still run the command. A healthy slice must be probed before exec.
+set -euo pipefail
+
+script_dir=$(cd "$(dirname "$0")" && pwd)
+script="$script_dir/executable_rg-app-run"
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+[ -f "$script" ] || fail "missing rg-app-run"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+log="$tmp/log"
+mode="$tmp/mode"
+probe="$tmp/probe-rc"
+
+cat >"$tmp/systemctl" <<'SH'
+#!/usr/bin/env bash
+exit "$(cat "$RG_APP_SYSTEMCTL_RC")"
+SH
+cat >"$tmp/systemd-run" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$RG_APP_RUN_LOG"
+unit=
+seen=0
+cmd=()
+for a in "$@"; do
+    if [ "$seen" -eq 1 ]; then
+        cmd+=("$a")
+        continue
+    fi
+    case "$a" in
+        --) seen=1 ;;
+        --unit=*) unit=${a#--unit=} ;;
+    esac
+done
+case "$unit" in
+    *-probe) exit "$(cat "$RG_APP_PROBE_RC")" ;;
+esac
+exec "${cmd[@]}"
+SH
+cat >"$tmp/app.sh" <<'SH'
+#!/usr/bin/env bash
+printf 'ran\n'
+SH
+chmod +x "$tmp/systemctl" "$tmp/systemd-run" "$tmp/app.sh"
+
+launch() {
+    : >"$log"
+    printf '%s\n' "$1" >"$mode"
+    printf '%s\n' "$2" >"$probe"
+    RG_APP_RUN_SYSTEMCTL="$tmp/systemctl" \
+        RG_APP_RUN_SYSTEMD_RUN="$tmp/systemd-run" \
+        RG_APP_SYSTEMCTL_RC="$mode" \
+        RG_APP_PROBE_RC="$probe" \
+        RG_APP_RUN_LOG="$log" \
+        bash "$script" "$tmp/app.sh"
+}
+
+out=$(launch 1 1)
+[ "$out" = ran ] || fail "dead user manager must run the command directly"
+[ ! -s "$log" ] || fail "dead user manager must not call systemd-run"
+
+out=$(launch 0 1)
+[ "$out" = ran ] || fail "rejected slice must fall back to a direct exec"
+rg -q -- '-probe' "$log" || fail "rejected slice must be probed before the fallback"
+if rg -q "$tmp/app.sh" "$log"; then
+    fail "rejected slice must not exec the application inside systemd-run"
+fi
+
+out=$(launch 0 0)
+[ "$out" = ran ] || fail "accepted slice must run the command"
+rg -q -- '--slice=desktop-app.slice' "$log" || fail "accepted slice must request desktop-app.slice"
+rg -q "$tmp/app.sh" "$log" || fail "accepted slice must place the command in the scope"
+
+printf 'ok\n'

@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir=$(cd "$(dirname "$0")" && pwd)
+script="$script_dir/executable_battery-warn"
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+[ -f "$script" ] || fail "missing battery-warn"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+sys="$tmp/sys"
+note="$tmp/notify"
+bat0="$sys/class/power_supply/BAT0"
+bat1="$sys/class/power_supply/BAT1"
+hid="$sys/class/power_supply/hidpp_battery_0"
+mkdir -p "$bat0" "$bat1" "$hid" "$tmp/run" "$tmp/home"
+
+cat >"$note" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$RG_NOTIFY_LOG"
+SH
+chmod +x "$note"
+
+run() {
+    : >"$tmp/notify.log"
+    XDG_RUNTIME_DIR="$tmp/run" HOME="$tmp/home" \
+        RG_SYSFS_ROOT="$sys" RG_BATTERY_WARN_NOTIFY="$note" RG_NOTIFY_LOG="$tmp/notify.log" \
+        bash "$script" || true
+}
+
+printf 'Battery\n' >"$bat0/type"
+printf '0\n' >"$bat0/present"
+printf 'System\n' >"$bat0/scope"
+printf '4\n' >"$bat0/capacity"
+printf 'Discharging\n' >"$bat0/status"
+printf 'Battery\n' >"$bat1/type"
+printf '1\n' >"$bat1/present"
+printf 'System\n' >"$bat1/scope"
+printf '10\n' >"$bat1/capacity"
+printf 'Discharging\n' >"$bat1/status"
+printf 'Battery\n' >"$hid/type"
+printf '1\n' >"$hid/present"
+printf 'Device\n' >"$hid/scope"
+printf '1\n' >"$hid/capacity"
+printf 'Discharging\n' >"$hid/status"
+
+run
+rg -q 'Battery 10%' "$tmp/notify.log" || fail "BAT1 at 10% must warn when BAT0 is absent"
+rg -q 'Battery 5%' "$tmp/notify.log" && fail "an empty BAT0 must not set the warning level"
+rg -q 'Battery 1%' "$tmp/notify.log" && fail "a device-scope pack must not warn"
+
+printf '50\n' >"$bat1/capacity"
+rm -rf "${tmp:?}/run"
+run
+[ ! -s "$tmp/notify.log" ] || fail "50% discharge must stay quiet"
+
+printf 'ok\n'

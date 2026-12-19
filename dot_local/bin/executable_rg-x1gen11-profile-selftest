@@ -90,6 +90,14 @@ if rg -q '^[[:space:]]*(undocked-mixed|build-heavy|focus|memory-pressure|travel|
     "$tmpdir/root-helper"; then
     fail "generic root helper must not duplicate per-profile policy blocks"
 fi
+if rg -q 'wifi_ifaces' "$tmpdir/root-helper"; then
+    fail "root helper must not call wifi_ifaces; that function is not defined there"
+fi
+if rg -q '\$SUDO' "$tmpdir/root-helper"; then
+    fail "root helper must not expand SUDO; it is already root"
+fi
+rg -q 'iw dev' "$tmpdir/root-helper" \
+    || fail "root helper must set iwlwifi power save through iw"
 
 cat >"$tmpdir/bin/fake-sudo" <<'SH'
 #!/usr/bin/env bash
@@ -198,6 +206,10 @@ test "$(cat "$perf_sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq")" = 470
     || fail "build-heavy must restore the performance-core hardware frequency ceiling"
 test "$(cat "$perf_sys/devices/system/cpu/cpu4/cpufreq/scaling_max_freq")" = 3500000 \
     || fail "build-heavy must restore the efficiency-core hardware frequency ceiling"
+test "$(cat "$perf_sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")" = performance \
+    || fail "build-heavy must write the governor under RG_X1GEN11_SYSFS_ROOT"
+test "$(cat "$perf_sys/devices/system/cpu/cpu4/cpufreq/energy_performance_preference")" = performance \
+    || fail "build-heavy must write EPP under RG_X1GEN11_SYSFS_ROOT"
 
 RG_X1GEN11_PROFILES="$profiles" \
     RG_X1GEN11_STATE_DIR="$tmpdir/state" \
@@ -418,5 +430,40 @@ rg -q 'profile drift: platform_profile live=balanced expected=quiet' "$tmpdir/do
     || fail "Dell drift must be reported against the resolved quiet profile"
 printf 'low-power balanced performance\n' >"$fake_sys/firmware/acpi/platform_profile_choices"
 printf 'low-power\n' >"$fake_sys/firmware/acpi/platform_profile"
+
+# The one-shot root script used to grep -w the platform name. "performance"
+# matches "balanced-performance", and low-power was not rewritten to Dell's quiet.
+root_bin="$tmpdir/root-bin"
+mkdir -p "$root_bin"
+cat >"$root_bin/id" <<'SH'
+#!/usr/bin/env bash
+printf '0\n'
+SH
+cat >"$root_bin/install" <<'SH'
+#!/usr/bin/env bash
+exit 1
+SH
+chmod +x "$root_bin/id" "$root_bin/install"
+dell_sys="$tmpdir/dell-sys"
+mkdir -p "$dell_sys/firmware/acpi" "$dell_sys/module/iwlwifi/parameters"
+printf 'cool quiet balanced performance\n' >"$dell_sys/firmware/acpi/platform_profile_choices"
+printf 'balanced\n' >"$dell_sys/firmware/acpi/platform_profile"
+printf 'N\n' >"$dell_sys/module/iwlwifi/parameters/power_save"
+RG_X1GEN11_PROFILES="$profiles" "$script" root-script undocked-mixed "$tmpdir/root-low.sh" >/dev/null
+PATH="$root_bin:$PATH" RG_X1GEN11_SYSFS_ROOT="$dell_sys" bash "$tmpdir/root-low.sh" >/dev/null 2>&1 || true
+test "$(cat "$dell_sys/firmware/acpi/platform_profile")" = quiet \
+    || fail "root script must resolve low-power to quiet on Dell choices"
+
+bad_sys="$tmpdir/bad-sys"
+mkdir -p "$bad_sys/firmware/acpi" "$bad_sys/module/iwlwifi/parameters"
+printf 'balanced-performance\n' >"$bad_sys/firmware/acpi/platform_profile_choices"
+printf 'balanced-performance\n' >"$bad_sys/firmware/acpi/platform_profile"
+printf 'N\n' >"$bad_sys/module/iwlwifi/parameters/power_save"
+RG_X1GEN11_PROFILES="$profiles" "$script" root-script build-heavy "$tmpdir/root-perf.sh" >/dev/null
+if PATH="$root_bin:$PATH" RG_X1GEN11_SYSFS_ROOT="$bad_sys" bash "$tmpdir/root-perf.sh" >/dev/null 2>&1; then
+    fail "root script must reject performance when only balanced-performance is offered"
+fi
+test "$(cat "$bad_sys/firmware/acpi/platform_profile")" = balanced-performance \
+    || fail "root script must not write a platform name that only matched by hyphen"
 
 printf 'ok\n'

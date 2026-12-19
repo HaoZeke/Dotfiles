@@ -42,4 +42,26 @@ RG_SURF_STATE_DIR="$tmp/state" RG_SURF_PROFILES="$PROFILES" RG_SURF_ENGINE="$ENG
 [ "$(RG_SURF_STATE_DIR="$tmp/state" RG_SURF_PROFILES="$PROFILES" RG_SURF_ENGINE="$ENGINE" RG_SURF_SYSFS_ROOT="$tmp/sys" bash "$SCRIPT" current)" = "ac-workstation" ] \
     || fail "apply-user did not update active profile to ac-workstation"
 
+cat >"$tmp/engine" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >"${RG_ENGINE_LOG:?}"
+SH
+chmod +x "$tmp/engine"
+mkdir -p "$tmp/ucsi/class/power_supply/ucsi-source-psy-USBC000:001"
+printf 'Mains\n' >"$tmp/ucsi/class/power_supply/ucsi-source-psy-USBC000:001/type"
+printf '1\n' >"$tmp/ucsi/class/power_supply/ucsi-source-psy-USBC000:001/online"
+RG_ENGINE_LOG="$tmp/auto-ucsi.txt" \
+    RG_SURF_STATE_DIR="$tmp/state" RG_SURF_PROFILES="$PROFILES" RG_SURF_ENGINE="$tmp/engine" \
+    RG_SURF_SYSFS_ROOT="$tmp/ucsi" bash "$SCRIPT" auto >/dev/null
+rg -q '^apply ac-workstation$' "$tmp/auto-ucsi.txt" \
+    || fail "USB-C Mains online=1 must select the AC profile"
+mkdir -p "$tmp/batonly/class/power_supply/BAT0"
+printf 'Battery\n' >"$tmp/batonly/class/power_supply/BAT0/type"
+printf '1\n' >"$tmp/batonly/class/power_supply/BAT0/online"
+RG_ENGINE_LOG="$tmp/auto-bat.txt" \
+    RG_SURF_STATE_DIR="$tmp/state" RG_SURF_PROFILES="$PROFILES" RG_SURF_ENGINE="$tmp/engine" \
+    RG_SURF_SYSFS_ROOT="$tmp/batonly" bash "$SCRIPT" auto >/dev/null
+rg -q '^apply cool-daily$' "$tmp/auto-bat.txt" \
+    || fail "battery with no mains supply must select cool-daily"
+
 printf 'ok\n'

@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir=$(cd "$(dirname "$0")" && pwd)
+script="$script_dir/executable_rg-battery-health"
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+[ -f "$script" ] || fail "missing rg-battery-health"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+sys="$tmp/sys"
+bat0="$sys/class/power_supply/BAT0"
+bat1="$sys/class/power_supply/BAT1"
+hid="$sys/class/power_supply/hidpp_battery_0"
+zone0="$sys/class/thermal/thermal_zone0"
+zone1="$sys/class/thermal/thermal_zone1"
+mkdir -p "$bat0" "$bat1" "$hid" "$zone0" "$zone1"
+
+write_pack() {
+    local dir=$1 present=$2 scope=$3 cap=$4 status=$5 energy=$6
+    printf 'Battery\n' >"$dir/type"
+    printf '%s\n' "$present" >"$dir/present"
+    printf '%s\n' "$scope" >"$dir/scope"
+    printf '%s\n' "$cap" >"$dir/capacity"
+    printf '%s\n' "$status" >"$dir/status"
+    printf '%s\n' "$energy" >"$dir/energy_now"
+    printf '%s\n' "$energy" >"$dir/energy_full"
+    printf '10000000\n' >"$dir/energy_full_design"
+    printf '1000000\n' >"$dir/power_now"
+    printf '12000000\n' >"$dir/voltage_now"
+}
+
+# Empty bay plus a peripheral must not hide the installed pack, and a
+# non-numeric thermal zone must not abort the report.
+write_pack "$bat0" 0 System 5 Discharging 1000000
+write_pack "$bat1" 1 System 55 Discharging 10000000
+write_pack "$hid" 1 Device 3 Discharging 1000
+printf 'not-a-temp\n' >"$zone0/temp"
+printf 'x86_pkg_temp\n' >"$zone0/type"
+printf '42000\n' >"$zone1/temp"
+printf 'TCPU\n' >"$zone1/type"
+printf 'garbage\n' >"$bat1/power_now"
+
+out=$(RG_SYSFS_ROOT="$sys" RG_BATTERY_HEALTH_INTERVAL=0 "$script" --samples 1)
+printf '%s\n' "$out" | rg -q 'Battery      55% Discharging' \
+    || fail "installed BAT1 must be reported and the empty BAT0 skipped"
+printf '%s\n' "$out" | rg -q 'hidpp' && fail "device-scope packs must be ignored"
+printf '%s\n' "$out" | rg -q 'CPU 42' \
+    || fail "a bad thermal zone must be skipped in favor of a later numeric one"
+printf '%s\n' "$out" | rg -q 'Verdict      ok' || fail "healthy single pack should be ok"
+
+# Non-numeric power used to trip set -u inside arithmetic.
+if ! RG_SYSFS_ROOT="$sys" RG_BATTERY_HEALTH_INTERVAL=0 "$script" --samples 1 >/dev/null; then
+    fail "non-numeric power_now must not abort the report"
+fi
+
+printf 'ok\n'

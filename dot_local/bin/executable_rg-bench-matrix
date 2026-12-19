@@ -230,17 +230,23 @@ bench_sched() {
     prior=$("$HOME/.local/bin/rg-sched-ladder" current 2>/dev/null || printf 'off\n')
     for sched in $sched_set; do
         local out="$run_dir/psi-sched-${sched}.csv"
+        sched_status=PASS
         if [ "$DRY_RUN" = "1" ]; then
             printf '+ rg-sched-ladder bench %s 20 -> %s\n' "$sched" "$out"
         else
-            "$HOME/.local/bin/rg-sched-ladder" bench "$sched" 20 >"$run_dir/sched-${sched}.log" 2>&1 || true
+            if ! "$HOME/.local/bin/rg-sched-ladder" bench "$sched" 20 >"$run_dir/sched-${sched}.log" 2>&1; then
+                sched_status=FAIL
+            fi
             if [ ! -f "$out" ]; then
                 out=$(find "$HOME/.config/rg-x1gen11" -maxdepth 1 -name "bench-${sched}-*.csv" -printf '%T@ %p\n' 2>/dev/null |
                     sort -nr |
-                    awk 'NR == 1 {print $2}')
+                    awk 'NR == 1 {print $2}' || true)
+            fi
+            if [ "$sched_status" = PASS ] && [ ! -f "${out:-}" ]; then
+                sched_status=FAIL
             fi
         fi
-        append_result "$run_dir" "sched-$sched" PASS "${out:-logged}"
+        append_result "$run_dir" "sched-$sched" "$sched_status" "${out:-logged}"
         if [ -n "$sched_workload" ]; then
             local workload_out="$run_dir/sched-workload-${sched}.log"
             if [ "$DRY_RUN" = "1" ]; then

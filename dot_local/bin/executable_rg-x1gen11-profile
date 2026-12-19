@@ -136,7 +136,7 @@ platform_profile_path() {
 write_scaling_governor() {
     local governor="$1"
     local cpu path avail
-    for cpu in /sys/devices/system/cpu/cpu[0-9]*; do
+    for cpu in "$(sys_path /devices/system/cpu)"/cpu[0-9]*; do
         [ -d "$cpu" ] || continue
         path="$cpu/cpufreq/scaling_governor"
         avail="$cpu/cpufreq/scaling_available_governors"
@@ -152,7 +152,7 @@ write_scaling_governor() {
 write_energy_performance_preference() {
     local epp="$1"
     local cpu path avail
-    for cpu in /sys/devices/system/cpu/cpu[0-9]*; do
+    for cpu in "$(sys_path /devices/system/cpu)"/cpu[0-9]*; do
         [ -d "$cpu" ] || continue
         path="$cpu/cpufreq/energy_performance_preference"
         avail="$cpu/cpufreq/energy_performance_available_preferences"
@@ -214,7 +214,7 @@ resolve_platform_profile() {
         return 0
     fi
     for alt in $want $(platform_profile_alternatives "$want"); do
-        if tr ' ' '\n' <"$choices" | grep -qx -- "$alt"; then
+        if grep -qx -- "$alt" < <(tr ' ' '\n' <"$choices"); then
             printf '%s\n' "$alt"
             return 0
         fi
@@ -246,7 +246,8 @@ write_platform_profile() {
 
 write_iwl_power_save() {
     local value="$1"
-    local path=/sys/module/iwlwifi/parameters/power_save
+    local path
+    path=$(sys_path /module/iwlwifi/parameters/power_save)
     if [ ! -e "$path" ]; then
         printf 'iwlwifi power_save sysfs missing; skip\n' >&2
         return 0
@@ -275,7 +276,7 @@ fs-type = swap
     $SUDO mkdir -p "$drop_in_dir"
     printf '%s' "$content" | $SUDO tee "$drop_in" >/dev/null
     $SUDO systemctl daemon-reload
-    if $SUDO swapon --show=NAME --noheadings 2>/dev/null | grep -qx /dev/zram0; then
+    if grep -qx /dev/zram0 < <($SUDO swapon --show=NAME --noheadings 2>/dev/null); then
         printf 'preserving active zram swap; saved sizing applies when the device is created\n'
         return 0
     fi
@@ -312,7 +313,8 @@ apply_damon() {
         fi
         return 0
     fi
-    local path=/sys/module/damon_reclaim/parameters/enabled
+    local path
+    path=$(sys_path /module/damon_reclaim/parameters/enabled)
     if [ ! -f "$path" ]; then
         printf 'damon_reclaim module missing; skip\n' >&2
         return 0
@@ -435,6 +437,8 @@ if [ "\$(id -u)" -ne 0 ]; then
     exit 2
 fi
 
+sysroot="\${RG_X1GEN11_SYSFS_ROOT:-/sys}"
+
 write_if_path() {
     local path=\$1 value=\$2 label=\$3
     if [ ! -e "\$path" ]; then
@@ -448,7 +452,7 @@ write_if_path() {
 
 write_scaling_governor() {
     local governor=\$1 cpu path avail
-    for cpu in /sys/devices/system/cpu/cpu[0-9]*; do
+    for cpu in "\$sysroot"/devices/system/cpu/cpu[0-9]*; do
         [ -d "\$cpu" ] || continue
         path="\$cpu/cpufreq/scaling_governor"
         avail="\$cpu/cpufreq/scaling_available_governors"
@@ -465,7 +469,7 @@ write_scaling_governor() {
 
 write_energy_performance_preference() {
     local epp=\$1 cpu path avail
-    for cpu in /sys/devices/system/cpu/cpu[0-9]*; do
+    for cpu in "\$sysroot"/devices/system/cpu/cpu[0-9]*; do
         [ -d "\$cpu" ] || continue
         path="\$cpu/cpufreq/energy_performance_preference"
         avail="\$cpu/cpufreq/energy_performance_available_preferences"
@@ -480,8 +484,35 @@ write_energy_performance_preference() {
     done
 }
 
+platform_profile_alternatives() {
+    case "\$1" in
+        low-power) printf 'quiet cool\n' ;;
+        quiet | cool) printf 'low-power quiet cool\n' ;;
+        balanced-performance) printf 'performance balanced\n' ;;
+        balanced-power) printf 'balanced quiet low-power\n' ;;
+    esac
+}
+
+# Whole tokens only. grep -w treats the hyphen in low-power and
+# balanced-performance as a word boundary, so "performance" matches
+# "balanced-performance" and a Dell machine is written the wrong name.
+resolve_platform_profile() {
+    local want="\$1" choices="\$2" alt
+    if [ ! -r "\$choices" ]; then
+        printf '%s\n' "\$want"
+        return 0
+    fi
+    for alt in \$want \$(platform_profile_alternatives "\$want"); do
+        if tr ' ' '\n' <"\$choices" | grep -qx -- "\$alt"; then
+            printf '%s\n' "\$alt"
+            return 0
+        fi
+    done
+    return 1
+}
+
 platform_path=
-for path in /sys/firmware/acpi/platform_profile /sys/devices/platform/thinkpad_acpi/platform_profile; do
+for path in "\$sysroot/firmware/acpi/platform_profile" "\$sysroot/devices/platform/thinkpad_acpi/platform_profile"; do
     if [ -e "\$path" ]; then
         platform_path=\$path
         break
@@ -489,12 +520,12 @@ for path in /sys/firmware/acpi/platform_profile /sys/devices/platform/thinkpad_a
 done
 if [ -n "\$platform_path" ]; then
     choices="\${platform_path}_choices"
-    if [ -r "\$choices" ] && ! grep -qw ${platform@Q} "\$choices"; then
-        printf 'platform profile %s unavailable in %s\n' ${platform@Q} "\$choices" >&2
+    if ! resolved=\$(resolve_platform_profile ${platform@Q} "\$choices"); then
+        printf 'platform profile %s has no equivalent in %s\n' ${platform@Q} "\$choices" >&2
         exit 1
     fi
-    if ! sh -c 'printf "%s\n" "\$1" >"\$2"' sh ${platform@Q} "\$platform_path" 2>/dev/null; then
-        printf 'platform profile %s write rejected; skip\n' ${platform@Q} >&2
+    if ! sh -c 'printf "%s\n" "\$1" >"\$2"' sh "\$resolved" "\$platform_path" 2>/dev/null; then
+        printf 'platform profile %s write rejected; skip\n' "\$resolved" >&2
     fi
 else
     printf 'platform_profile sysfs missing; skip\n' >&2
@@ -502,11 +533,11 @@ fi
 
 write_scaling_governor ${governor@Q}
 write_energy_performance_preference ${epp@Q}
-write_if_path /sys/devices/system/cpu/intel_pstate/hwp_dynamic_boost ${hwp@Q} hwp_dynamic_boost
-write_if_path /sys/module/iwlwifi/parameters/power_save ${iwl@Q} iwlwifi_power_save
+write_if_path "\$sysroot/devices/system/cpu/intel_pstate/hwp_dynamic_boost" ${hwp@Q} hwp_dynamic_boost
+write_if_path "\$sysroot/module/iwlwifi/parameters/power_save" ${iwl@Q} iwlwifi_power_save
 # The module parameter is read-only on the AX211 (5340); the runtime knob is
 # the interface's power save, which iw sets without a reload.
-if [ ! -w /sys/module/iwlwifi/parameters/power_save ] && command -v iw >/dev/null 2>&1; then
+if [ ! -w "\$sysroot/module/iwlwifi/parameters/power_save" ] && command -v iw >/dev/null 2>&1; then
     case ${iwl@Q} in
         Y) iw_ps=on ;;
         N) iw_ps=off ;;
@@ -622,7 +653,7 @@ resolve_platform_profile() {
         return 0
     fi
     for alt in $want $(platform_profile_alternatives "$want"); do
-        if tr ' ' '\n' <"$choices" | grep -qx -- "$alt"; then
+        if grep -qx -- "$alt" < <(tr ' ' '\n' <"$choices"); then
             printf '%s\n' "$alt"
             return 0
         fi
@@ -747,8 +778,9 @@ write_if_path /sys/module/iwlwifi/parameters/power_save "$iwl" iwlwifi_power_sav
 if [ ! -w /sys/module/iwlwifi/parameters/power_save ] && command -v iw >/dev/null 2>&1; then
     case "$iwl" in Y) iw_ps=on ;; N) iw_ps=off ;; *) iw_ps= ;; esac
     if [ -n "$iw_ps" ]; then
-        for wdev in $(wifi_ifaces); do
-            $SUDO iw dev "$wdev" set power_save "$iw_ps" 2>/dev/null || true
+        # This helper is already root. Discover interfaces here.
+        for wdev in $(iw dev 2>/dev/null | awk '/Interface/ { print $2 }'); do
+            iw dev "$wdev" set power_save "$iw_ps" 2>/dev/null || true
         done
     fi
 fi
@@ -915,7 +947,7 @@ doctor() {
         local unit="$1" label="$2" inactive_note="${3:-inactive}" state
         if state=$(systemctl is-active "$unit" 2>&1); then
             printf '%s: active\n' "$label"
-        elif printf '%s\n' "$state" | grep -Eq 'Operation not permitted|Failed to connect'; then
+        elif grep -Eq 'Operation not permitted|Failed to connect' <<<"$state"; then
             printf '%s: unknown (%s)\n' "$label" "$state"
         else
             printf '%s: %s\n' "$label" "$inactive_note"

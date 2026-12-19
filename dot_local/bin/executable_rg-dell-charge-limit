@@ -25,18 +25,30 @@ tlp_conf=${RG_TLP_CONF:-/etc/tlp.d/00-base.conf}
 
 die() { echo "$me: $*" >&2; exit 1; }
 
+conf_value() {
+    # A missing TLP file must not trip set -e inside ${1:-$(...)}; the
+    # numeric check below is what tells the user the defaults were absent.
+    local out
+    out=$(sed -n "s/^$1=\"\{0,1\}\([0-9]\{1,3\}\)\"\{0,1\}\$/\1/p" "$tlp_conf" 2>/dev/null || true)
+    printf '%s\n' "$out" | tail -n 1
+}
+resolve_limits() {
+    start=${1:-$(conf_value START_CHARGE_THRESH_BAT0)}
+    stop=${2:-$(conf_value STOP_CHARGE_THRESH_BAT0)}
+    [[ $start =~ ^[0-9]+$ && $stop =~ ^[0-9]+$ ]] || die "no START/STOP given and none found in $tlp_conf"
+    [ $((stop - start)) -ge 5 ] || die "STOP ($stop) must exceed START ($start) by at least 5"
+}
+if [ "${RG_DELL_CHARGE_LIB:-0}" = 1 ]; then
+    return 0 2>/dev/null || exit 0
+fi
+
 case "${1:-}" in
     -h | --help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 esac
 
 [ "$(id -u)" -eq 0 ] || die "needs root: sudo $me $*"
 [ -d "$attrs/PrimaryBattChargeCfg" ] || die "no dell-wmi-sysman battery attributes on this machine"
-
-conf_value() { sed -n "s/^$1=\"\{0,1\}\([0-9]\{1,3\}\)\"\{0,1\}\$/\1/p" "$tlp_conf" 2>/dev/null | tail -n 1; }
-start=${1:-$(conf_value START_CHARGE_THRESH_BAT0)}
-stop=${2:-$(conf_value STOP_CHARGE_THRESH_BAT0)}
-[[ $start =~ ^[0-9]+$ && $stop =~ ^[0-9]+$ ]] || die "no START/STOP given and none found in $tlp_conf"
-[ $((stop - start)) -ge 5 ] || die "STOP ($stop) must exceed START ($start) by at least 5"
+resolve_limits "$@"
 
 authed=0
 clear_password() { [ "$authed" = 1 ] && printf '\n' >"$auth/current_password" 2>/dev/null || true; }
@@ -66,6 +78,13 @@ fi
 
 echo "$me: firmware charge mode $(cat "$attrs/PrimaryBattChargeCfg/current_value")," \
     "$(cat "$attrs/CustomChargeStart/current_value")-$(cat "$attrs/CustomChargeStop/current_value")%"
-bat=/sys/class/power_supply/BAT0
-echo "$me: kernel view $(cat $bat/charge_types 2>/dev/null || echo '?')," \
-    "$(cat $bat/charge_control_start_threshold 2>/dev/null || echo '?')-$(cat $bat/charge_control_end_threshold 2>/dev/null || echo '?')%"
+bat=
+for d in /sys/class/power_supply/BAT*; do
+    [ -d "$d" ] || continue
+    [ "$(cat "$d/present" 2>/dev/null || echo 1)" = 0 ] && continue
+    bat=$d
+    break
+done
+[ -n "$bat" ] || bat=/sys/class/power_supply/BAT0
+echo "$me: kernel view $(cat "$bat/charge_types" 2>/dev/null || echo '?')," \
+    "$(cat "$bat/charge_control_start_threshold" 2>/dev/null || echo '?')-$(cat "$bat/charge_control_end_threshold" 2>/dev/null || echo '?')%"

@@ -63,4 +63,70 @@ if errors:
     raise SystemExit(1)
 PY
 
+scx_tmp=$(mktemp -d)
+scx_bin="$scx_tmp/bin"
+scx_sys="$scx_tmp/sys"
+scx_log="$scx_tmp/scxctl.log"
+mkdir -p "$scx_bin" "$scx_sys/kernel/sched_ext" "$scx_tmp/state"
+cat >"$scx_bin/systemctl" <<'SH'
+#!/usr/bin/env bash
+exit 0
+SH
+cat >"$scx_bin/scxctl" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$SCX_LOG"
+if [ "${1:-}" = get ]; then
+    exit 1
+fi
+if [ "${1:-}" = start ]; then
+    exit 1
+fi
+exit 0
+SH
+cat >"$scx_bin/scx_loader" <<'SH'
+#!/usr/bin/env bash
+printf 'loader %s\n' "$*" >>"$SCX_LOG"
+exit 0
+SH
+chmod +x "$scx_bin/systemctl" "$scx_bin/scxctl" "$scx_bin/scx_loader"
+SCX_LOG="$scx_log" \
+    PATH="$scx_bin:$PATH" \
+    RG_SCHED_LADDER="$ladder" \
+    RG_SCHED_SYSFS_ROOT="$scx_sys" \
+    RG_SCHED_STATE_DIR="$scx_tmp/state" \
+    "$script" switch lavd >/dev/null
+rg -q 'start --sched lavd' "$scx_log" || fail "empty scxctl get must try start"
+rg -q 'switch --sched lavd' "$scx_log" || fail "failed scxctl start must fall back to switch"
+rm -f "$scx_log"
+# Hide scxctl (including any system /usr/bin/scxctl) so the loader fallback
+# is the one that runs hermetically without touching the host's D-Bus daemon.
+mkdir -p "$scx_tmp/loader-only"
+cp "$scx_bin/systemctl" "$scx_bin/scx_loader" "$scx_tmp/loader-only/"
+for tool in bash env python3 mkdir cat grep head rm date; do
+    tool_path=$(command -v "$tool" 2>/dev/null || true)
+    if [ -n "$tool_path" ]; then
+        ln -sf "$tool_path" "$scx_tmp/loader-only/$tool"
+    fi
+done
+chmod +x "$scx_tmp/loader-only/systemctl" "$scx_tmp/loader-only/scx_loader"
+SCX_LOG="$scx_log" \
+    PATH="$scx_tmp/loader-only" \
+    RG_SCHED_LADDER="$ladder" \
+    RG_SCHED_SYSFS_ROOT="$scx_sys" \
+    RG_SCHED_STATE_DIR="$scx_tmp/state3" \
+    "$script" switch lavd >/dev/null
+rg -q 'loader switch lavd' "$scx_log" || fail "scx_loader fallback must use the short scheduler name"
+rm -rf "$scx_tmp"
+
+sys_only=$(mktemp -d)
+mkdir -p "$sys_only/sys/kernel/sched_ext"
+printf 'scx_lavd\n' >"$sys_only/sys/kernel/sched_ext/current"
+RG_SCHED_LADDER_BIN="$sys_only/missing-ladder" \
+    RG_SCHED_SYSFS_ROOT="$sys_only/sys" \
+    "$wrapper" status >"$sys_only/status.out"
+rg -q '^off$' "$sys_only/status.out" || fail "scx-loader status must stay readable without the ladder binary"
+rg -q 'sched_ext current: scx_lavd' "$sys_only/status.out" \
+    || fail "scx-loader status must still print sched_ext when the ladder is missing"
+rm -rf "$sys_only"
+
 printf 'ok\n'

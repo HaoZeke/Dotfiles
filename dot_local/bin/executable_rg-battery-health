@@ -25,50 +25,82 @@ while [ $# -gt 0 ]; do
         *) echo "rg-battery-health: unknown argument: $1" >&2; exit 2 ;;
     esac
 done
+if ! [[ $samples =~ ^[0-9]+$ ]] || [ "$samples" -lt 1 ]; then
+    echo "rg-battery-health: --samples needs a positive integer" >&2
+    exit 2
+fi
 
-bat=""
-for d in /sys/class/power_supply/*; do
-    [ "$(cat "$d/type" 2>/dev/null)" = Battery ] && { bat="$d"; break; }
-done
-[ -n "$bat" ] || { echo "rg-battery-health: no battery found" >&2; exit 1; }
+sysfs=${RG_SYSFS_ROOT:-/sys}
+interval=${RG_BATTERY_HEALTH_INTERVAL:-1}
 
 read_or() { cat "$1" 2>/dev/null || printf '%s' "$2"; }
 wh() { awk -v v="$1" 'BEGIN { printf "%.1f", v / 1e6 }'; }
+is_int() { [[ ${1:-} =~ ^-?[0-9]+$ ]]; }
+
+# scope=Device is a peripheral (a HID keyboard). present=0 is an empty bay
+# that still advertises type=Battery. Stopping at the first directory entry
+# reports that bay and ignores the pack that is actually installed.
+is_system_battery() {
+    local d=$1 scope present typ
+    [ -d "$d" ] || return 1
+    typ=$(read_or "$d/type" "")
+    [ "$typ" = Battery ] || return 1
+    present=$(read_or "$d/present" 1)
+    [ "$present" = 0 ] && return 1
+    scope=$(read_or "$d/scope" System)
+    [ "$scope" = Device ] && return 1
+    return 0
+}
+
+battery_power() {
+    local b=$1 p
+    if [ -r "$b/power_now" ]; then
+        p=$(read_or "$b/power_now" 0)
+    else
+        p=$(awk -v i="$(read_or "$b/current_now" 0)" -v v="$(read_or "$b/voltage_now" 0)" 'BEGIN { printf "%.0f", i * v / 1e6 }')
+    fi
+    is_int "$p" || p=0
+    printf '%s\n' "$p"
+}
 
 # Some firmwares (Dell) expose charge in uAh and current in uA instead of
 # energy in uWh and power in uW; scale by the live voltage in uV.
-volt=$(read_or "$bat/voltage_now" 0)
 uwh() { # name_energy name_charge
-    if [ -r "$bat/$1" ]; then cat "$bat/$1"
-    elif [ -r "$bat/$2" ]; then awk -v c="$(cat "$bat/$2")" -v v="$volt" 'BEGIN { printf "%.0f", c * v / 1e6 }'
-    else printf 0; fi
+    local raw
+    if [ -r "$bat/$1" ]; then raw=$(read_or "$bat/$1" 0)
+    elif [ -r "$bat/$2" ]; then raw=$(awk -v c="$(read_or "$bat/$2" 0)" -v v="$volt" 'BEGIN { printf "%.0f", c * v / 1e6 }')
+    else raw=0; fi
+    is_int "$raw" || raw=0
+    printf '%s\n' "$raw"
 }
-full=$(uwh energy_full charge_full)
-design=$(uwh energy_full_design charge_full_design)
-now=$(uwh energy_now charge_now)
-cycles=$(read_or "$bat/cycle_count" "?")
-status=$(read_or "$bat/status" "?")
-cap=$(read_or "$bat/capacity" "?")
-start=$(read_or "$bat/charge_control_start_threshold" "")
-end=$(read_or "$bat/charge_control_end_threshold" "")
 
-health=0
-[ "$design" -gt 0 ] && health=$(awk -v f="$full" -v d="$design" 'BEGIN { printf "%.0f", 100 * f / d }')
-
-# Average the battery's own charge or discharge rate.
-total=0
-for _ in $(seq 1 "$samples"); do
-    if [ -r "$bat/power_now" ]; then p=$(cat "$bat/power_now")
-    else p=$(awk -v i="$(read_or "$bat/current_now" 0)" -v v="$(read_or "$bat/voltage_now" 0)" 'BEGIN { printf "%.0f", i * v / 1e6 }'); fi
-    total=$((total + p))
-    sleep 1
+bats=()
+shopt -s nullglob
+for d in "$sysfs"/class/power_supply/*; do
+    if is_system_battery "$d"; then
+        bats+=("$d")
+    fi
 done
-rate=$(awk -v t="$total" -v n="$samples" 'BEGIN { printf "%.1f", t / n / 1e6 }')
+shopt -u nullglob
+[ "${#bats[@]}" -gt 0 ] || { echo "rg-battery-health: no battery found" >&2; exit 1; }
+mapfile -t bats < <(printf '%s\n' "${bats[@]}" | sort)
+
+powers=()
+for b in "${bats[@]}"; do
+    powers+=(0)
+done
+for ((s = 0; s < samples; s++)); do
+    for i in "${!bats[@]}"; do
+        p=$(battery_power "${bats[$i]}")
+        powers[i]=$(( powers[i] + p ))
+    done
+    sleep "$interval"
+done
 
 # Largest supply the attached charger advertises (fixed and PPS entries).
 charger_w=0
 charger_desc="none attached"
-for pd in /sys/class/usb_power_delivery/pd*; do
+for pd in "$sysfs"/class/usb_power_delivery/pd*; do
     for c in "$pd"/source-capabilities/*; do
         [ -d "$c" ] || continue
         mv=$(read_or "$c/voltage" ""); [ -n "$mv" ] || mv=$(read_or "$c/maximum_voltage" "")
@@ -84,40 +116,100 @@ for pd in /sys/class/usb_power_delivery/pd*; do
     done
 done
 ac_online=0
-for d in /sys/class/power_supply/*; do
-    [ "$(cat "$d/type" 2>/dev/null)" = Mains ] && [ "$(cat "$d/online" 2>/dev/null)" = 1 ] && ac_online=1
+shopt -s nullglob
+for d in "$sysfs"/class/power_supply/*; do
+    [ "$(read_or "$d/type" "")" = Mains ] && [ "$(read_or "$d/online" 0)" = 1 ] && ac_online=1
 done
 
 cpu_temp=""
-for z in /sys/class/thermal/thermal_zone*; do
-    case "$(cat "$z/type" 2>/dev/null)" in
-        x86_pkg_temp | TCPU | B0D4) cpu_temp=$(( $(cat "$z/temp") / 1000 )); break ;;
+for z in "$sysfs"/class/thermal/thermal_zone*; do
+    case "$(read_or "$z/type" "")" in
+        x86_pkg_temp | TCPU | B0D4)
+            raw=$(read_or "$z/temp" "")
+            if is_int "$raw"; then
+                cpu_temp=$(( raw / 1000 ))
+                break
+            fi
+            ;;
     esac
 done
 if [ -z "$cpu_temp" ]; then
-    for hw in /sys/class/hwmon/hwmon*; do
-        case "$(cat "$hw/name" 2>/dev/null)" in
+    for hw in "$sysfs"/class/hwmon/hwmon*; do
+        case "$(read_or "$hw/name" "")" in
             k10temp | zenpower | coretemp | cpu_thermal)
-                [ -r "$hw/temp1_input" ] && { cpu_temp=$(( $(cat "$hw/temp1_input") / 1000 )); break; }
+                raw=$(read_or "$hw/temp1_input" "")
+                if is_int "$raw"; then
+                    cpu_temp=$(( raw / 1000 ))
+                    break
+                fi
                 ;;
         esac
     done
 fi
-load=$(cut -d' ' -f1 /proc/loadavg)
+shopt -u nullglob
+if [ -r /proc/loadavg ]; then
+    load=$(cut -d' ' -f1 /proc/loadavg)
+else
+    load='?'
+fi
 
-printf 'Battery      %s%% %s, %s of %s Wh (design %s Wh)\n' "$cap" "$status" "$(wh "$now")" "$(wh "$full")" "$(wh "$design")"
-printf 'Health       %s%% of design, %s cycles\n' "$health" "$cycles"
-case "$status" in
-    Discharging) dir="out of" ;;
-    *) dir="into" ;;
-esac
-printf 'Rate         %s W %s the battery (avg of %s s)\n' "$rate" "$dir" "$samples"
+b_name=() b_cap=() b_status=() b_now=() b_full=() b_design=() b_health=() b_cycles=() b_rate=() b_start=() b_end=()
+for i in "${!bats[@]}"; do
+    bat=${bats[$i]}
+    volt=$(read_or "$bat/voltage_now" 0)
+    is_int "$volt" || volt=0
+    full=$(uwh energy_full charge_full)
+    design=$(uwh energy_full_design charge_full_design)
+    now=$(uwh energy_now charge_now)
+    cycles=$(read_or "$bat/cycle_count" "?")
+    status=$(read_or "$bat/status" "?")
+    cap=$(read_or "$bat/capacity" "?")
+    start=$(read_or "$bat/charge_control_start_threshold" "")
+    end=$(read_or "$bat/charge_control_end_threshold" "")
+    health=0
+    if is_int "$design" && [ "$design" -gt 0 ]; then
+        health=$(awk -v f="$full" -v d="$design" 'BEGIN { printf "%.0f", 100 * f / d }')
+    fi
+    is_int "$health" || health=0
+    rate=$(awk -v t="${powers[$i]}" -v n="$samples" 'BEGIN { printf "%.1f", t / n / 1e6 }')
+    b_name+=("$(basename "$bat")")
+    b_cap+=("$cap")
+    b_status+=("$status")
+    b_now+=("$now")
+    b_full+=("$full")
+    b_design+=("$design")
+    b_health+=("$health")
+    b_cycles+=("$cycles")
+    b_rate+=("$rate")
+    b_start+=("$start")
+    b_end+=("$end")
+    if [ "${#bats[@]}" -eq 1 ]; then
+        printf 'Battery      %s%% %s, %s of %s Wh (design %s Wh)\n' "$cap" "$status" "$(wh "$now")" "$(wh "$full")" "$(wh "$design")"
+    else
+        printf 'Battery %-8s %s%% %s, %s of %s Wh (design %s Wh)\n' "$(basename "$bat")" "$cap" "$status" "$(wh "$now")" "$(wh "$full")" "$(wh "$design")"
+    fi
+    printf 'Health       %s%% of design, %s cycles\n' "$health" "$cycles"
+    case "$status" in
+        Discharging) dir="out of" ;;
+        *) dir="into" ;;
+    esac
+    printf 'Rate         %s W %s the battery (avg of %s s)\n' "$rate" "$dir" "$samples"
+done
 if [ "$ac_online" = 1 ]; then
     printf 'Charger      up to %s W (%s)\n' "$charger_w" "$charger_desc"
 else
     printf 'Charger      not connected\n'
 fi
-[ -n "$start$end" ] && printf 'Thresholds   start %s%%, stop %s%%\n' "${start:-?}" "${end:-?}"
+for i in "${!bats[@]}"; do
+    start=${b_start[$i]}
+    end=${b_end[$i]}
+    [ -n "$start$end" ] || continue
+    if [ "${#bats[@]}" -eq 1 ]; then
+        printf 'Thresholds   start %s%%, stop %s%%\n' "${start:-?}" "${end:-?}"
+    else
+        printf 'Thresholds %-8s start %s%%, stop %s%%\n' "${b_name[$i]}" "${start:-?}" "${end:-?}"
+    fi
+done
 printf 'System       CPU %s°C, load %s\n' "${cpu_temp:-?}" "$load"
 # Package power needs the root-owned RAPL reader (see rg-rapl-watts).
 if [ -x /usr/local/sbin/rg-rapl-watts ] && rapl_out="$(sudo -n /usr/local/sbin/rg-rapl-watts 2 2>/dev/null)"; then
@@ -125,27 +217,43 @@ if [ -x /usr/local/sbin/rg-rapl-watts ] && rapl_out="$(sudo -n /usr/local/sbin/r
 fi
 
 verdict=()
-if [ "$health" -gt 0 ]; then
-    if [ "$health" -lt 70 ]; then
-        verdict+=("battery worn out (${health}% of design): replace it")
-    elif [ "$health" -lt 85 ]; then
-        verdict+=("battery worn (${health}% of design, ${cycles} cycles): plan a replacement")
+pack_prefix() {
+    if [ "${#bats[@]}" -eq 1 ]; then
+        printf '%s' "$1"
+    else
+        printf '%s: %s' "${b_name[$2]}" "$1"
     fi
-fi
+}
+for i in "${!bats[@]}"; do
+    health=${b_health[$i]}
+    cycles=${b_cycles[$i]}
+    if [ "$health" -gt 0 ]; then
+        if [ "$health" -lt 70 ]; then
+            verdict+=("$(pack_prefix "battery worn out (${health}% of design): replace it" "$i")")
+        elif [ "$health" -lt 85 ]; then
+            verdict+=("$(pack_prefix "battery worn (${health}% of design, ${cycles} cycles): plan a replacement" "$i")")
+        fi
+    fi
+done
 if [ "$ac_online" = 1 ]; then
     if [ "$charger_w" -gt 0 ] && [ "$charger_w" -lt 45 ]; then
         verdict+=("charger offers only ${charger_w} W: use a 60-65 W USB-PD charger")
     fi
-    if [ "$status" = Charging ] && [ "${cap:-0}" -lt 80 ] 2>/dev/null; then
-        slow=$(awk -v r="$rate" 'BEGIN { print (r < 15) ? 1 : 0 }')
-        if [ "$slow" = 1 ]; then
-            if [ -n "$cpu_temp" ] && [ "$cpu_temp" -ge 70 ]; then
-                verdict+=("charging slowly (${rate} W) while the CPU is at ${cpu_temp}°C: heat or load is holding it back")
-            else
-                verdict+=("charging slowly (${rate} W) below 80% with the machine cool: suspect the charger or cable")
+    for i in "${!bats[@]}"; do
+        status=${b_status[$i]}
+        cap=${b_cap[$i]}
+        rate=${b_rate[$i]}
+        if [ "$status" = Charging ] && [ "${cap:-0}" -lt 80 ] 2>/dev/null; then
+            slow=$(awk -v r="$rate" 'BEGIN { print (r < 15) ? 1 : 0 }')
+            if [ "$slow" = 1 ]; then
+                if [ -n "$cpu_temp" ] && [ "$cpu_temp" -ge 70 ]; then
+                    verdict+=("$(pack_prefix "charging slowly (${rate} W) while the CPU is at ${cpu_temp}°C: heat or load is holding it back" "$i")")
+                else
+                    verdict+=("$(pack_prefix "charging slowly (${rate} W) below 80% with the machine cool: suspect the charger or cable" "$i")")
+                fi
             fi
         fi
-    fi
+    done
 fi
 if [ "${#verdict[@]}" -eq 0 ]; then
     printf 'Verdict      ok\n'
@@ -156,7 +264,15 @@ fi
 if [ "$log" = 1 ]; then
     state="${XDG_STATE_HOME:-$HOME/.local/state}"
     mkdir -p "$state"
-    printf '%s health=%s cycles=%s full_wh=%s rate_w=%s status=%s cap=%s charger_w=%s cpu_c=%s\n' \
-        "$(date -Iseconds)" "$health" "$cycles" "$(wh "$full")" "$rate" "$status" "$cap" \
-        "$charger_w" "${cpu_temp:-?}" >>"$state/rg-battery-health.log"
+    for i in "${!bats[@]}"; do
+        if [ "${#bats[@]}" -eq 1 ]; then
+            printf '%s health=%s cycles=%s full_wh=%s rate_w=%s status=%s cap=%s charger_w=%s cpu_c=%s\n' \
+                "$(date -Iseconds)" "${b_health[$i]}" "${b_cycles[$i]}" "$(wh "${b_full[$i]}")" "${b_rate[$i]}" \
+                "${b_status[$i]}" "${b_cap[$i]}" "$charger_w" "${cpu_temp:-?}" >>"$state/rg-battery-health.log"
+        else
+            printf '%s health=%s cycles=%s full_wh=%s rate_w=%s status=%s cap=%s charger_w=%s cpu_c=%s bat=%s\n' \
+                "$(date -Iseconds)" "${b_health[$i]}" "${b_cycles[$i]}" "$(wh "${b_full[$i]}")" "${b_rate[$i]}" \
+                "${b_status[$i]}" "${b_cap[$i]}" "$charger_w" "${cpu_temp:-?}" "${b_name[$i]}" >>"$state/rg-battery-health.log"
+        fi
+    done
 fi

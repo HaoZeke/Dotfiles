@@ -19,21 +19,64 @@ STATE_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/battery-warn"
 mkdir -p "$STATE_DIR"
 STATE="$STATE_DIR/last-threshold"
 UP_STATE="$STATE_DIR/unplug-nudged"
-
-BAT=/sys/class/power_supply/BAT0
-[ -d "$BAT" ] || exit 0
-
-capacity=$(cat "$BAT/capacity" 2>/dev/null || echo 100)
-status=$(cat "$BAT/status" 2>/dev/null || echo Unknown)
+sysfs=${RG_SYSFS_ROOT:-/sys}
+notify_bin=${RG_BATTERY_WARN_NOTIFY:-notify-send}
 
 notify() {
     local urgency="$1" icon="$2" title="$3" body="$4"
-    notify-send --app-name=battery-warn \
+    "$notify_bin" --app-name=battery-warn \
         --urgency="$urgency" \
         --icon="$icon" \
         --expire-time="${5:-10000}" \
         "$title" "$body"
 }
+
+# BAT0 is not always the installed pack: the bay can stay present=0 while
+# BAT1 is the system battery, and a HID keyboard (scope=Device) must not
+# win just because its directory sorts first.
+read_or() { cat "$1" 2>/dev/null || printf '%s' "$2"; }
+is_system_battery() {
+    local d=$1
+    [ -d "$d" ] || return 1
+    [ "$(read_or "$d/type" "")" = Battery ] || return 1
+    [ "$(read_or "$d/present" 1)" = 0 ] && return 1
+    [ "$(read_or "$d/scope" System)" = Device ] && return 1
+    return 0
+}
+
+min_dis=
+max_chg=
+chg_status=
+found=0
+shopt -s nullglob
+for d in "$sysfs"/class/power_supply/*; do
+    is_system_battery "$d" || continue
+    cap=$(read_or "$d/capacity" "")
+    st=$(read_or "$d/status" Unknown)
+    [[ $cap =~ ^[0-9]+$ ]] || continue
+    found=1
+    if [ "$st" = Discharging ]; then
+        if [ -z "$min_dis" ] || [ "$cap" -lt "$min_dis" ]; then
+            min_dis=$cap
+        fi
+    elif [ "$st" = Charging ] || [ "$st" = Full ] || [ "$st" = "Not charging" ]; then
+        if [ -z "$max_chg" ] || [ "$cap" -gt "$max_chg" ]; then
+            max_chg=$cap
+            chg_status=$st
+        fi
+    fi
+done
+shopt -u nullglob
+[ "$found" -eq 1 ] || exit 0
+if [ -n "$min_dis" ]; then
+    capacity=$min_dis
+    status=Discharging
+elif [ -n "$max_chg" ]; then
+    capacity=$max_chg
+    status=$chg_status
+else
+    exit 0
+fi
 
 # Stop threshold: the level to unplug at. Read from the deployed TLP baseline
 # so it tracks STOP_CHARGE_THRESH_BAT0 (a single source of truth); default 80.

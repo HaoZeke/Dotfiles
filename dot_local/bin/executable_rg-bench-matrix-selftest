@@ -54,6 +54,20 @@ for sched in off lavd rusty bpfland p2dq; do
     rg -q "rg-sched-ladder bench $sched 20" "$tmpdir/sched-dry-run.out" \
         || fail "sched bench dry-run missing $sched"
 done
+cat >"$fake_home/.local/bin/rg-sched-ladder" <<'SH'
+#!/usr/bin/env bash
+if [ "${1:-}" = bench ]; then
+    exit 1
+fi
+exit 0
+SH
+chmod +x "$fake_home/.local/bin/rg-sched-ladder"
+HOME="$fake_home" \
+    RG_BENCH_DIR="$tmpdir/bench-runs" \
+    RG_BENCH_SYSFS_ROOT="$tmpdir/sys" \
+    "$script" run sched "$out" >/dev/null
+rg -q $'sched-lavd\tFAIL' "$out/results.tsv" \
+    || fail "a failed sched bench must be recorded as FAIL"
 HOME="$fake_home" \
     RG_BENCH_DIR="$tmpdir/bench-runs" \
     RG_BENCH_SYSFS_ROOT="$tmpdir/sys" \

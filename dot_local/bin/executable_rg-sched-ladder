@@ -10,18 +10,18 @@ set -euo pipefail
 STATE_DIR="${RG_SCHED_STATE_DIR:-$HOME/.config/rg-x1gen11}"
 STATE_FILE="$STATE_DIR/active-scheduler"
 LADDER_JSON="${RG_SCHED_LADDER:-$HOME/.config/rg-x1gen11/sched-ladder.json}"
-CHEZMOI_LADDER="$HOME/.local/share/chezmoi/dot_config/rg-x1gen11/sched-ladder.json"
+SOURCE_LADDER="$HOME/.local/share/chezmoi/dot_config/rg-x1gen11/sched-ladder.json"
 ASA_MAPPING="${RG_ASA_MAPPING:-$HOME/.config/rg-x1gen11/asa-mapping.conf}"
-CHEZMOI_ASA="$HOME/.local/share/chezmoi/dot_config/rg-x1gen11/asa-mapping.conf"
+SOURCE_ASA="$HOME/.local/share/chezmoi/dot_config/rg-x1gen11/asa-mapping.conf"
 SCX_CTL=(scxctl)
 SCX_LOADER=(scx_loader)
 ASA_ROUTER=(asa-router)
 
-if [ ! -r "$LADDER_JSON" ] && [ -r "$CHEZMOI_LADDER" ]; then
-    LADDER_JSON="$CHEZMOI_LADDER"
+if [ ! -r "$LADDER_JSON" ] && [ -r "$SOURCE_LADDER" ]; then
+    LADDER_JSON="$SOURCE_LADDER"
 fi
-if [ ! -r "$ASA_MAPPING" ] && [ -r "$CHEZMOI_ASA" ]; then
-    ASA_MAPPING="$CHEZMOI_ASA"
+if [ ! -r "$ASA_MAPPING" ] && [ -r "$SOURCE_ASA" ]; then
+    ASA_MAPPING="$SOURCE_ASA"
 fi
 
 usage() {
@@ -53,8 +53,10 @@ require_python() {
     command -v python3 >/dev/null 2>&1 || die "python3 is required"
 }
 
+SYSFS_ROOT="${RG_SCHED_SYSFS_ROOT:-/sys}"
+
 require_sched_ext() {
-    [ -d /sys/kernel/sched_ext ] || die "sched_ext sysfs missing; boot linux-rg"
+    [ -d "$SYSFS_ROOT/kernel/sched_ext" ] || die "sched_ext sysfs missing; boot linux-rg"
 }
 
 scheduler_scx_name() {
@@ -148,9 +150,9 @@ cmd_current() {
         esac
         return 0
     fi
-    if [ -r /sys/kernel/sched_ext/current ]; then
+    if [ -r "$SYSFS_ROOT/kernel/sched_ext"/current ]; then
         local cur
-        cur=$(cat /sys/kernel/sched_ext/current 2>/dev/null || true)
+        cur=$(cat "$SYSFS_ROOT/kernel/sched_ext"/current 2>/dev/null || true)
         if [ -z "$cur" ] || [ "$cur" = none ]; then
             printf 'off\n'
         else
@@ -167,14 +169,14 @@ stop_asa() {
 
 load_asa() {
     require_sched_ext
-    [ -d /sys/kernel/sched_ext/asa ] || die "ASA sysfs missing (CONFIG_SCHED_ASA?)"
+    [ -d "$SYSFS_ROOT/kernel/sched_ext"/asa ] || die "ASA sysfs missing (CONFIG_SCHED_ASA?)"
     command -v asa-router >/dev/null 2>&1 || die "asa-router not installed"
     if [ -r "$ASA_MAPPING" ]; then
         while IFS= read -r line || [ -n "$line" ]; do
             case "$line" in
             '' | \#*) continue ;;
             esac
-            printf '%s\n' "$line" >"/sys/kernel/sched_ext/asa/mapping"
+            printf '%s\n' "$line" >"$SYSFS_ROOT/kernel/sched_ext/asa/mapping"
         done <"$ASA_MAPPING"
     fi
     systemctl --user enable --now rg-scx-asa-router.service >/dev/null 2>&1 \
@@ -194,10 +196,18 @@ scxctl_load_sched() {
     local sched="$1"
     local info
     info=$(scxctl get 2>/dev/null || true)
-    if [ -z "$info" ] || printf '%s\n' "$info" | grep -q 'no scx scheduler running'; then
-        "${SCX_CTL[@]}" start --sched "$sched"
+    # get often fails closed (empty stdout) while a scheduler is already
+    # loaded. start then refuses, and the previous code stopped there.
+    # Try the other verb before giving up. The scx_loader fallback below
+    # strips the scx_ prefix; scxctl's --sched takes the short name too.
+    if [ -z "$info" ] || grep -q 'no scx scheduler running' <<<"$info"; then
+        if ! "${SCX_CTL[@]}" start --sched "$sched"; then
+            "${SCX_CTL[@]}" switch --sched "$sched"
+        fi
     else
-        "${SCX_CTL[@]}" switch --sched "$sched"
+        if ! "${SCX_CTL[@]}" switch --sched "$sched"; then
+            "${SCX_CTL[@]}" start --sched "$sched"
+        fi
     fi
 }
 
@@ -233,7 +243,7 @@ switch_scheduler() {
     if command -v scxctl >/dev/null 2>&1; then
         scxctl_load_sched "${scx_name#scx_}"
     else
-        "${SCX_LOADER[@]}" switch "$scx_name"
+        "${SCX_LOADER[@]}" switch "${scx_name#scx_}"
     fi
     record_scheduler "$sched_id"
 }
@@ -242,8 +252,8 @@ cmd_switch() {
     local sched_id=${1:-}
     [ -n "$sched_id" ] || die "switch requires ID"
     switch_scheduler "$sched_id"
-    if [ -r /sys/kernel/sched_ext/current ]; then
-        printf 'sched_ext current: %s\n' "$(cat /sys/kernel/sched_ext/current 2>/dev/null || echo none)"
+    if [ -r "$SYSFS_ROOT/kernel/sched_ext"/current ]; then
+        printf 'sched_ext current: %s\n' "$(cat "$SYSFS_ROOT/kernel/sched_ext"/current 2>/dev/null || echo none)"
     fi
 }
 

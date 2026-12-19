@@ -49,11 +49,17 @@ run_engine() {
 }
 
 on_ac_power() {
-    local ps
+    local ps d
     for ps in "$SYSFS_ROOT"/class/power_supply/AC*/online "$SYSFS_ROOT"/class/power_supply/ADP*/online; do
         if [ -r "$ps" ] && [ "$(cat "$ps" 2>/dev/null || echo 0)" = "1" ]; then
             return 0
         fi
+    done
+    # USB-C ports show up as ucsi-source-psy-* (type=Mains), not AC* or ADP*.
+    for d in "$SYSFS_ROOT"/class/power_supply/*; do
+        [ -d "$d" ] || continue
+        [ "$(cat "$d/type" 2>/dev/null || true)" = Mains ] || continue
+        [ "$(cat "$d/online" 2>/dev/null || echo 0)" = 1 ] && return 0
     done
     return 1
 }
@@ -85,16 +91,20 @@ run_doctor() {
     on_ac_power && ac_str="AC"
     ok "profile=$cur power=$ac_str platform_profile=$pprof gov=$gov epp=$epp max_khz=$maxf"
 
-    if [ -r "$SYSFS_ROOT/class/power_supply/BAT0/charge_types" ]; then
-        local ctypes cstart cstop
-        ctypes="$(cat "$SYSFS_ROOT/class/power_supply/BAT0/charge_types" 2>/dev/null || true)"
-        cstart="$(cat "$SYSFS_ROOT/class/power_supply/BAT0/charge_control_start_threshold" 2>/dev/null || echo '?')"
-        cstop="$(cat "$SYSFS_ROOT/class/power_supply/BAT0/charge_control_end_threshold" 2>/dev/null || echo '?')"
+    local bat name ctypes cstart cstop
+    for bat in "$SYSFS_ROOT"/class/power_supply/BAT*; do
+        [ -d "$bat" ] || continue
+        [ "$(cat "$bat/present" 2>/dev/null || echo 1)" = 0 ] && continue
+        [ -r "$bat/charge_types" ] || continue
+        name=$(basename "$bat")
+        ctypes="$(cat "$bat/charge_types" 2>/dev/null || true)"
+        cstart="$(cat "$bat/charge_control_start_threshold" 2>/dev/null || echo '?')"
+        cstop="$(cat "$bat/charge_control_end_threshold" 2>/dev/null || echo '?')"
         case "$ctypes" in
-            *\[Custom\]*) ok "BAT0 Dell Custom charge threshold active (${cstart}%->${cstop}%)" ;;
-            *) wrn "BAT0 charge_types is '$ctypes' (${cstart}%->${cstop}%); run interactively once: sudo ~/.local/bin/rg-dell-charge-limit" ;;
+            *\[Custom\]*) ok "$name Dell Custom charge threshold active (${cstart}%->${cstop}%)" ;;
+            *) wrn "$name charge_types is '$ctypes' (${cstart}%->${cstop}%); run interactively once: sudo ~/.local/bin/rg-dell-charge-limit" ;;
         esac
-    fi
+    done
 
     for i2c in 0000:00:15.0 0000:00:15.1; do
         if [ -r "$SYSFS_ROOT/bus/pci/devices/$i2c/power/control" ]; then
@@ -115,7 +125,7 @@ run_doctor() {
         fi
     done
 
-    if command -v nmcli >/dev/null 2>&1 && nmcli -t -f NAME,STATE connection show --active 2>/dev/null | grep -qx 'eduVPN:activated'; then
+    if command -v nmcli >/dev/null 2>&1 && grep -qx 'eduVPN:activated' < <(nmcli -t -f NAME,STATE connection show --active 2>/dev/null); then
         ok "SURF eduVPN active via NetworkManager"
     else
         wrn "SURF eduVPN not currently active"

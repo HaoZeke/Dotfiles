@@ -7,53 +7,105 @@
 set -euo pipefail
 
 INTERVAL=${1:-2}
+PROC_ROOT="${RG_PSI_PROC_ROOT:-/proc}"
+SYSFS_ROOT="${RG_SCHED_SYSFS_ROOT:-/sys}"
+sched_fallback=""
+sched_fallback_done=0
 
-psi_line() {
-    local resource="$1" label="$2"
-    local path="/proc/pressure/$resource"
-    if [ ! -r "$path" ]; then
-        printf '%-8s n/a\n' "$label"
-        return 0
-    fi
-    awk -v label="$label" '
-        /some/ {
+utc_now() {
+    TZ=UTC printf '%(%Y-%m-%dT%H:%M:%SZ)T' -1
+}
+
+# One awk walks every PSI file. Missing nodes print n/a instead of forking
+# a shell and an awk per resource on every refresh.
+psi_lines() {
+    awk '
+        function emit(path, label,    line, n, i, f, avg10, avg60, avg300, saw) {
             avg10 = avg60 = avg300 = "n/a"
-            for (i = 1; i <= NF; i++) {
-                if ($i ~ /^avg10=/) { sub(/^avg10=/, "", $i); avg10 = $i }
-                if ($i ~ /^avg60=/) { sub(/^avg60=/, "", $i); avg60 = $i }
-                if ($i ~ /^avg300=/) { sub(/^avg300=/, "", $i); avg300 = $i }
+            saw = 0
+            while ((getline line < path) > 0) {
+                if (line ~ /(^| )some( |$)/) {
+                    saw = 1
+                    n = split(line, f, /[[:space:]]+/)
+                    for (i = 1; i <= n; i++) {
+                        if (f[i] ~ /^avg10=/) { sub(/^avg10=/, "", f[i]); avg10 = f[i] }
+                        if (f[i] ~ /^avg60=/) { sub(/^avg60=/, "", f[i]); avg60 = f[i] }
+                        if (f[i] ~ /^avg300=/) { sub(/^avg300=/, "", f[i]); avg300 = f[i] }
+                    }
+                    break
+                }
             }
-            printf "%-8s some 10=%6s 60=%6s 300=%6s\n", label, avg10, avg60, avg300
+            close(path)
+            if (saw) {
+                printf "%-8s some 10=%6s 60=%6s 300=%6s\n", label, avg10, avg60, avg300
+            } else {
+                printf "%-8s n/a\n", label
+            }
         }
-    ' "$path"
+        BEGIN {
+            emit(ARGV[1], "CPU")
+            emit(ARGV[2], "MEM")
+            emit(ARGV[3], "IO")
+            exit
+        }
+    ' "$PROC_ROOT/pressure/cpu" "$PROC_ROOT/pressure/memory" "$PROC_ROOT/pressure/io"
+}
+
+read_trimmed() {
+    local path=$1 value
+    [ -r "$path" ] || return 1
+    IFS= read -r value <"$path" || return 1
+    printf '%s\n' "$value"
 }
 
 sched_line() {
-    if [ -r /sys/kernel/sched_ext/current ]; then
-        local cur asa
-        cur=$(cat /sys/kernel/sched_ext/current 2>/dev/null || echo none)
+    local cur asa path
+    path="$SYSFS_ROOT/kernel/sched_ext/current"
+    if [ -r "$path" ]; then
+        cur=$(read_trimmed "$path" || printf 'none\n')
         printf 'sched    %s' "$cur"
-        if [ -d /sys/kernel/sched_ext/asa ] && [ -r /sys/kernel/sched_ext/asa/recommended_scheduler ]; then
-            asa=$(cat /sys/kernel/sched_ext/asa/recommended_scheduler 2>/dev/null || true)
+        if [ -r "$SYSFS_ROOT/kernel/sched_ext/asa/recommended_scheduler" ]; then
+            asa=$(read_trimmed "$SYSFS_ROOT/kernel/sched_ext/asa/recommended_scheduler" || true)
             [ -n "$asa" ] && printf ' (ASA -> %s)' "$asa"
         fi
         printf '\n'
-    elif [ -x "$HOME/.local/bin/rg-sched-ladder" ]; then
-        printf 'sched    EEVDF+BORE (%s)\n' "$("$HOME/.local/bin/rg-sched-ladder" current 2>/dev/null || echo off)"
-    else
-        printf 'sched    EEVDF+BORE (kernel fair)\n'
+        return 0
     fi
+    # No sched_ext sysfs means the ladder answer cannot change underneath
+    # this process. Cache it instead of forking the ladder every tick.
+    if [ "$sched_fallback_done" -eq 0 ]; then
+        sched_fallback_done=1
+        if [ -x "$HOME/.local/bin/rg-sched-ladder" ]; then
+            sched_fallback=$("$HOME/.local/bin/rg-sched-ladder" current 2>/dev/null || printf 'off\n')
+        else
+            sched_fallback="kernel fair"
+        fi
+    fi
+    printf 'sched    EEVDF+BORE (%s)\n' "$sched_fallback"
 }
 
-while :; do
-    clear 2>/dev/null || printf '\033[2J\033[H'
-    printf 'rg-psi-top  interval=%ss  %s\n' "$INTERVAL" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+render_once() {
+    if [ "${RG_PSI_TOP_LOOPS:-}" = "" ]; then
+        clear 2>/dev/null || printf '\033[2J\033[H'
+    fi
+    printf 'rg-psi-top  interval=%ss  %s\n' "$INTERVAL" "$(utc_now)"
     printf '%s\n' '----------------------------------------'
     sched_line
-    psi_line cpu CPU
-    psi_line memory MEM
-    psi_line io IO
+    psi_lines
     printf '%s\n' '----------------------------------------'
     printf 'Ctrl-C to exit. oomd reacts to memory/io some pressure.\n'
+}
+
+if [ -n "${RG_PSI_TOP_LOOPS:-}" ]; then
+    loops=$RG_PSI_TOP_LOOPS
+    [[ $loops =~ ^[0-9]+$ ]] || exit 2
+    for ((i = 0; i < loops; i++)); do
+        render_once
+    done
+    exit 0
+fi
+
+while :; do
+    render_once
     sleep "$INTERVAL"
 done

@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir=$(cd "$(dirname "$0")" && pwd)
+script="$script_dir/executable_rg-dell-charge-limit"
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+[ -f "$script" ] || fail "missing rg-dell-charge-limit"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+conf="$tmp/tlp.conf"
+printf 'START_CHARGE_THRESH_BAT0=70\nSTOP_CHARGE_THRESH_BAT0=90\n' >"$conf"
+
+got=$(RG_DELL_CHARGE_LIB=1 RG_TLP_CONF="$conf" bash -c 'source "$1"; resolve_limits; printf "%s %s\n" "$start" "$stop"' bash "$script")
+[ "$got" = "70 90" ] || fail "TLP defaults must resolve (got $got)"
+
+got=$(RG_DELL_CHARGE_LIB=1 RG_TLP_CONF="$conf" bash -c 'source "$1"; resolve_limits 40 80; printf "%s %s\n" "$start" "$stop"' bash "$script")
+[ "$got" = "40 80" ] || fail "explicit limits must win (got $got)"
+
+if RG_DELL_CHARGE_LIB=1 RG_TLP_CONF="$tmp/missing.conf" bash -c 'source "$1"; resolve_limits' bash "$script" >"$tmp/err" 2>&1; then
+    fail "a missing TLP file must not look like success"
+fi
+rg -q 'no START/STOP given' "$tmp/err" || fail "a missing TLP file must produce the limits error, not a set -e abort"
+
+printf 'ok\n'

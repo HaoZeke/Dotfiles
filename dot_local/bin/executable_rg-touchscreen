@@ -97,7 +97,10 @@ inhibited_nodes() {
 
 any_uninhibited() {
     local node
-    for node in $(inhibited_nodes); do
+    local nodes=()
+    mapfile -t nodes < <(inhibited_nodes)
+    for node in "${nodes[@]}"; do
+        [ -n "$node" ] || continue
         [ -r "$node" ] || continue
         [ "$(cat "$node")" = "0" ] && return 0
     done
@@ -110,8 +113,7 @@ udev_still_ignores() {
     for ev in /sys/class/input/event*/device/name; do
         case "$(cat "$ev" 2>/dev/null || true)" in
             "ELAN901C:00 04F3:2C4E"*)
-                if udevadm info -q property -p "${ev%/device/name}" 2>/dev/null \
-                    | grep -qx 'LIBINPUT_IGNORE_DEVICE=1'; then
+                if grep -qx 'LIBINPUT_IGNORE_DEVICE=1' < <(udevadm info -q property -p "${ev%/device/name}" 2>/dev/null); then
                     shopt -u nullglob
                     return 0
                 fi
@@ -125,10 +127,11 @@ udev_still_ignores() {
 set_inhibited() {
     local want=$1
     local node wrote=0
-    local nodes
-    nodes=$(inhibited_nodes)
-    [ -n "$nodes" ] || die 'no ELAN901C input node'
-    for node in $nodes; do
+    local nodes=()
+    mapfile -t nodes < <(inhibited_nodes)
+    [ "${#nodes[@]}" -gt 0 ] || die 'no ELAN901C input node'
+    for node in "${nodes[@]}"; do
+        [ -n "$node" ] || continue
         if [ ! -w "$node" ]; then
             die "cannot write $node (install the rgx1gen11 touchscreen udev rule, then replug or reboot)"
         fi

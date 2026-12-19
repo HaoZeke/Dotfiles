@@ -7,16 +7,32 @@ if [ "$#" -eq 0 ]; then
     exit 2
 fi
 
-if ! systemctl --user is-system-running >/dev/null 2>&1 \
-   && ! systemctl --user is-active default.target >/dev/null 2>&1; then
+# systemctl and systemd-run are overridable so the offline selftest can
+# simulate a missing user manager and a slice the cgroup hierarchy rejects.
+systemctl_bin=${RG_APP_RUN_SYSTEMCTL:-systemctl}
+systemd_run_bin=${RG_APP_RUN_SYSTEMD_RUN:-systemd-run}
+
+if ! "$systemctl_bin" --user is-system-running >/dev/null 2>&1 \
+   && ! "$systemctl_bin" --user is-active default.target >/dev/null 2>&1; then
     exec "$@"
 fi
 
-name=$(basename "$1")
+name=$(basename -- "$1")
 name=${name//[^[:alnum:]_.-]/-}
+[ -n "$name" ] || name=app
 unit="rg-app-${name}-$$"
 
-exec systemd-run --user --scope --quiet --collect \
+# Probe the slice before exec. systemd-run --scope replaces this process, so a
+# rejected desktop-app.slice (missing unit, domain-threaded parent, delegated
+# controller the slice's CPUWeight cannot enter) would drop the application
+# on the floor. A failed probe falls through to a direct exec.
+if "$systemd_run_bin" --user --scope --quiet --collect \
     --slice=desktop-app.slice \
-    --unit="$unit" \
-    -- "$@"
+    --unit="${unit}-probe" \
+    -- true >/dev/null 2>&1; then
+    exec "$systemd_run_bin" --user --scope --quiet --collect \
+        --slice=desktop-app.slice \
+        --unit="$unit" \
+        -- "$@"
+fi
+exec "$@"

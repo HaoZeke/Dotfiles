@@ -23,24 +23,33 @@ Commands:
 USAGE
 }
 
-[ -x "$LADDER" ] || die "rg-sched-ladder missing"
+SYSFS_ROOT="${RG_SCHED_SYSFS_ROOT:-/sys}"
+
+need_ladder() {
+    [ -x "$LADDER" ] || die "rg-sched-ladder missing"
+}
 
 main() {
     local cmd=${1:-}
     shift || true
     case "$cmd" in
     status)
-        "$LADDER" current
-        if [ -r /sys/kernel/sched_ext/current ]; then
-            printf 'sched_ext current: %s\n' "$(cat /sys/kernel/sched_ext/current 2>/dev/null || echo none)"
+        # A missing or failing ladder must not hide the sysfs answer.
+        if [ -x "$LADDER" ]; then
+            "$LADDER" current || true
+        else
+            printf 'off\n'
+        fi
+        if [ -r "$SYSFS_ROOT/kernel/sched_ext/current" ]; then
+            printf 'sched_ext current: %s\n' "$(cat "$SYSFS_ROOT/kernel/sched_ext/current" 2>/dev/null || echo none)"
         else
             printf 'sched_ext current: unavailable\n'
         fi
         ;;
-    list) "$LADDER" list ;;
-    switch) "$LADDER" switch "${1:-}" ;;
-    unload) "$LADDER" switch off ;;
-    asa-start) "$LADDER" switch asa ;;
+    list) need_ladder; "$LADDER" list ;;
+    switch) need_ladder; "$LADDER" switch "${1:-}" ;;
+    unload) need_ladder; "$LADDER" switch off ;;
+    asa-start) need_ladder; "$LADDER" switch asa ;;
     asa-dry-run)
         command -v asa-router >/dev/null 2>&1 || die "asa-router not installed"
         exec asa-router --dry-run --enable

@@ -23,34 +23,44 @@ die() {
     exit 2
 }
 
-psi_some_avg10() {
-    local resource="$1"
-    local path="/proc/pressure/$resource"
-    if [ ! -r "$path" ]; then
-        printf 'na'
-        return 0
-    fi
+PROC_ROOT="${RG_PSI_PROC_ROOT:-/proc}"
+
+utc_now() {
+    TZ=UTC printf '%(%Y-%m-%dT%H:%M:%SZ)T' -1
+}
+
+# One awk for cpu, memory, and io. A missing node or a some-line without
+# avg10 is "na"; an empty field used to break CSV consumers. The full-line
+# avg10 is not the some-avg that oomd consumes.
+psi_some_csv() {
     awk '
-        /some/ {
-            for (i = 1; i <= NF; i++) {
-                if ($i ~ /^avg10=/) {
-                    sub(/^avg10=/, "", $i)
-                    print $i
-                    exit
+        function avg10(path,    line, n, i, f, value) {
+            value = "na"
+            while ((getline line < path) > 0) {
+                if (line ~ /(^| )some( |$)/) {
+                    n = split(line, f, /[[:space:]]+/)
+                    for (i = 1; i <= n; i++) {
+                        if (f[i] ~ /^avg10=/) {
+                            sub(/^avg10=/, "", f[i])
+                            value = f[i]
+                            break
+                        }
+                    }
+                    break
                 }
             }
+            close(path)
+            return value
         }
-    ' "$path"
+        BEGIN {
+            printf "%s,%s,%s\n", avg10(ARGV[1]), avg10(ARGV[2]), avg10(ARGV[3])
+            exit
+        }
+    ' "$PROC_ROOT/pressure/cpu" "$PROC_ROOT/pressure/memory" "$PROC_ROOT/pressure/io"
 }
 
 snapshot_line() {
-    local ts
-    ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-    printf '%s,%s,%s,%s\n' \
-        "$ts" \
-        "$(psi_some_avg10 cpu)" \
-        "$(psi_some_avg10 memory)" \
-        "$(psi_some_avg10 io)"
+    printf '%s,%s\n' "$(utc_now)" "$(psi_some_csv)"
 }
 
 cmd_once() {

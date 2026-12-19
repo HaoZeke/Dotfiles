@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir=$(cd "$(dirname "$0")" && pwd)
+snap="$script_dir/executable_rg-psi-snapshot"
+top="$script_dir/executable_rg-psi-top"
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+[ -f "$snap" ] || fail "missing rg-psi-snapshot"
+[ -f "$top" ] || fail "missing rg-psi-top"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+proc="$tmp/proc/pressure"
+sys="$tmp/sys/kernel/sched_ext"
+mkdir -p "$proc" "$sys" "$tmp/home/.local/bin"
+printf 'full avg10=9.00 avg60=9.00 avg300=9.00 total=1\nsome avg10=1.25 avg60=1.00 avg300=0.50 total=2\n' >"$proc/cpu"
+printf 'some avg60=1.00 total=1\n' >"$proc/memory"
+# io node is intentionally absent
+printf 'scx_lavd\n' >"$sys/current"
+cat >"$tmp/home/.local/bin/rg-sched-ladder" <<'SH'
+#!/usr/bin/env bash
+printf 'x' >>"$RG_LADDER_HITS"
+printf 'off\n'
+SH
+chmod +x "$tmp/home/.local/bin/rg-sched-ladder"
+
+line=$(RG_PSI_PROC_ROOT="$tmp/proc" "$snap" once)
+printf '%s\n' "$line" | rg -q ',1\.25,na,na$' \
+    || fail "snapshot must use some avg10 and na for a missing or partial node (got $line)"
+
+: >"$tmp/hits"
+HOME="$tmp/home" RG_LADDER_HITS="$tmp/hits" \
+    RG_PSI_PROC_ROOT="$tmp/proc" RG_SCHED_SYSFS_ROOT="$tmp/sys" \
+    RG_PSI_TOP_LOOPS=2 "$top" >"$tmp/top.out"
+rg -q 'some 10=  1.25' "$tmp/top.out" || fail "psi-top must show the cpu some avg10"
+rg -q 'MEM .*n/a' "$tmp/top.out" || fail "psi-top must show n/a when avg10 is absent"
+rg -q 'sched    scx_lavd' "$tmp/top.out" || fail "psi-top must read sched_ext without forking the ladder"
+[ ! -s "$tmp/hits" ] || fail "sched_ext sysfs must suppress the ladder fork"
+
+rm -f "$sys/current"
+: >"$tmp/hits"
+HOME="$tmp/home" RG_LADDER_HITS="$tmp/hits" \
+    RG_PSI_PROC_ROOT="$tmp/proc" RG_SCHED_SYSFS_ROOT="$tmp/sys" \
+    RG_PSI_TOP_LOOPS=2 "$top" >/dev/null
+hits=$(wc -c <"$tmp/hits" | tr -d ' ')
+[ "$hits" = 1 ] || fail "ladder fallback must be cached across refreshes (got $hits)"
+
+printf 'ok\n'

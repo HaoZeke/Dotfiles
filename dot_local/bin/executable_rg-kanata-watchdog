@@ -48,7 +48,46 @@ print(down)
 EOF
 }
 
+# One python process for the whole wait. The previous loop started a new
+# interpreter every 100 ms, up to 50 times, on the path that is trying to
+# give the user a keyboard back.
+keys_down_wait() {
+    python3 - "$WAIT_IDLE_MS" <<'EOF' || true
+import array, fcntl, glob, os, sys, time
+limit = int(sys.argv[1])
+EVIOCGKEY = (2 << 30) | (ord('E') << 8) | 0x18 | (96 << 16)
+
+def count():
+    down = 0
+    for dev in glob.glob('/dev/input/event*'):
+        try:
+            fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            continue
+        buf = array.array('B', [0] * 96)
+        try:
+            fcntl.ioctl(fd, EVIOCGKEY, buf, True)
+            down += sum(bin(b).count('1') for b in buf[:32])
+        except OSError:
+            pass
+        os.close(fd)
+    return down
+
+waited = 0
+while waited < limit:
+    if count() == 0:
+        raise SystemExit(0)
+    time.sleep(0.1)
+    waited += 100
+print('rg-kanata-watchdog: keys still down after %s ms; restarting anyway' % limit, file=sys.stderr)
+EOF
+}
+
 wait_keys_released() {
+    if [ "$KEYS_DOWN_CMD" = keys_down ]; then
+        keys_down_wait
+        return
+    fi
     local waited=0 n
     while [ "$waited" -lt "$WAIT_IDLE_MS" ]; do
         n=$($KEYS_DOWN_CMD)
@@ -69,14 +108,24 @@ watchdog_loop() {
         *"failed poll"* | *"Interrupted system call"*) ;;
         *) continue ;;
         esac
-        now=$($NOW_CMD)
+        now=$($NOW_CMD || printf '%s' "$last")
+        [ -n "$now" ] || now=$last
         if [ $((now - last)) -lt "$COOLDOWN" ]; then
             continue
         fi
-        last=$now
         printf 'rg-kanata-watchdog: wedge signature seen; restarting %s\n' "$UNIT" >&2
         wait_keys_released
-        $RESTART_CMD || true
+        # Stamp the cooldown when restart returns, not when the signature is
+        # seen. systemctl restart blocks in the old PID's stop timeout, and
+        # that death logs another "Interrupted system call". Measuring from
+        # detection lets that line straight through once the stop has used up
+        # the cooldown.
+        if $RESTART_CMD; then
+            last=$($NOW_CMD || printf '%s' "$now")
+            [ -n "$last" ] || last=$now
+        else
+            last=$now
+        fi
     done
 }
 

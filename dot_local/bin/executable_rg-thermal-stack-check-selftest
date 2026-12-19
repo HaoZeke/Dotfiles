@@ -29,6 +29,11 @@ printf 'low-power\n' >"$fake_root/sys/firmware/acpi/platform_profile"
 printf 'low-power balanced performance\n' >"$fake_root/sys/firmware/acpi/platform_profile_choices"
 printf 'x86_pkg_temp\n' >"$fake_root/sys/class/thermal/thermal_zone0/type"
 printf '42000\n' >"$fake_root/sys/class/thermal/thermal_zone0/temp"
+mkdir -p "$fake_root/sys/class/thermal/thermal_zone1" "$fake_root/sys/class/thermal/thermal_zone2"
+printf 'acpitz\n' >"$fake_root/sys/class/thermal/thermal_zone1/type"
+printf 'not-a-temp\n' >"$fake_root/sys/class/thermal/thermal_zone1/temp"
+printf 'pch_skylake\n' >"$fake_root/sys/class/thermal/thermal_zone2/type"
+printf -- '-42150\n' >"$fake_root/sys/class/thermal/thermal_zone2/temp"
 printf 'temperatures:\t42 41 40\n' >"$fake_root/proc/acpi/ibm/thermal"
 printf 'status:\t\tenabled\nspeed:\t\t2300\n' >"$fake_root/proc/acpi/ibm/fan"
 baseline="$repo/dot_local/share/rgx1gen11/tlp-00-base.conf"
@@ -61,6 +66,12 @@ rg -q 'ok: TLP owns laptop power policy' "$tmpdir/ok.out" \
     || fail "checker must assert TLP ownership"
 rg -q 'ok: thermald inactive; DPTF/platform_profile/TLP remain primary' "$tmpdir/ok.out" \
     || fail "checker must document thermald as inactive under TLP"
+rg -q 'x86_pkg_temp 42.000 C' "$tmpdir/ok.out" \
+    || fail "package zone must stay in millidegree form"
+rg -q 'pch_skylake -42.150 C' "$tmpdir/ok.out" \
+    || fail "negative zone temperatures must keep a signed fractional part"
+rg -q 'temperature unreadable' "$tmpdir/ok.out" \
+    || fail "a non-numeric zone must be skipped, not abort the checker"
 
 sed -i 's/^PLATFORM_PROFILE_ON_AC=.*/PLATFORM_PROFILE_ON_AC=low-power/' \
     "$fake_root/etc/tlp.d/00-base.conf"

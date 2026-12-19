@@ -150,16 +150,34 @@ printf '\n== thermal zones ==\n'
 thermal_root=$(host_path /sys/class/thermal)
 zone_count=0
 pkg_temp_seen=0
+format_millic() {
+    local temp=$1 abs sign=
+    if (( temp < 0 )); then
+        sign=-
+        abs=$(( -temp ))
+    else
+        abs=$temp
+    fi
+    printf '%s%s.%03d' "$sign" "$((abs / 1000))" "$((abs % 1000))"
+}
+
 if [[ -d $thermal_root ]]; then
+    shopt -s nullglob
     for temp_path in "$thermal_root"/thermal_zone*/temp; do
         [[ -r $temp_path ]] || continue
-        zone_count=$((zone_count + 1))
         zone=${temp_path%/temp}
         type=$(read_scalar "$zone/type" || printf unknown)
-        temp=$(read_scalar "$temp_path" || printf 0)
-        printf '%s %s.%03d C\n' "$type" "$((temp / 1000))" "$((temp % 1000))"
+        temp=$(read_scalar "$temp_path" || true)
+        temp=${temp//[[:space:]]/}
+        if [[ ! $temp =~ ^-?[0-9]+$ ]]; then
+            warn "thermal zone ${type}: temperature unreadable at ${temp_path}"
+            continue
+        fi
+        zone_count=$((zone_count + 1))
+        printf '%s %s C\n' "$type" "$(format_millic "$temp")"
         [[ $type == x86_pkg_temp ]] && pkg_temp_seen=1
     done
+    shopt -u nullglob
 fi
 if (( zone_count > 0 )); then
     pass "thermal zones readable"
