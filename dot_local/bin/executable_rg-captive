@@ -59,10 +59,19 @@ uplink_gateway() {
         }'
 }
 
+valid_ipv4() {
+    local ip=$1
+    [[ $ip =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+    [ "${BASH_REMATCH[1]}" -le 255 ] && [ "${BASH_REMATCH[2]}" -le 255 ] \
+        && [ "${BASH_REMATCH[3]}" -le 255 ] && [ "${BASH_REMATCH[4]}" -le 255 ]
+}
+
 # The resolvers of the uplink's network: those in its networkd lease, else
 # the lease's router, else the default gateway (iwd keeps its lease to itself).
+# Only dotted IPv4 is emitted, so a hostile lease cannot add resolv.conf lines.
 link_dns() {
-    local iface index lease servers=""
+    local iface index lease servers="" s filtered=""
+    local -a parts=()
     iface="$(uplink_iface)"
     [ -n "$iface" ] || return 1
     index="$(cat "$SYS_NET/$iface/ifindex" 2>/dev/null || true)"
@@ -73,7 +82,13 @@ link_dns() {
     fi
     [ -n "$servers" ] || servers="$(uplink_gateway)"
     [ -n "$servers" ] || return 1
-    printf '%s\n' "$servers"
+    read -r -a parts <<<"$servers"
+    for s in "${parts[@]}"; do
+        valid_ipv4 "$s" || continue
+        filtered="${filtered:+$filtered }$s"
+    done
+    [ -n "$filtered" ] || return 1
+    printf '%s\n' "$filtered"
 }
 
 # One IPv4 address for a name, asked of the network's own resolver.
@@ -99,6 +114,10 @@ curl_uplink() {
         return 2
     fi
     url="${args[${#args[@]}-1]}"
+    case "$url" in
+        http://*|https://*) ;;
+        *) return 2 ;;
+    esac
     args=("${args[@]:0:${#args[@]}-1}")
     if [ "$USE_LINK_DNS" -eq 1 ]; then
         scheme="${url%%://*}"
@@ -209,11 +228,16 @@ resolve_captive_browser() {
 
 cleanup_dir() {
     local d="$1"
+    [ -n "$d" ] || return 0
+    if [ -L "$d" ]; then
+        rm -f -- "$d"
+        return 0
+    fi
     [ -d "$d" ] || return 0
     if command -v rtrash >/dev/null 2>&1; then
-        rtrash -rf "$d" 2>/dev/null || rm -rf "$d"
+        rtrash -rf "$d" 2>/dev/null || rm -rf -- "$d"
     else
-        rm -rf "$d"
+        rm -rf -- "$d"
     fi
 }
 
@@ -236,6 +260,14 @@ open_sandboxed_browser() {
                 ;;
         esac
     fi
+
+    case "$target_url" in
+        http://*|https://*) ;;
+        *)
+            log "refusing non-http portal URL"
+            return 2
+            ;;
+    esac
 
     browser_bin="$(resolve_captive_browser)" || {
         log "no Chromium/Vivaldi/Firefox binary found"

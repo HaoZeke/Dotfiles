@@ -1,0 +1,291 @@
+#!/usr/bin/env bash
+# Offline regression checks for the remaining bin helper fixes.
+set -euo pipefail
+
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+n=0
+ok() { n=$((n + 1)); }
+BIN=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+real_path=$PATH
+PATH="$tmp:${PATH}"
+
+cat >"$tmp/ssh" <<'SH'
+#!/bin/bash
+printf 'PRELOAD=[%s] PROXY=[%s]\n' "${LD_PRELOAD-}" "${PROXYCHAINS_CONF_FILE-}" >>"$RG_LOG"
+printf 'ARGV' >>"$RG_LOG"
+printf ' [%s]' "$@" >>"$RG_LOG"
+printf '\nCMD=[%s]\n' "${@: -1}" >>"$RG_LOG"
+cmd=${@: -1}
+if [ "${cmd#cat >}" != "$cmd" ]; then
+    cat >"${RG_STAGE:-/dev/null}"
+elif [[ $cmd == *systemctl* ]]; then
+    printf 'nm\n'
+elif [[ $cmd == *eduroam-ca.X* ]]; then
+    printf '%s\n' "$HOME/.rg-eduroam-ca.TEST"
+elif [[ $cmd == *eduroam-provision.X* ]]; then
+    printf '%s\n' "$HOME/.rg-eduroam-provision.TEST"
+elif [[ $cmd == "'secret-list'" || $cmd == "'secret' "* ]]; then
+    printf 'value\n'
+fi
+SH
+cat >"$tmp/scp" <<'SH'
+#!/bin/bash
+printf 'SCP [%s]\n' "$*" >>"$RG_LOG"
+SH
+cat >"$tmp/pass" <<'SH'
+#!/bin/bash
+printf 'PRELOAD=[%s]\n' "${LD_PRELOAD-}" >>"$RG_LOG"
+case "$*" in
+    *services/pcloud*)
+        printf '%s\n' 'pw; touch pwn' 'email: user@example.com' 'webdav_eu: https://example.invalid/dav'
+        ;;
+    *) printf '%s\n' 'crypt' ;;
+esac
+SH
+cat >"$tmp/rclone" <<'SH'
+#!/bin/bash
+printf 'PRELOAD=[%s] ARGS=[%s]\n' "${LD_PRELOAD-}" "$*" >>"$RG_LOG"
+if [ "${1:-}" = obscure ]; then printf 'obscured\n'; fi
+if [ -n "${PCLOUD_PASS+x}" ]; then printf 'PLAINTEXT\n' >>"$RG_LOG"; fi
+SH
+cat >"$tmp/systemctl" <<'SH'
+#!/bin/sh
+if [ "$1" = is-active ] && [ "$3" = NetworkManager ]; then exit 0; fi
+exit 1
+SH
+cat >"$tmp/sudo" <<'SH'
+#!/bin/bash
+printf 'PRELOAD=[%s] SUDO' "${LD_PRELOAD-}" >>"$RG_LOG"
+printf ' [%s]' "$@" >>"$RG_LOG"
+printf '\n' >>"$RG_LOG"
+SH
+cat >"$tmp/nmcli" <<'SH'
+#!/bin/bash
+printf 'NMCLI' >>"$RG_LOG"
+printf ' [%s]' "$@" >>"$RG_LOG"
+printf '\n' >>"$RG_LOG"
+SH
+cat >"$tmp/findmnt" <<'SH'
+#!/bin/sh
+printf 'btrfs\n'
+SH
+cat >"$tmp/btrfs" <<'SH'
+#!/bin/sh
+printf 'btrfs-ran\n' >>"$RG_LOG"
+SH
+chmod +x "$tmp/ssh" "$tmp/scp" "$tmp/pass" "$tmp/rclone" "$tmp/systemctl" \
+    "$tmp/sudo" "$tmp/nmcli" "$tmp/findmnt" "$tmp/btrfs"
+
+log=$tmp/log
+: >"$log"
+entry="a; touch $tmp/pwn"
+LD_PRELOAD=libevil.so PROXYCHAINS_CONF_FILE=/tmp/pc RG_LOG=$log \
+    PASS_REMOTE_BROKER=broker.example PASS_REMOTE_FALLBACK=broker.example \
+    bash "$BIN/executable_pass-remote" show "$entry" >"$tmp/pass.out"
+[ ! -e "$tmp/pwn" ] || fail "pass-remote executed the entry"
+rg -q -F "CMD=['secret' '$entry']" "$log" || fail "pass-remote did not quote the entry"
+rg -q -F 'PRELOAD=[]' "$log" || fail "pass-remote kept LD_PRELOAD"
+if LD_PRELOAD=libevil.so PASS_REMOTE_BROKER='-oProxyCommand=touch' \
+    PASS_REMOTE_FALLBACK=broker.example bash "$BIN/executable_pass-remote" ls \
+    >"$tmp/pass.out" 2>"$tmp/pass.err"; then
+    fail "pass-remote accepted an option broker"
+fi
+rg -q 'refusing broker' "$tmp/pass.err" || fail "pass-remote did not explain the broker refusal"
+ok
+
+: >"$log"
+LD_PRELOAD=libevil.so PROXYCHAINS_CONF_FILE=/tmp/pc RG_LOG=$log \
+    bash "$BIN/executable_rclone-pcloud" lsd pcloud: >"$tmp/rc.out"
+rg -q -F 'PRELOAD=[]' "$log" || fail "rclone kept LD_PRELOAD"
+rg -q -F 'ARGS=[obscure -]' "$log" || fail "rclone obscure did not read stdin"
+if rg -F 'pw; touch pwn' "$log" | rg -F 'ARGS=' >/dev/null; then
+    fail "password reached rclone argv"
+fi
+rg -q -F 'PLAINTEXT' "$log" && fail "plaintext password stayed in the environment" || true
+ok
+
+priv=$tmp/priv
+mkdir -p "$priv"
+cat >"$priv/eduroam.env" <<EOF
+RG_EDUROAM_SSID=eduroam
+RG_EDUROAM_EAP=peap
+RG_EDUROAM_PHASE2=mschapv2
+RG_EDUROAM_ANON_IDENTITY=anon@example.edu
+RG_EDUROAM_IDENTITY=user@example.edu
+RG_EDUROAM_PASSWORD=hunter2; touch $tmp/pwn
+RG_EDUROAM_DOMAIN_SUFFIX=example.edu
+EOF
+: >"$log"
+LD_PRELOAD=libevil.so RG_LOG=$log RG_EDUROAM_ENV="$priv/eduroam.env" \
+    RG_EDUROAM_PRIVATE_DIR="$priv" bash "$BIN/executable_rg-eduroam-provision" >"$tmp/prov.out"
+[ ! -e "$tmp/pwn" ] || fail "eduroam profile was executed"
+rg -q -F "[hunter2; touch $tmp/pwn]" "$log" || fail "eduroam password was not one argument"
+rg -q -F 'PRELOAD=[]' "$log" || fail "eduroam kept LD_PRELOAD"
+printf 'touch %s/pwn\n' "$tmp" >"$priv/bad.env"
+if RG_EDUROAM_ENV="$priv/bad.env" bash "$BIN/executable_rg-eduroam-provision" \
+    >"$tmp/prov.out" 2>"$tmp/prov.err"; then
+    fail "eduroam accepted a profile command"
+fi
+ok
+
+printf 'cert\n' >"$priv/eduroam-ca.pem"
+stage=$tmp/staged.sh
+: >"$log"
+LD_PRELOAD=libevil.so RG_LOG=$log RG_STAGE=$stage RG_EDUROAM_ENV="$priv/eduroam.env" \
+    RG_EDUROAM_CA="$priv/eduroam-ca.pem" RG_EDUROAM_PRIVATE_DIR="$priv" \
+    bash "$BIN/executable_rg-eduroam-provision" example.host >"$tmp/remote.out"
+rg -q -F '/tmp/rg-eduroam-ca.pem' "$log" && fail "CA was staged in /tmp" || true
+rg -q -F '[--]' "$log" || fail "ssh was not called with --"
+rg -q -F 'PRELOAD=[]' "$log" || fail "remote eduroam kept LD_PRELOAD"
+[ -s "$stage" ] || fail "remote provisioning script was not captured"
+bash -n "$stage" || fail "remote provisioning script is not valid bash"
+[ ! -e "$tmp/pwn" ] || fail "remote eduroam script executed the password"
+ok
+
+prof=$tmp/eduroam.8021x
+cat >"$prof" <<EOF
+EAP-Method=PEAP
+EAP-Identity=anon@example.edu
+EAP-PEAP-Phase2-Method=MSCHAPV2
+EAP-PEAP-Phase2-Identity=user@example.edu
+EAP-PEAP-Phase2-Password=hunter2; touch $tmp/pwn
+EAP-PEAP-ServerDomainMask=example.edu
+EOF
+mkdir -p "$tmp/export-bin"
+cat >"$tmp/export-bin/sudo" <<'SH'
+#!/bin/sh
+case "${1:-}" in
+    test|awk|cat) exec "$@" ;;
+esac
+exit 1
+SH
+chmod +x "$tmp/export-bin/sudo"
+if PATH="$tmp/export-bin:$real_path" RG_EDUROAM_IWD_PROFILE=eduroam.8021x bash "$BIN/executable_rg-eduroam-export" \
+    >"$tmp/ex.out" 2>"$tmp/ex.err"; then
+    fail "export accepted a relative profile"
+fi
+ln -s "$tmp/elsewhere" "$tmp/linkpriv"
+mkdir -p "$tmp/elsewhere"
+if PATH="$tmp/export-bin:$real_path" RG_EDUROAM_IWD_PROFILE="$prof" RG_EDUROAM_PRIVATE_DIR="$tmp/linkpriv" \
+    bash "$BIN/executable_rg-eduroam-export" >"$tmp/ex.out" 2>"$tmp/ex.err"; then
+    fail "export followed a symlink directory"
+fi
+echo KEEP >"$tmp/victim"
+mkdir -p "$tmp/priv2"
+ln -s "$tmp/victim" "$tmp/priv2/eduroam.env"
+PATH="$tmp/export-bin:$real_path" RG_EDUROAM_IWD_PROFILE="$prof" RG_EDUROAM_PRIVATE_DIR="$tmp/priv2" \
+    bash "$BIN/executable_rg-eduroam-export" >"$tmp/ex.out"
+[ "$(cat "$tmp/victim")" = KEEP ] || fail "export wrote through a symlink"
+got_pw=$(bash -c 'set -u; . "$1"; printf "%s" "$RG_EDUROAM_PASSWORD"' _ "$tmp/priv2/eduroam.env")
+[ "$got_pw" = "hunter2; touch $tmp/pwn" ] || fail "export did not round-trip the password safely: $got_pw"
+[ ! -e "$tmp/pwn" ] || fail "export executed the password"
+ok
+
+rt=$(mktemp -d)
+chmod 700 "$rt"
+echo KEEP >"$tmp/cimg"
+ln -s "$tmp/cimg" "$rt/cliphist-rofi-img"
+if XDG_RUNTIME_DIR="$rt" bash "$BIN/executable_cliphist-rofi-img" \
+    >"$tmp/c.out" 2>"$tmp/c.err"; then
+    fail "cliphist followed a cache symlink"
+fi
+[ "$(cat "$tmp/cimg")" = KEEP ] || fail "cliphist wrote through a symlink"
+if env -u XDG_RUNTIME_DIR bash "$BIN/executable_cliphist-rofi-img" \
+    >"$tmp/c.out" 2>"$tmp/c.err"; then
+    fail "cliphist fell back to /tmp"
+fi
+ok
+
+home=$tmp/cu-home
+mkdir -p "$home/.ssh" "$tmp/repo"
+touch "$home/.ssh/evil; touch pwned-by-key_rsa"
+git -C "$tmp/repo" init -q
+(
+    cd "$tmp/repo"
+    HOME=$home bash "$BIN/executable_changeUser.sh" >"$tmp/cu.out" 2>"$tmp/cu.err" <<EOF
+1
+Test User
+test@example.com
+EOF
+)
+cmd=$(git -C "$tmp/repo" config --get core.SshCommand)
+( cd "$tmp" && bash -c "$cmd" >"$tmp/cu-ssh.out" 2>"$tmp/cu-ssh.err" || true )
+[ ! -e "$tmp/pwned-by-key_rsa" ] || fail "git sshCommand executed the key filename"
+ok
+
+echo KEEP >"$tmp/damon-victim"
+ln -s "$tmp/damon-victim" "$tmp/damon.sh"
+if bash "$BIN/executable_rg-damon-reclaim" root-script laptop "$tmp/damon.sh" \
+    >"$tmp/d.out" 2>"$tmp/d.err"; then
+    fail "damon followed a symlink"
+fi
+[ "$(cat "$tmp/damon-victim")" = KEEP ] || fail "damon wrote through a symlink"
+ok
+
+echo KEEP >"$tmp/pid-victim"
+ln -s "$tmp/pid-victim" "$tmp/pid"
+if RG_RESUME_OBSERVER_PID="$tmp/pid" RG_RESUME_OBSERVER_LOG="$tmp/resume.log" \
+    bash "$BIN/executable_rg-resume-observer" --stop >"$tmp/r.out" 2>"$tmp/r.err"; then
+    fail "resume stop followed a symlink pidfile"
+fi
+[ "$(cat "$tmp/pid-victim")" = KEEP ] || fail "resume stop wrote through a symlink"
+printf '%s\n' '-1' >"$tmp/bad.pid"
+if RG_RESUME_OBSERVER_PID="$tmp/bad.pid" bash "$BIN/executable_rg-resume-observer" --stop \
+    >"$tmp/r.out" 2>"$tmp/r.err"; then
+    fail "resume stop accepted a signal-like pid"
+fi
+printf '%s\n' "$$" >"$tmp/bad.pid"
+if RG_RESUME_OBSERVER_PID="$tmp/bad.pid" bash "$BIN/executable_rg-resume-observer" --stop \
+    >"$tmp/r.out" 2>"$tmp/r.err"; then
+    fail "resume stop targeted an unrelated pid"
+fi
+ok
+
+cat >"$tmp/curl" <<'SH'
+#!/bin/bash
+printf '%s\n' "$*" >>"$RG_LOG"
+printf '200 \n'
+SH
+chmod +x "$tmp/curl"
+: >"$log"
+res=$(RG_LOG=$log RG_CAPTIVE_CURL="$tmp/curl" RG_CAPTIVE_PROBE="-o$tmp/pwn" \
+    bash "$BIN/executable_rg-captive" probe || true)
+[ "$res" = offline ] || fail "captive did not reject an option probe: $res"
+[ ! -s "$log" ] || fail "captive invoked curl for an option probe"
+ok
+
+if RG_PINENTRY_GUI=./pinentry RG_PINENTRY_TTY=./pinentry \
+    bash "$BIN/executable_rg-pinentry" </dev/null >"$tmp/pin.out" 2>"$tmp/pin.err"; then
+    fail "pinentry accepted a relative path"
+fi
+rg -q 'refusing relative' "$tmp/pin.err" || fail "pinentry did not explain the relative path"
+ok
+
+if XDG_RUNTIME_DIR=/tmp bash "$BIN/executable_rg-enpass" >"$tmp/en.out" 2>"$tmp/en.err"; then
+    fail "enpass accepted /tmp"
+fi
+ln -s /tmp "$tmp/rtlink"
+if XDG_RUNTIME_DIR="$tmp/rtlink" bash "$BIN/executable_rg-enpass" \
+    >"$tmp/en.out" 2>"$tmp/en.err"; then
+    fail "enpass accepted a symlink runtime"
+fi
+ok
+
+cache_home=$tmp/cache-home
+mkdir -p "$cache_home/.cache/item"
+echo data >"$cache_home/.cache/item/f"
+echo KEEP >"$tmp/cache-keep"
+ln -s "$tmp/cache-keep" "$cache_home/.cache.subvol-old"
+: >"$log"
+if HOME=$cache_home RG_LOG=$log bash "$BIN/executable_rg-cache-subvol" --apply \
+    >"$tmp/cache.out" 2>"$tmp/cache.err"; then
+    fail "cache-subvol replaced a symlink"
+fi
+rg -q 'refusing to replace leftover' "$tmp/cache.err" || fail "cache-subvol did not explain the leftover"
+[ "$(cat "$tmp/cache-keep")" = KEEP ] || fail "cache-subvol removed the symlink target"
+[ ! -s "$log" ] || fail "cache-subvol invoked btrfs after refusing"
+ok
+
+printf 'pass=%s fail=0\n' "$n"

@@ -23,7 +23,8 @@
 #   rclone-pcloud lsd pcrypt:
 #   rclone-pcloud --help      (full rclone surface forwarded)
 
-set -u
+set -uo pipefail
+unset LD_PRELOAD LD_LIBRARY_PATH ${!PROXYCHAINS_*}
 
 if ! command -v pass >/dev/null 2>&1; then
     echo "rclone-pcloud: pass not found in PATH" >&2
@@ -56,7 +57,10 @@ export RCLONE_CONFIG_PCLOUD_VENDOR=other
 export RCLONE_CONFIG_PCLOUD_URL="$PCLOUD_URL"
 export RCLONE_CONFIG_PCLOUD_USER="$PCLOUD_USER"
 # rclone stores passwords obscured; derive via its own obscure command.
-RCLONE_CONFIG_PCLOUD_PASS=$(printf '%s' "$PCLOUD_PASS" | rclone obscure -)
+RCLONE_CONFIG_PCLOUD_PASS=$(printf '%s' "$PCLOUD_PASS" | rclone obscure -) || {
+    echo "rclone-pcloud: could not obscure the pCloud password" >&2
+    exit 1
+}
 export RCLONE_CONFIG_PCLOUD_PASS
 
 # Crypt-wrapped remote: zero-knowledge encryption before upload.
@@ -65,7 +69,10 @@ CRYPT_PASS=$(timeout 15 pass show local/borg-pcloud 2>/dev/null </dev/null | sed
 if [ -n "$CRYPT_PASS" ]; then
     export RCLONE_CONFIG_PCRYPT_TYPE=crypt
     export RCLONE_CONFIG_PCRYPT_REMOTE="pcloud:backup-rgx1gen11"
-    RCLONE_CONFIG_PCRYPT_PASSWORD=$(printf '%s' "$CRYPT_PASS" | rclone obscure -)
+    RCLONE_CONFIG_PCRYPT_PASSWORD=$(printf '%s' "$CRYPT_PASS" | rclone obscure -) || {
+        echo "rclone-pcloud: could not obscure the crypt passphrase" >&2
+        exit 1
+    }
     export RCLONE_CONFIG_PCRYPT_PASSWORD
     # filename_encryption=standard encrypts names but keeps directory
     # structure searchable; directory_name_encryption keeps hierarchy
@@ -77,4 +84,5 @@ fi
 # --config /dev/null forces rclone to ignore any existing encrypted
 # rclone.conf on this host; all remote definitions above come from
 # env vars instead, so the wrapper is self-contained.
+unset PCLOUD_ENTRY PCLOUD_PASS CRYPT_PASS
 exec rclone --config /dev/null "$@"

@@ -37,8 +37,14 @@ done
 read -r -p "Enter new Git user name: " NEW_NAME
 read -r -p "Enter new Git user email: " NEW_EMAIL
 
-# Set new git configurations
-git config core.SshCommand "ssh -i $SSH_KEY -F /dev/null"
+# core.sshCommand is executed by a shell. Quote the path so a key filename
+# cannot append commands, and reject a glob that matched nothing.
+if [ ! -f "$SSH_KEY" ]; then
+    echo "Error: selected SSH key is not a regular file"
+    exit 1
+fi
+quoted_key=$(printf '%q' "$SSH_KEY")
+git config core.SshCommand "ssh -i $quoted_key -F /dev/null"
 git config user.name "$NEW_NAME"
 git config user.email "$NEW_EMAIL"
 git config commit.gpgsign false

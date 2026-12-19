@@ -33,6 +33,37 @@ is_subvol() {
 busy() {
   local target=$1 pid fd link
   [ -n "$target" ] || return 1
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -I - "$target" <<'PY'
+import os, sys
+
+target = sys.argv[1].rstrip("/")
+prefix = target + "/"
+for name in os.listdir("/proc"):
+    if not name.isdigit():
+        continue
+    base = "/proc/" + name
+    try:
+        link = os.readlink(base + "/cwd").removesuffix(" (deleted)")
+        if link == target or link.startswith(prefix):
+            sys.exit(0)
+    except OSError:
+        pass
+    try:
+        fds = os.listdir(base + "/fd")
+    except OSError:
+        continue
+    for fd in fds:
+        try:
+            link = os.readlink(base + "/fd/" + fd).removesuffix(" (deleted)")
+            if link == target or link.startswith(prefix):
+                sys.exit(0)
+        except OSError:
+            pass
+sys.exit(1)
+PY
+    return $?
+  fi
   shopt -s nullglob
   for pid in /proc/[0-9]*; do
     link=$(readlink "$pid/cwd" 2>/dev/null || true)
@@ -73,13 +104,16 @@ for cache in "${CACHES[@]}"; do
 
   staging="${cache}.subvol-new"
   retired="${cache}.subvol-old"
+  if [[ -e "$staging" || -L "$staging" || -e "$retired" || -L "$retired" ]]; then
+    die "refusing to replace leftover $staging or $retired"
+  fi
   log "converting $cache ($size)"
   btrfs subvolume create "$staging" >/dev/null
   # Reflink where possible so the copy is near-instant and space-neutral.
-  cp -a --reflink=auto "$cache/." "$staging/"
-  mv "$cache" "$retired"
-  mv "$staging" "$cache"
-  rm -rf "$retired"
+  cp -a --reflink=auto -- "$cache/." "$staging/"
+  mv -T -- "$cache" "$retired"
+  mv -T -- "$staging" "$cache"
+  rm -rf -- "$retired"
   log "done: $cache is now a subvolume"
 done
 

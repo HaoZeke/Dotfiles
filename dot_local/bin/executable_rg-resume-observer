@@ -19,14 +19,14 @@
 set -uo pipefail
 
 LOG="${RG_RESUME_OBSERVER_LOG:-${XDG_STATE_HOME:-$HOME/.local/state}/rg-resume-observer.log}"
-PIDFILE="${RG_RESUME_OBSERVER_PID:-${XDG_RUNTIME_DIR:-/tmp}/rg-resume-observer.pid}"
+PIDFILE="${RG_RESUME_OBSERVER_PID:-${XDG_RUNTIME_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}}/rg-resume-observer.pid}"
 INTERVAL="${RG_RESUME_OBSERVER_INTERVAL:-3}"
 GAP="${RG_RESUME_OBSERVER_GAP:-25}"
 
 log() { printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$LOG"; }
 
 net_ok() {
-    ip -4 route show default | grep -q . || return 1
+    grep -q . < <(ip -4 route show default) || return 1
     timeout 4 getent ahostsv4 github.com >/dev/null 2>&1 || return 1
     timeout 5 curl -4 -sS -o /dev/null --connect-timeout 3 --max-time 4 \
         https://github.com 2>/dev/null
@@ -54,16 +54,45 @@ report() {
 }
 
 stop() {
-    [ -r "$PIDFILE" ] || { printf 'no pidfile at %s\n' "$PIDFILE"; return 0; }
-    local p; p="$(cat "$PIDFILE" 2>/dev/null)"
-    if [ -n "$p" ] && kill "$p" 2>/dev/null; then printf 'stopped %s\n' "$p"; else printf 'not running\n'; fi
-    rm -f "$PIDFILE"
+    [ -e "$PIDFILE" ] || { printf 'no pidfile at %s\n' "$PIDFILE"; return 0; }
+    if [ -L "$PIDFILE" ] || [ ! -f "$PIDFILE" ]; then
+        printf 'rg-resume-observer: refusing unsafe pidfile %s\n' "$PIDFILE" >&2
+        return 1
+    fi
+    local p cmd
+    p="$(cat "$PIDFILE" 2>/dev/null || true)"
+    case "$p" in
+        ''|*[!0-9]*) printf 'rg-resume-observer: refusing non-numeric pid\n' >&2; return 1 ;;
+    esac
+    if [ "$p" -le 1 ]; then
+        printf 'rg-resume-observer: refusing pid %s\n' "$p" >&2
+        return 1
+    fi
+    cmd=$(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null || true)
+    case "$cmd" in
+        *rg-resume-observer*) ;;
+        *) printf 'rg-resume-observer: pid %s is not this observer\n' "$p" >&2; return 1 ;;
+    esac
+    if kill -- "$p" 2>/dev/null; then printf 'stopped %s\n' "$p"; else printf 'not running\n'; fi
+    rm -f -- "$PIDFILE"
 }
 
 watch_loop() {
-    install -d -m 0755 "$(dirname "$LOG")" 2>/dev/null || true
-    printf '%s\n' "$$" >"$PIDFILE" 2>/dev/null || true
-    trap 'rm -f "$PIDFILE"' EXIT
+    if [ -L "$LOG" ] || [ -L "$(dirname -- "$LOG")" ]; then
+        printf 'rg-resume-observer: refusing symlink log path\n' >&2
+        exit 1
+    fi
+    if [ -L "$PIDFILE" ] || [ -L "$(dirname -- "$PIDFILE")" ]; then
+        printf 'rg-resume-observer: refusing symlink pidfile path\n' >&2
+        exit 1
+    fi
+    ( umask 077; mkdir -p -- "$(dirname -- "$LOG")" "$(dirname -- "$PIDFILE")" )
+    local pid_tmp
+    pid_tmp=$(mktemp "$(dirname -- "$PIDFILE")/.rg-resume-observer.XXXXXX")
+    printf '%s\n' "$$" >"$pid_tmp"
+    chmod 0600 "$pid_tmp"
+    mv -T -- "$pid_tmp" "$PIDFILE" || exit 1
+    trap 'rm -f -- "$PIDFILE"' EXIT
     log "observer started (interval ${INTERVAL}s, resume gap ${GAP}s)"
 
     local last now delta resuming=0 resume_at=0 elapsed
@@ -112,7 +141,7 @@ watch_loop() {
             elapsed=$((now - resume_at))
             log "  still down ${elapsed}s after resume"
             # Name the layer, so a failure is attributable instead of guessed at.
-            ip -4 route show default | grep -q . || log "    no default route"
+            grep -q . < <(ip -4 route show default) || log "    no default route"
             timeout 4 getent ahostsv4 github.com >/dev/null 2>&1 || log "    DNS failing"
         fi
 
@@ -125,9 +154,15 @@ case "${1:-}" in
 --report) report ;;
 --stop)   stop ;;
 --daemon)
-    if [ -r "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null; then
-        printf 'already running (pid %s)\n' "$(cat "$PIDFILE")"
-        exit 0
+    if [ -f "$PIDFILE" ] && [ ! -L "$PIDFILE" ]; then
+        p="$(cat "$PIDFILE" 2>/dev/null || true)"
+        case "$p" in
+            ''|*[!0-9]*) p="" ;;
+        esac
+        if [ -n "$p" ] && [ "$p" -gt 1 ] && kill -0 -- "$p" 2>/dev/null; then
+            printf 'already running (pid %s)\n' "$p"
+            exit 0
+        fi
     fi
     setsid nohup "$0" </dev/null >/dev/null 2>&1 &
     sleep 1

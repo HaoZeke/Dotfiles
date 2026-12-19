@@ -1,22 +1,42 @@
 #!/usr/bin/env bash
 
-runtime_dir="${XDG_RUNTIME_DIR:-/tmp}"
-tmp_dir="$runtime_dir/cliphist-rofi-img"
-case "$tmp_dir" in
-    /run/user/*/cliphist-rofi-img|/tmp/cliphist-rofi-img) ;;
-    *)
-        echo "cliphist-rofi-img: refusing unsafe cache path: $tmp_dir" >&2
-        exit 1
-        ;;
-esac
-
-if [[ -n "$1" ]]; then
+if [[ -n "${1:-}" ]]; then
     cliphist decode <<<"$1" | wl-copy
     exit
 fi
 
+runtime_dir="${XDG_RUNTIME_DIR:-}"
+if [ -z "$runtime_dir" ] || [ -L "$runtime_dir" ] || [ ! -d "$runtime_dir" ] || [ ! -O "$runtime_dir" ]; then
+    echo "cliphist-rofi-img: XDG_RUNTIME_DIR must be a directory you own" >&2
+    exit 1
+fi
+case "$runtime_dir" in
+    /tmp|/var/tmp|/dev/shm)
+        echo "cliphist-rofi-img: refusing shared temp dir" >&2
+        exit 1
+        ;;
+    *[!$'\n'A-Za-z0-9_./-]*)
+        echo "cliphist-rofi-img: refusing unsafe runtime dir" >&2
+        exit 1
+        ;;
+esac
+mode=$(stat -c %a "$runtime_dir")
+if [ $((8#$mode & 022)) -ne 0 ]; then
+    echo "cliphist-rofi-img: runtime dir must not be group or world writable" >&2
+    exit 1
+fi
+tmp_dir="$runtime_dir/cliphist-rofi-img"
+if [ -L "$tmp_dir" ] || { [ -e "$tmp_dir" ] && [ ! -O "$tmp_dir" ]; }; then
+    echo "cliphist-rofi-img: refusing unsafe cache path" >&2
+    exit 1
+fi
+
 install -d -m 700 "$tmp_dir"
-find "$tmp_dir" -mindepth 1 -maxdepth 1 -type f -delete
+if [ -L "$tmp_dir" ] || [ ! -d "$tmp_dir" ] || [ ! -O "$tmp_dir" ]; then
+    echo "cliphist-rofi-img: refusing unsafe cache path" >&2
+    exit 1
+fi
+find "$tmp_dir" -mindepth 1 -maxdepth 1 \( -type f -o -type l \) -delete
 
 read -r -d '' prog <<EOF
 /^[0-9]+\s<meta http-equiv=/ { next }

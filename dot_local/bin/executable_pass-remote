@@ -21,6 +21,7 @@
 # property that matters when this host is administered by someone else.
 
 set -uo pipefail
+unset LD_PRELOAD LD_LIBRARY_PATH ${!PROXYCHAINS_*}
 
 # Brokers are asked in order. rgx1gen11 has no ssh alias on every host, so it
 # is named by its tailnet address; rg.terra is the always-on fallback.
@@ -37,10 +38,29 @@ die() { printf 'pass-remote: %s\n' "$*" >&2; exit 1; }
 BROKER_KEY="${PASS_REMOTE_KEY:-$HOME/.ssh/id_broker_ed25519}"
 KEY_OPTS=(-i "$BROKER_KEY" -o IdentitiesOnly=yes -o IdentityAgent=none -o ControlMaster=no -o ControlPath=none)
 
+# The broker login shell evaluates this string. Quote every argument so an
+# entry cannot append commands or split into extra words.
+shell_quote() {
+    local s=$1
+    s=${s//\'/\'\\\'\'}
+    printf "'%s'" "$s"
+}
+
 ask() {
-    local host="$1" cmd="$2" out rc opts=()
+    local host=$1
+    shift
+    local cmd="" a quoted out rc
+    local -a opts=()
+    case "$host" in
+        ''|-*|*[!A-Za-z0-9_./@:-]*) die "refusing broker name" ;;
+    esac
+    for a in "$@"; do
+        quoted=$(shell_quote "$a")
+        cmd="${cmd:+$cmd }$quoted"
+    done
+    [ -n "$cmd" ] || return 1
     case "$host" in *.broker) ;; *) opts=("${KEY_OPTS[@]}") ;; esac
-    out=$(ssh "${SSH_OPTS[@]}" "${opts[@]}" "$host" "$cmd" 2>/dev/null); rc=$?
+    out=$(ssh -- "${SSH_OPTS[@]}" "${opts[@]}" "$host" "$cmd" 2>/dev/null); rc=$?
     [ "$rc" -eq 0 ] && [ -n "$out" ] || return 1
     printf '%s\n' "$out"
 }
@@ -49,8 +69,8 @@ ask() {
 # always-on one. A laptop that is asleep is the expected case, not an error
 # worth failing on before trying the other.
 broker_ask() {
-    ask "$BROKER" "$1" && return 0
-    ask "$FALLBACK" "$1" && return 0
+    ask "$BROKER" "$@" && return 0
+    ask "$FALLBACK" "$@" && return 0
     return 1
 }
 
@@ -68,7 +88,7 @@ case "$sub" in
     show)
         entry="${2:-}"
         [ -n "$entry" ] || die "usage: pass show <entry>"
-        broker_ask "secret $entry" \
+        broker_ask secret "$entry" \
             || die "could not read '$entry': either no broker is reachable, or the gate does not allow this entry.
        Allowed entries: pass ls"
         ;;
@@ -80,7 +100,7 @@ case "$sub" in
         ;;
     *)
         # `pass <entry>` with no subcommand is pass's own shorthand for show.
-        broker_ask "secret $sub" \
+        broker_ask secret "$sub" \
             || die "could not read '$sub': either no broker is reachable, or the gate does not allow this entry.
        Allowed entries: pass ls"
         ;;

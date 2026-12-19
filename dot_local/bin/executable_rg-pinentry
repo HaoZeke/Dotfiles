@@ -15,21 +15,29 @@
 # environment here describes the caller, not the agent.
 
 set -u
+unset LD_PRELOAD LD_LIBRARY_PATH ${!PROXYCHAINS_*}
 
 GUI_PINENTRY="${RG_PINENTRY_GUI:-/usr/bin/pinentry-gnome3}"
 TTY_PINENTRY="${RG_PINENTRY_TTY:-/usr/bin/pinentry-curses}"
 
+pinentry_path() {
+    case "$1" in
+        /*) [ -x "$1" ] ;;
+        *) printf 'rg-pinentry: refusing relative program path\n' >&2; return 1 ;;
+    esac
+}
+
 runtime_dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 
 have_gui() {
-    [ -x "$GUI_PINENTRY" ] || return 1
+    pinentry_path "$GUI_PINENTRY" || return 1
     [ -n "${DISPLAY:-}" ] && return 0
     [ -n "${WAYLAND_DISPLAY:-}" ] && return 0
     return 1
 }
 
 have_tty() {
-    [ -x "$TTY_PINENTRY" ] || return 1
+    pinentry_path "$TTY_PINENTRY" || return 1
     [ -n "${GPG_TTY:-}" ] && return 0
     [ -t 0 ] && return 0
     return 1
@@ -52,7 +60,7 @@ if have_tty; then
     exec "$TTY_PINENTRY" "$@"
 fi
 
-if session_has_display && [ -x "$GUI_PINENTRY" ]; then
+if session_has_display && pinentry_path "$GUI_PINENTRY"; then
     # Give the graphical session a display to draw on; the agent did not pass
     # one because the caller had none.
     export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-1}"
@@ -60,4 +68,5 @@ if session_has_display && [ -x "$GUI_PINENTRY" ]; then
     exec "$GUI_PINENTRY" "$@"
 fi
 
+pinentry_path "$TTY_PINENTRY" || exit 1
 exec "$TTY_PINENTRY" "$@"

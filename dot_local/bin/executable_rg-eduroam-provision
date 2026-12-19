@@ -11,6 +11,7 @@
 # WPA-Enterprise profile cannot join it -- that absence, not a fault, is the
 # usual reason a machine "cannot connect to eduroam".
 set -uo pipefail
+unset LD_PRELOAD LD_LIBRARY_PATH ${!PROXYCHAINS_*}
 
 priv_dir="${RG_EDUROAM_PRIVATE_DIR:-$HOME/.local/share/rg-net/private}"
 env_file="${RG_EDUROAM_ENV:-$priv_dir/eduroam.env}"
@@ -26,14 +27,60 @@ die() { printf '%s\n' "$1" >&2; exit "${2:-1}"; }
 [ "$(id -u)" -ne 0 ] || die "run as your normal user, not root: \$HOME, ~/.ssh/config and the vault belong to that account" 2
 
 [ -r "$env_file" ] || die "no profile at $env_file (run rg-eduroam-export, or nimvault unseal)" 2
-# shellcheck disable=SC1090
-. "$env_file"
+# Parse allowlisted KEY=VALUE lines without sourcing or eval so an unquoted
+# password with shell syntax cannot execute, while still decoding %q-escaped
+# single-token values written by rg-eduroam-export.
+parse_env_val() {
+    local raw=$1
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -I -c '
+import shlex, sys
+raw = sys.argv[1]
+if raw == "":
+    sys.exit(0)
+try:
+    parts = shlex.split(raw, posix=True)
+except ValueError:
+    parts = []
+if len(parts) == 1:
+    sys.stdout.write(parts[0])
+else:
+    sys.stdout.write(raw)
+' "$raw"
+    else
+        printf '%s' "$raw"
+    fi
+}
+
+while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+        ''|\#*) continue ;;
+        [A-Z_][A-Z0-9_]*=*) ;;
+        *) die "refusing unsafe profile line" 3 ;;
+    esac
+    key=${line%%=*}
+    val=${line#*=}
+    case "$key" in
+        RG_EDUROAM_SSID|RG_EDUROAM_EAP|RG_EDUROAM_PHASE2|RG_EDUROAM_ANON_IDENTITY|RG_EDUROAM_IDENTITY|RG_EDUROAM_PASSWORD|RG_EDUROAM_DOMAIN_SUFFIX)
+            val=$(parse_env_val "$val")
+            printf -v "$key" '%s' "$val"
+            ;;
+        *) die "refusing unexpected profile key" 3 ;;
+    esac
+done <"$env_file"
 
 : "${RG_EDUROAM_SSID:=eduroam}"
 [ -n "${RG_EDUROAM_IDENTITY:-}" ] || die "profile has no identity" 3
 [ -n "${RG_EDUROAM_PASSWORD:-}" ] || die "profile has no password" 3
 
-run() { if [ -n "$target" ]; then ssh "$target" "$@"; else bash -c "$@"; fi; }
+run() {
+    if [ -n "$target" ]; then
+        case "$target" in -*) die "refusing ssh target" 2 ;; esac
+        ssh -- "$target" "$@"
+    else
+        bash -c "$@"
+    fi
+}
 
 stack="$(run 'if systemctl is-active --quiet NetworkManager; then echo nm;
     elif systemctl is-active --quiet iwd; then echo iwd; else echo unknown; fi')"
@@ -47,16 +94,18 @@ nm)
         if [ -n "$target" ]; then
             # Stage without privilege, then take it once with a TTY: remote sudo
             # cannot prompt for a password down a pipe.
-            remote_tmp="$(ssh "$target" 'umask 077; mktemp /tmp/rg-eduroam-ca.XXXXXXXX')" \
+            remote_tmp="$(ssh -- "$target" 'umask 077; mktemp "$HOME/.rg-eduroam-ca.XXXXXXXX"')" \
                 || die "failed to allocate a CA temp file on $target" 4
             case "$remote_tmp" in
-                /tmp/rg-eduroam-ca.[A-Za-z0-9]*) ;;
+                /*.rg-eduroam-ca.[A-Za-z0-9]*) ;;
                 *) die "remote CA temp path was not created by mktemp" 4 ;;
             esac
-            scp -q "$ca_file" "$target:$remote_tmp" \
+            scp -q -- "$ca_file" "$target:$remote_tmp" \
                 || die "failed to copy the CA cert to $target" 4
-            ssh -t "$target" "sudo install -D -m 0644 $(printf '%q' "$remote_tmp") $(printf '%q' "$remote_ca"); rm -f $(printf '%q' "$remote_tmp")" \
-                || { ssh "$target" "rm -f $(printf '%q' "$remote_tmp")" 2>/dev/null || true
+            qs=$(printf '%q' "$remote_tmp")
+            qd=$(printf '%q' "$remote_ca")
+            ssh -t -- "$target" "test -f $qs && test ! -L $qs && sudo install -D -m 0644 $qs $qd; rc=\$?; rm -f -- $qs; exit \$rc" \
+                || { ssh -- "$target" "rm -f -- $qs" 2>/dev/null || true
                      die "failed to install the CA cert on $target" 4; }
         else
             sudo install -d -m 0755 /etc/NetworkManager/certs
@@ -115,17 +164,18 @@ E_DOM=$(printf '%q' "$nm_domain")"
         # sudo on the far side needs a TTY, and a TTY cannot also carry the
         # script on stdin. Stage a 0600 script owned by the login user, run it
         # under a TTY, and remove it whether or not it succeeded.
-        remote_script="$(ssh "$target" 'umask 077; mktemp "$HOME/.rg-eduroam-provision.XXXXXXXX"')" \
+        remote_script="$(ssh -- "$target" 'umask 077; mktemp "$HOME/.rg-eduroam-provision.XXXXXXXX"')" \
             || die "failed to allocate a staging script on $target" 5
         case "$remote_script" in
             /*.rg-eduroam-provision.[A-Za-z0-9]*) ;;
             *) die "remote staging path was not created by mktemp" 5 ;;
         esac
+        qs=$(printf '%q' "$remote_script")
         printf '%s\n%s\n' "$env_prefix" "$payload" \
-            | ssh "$target" "umask 077; cat >$(printf '%q' "$remote_script")" \
+            | ssh -- "$target" "cat >$qs" \
             || die "failed to stage the provisioning script on $target" 5
-        ssh -t "$target" "sudo -E bash $(printf '%q' "$remote_script"); rc=\$?; rm -f $(printf '%q' "$remote_script"); exit \$rc" \
-            || { ssh "$target" "rm -f $(printf '%q' "$remote_script")" 2>/dev/null || true
+        ssh -t -- "$target" "sudo bash $qs; rc=\$?; rm -f -- $qs; exit \$rc" \
+            || { ssh -- "$target" "rm -f -- $qs" 2>/dev/null || true
                  die "provisioning failed on $target" 5; }
     else
         env E_SSID="$RG_EDUROAM_SSID" E_EAP="${RG_EDUROAM_EAP:-peap}" \

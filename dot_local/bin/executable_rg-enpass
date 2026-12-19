@@ -12,5 +12,17 @@
 # $XDG_RUNTIME_DIR is also tmpfs but is cleared only at logout and never
 # aged, so the lock lives exactly as long as the session that owns it.
 set -eu
-export TMPDIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+unset LD_PRELOAD LD_LIBRARY_PATH ${!PROXYCHAINS_*}
+runtime="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+if [ -L "$runtime" ] || [ ! -d "$runtime" ] || [ ! -O "$runtime" ]; then
+    printf 'rg-enpass: refusing runtime dir\n' >&2
+    exit 1
+fi
+case "$runtime" in
+    /tmp|/var/tmp|/dev/shm)
+        printf 'rg-enpass: refusing shared temp dir\n' >&2
+        exit 1
+        ;;
+esac
+export TMPDIR="$runtime"
 exec /opt/enpass/Enpass "$@"

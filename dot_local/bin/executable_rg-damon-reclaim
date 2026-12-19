@@ -16,9 +16,10 @@ elif [ "${EUID:-$(id -u)}" -eq 0 ]; then
 else
     SUDO=sudo
 fi
-ROOT_SCRIPT=${RG_DAMON_ROOT_SCRIPT:-/tmp/rg-damon-reclaim-root.sh}
+DAMON_DIR=${XDG_RUNTIME_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}}/rg-damon-reclaim
+ROOT_SCRIPT=${RG_DAMON_ROOT_SCRIPT:-$DAMON_DIR/root.sh}
 HELPER_PATH=${RG_DAMON_HELPER_PATH:-$HOME/.local/bin/rg-damon-reclaim}
-UNIT_SCRIPT=${RG_DAMON_UNIT_SCRIPT:-/tmp/rg-damon-reclaim-memory-pressure.service}
+UNIT_SCRIPT=${RG_DAMON_UNIT_SCRIPT:-$DAMON_DIR/memory-pressure.service}
 
 usage() {
     cat <<'USAGE'
@@ -43,6 +44,26 @@ USAGE
 die() {
     printf 'rg-damon-reclaim: %s\n' "$*" >&2
     exit 2
+}
+
+write_private_file() {
+    local dest=$1 mode=$2 dir tmp
+    case "$dest" in
+        /*) ;;
+        *) die "refusing relative output path" ;;
+    esac
+    if [ -L "$dest" ]; then
+        die "refusing to follow symlink $dest"
+    fi
+    dir=$(dirname -- "$dest")
+    if [ -L "$dir" ]; then
+        die "refusing to follow symlink $dir"
+    fi
+    ( umask 077; mkdir -p -- "$dir" )
+    tmp=$(mktemp "$dir/.rg-damon-write.XXXXXX")
+    cat >"$tmp"
+    chmod "$mode" "$tmp"
+    mv -T -- "$tmp" "$dest"
 }
 
 require_enabled_file() {
@@ -185,7 +206,9 @@ cmd_root_script() {
     local out=${2:-$ROOT_SCRIPT}
     [ -n "$profile" ] || die "root-script requires PROFILE"
     profile_params "$profile" >/dev/null
-    cat >"$out" <<ROOT
+    q_param=$(printf '%q' "$PARAM_DIR")
+    q_enabled=$(printf '%q' "$ENABLED_PATH")
+    write_private_file "$out" 0700 <<ROOT
 #!/usr/bin/env bash
 set -euo pipefail
 
@@ -194,8 +217,8 @@ if [ "\$(id -u)" -ne 0 ]; then
     exit 2
 fi
 
-param_dir=${PARAM_DIR}
-enabled_path=${ENABLED_PATH}
+param_dir=$q_param
+enabled_path=$q_enabled
 
 param_path() {
     local name=\$1
@@ -241,7 +264,6 @@ for name in enabled quota_ms quota_sz quota_reset_interval_ms wmarks_high wmarks
     fi
 done
 ROOT
-    chmod 0755 "$out"
     printf 'wrote %s\n' "$out"
     printf 'run: sudo bash %s\n' "$out"
 }
@@ -260,7 +282,10 @@ cmd_systemd_unit() {
         profile_params "$profile" >/dev/null
         ;;
     esac
-    cat >"$out" <<UNIT
+    case "$profile$HELPER_PATH$ENABLED_PATH" in
+        *[!A-Za-z0-9_./-]*) die "unsafe systemd unit field" ;;
+    esac
+    write_private_file "$out" 0644 <<UNIT
 [Unit]
 Description=Apply rgx1gen11 DAMON reclaim profile $profile
 Documentation=https://docs.kernel.org/admin-guide/mm/damon/reclaim.html
@@ -276,7 +301,6 @@ ExecStop=$HELPER_PATH disable
 [Install]
 WantedBy=multi-user.target
 UNIT
-    chmod 0644 "$out"
     printf 'wrote %s\n' "$out"
     printf 'install: sudo install -Dm644 %s /etc/systemd/system/rg-damon-reclaim-%s.service\n' "$out" "$profile"
 }

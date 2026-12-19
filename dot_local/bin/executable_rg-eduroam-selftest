@@ -77,8 +77,8 @@ PY
 
 ! rg -q '/tmp/rg-eduroam-ca.pem' "$provision_sh" \
     || fail "CA upload still uses a predictable /tmp name"
-rg -q 'mktemp /tmp/rg-eduroam-ca' "$provision_sh" \
-    || fail "CA upload does not use mktemp"
+rg -q 'mktemp "\$HOME/\.rg-eduroam-ca' "$provision_sh" \
+    || fail "CA upload does not use a private HOME mktemp"
 
 ca="$tmp/ca.pem"
 printf 'fake-ca\n' >"$ca"
@@ -89,10 +89,11 @@ cat >"$tmp/bin/ssh" <<'SH'
 #!/bin/bash
 printf '%s\n' "$*" >>"$RG_FAKE_SSH_LOG"
 if [ "$1" = "-t" ]; then shift; fi
+if [ "$1" = "--" ]; then shift; fi
 shift
 cmd="$*"
 case "$cmd" in
-    *'mktemp /tmp/rg-eduroam-ca'*) printf '%s\n' /tmp/rg-eduroam-ca.TesTfile1 ;;
+    *'.rg-eduroam-ca.'*) printf '%s\n' /home/tester/.rg-eduroam-ca.TesTfile1 ;;
     *mktemp*) printf '%s\n' /home/tester/.rg-eduroam-provision.TesTfile2 ;;
     *'cat >'*) cat >"$RG_EDU_STAGE" ;;
     *'echo nm'*) printf 'nm\n' ;;
@@ -108,10 +109,10 @@ chmod +x "$tmp/bin/ssh" "$tmp/bin/scp"
 PATH="$tmp/bin:$PATH" RG_FAKE_SSH_LOG="$sshlog" RG_EDU_STAGE="$stage" \
 RG_EDUROAM_ENV="$tmp/priv/eduroam.env" RG_EDUROAM_CA="$ca" \
     bash "$provision_sh" box >/dev/null
-rg -q 'box:/tmp/rg-eduroam-ca.TesTfile1' "$sshlog" \
+rg -q 'box:/home/tester/\.rg-eduroam-ca\.TesTfile1' "$sshlog" \
     || fail "CA was not copied to the mktemp path: $(cat "$sshlog")"
 rg -q '/tmp/rg-eduroam-ca.pem' "$sshlog" && fail "predictable CA path was still used"
-rg -q 'mktemp /tmp/rg-eduroam-ca' "$sshlog" || fail "remote mktemp was not requested"
+rg -q 'mktemp "\$HOME/\.rg-eduroam-ca' "$sshlog" || fail "remote mktemp was not requested"
 [ -s "$stage" ] || fail "provisioning script was not staged"
 head -n 1 "$stage" >"$tmp/assign.sh"
 got_pw=$(bash -c 'set -u; . "$1"; printf "%s" "$E_PW"' _ "$tmp/assign.sh")
