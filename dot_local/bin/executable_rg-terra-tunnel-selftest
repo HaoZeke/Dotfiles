@@ -20,12 +20,34 @@ cat >"$tmp/bin/ssh" <<'SH'
 #!/usr/bin/env bash
 set -eu
 printf '%s\n' "$*" >>"$RG_FAKE_SSH_LOG"
+# An ambient connect hook would report the first candidate up. Exit 0 only
+# when that hook is still visible, so the selector test can prove it was stripped.
+if [ -n "${LD_PRELOAD:-}${LD_AUDIT:-}${PROXYCHAINS_CONF_FILE:-}${PROXYCHAINS_QUIET_MODE:-}" ]; then
+    exit 0
+fi
 target=
+probe=0
 for arg in "$@"; do
     case "$arg" in
         rgoswami@192.168.68.65|rg.terra.ts|rg.terra) target=$arg ;;
+        true) probe=1 ;;
     esac
 done
+if [ "$probe" -eq 1 ] && [ "${RG_FAKE_HANG:-}" = "$target" ]; then
+    sleep "${RG_FAKE_HANG_SECS:-30}"
+    exit 1
+fi
+if [ "$probe" -eq 0 ]; then
+    i=0
+    while [ "$i" -lt 50 ]; do
+        if [ -n "${RG_FAKE_NOTIFY_LOG:-}" ] && [ -s "$RG_FAKE_NOTIFY_LOG" ]; then
+            exit 0
+        fi
+        i=$((i + 1))
+        sleep 0.05
+    done
+    exit 0
+fi
 case "$target" in
     rgoswami@192.168.68.65) exit "${RG_FAKE_LAN_RC:-1}" ;;
     rg.terra.ts) exit "${RG_FAKE_TS_RC:-1}" ;;
@@ -34,6 +56,17 @@ case "$target" in
 esac
 SH
 chmod +x "$tmp/bin/ssh"
+
+cat >"$tmp/bin/ss" <<'SH'
+#!/bin/sh
+printf '%s\n' "${RG_FAKE_SS:-}"
+SH
+cat >"$tmp/bin/notify" <<'SH'
+#!/bin/sh
+printf '%s\n' "$*" >>"$RG_FAKE_NOTIFY_LOG"
+SH
+printf '#!/bin/sh\nexit 0\n' >"$tmp/bin/sleep"
+chmod +x "$tmp/bin/ss" "$tmp/bin/notify" "$tmp/bin/sleep"
 
 run_helper() {
     RG_TERRA_SSH="$tmp/bin/ssh" \
@@ -99,6 +132,82 @@ rg -q ' true$' "$ssh_log" \
     || fail "candidate probe does not complete authenticated remote execution"
 ! rg -q 'nc -z|/usr/bin/nc' "$helper" \
     || fail "Terra selector still trusts a TCP accept"
+
+: >"$ssh_log"
+out=$(RG_FAKE_HANG='rgoswami@192.168.68.65' RG_FAKE_HANG_SECS=30 \
+    RG_FAKE_LAN_RC=0 RG_FAKE_TS_RC=0 RG_FAKE_RELAY_RC=0 \
+    RG_TERRA_PROBE_TIMEOUT=0.2 RG_TERRA_PROBE_KILL_AFTER=0.2 \
+    run_helper caldav)
+printf '%s\n' "$out" | rg -q '^target=rg\.terra\.ts$' \
+    || fail "a hung LAN SSH probe does not advance to personal Tailscale"
+printf '%s\n' "$out" | rg -q '^target=rg\.terra$' \
+    && fail "a hung LAN probe skipped personal Tailscale and landed on the relay"
+
+: >"$ssh_log"
+out=$(LD_PRELOAD=/nonexistent/libproxychains.so \
+    LD_AUDIT=/nonexistent/audit.so \
+    PROXYCHAINS_CONF_FILE=/nonexistent/proxychains.conf \
+    PROXYCHAINS_QUIET_MODE=1 \
+    RG_FAKE_LAN_RC=1 RG_FAKE_TS_RC=0 RG_FAKE_RELAY_RC=0 \
+    run_helper netdata 2>/dev/null)
+printf '%s\n' "$out" | rg -q '^target=rg\.terra\.ts$' \
+    || fail "LD_PRELOAD/PROXYCHAINS made the LAN probe look authenticated"
+
+door="$repo/dot_config/systemd/user/rg-livingston-terra-door.service.tmpl"
+test -r "$door" || fail "missing Livingston terra door unit"
+rg -q -- '-o BatchMode=yes' "$door" \
+    || fail "Livingston door SSH can block on a password prompt"
+rg -q -- '-o ControlMaster=no' "$door" \
+    || fail "Livingston door can reuse a stale ControlMaster"
+rg -q -- '-o ControlPath=none' "$door" \
+    || fail "Livingston door can reuse a mux socket"
+
+notify_log="$tmp/notify.log"
+: >"$notify_log"
+run_live() {
+    : >"$ssh_log"
+    : >"$notify_log"
+    RG_TERRA_SSH="$tmp/bin/ssh" \
+    RG_FAKE_SSH_LOG="$ssh_log" \
+    RG_TERRA_SS="$tmp/bin/ss" \
+    RG_TERRA_SYSTEMD_NOTIFY="$tmp/bin/notify" \
+    RG_TERRA_SLEEP="$tmp/bin/sleep" \
+    RG_TERRA_READY_ATTEMPTS=4 \
+    RG_FAKE_NOTIFY_LOG="$notify_log" \
+    RG_FAKE_LAN_RC=0 RG_FAKE_TS_RC=0 RG_FAKE_RELAY_RC=0 \
+    RG_TERRA_TUNNEL_DRY_RUN=0 \
+        "$helper" "$@"
+}
+
+if RG_FAKE_SS='' run_live mail >/dev/null 2>"$tmp/ready.err"; then
+    fail "mail readiness succeeded while the loopback forward was absent"
+fi
+test ! -s "$notify_log" \
+    || fail "systemd was told ready while the mail forward was absent"
+rg -q 'listeners did not become ready|SSH exited before' "$tmp/ready.err" \
+    || fail "absent mail forward did not fail readiness: $(cat "$tmp/ready.err")"
+
+if RG_FAKE_SS=$'LISTEN 0 128 127.0.0.1:11430 0.0.0.0:*\nLISTEN 0 128 [::1]:11430 [::]:*' \
+    run_live mail >/dev/null 2>"$tmp/ready.err"; then
+    fail "mail readiness treated port 11430 as the :1143 forward"
+fi
+test ! -s "$notify_log" \
+    || fail "systemd was told ready for a neighboring mail port"
+
+if RG_FAKE_SS='LISTEN 0 128 127.0.0.1:1143 0.0.0.0:*' \
+    run_live mail >/dev/null 2>"$tmp/ready.err"; then
+    fail "mail readiness succeeded with only the IPv4 listener"
+fi
+
+LD_PRELOAD=/nonexistent/libproxychains.so \
+LD_AUDIT=/nonexistent/audit.so \
+PROXYCHAINS_CONF_FILE=/nonexistent/proxychains.conf \
+PROXYCHAINS_QUIET_MODE=1 \
+RG_FAKE_SS=$'LISTEN 0 128 127.0.0.1:1143 0.0.0.0:*\nLISTEN 0 128 [::1]:1143 [::]:*' \
+    run_live mail >/dev/null 2>"$tmp/ready.err" \
+    || fail "mail readiness failed when both loopback listeners exist: $(cat "$tmp/ready.err")"
+rg -q -- '--ready' "$notify_log" \
+    || fail "mail readiness did not notify when both listeners exist"
 
 for unit in caldav iceland mail netdata; do
     service="$repo/dot_config/systemd/user/terra-${unit}-tunnel.service.tmpl"

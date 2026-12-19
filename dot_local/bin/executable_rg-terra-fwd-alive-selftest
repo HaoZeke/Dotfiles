@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# Offline checks for rg-terra-fwd-alive: absent, non-SSH, and silent accepts fail.
+set -euo pipefail
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+dir=$(cd "$(dirname "$0")" && pwd)
+script="$dir/executable_rg-terra-fwd-alive"
+[ -f "$script" ] || fail "missing rg-terra-fwd-alive"
+tmp=$(mktemp -d)
+cleanup() {
+    status=$?
+    if [ -d "$tmp" ]; then
+        for pidf in "$tmp"/pid-*; do
+            [ -f "$pidf" ] || continue
+            kill "$(cat "$pidf")" 2>/dev/null || true
+        done
+    fi
+    rm -rf "$tmp"
+    exit "$status"
+}
+trap cleanup EXIT
+
+closed=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
+if bash "$script" 127.0.0.1 "$closed" 1; then
+    fail "absent loopback forward was reported alive"
+fi
+if bash "$script" '127.0.0.1/evil' 22 1; then
+    fail "host with a slash was accepted"
+fi
+
+cat >"$tmp/listen.py" <<'PY'
+import socket, sys, time
+mode, ready = sys.argv[1], sys.argv[2]
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 0))
+s.listen(1)
+with open(ready, "w") as fh:
+    fh.write(str(s.getsockname()[1]))
+c, _ = s.accept()
+if mode == "ssh":
+    c.sendall(b"SSH-2.0-test\r\n")
+elif mode == "http":
+    c.sendall(b"HTTP/1.0 200\r\n\r\n")
+else:
+    time.sleep(30)
+c.close()
+s.close()
+PY
+
+start_listener() {
+    mode=$1
+    ready="$tmp/ready-$mode"
+    rm -f "$ready"
+    python3 "$tmp/listen.py" "$mode" "$ready" &
+    echo $! >"$tmp/pid-$mode"
+    i=0
+    while [ "$i" -lt 40 ]; do
+        [ -s "$ready" ] && return 0
+        i=$((i + 1))
+        sleep 0.05
+    done
+    fail "listener $mode did not bind"
+}
+stop_listener() {
+    kill "$(cat "$tmp/pid-$1")" 2>/dev/null || true
+    wait "$(cat "$tmp/pid-$1")" 2>/dev/null || true
+}
+
+start_listener ssh
+port=$(cat "$tmp/ready-ssh")
+bash "$script" 127.0.0.1 "$port" 2 || fail "SSH banner was not accepted"
+stop_listener ssh
+
+start_listener http
+port=$(cat "$tmp/ready-http")
+if bash "$script" 127.0.0.1 "$port" 2; then
+    fail "a non-SSH banner was accepted as the relay forward"
+fi
+stop_listener http
+
+start_listener hang
+port=$(cat "$tmp/ready-hang")
+start=$(date +%s)
+if bash "$script" 127.0.0.1 "$port" 1; then
+    fail "a silent accept was treated as a live forward"
+fi
+end=$(date +%s)
+[ $((end - start)) -lt 4 ] || fail "a silent accept was not bounded by the timeout"
+stop_listener hang
+
+rg -q 'env -u LD_PRELOAD -u LD_AUDIT -u PROXYCHAINS_CONF_FILE -u PROXYCHAINS_QUIET_MODE' "$script" \
+    || fail "forward probe does not strip proxychains hooks"
+printf 'ok\n'

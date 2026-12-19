@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Offline ProxyCommand: missing socket fails, and tailscale nc is not proxied.
+set -euo pipefail
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+dir=$(cd "$(dirname "$0")" && pwd)
+script="$dir/executable_ssh-haozeke-socks-proxy"
+[ -f "$script" ] || fail "missing ssh-haozeke-socks-proxy"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+if RG_HAOZEKE_TS_SOCKET="$tmp/missing" bash "$script" 100.64.0.2 22 rg.terra.ts >/dev/null 2>"$tmp/err"; then
+    fail "missing tailscale socket must fail"
+fi
+rg -q 'no tailscale-haozeke socket' "$tmp/err" || fail "missing socket error was not reported"
+
+python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])' "$tmp/tailscaled.sock"
+cat >"$tmp/tailscale" <<'SH'
+#!/bin/bash
+printf 'LD_PRELOAD=%s\nLD_AUDIT=%s\nPROXYCHAINS_CONF_FILE=%s\nPROXYCHAINS_QUIET_MODE=%s\n' \
+    "${LD_PRELOAD-}" "${LD_AUDIT-}" "${PROXYCHAINS_CONF_FILE-}" "${PROXYCHAINS_QUIET_MODE-}" >"$RG_TS_LOG"
+printf '%s\n' "$*" >>"$RG_TS_LOG"
+exit 0
+SH
+chmod +x "$tmp/tailscale"
+PATH="$tmp:$PATH" \
+LD_PRELOAD=/nonexistent/libproxychains.so \
+LD_AUDIT=/nonexistent/audit.so \
+PROXYCHAINS_CONF_FILE=/nonexistent/pc.conf \
+PROXYCHAINS_QUIET_MODE=1 \
+RG_HAOZEKE_TS_SOCKET="$tmp/tailscaled.sock" \
+RG_TS_LOG="$tmp/ts.log" \
+    bash "$script" 100.64.0.2 22 rg.terra.ts >/dev/null 2>"$tmp/socks.err" \
+    || { cat "$tmp/socks.err" >&2; fail "socks proxy exited non-zero"; }
+rg -q '^LD_PRELOAD=$' "$tmp/ts.log" || fail "tailscale nc inherited LD_PRELOAD"
+rg -q '^LD_AUDIT=$' "$tmp/ts.log" || fail "tailscale nc inherited LD_AUDIT"
+rg -q '^PROXYCHAINS_CONF_FILE=$' "$tmp/ts.log" || fail "tailscale nc inherited PROXYCHAINS_CONF_FILE"
+rg -q '^PROXYCHAINS_QUIET_MODE=$' "$tmp/ts.log" || fail "tailscale nc inherited PROXYCHAINS_QUIET_MODE"
+rg -q -- "--socket=$tmp/tailscaled.sock nc 100.64.0.2 22" "$tmp/ts.log" \
+    || fail "tailscale nc arguments are wrong: $(cat "$tmp/ts.log")"
+printf 'ok\n'

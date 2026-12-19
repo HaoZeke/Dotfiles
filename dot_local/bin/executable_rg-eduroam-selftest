@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# Offline eduroam: sourced profile cannot execute a password, SSID stays one argv.
+set -euo pipefail
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+dir=$(cd "$(dirname "$0")" && pwd)
+export_sh="$dir/executable_rg-eduroam-export"
+provision_sh="$dir/executable_rg-eduroam-provision"
+[ -f "$export_sh" ] || fail "missing rg-eduroam-export"
+[ -f "$provision_sh" ] || fail "missing rg-eduroam-provision"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/bin" "$tmp/priv"
+pwned="$tmp/pwned"
+ssid='edu roam; touch '"$tmp/ssid-ran"
+password='$(touch '"$pwned"')'
+profile="$tmp/eduroam.8021x"
+cat >"$profile" <<EOF
+[Security]
+EAP-Method=PEAP
+EAP-Identity=anon@hi.is
+EAP-PEAP-Phase2-Method=MSCHAPV2
+EAP-PEAP-Phase2-Identity=user name
+EAP-PEAP-Phase2-Password=${password}
+EAP-PEAP-ServerDomainMask=*.hi.is
+EOF
+cat >"$tmp/bin/sudo" <<'SH'
+#!/bin/sh
+if [ "$1" = test ]; then shift; test "$@"; exit $?; fi
+if [ "$1" = awk ]; then shift; exec awk "$@"; fi
+if [ "$1" = cat ]; then shift; exec cat "$@"; fi
+printf 'unexpected sudo: %s\n' "$*" >&2
+exit 1
+SH
+chmod +x "$tmp/bin/sudo"
+PATH="$tmp/bin:$PATH" \
+RG_EDUROAM_IWD_PROFILE="$profile" \
+RG_EDUROAM_PRIVATE_DIR="$tmp/priv" \
+RG_EDUROAM_SSID="$ssid" \
+    bash "$export_sh" >/dev/null
+[ ! -e "$pwned" ] || fail "export executed the password while writing the profile"
+[ ! -e "$tmp/ssid-ran" ] || fail "export executed the SSID while writing the profile"
+# shellcheck disable=SC1090
+got=$(bash -c 'set -u; . "$1"; printf "%s\n%s\n%s\n" "$RG_EDUROAM_SSID" "$RG_EDUROAM_PASSWORD" "$RG_EDUROAM_IDENTITY"' _ "$tmp/priv/eduroam.env")
+[ "$got" = "$ssid"$'\n'"$password"$'\n'"user name" ] || fail "sourced profile did not round-trip: $got"
+[ ! -e "$pwned" ] || fail "sourcing the profile executed the password"
+[ ! -e "$tmp/ssid-ran" ] || fail "sourcing the profile executed the SSID"
+
+nmlog="$tmp/nmcli.log"
+: >"$nmlog"
+cat >"$tmp/bin/systemctl" <<'SH'
+#!/bin/sh
+[ "$1" = is-active ] && [ "$3" = NetworkManager ]
+SH
+cat >"$tmp/bin/nmcli" <<'SH'
+#!/bin/bash
+printf '%s\0' "$@" >>"$RG_NMCLI_LOG"
+exit 0
+SH
+cat >"$tmp/bin/sudo" <<'SH'
+#!/bin/sh
+exec "$@"
+SH
+chmod +x "$tmp/bin/systemctl" "$tmp/bin/nmcli" "$tmp/bin/sudo"
+PATH="$tmp/bin:$PATH" RG_NMCLI_LOG="$nmlog" \
+RG_EDUROAM_ENV="$tmp/priv/eduroam.env" RG_EDUROAM_CA="$tmp/no-ca" \
+    bash "$provision_sh" >/dev/null
+python3 - "$nmlog" "$ssid" "$password" <<'PY'
+import sys
+data = open(sys.argv[1], "rb").read().split(b"\0")
+ssid, pw = sys.argv[2].encode(), sys.argv[3].encode()
+if ssid not in data:
+    raise SystemExit("nmcli did not receive the SSID as one argument: %r" % data)
+if pw not in data:
+    raise SystemExit("nmcli did not receive the password as one argument")
+PY
+[ ! -e "$pwned" ] || fail "provision executed the password"
+
+! rg -q '/tmp/rg-eduroam-ca.pem' "$provision_sh" \
+    || fail "CA upload still uses a predictable /tmp name"
+rg -q 'mktemp /tmp/rg-eduroam-ca' "$provision_sh" \
+    || fail "CA upload does not use mktemp"
+
+ca="$tmp/ca.pem"
+printf 'fake-ca\n' >"$ca"
+sshlog="$tmp/ssh.log"
+: >"$sshlog"
+stage="$tmp/stage.sh"
+cat >"$tmp/bin/ssh" <<'SH'
+#!/bin/bash
+printf '%s\n' "$*" >>"$RG_FAKE_SSH_LOG"
+if [ "$1" = "-t" ]; then shift; fi
+shift
+cmd="$*"
+case "$cmd" in
+    *'mktemp /tmp/rg-eduroam-ca'*) printf '%s\n' /tmp/rg-eduroam-ca.TesTfile1 ;;
+    *mktemp*) printf '%s\n' /home/tester/.rg-eduroam-provision.TesTfile2 ;;
+    *'cat >'*) cat >"$RG_EDU_STAGE" ;;
+    *'echo nm'*) printf 'nm\n' ;;
+    *) exit 0 ;;
+esac
+SH
+cat >"$tmp/bin/scp" <<'SH'
+#!/bin/sh
+printf '%s\n' "$*" >>"$RG_FAKE_SSH_LOG"
+exit 0
+SH
+chmod +x "$tmp/bin/ssh" "$tmp/bin/scp"
+PATH="$tmp/bin:$PATH" RG_FAKE_SSH_LOG="$sshlog" RG_EDU_STAGE="$stage" \
+RG_EDUROAM_ENV="$tmp/priv/eduroam.env" RG_EDUROAM_CA="$ca" \
+    bash "$provision_sh" box >/dev/null
+rg -q 'box:/tmp/rg-eduroam-ca.TesTfile1' "$sshlog" \
+    || fail "CA was not copied to the mktemp path: $(cat "$sshlog")"
+rg -q '/tmp/rg-eduroam-ca.pem' "$sshlog" && fail "predictable CA path was still used"
+rg -q 'mktemp /tmp/rg-eduroam-ca' "$sshlog" || fail "remote mktemp was not requested"
+[ -s "$stage" ] || fail "provisioning script was not staged"
+head -n 1 "$stage" >"$tmp/assign.sh"
+got_pw=$(bash -c 'set -u; . "$1"; printf "%s" "$E_PW"' _ "$tmp/assign.sh")
+[ "$got_pw" = "$password" ] || fail "staged script lost the password: $got_pw"
+[ ! -e "$pwned" ] || fail "staged script executed the password"
+bash -n "$stage"
+printf 'ok\n'

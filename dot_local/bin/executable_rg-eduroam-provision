@@ -47,10 +47,17 @@ nm)
         if [ -n "$target" ]; then
             # Stage without privilege, then take it once with a TTY: remote sudo
             # cannot prompt for a password down a pipe.
-            scp -q "$ca_file" "$target:/tmp/rg-eduroam-ca.pem" \
+            remote_tmp="$(ssh "$target" 'umask 077; mktemp /tmp/rg-eduroam-ca.XXXXXXXX')" \
+                || die "failed to allocate a CA temp file on $target" 4
+            case "$remote_tmp" in
+                /tmp/rg-eduroam-ca.[A-Za-z0-9]*) ;;
+                *) die "remote CA temp path was not created by mktemp" 4 ;;
+            esac
+            scp -q "$ca_file" "$target:$remote_tmp" \
                 || die "failed to copy the CA cert to $target" 4
-            ssh -t "$target" "sudo install -D -m 0644 /tmp/rg-eduroam-ca.pem $remote_ca; rm -f /tmp/rg-eduroam-ca.pem" \
-                || die "failed to install the CA cert on $target" 4
+            ssh -t "$target" "sudo install -D -m 0644 $(printf '%q' "$remote_tmp") $(printf '%q' "$remote_ca"); rm -f $(printf '%q' "$remote_tmp")" \
+                || { ssh "$target" "rm -f $(printf '%q' "$remote_tmp")" 2>/dev/null || true
+                     die "failed to install the CA cert on $target" 4; }
         else
             sudo install -d -m 0755 /etc/NetworkManager/certs
             sudo install -m 0644 "$ca_file" "$remote_ca" || die "failed to install the CA cert" 4
@@ -108,12 +115,18 @@ E_DOM=$(printf '%q' "$nm_domain")"
         # sudo on the far side needs a TTY, and a TTY cannot also carry the
         # script on stdin. Stage a 0600 script owned by the login user, run it
         # under a TTY, and remove it whether or not it succeeded.
-        remote_script=".rg-eduroam-provision.$$.sh"
+        remote_script="$(ssh "$target" 'umask 077; mktemp "$HOME/.rg-eduroam-provision.XXXXXXXX"')" \
+            || die "failed to allocate a staging script on $target" 5
+        case "$remote_script" in
+            /*.rg-eduroam-provision.[A-Za-z0-9]*) ;;
+            *) die "remote staging path was not created by mktemp" 5 ;;
+        esac
         printf '%s\n%s\n' "$env_prefix" "$payload" \
-            | ssh "$target" "umask 077; cat >~/$remote_script" \
+            | ssh "$target" "umask 077; cat >$(printf '%q' "$remote_script")" \
             || die "failed to stage the provisioning script on $target" 5
-        ssh -t "$target" "sudo -E bash ~/$remote_script; rc=\$?; rm -f ~/$remote_script; exit \$rc" \
-            || { ssh "$target" "rm -f ~/$remote_script" 2>/dev/null; die "provisioning failed on $target" 5; }
+        ssh -t "$target" "sudo -E bash $(printf '%q' "$remote_script"); rc=\$?; rm -f $(printf '%q' "$remote_script"); exit \$rc" \
+            || { ssh "$target" "rm -f $(printf '%q' "$remote_script")" 2>/dev/null || true
+                 die "provisioning failed on $target" 5; }
     else
         env E_SSID="$RG_EDUROAM_SSID" E_EAP="${RG_EDUROAM_EAP:-peap}" \
             E_PHASE2="${RG_EDUROAM_PHASE2:-mschapv2}" E_ID="$RG_EDUROAM_IDENTITY" \
@@ -133,5 +146,8 @@ iwd)
 esac
 
 printf '\nprofile installed. Connect with:\n'
-printf '  %snmcli connection up %s\n' \
-    "${target:+ssh $target sudo }" "$RG_EDUROAM_SSID"
+if [ -n "$target" ]; then
+    printf '  ssh %q sudo nmcli connection up %q\n' "$target" "$RG_EDUROAM_SSID"
+else
+    printf '  nmcli connection up %q\n' "$RG_EDUROAM_SSID"
+fi

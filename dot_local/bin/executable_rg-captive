@@ -78,11 +78,11 @@ link_dns() {
 
 # One IPv4 address for a name, asked of the network's own resolver.
 resolve_on_link() {
-    local host="$1" server address
+    local host="$1" server address dig_out
     command -v "$DIG_BIN" >/dev/null 2>&1 || return 1
     for server in $(link_dns); do
-        address="$("$DIG_BIN" +short +tries=1 +time=2 "@$server" "$host" A 2>/dev/null |
-            grep -m1 -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$')" || continue
+        dig_out="$("$DIG_BIN" +short +tries=1 +time=2 "@$server" "$host" A 2>/dev/null)" || continue
+        address="$(grep -m1 -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' <<<"$dig_out")" || continue
         printf '%s\n' "$address"
         return 0
     done
@@ -92,10 +92,15 @@ resolve_on_link() {
 # The URL is the last argument.
 curl_uplink() {
     local iface url scheme host port address
-    local -a pin=()
+    local -a pin=() args
+    args=("$@")
     iface="$(uplink_iface)"
-    if [ "$USE_LINK_DNS" -eq 1 ] && [ $# -gt 0 ]; then
-        url="${!#}"
+    if [ "${#args[@]}" -eq 0 ]; then
+        return 2
+    fi
+    url="${args[${#args[@]}-1]}"
+    args=("${args[@]:0:${#args[@]}-1}")
+    if [ "$USE_LINK_DNS" -eq 1 ]; then
         scheme="${url%%://*}"
         host="$(printf '%s' "$url" | sed -E 's#^[a-z]+://([^/:?]+).*#\1#')"
         port="$(printf '%s' "$url" | sed -nE 's#^[a-z]+://[^/:?]+:([0-9]+).*#\1#p')"
@@ -110,10 +115,12 @@ curl_uplink() {
                 ;;
         esac
     fi
+    # The URL is last and untrusted (a portal redirect). "--" keeps a value
+    # that starts with "-" from being parsed as a curl option.
     if [ -n "$iface" ]; then
-        "$CURL_BIN" --noproxy '*' --interface "$iface" "${pin[@]}" "$@"
+        "$CURL_BIN" --noproxy '*' --interface "$iface" "${pin[@]}" "${args[@]}" -- "$url"
     else
-        "$CURL_BIN" --noproxy '*' "${pin[@]}" "$@"
+        "$CURL_BIN" --noproxy '*' "${pin[@]}" "${args[@]}" -- "$url"
     fi
 }
 
@@ -134,7 +141,7 @@ probe_once() {
     local out code url body api_json
     if [ -n "$RFC8908_API" ]; then
         api_json="$(curl_uplink -fsS -m 5 -H 'Accept: application/captive+json' "$RFC8908_API" 2>/dev/null || true)"
-        if printf '%s' "$api_json" | grep -q '"captive"[[:space:]]*:[[:space:]]*true'; then
+        if grep -q '"captive"[[:space:]]*:[[:space:]]*true' <<<"$api_json"; then
             url="$(printf '%s' "$api_json" | sed -n 's/.*"user-portal-url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)"
             [ -n "$url" ] && { printf '%s\n' "$url"; return 0; }
         fi

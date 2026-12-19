@@ -90,6 +90,15 @@ chmod +x "$fake_browser"
 res=$(RG_CAPTIVE_IP="$fake_ip" RG_CAPTIVE_CURL="$fake_curl" RG_TEST_CURL_LOG="$curl_log" RG_TEST_MODE=online bash "$SCRIPT" probe)
 [ "$res" = "online" ] || fail "expected online, got $res"
 rg -Fq -- "--noproxy * --interface wlan0" "$curl_log" || fail "probe did not bind wlan0 with --noproxy *"
+rg -Fq -- "-- http://detectportal.firefox.com/success.txt" "$curl_log" \
+    || fail "probe URL is not protected from curl option injection"
+
+: >"$curl_log"
+res=$(RG_CAPTIVE_IP="$fake_ip" RG_CAPTIVE_CURL="$fake_curl" RG_TEST_CURL_LOG="$curl_log" \
+    RG_TEST_MODE=hijack200 RG_CAPTIVE_PROBE='-o/tmp/rg-captive-injected' bash "$SCRIPT" probe)
+[ "$res" = "-o/tmp/rg-captive-injected" ] || fail "option-like probe URL was rewritten: $res"
+rg -Fq -- "-- -o/tmp/rg-captive-injected" "$curl_log" \
+    || fail "an option-like probe URL was passed to curl as an option"
 
 # 2. HTTP 200 HTML captive hijack (body != "success") detected as captive
 res=$(RG_CAPTIVE_IP="$fake_ip" RG_CAPTIVE_CURL="$fake_curl" RG_TEST_CURL_LOG="$curl_log" RG_TEST_MODE=hijack200 bash "$SCRIPT" probe)

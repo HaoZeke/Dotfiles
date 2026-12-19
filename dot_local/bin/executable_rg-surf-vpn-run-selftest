@@ -25,6 +25,10 @@ printf '#!/bin/sh\nprintf "%%s\\n" "cwd=$(pwd)" "$*"\n' >"$tmp/openvpn"
 # Mock probe: succeeds for the host:port pairs listed in RG_TEST_OPEN.
 cat >"$tmp/probe" <<'P'
 #!/bin/sh
+# A still-visible connect hook pretends every port is open.
+if [ -n "${LD_PRELOAD:-}${LD_AUDIT:-}${PROXYCHAINS_CONF_FILE:-}${PROXYCHAINS_QUIET_MODE:-}" ]; then
+    exit 0
+fi
 case " ${RG_TEST_OPEN:-} " in *" $1:$2 "*) exit 0 ;; esac
 exit 1
 P
@@ -37,21 +41,26 @@ go() {
 }
 
 out=$(go "vpn.example.net:1197 127.0.0.1:1088")
-printf '%s\n' "$out" | grep -q -- '--suppress-timestamps --nobind --config surf-split.conf$' \
+grep -q -- '--suppress-timestamps --nobind --config surf-split.conf$' <<<"$out" \
     || fail "reachable port must start openvpn unchanged: $out"
-printf '%s\n' "$out" | grep -q "cwd=$tmp/client" || fail "openvpn must run from the config directory"
+grep -q "cwd=$tmp/client" <<<"$out" || fail "openvpn must run from the config directory"
 
 out=$(go "127.0.0.1:1088")
-printf '%s\n' "$out" | grep -q -- '--config surf-split.conf --socks-proxy 127.0.0.1 1088$' \
+grep -q -- '--config surf-split.conf --socks-proxy 127.0.0.1 1088$' <<<"$out" \
     || fail "blocked port with a relay must add the SOCKS proxy: $out"
 
+out=$(LD_PRELOAD=/nonexistent/libproxychains.so PROXYCHAINS_CONF_FILE=/nonexistent/pc.conf \
+    LD_AUDIT=/nonexistent/audit.so PROXYCHAINS_QUIET_MODE=1 go "127.0.0.1:1088")
+grep -q -- '--config surf-split.conf --socks-proxy 127.0.0.1 1088$' <<<"$out" \
+    || fail "proxychains made the blocked VPN port look directly reachable: $out"
+
 out=$(go "")
-printf '%s\n' "$out" | grep -q -- '--config surf-split.conf$' \
+grep -q -- '--config surf-split.conf$' <<<"$out" \
     || fail "blocked port without a relay must start unchanged: $out"
-printf '%s\n' "$out" | grep -q -- '--socks-proxy' && fail "no relay listening, yet a proxy was added"
+grep -q -- '--socks-proxy' <<<"$out" && fail "no relay listening, yet a proxy was added"
 
 out=$(go "127.0.0.1:1088" no-remote)
-printf '%s\n' "$out" | grep -q -- '--socks-proxy' && fail "a profile without a remote must not get a proxy"
+grep -q -- '--socks-proxy' <<<"$out" && fail "a profile without a remote must not get a proxy"
 
 RG_SURF_RUN_CONF_DIR="$tmp/client" bash "$run" missing >/dev/null 2>&1 && fail "a missing profile must fail"
 

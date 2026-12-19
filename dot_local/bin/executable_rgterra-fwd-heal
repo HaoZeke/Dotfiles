@@ -1,27 +1,55 @@
 #!/bin/sh
 # Heal a stale rgterra-ssh-fwd relay pairing. The cosmoet bridge keeps both
-# endpoints "active" while the relay session un-pairs (TurtleTech-i35t), so
+# endpoints "active" while the relay session un-pairs, so
 # every consumer of 127.0.0.1:22222 (ssh rg.terra, the GitLab ProxyJump)
 # hangs at banner exchange until BOTH ends bounce. Probe; on failure restart
 # terra's connector via the rg.surf hop, then the local listener.
 set -u
 
+# The whole helper is a local control path. A connect hook must not ride along
+# on the probe, systemctl, or the surf hop.
+unset LD_PRELOAD LD_AUDIT PROXYCHAINS_CONF_FILE PROXYCHAINS_QUIET_MODE || true
+
+SSH="${RG_TERRA_SSH:-ssh}"
+TIMEOUT="${RG_TERRA_TIMEOUT:-timeout}"
+SYSTEMCTL="${RG_TERRA_SYSTEMCTL:-systemctl}"
+LOGGER="${RG_TERRA_LOGGER:-logger}"
+SLEEP="${RG_TERRA_SLEEP:-sleep}"
+
+# A stale ControlMaster answers (or hangs) while 127.0.0.1:22222 is dead, and
+# ConnectTimeout does not apply to the mux socket. Proxychains can reach the
+# host without the local forward and report it healthy. Neither may be used.
+run_ssh() {
+    _cto=$1
+    shift
+    env -u LD_PRELOAD -u LD_AUDIT -u PROXYCHAINS_CONF_FILE -u PROXYCHAINS_QUIET_MODE \
+        "$TIMEOUT" --kill-after=1 12 "$SSH" \
+        -o BatchMode=yes \
+        -o "ConnectTimeout=$_cto" \
+        -o ConnectionAttempts=1 \
+        -o ControlMaster=no \
+        -o ControlPath=none \
+        -o ClearAllForwardings=yes \
+        -S none \
+        "$@"
+}
+
 probe() {
-  ssh -o ConnectTimeout=6 -o BatchMode=yes rg.terra true 2>/dev/null
+    run_ssh 6 rg.terra true 2>/dev/null
 }
 
 probe && exit 0
 
-logger -t rgterra-fwd-heal "forward stale; re-pairing both ends"
-ssh -o ConnectTimeout=8 -o BatchMode=yes rg.surf \
-  "ssh -o ConnectTimeout=8 -o BatchMode=yes rg.terra 'systemctl --user restart cosmoet-ssh-fwd.service'" \
-  2>/dev/null
-systemctl --user restart cosmoet-ssh-fwd-local.service
-sleep 6
+"$LOGGER" -t rgterra-fwd-heal "forward stale; re-pairing both ends"
+run_ssh 8 rg.surf \
+    "ssh -o ConnectTimeout=8 -o BatchMode=yes -o ConnectionAttempts=1 -o ControlMaster=no -o ControlPath=none -S none rg.terra 'systemctl --user restart cosmoet-ssh-fwd.service'" \
+    2>/dev/null
+"$SYSTEMCTL" --user restart cosmoet-ssh-fwd-local.service
+"$SLEEP" 6
 
 if probe; then
-  logger -t rgterra-fwd-heal "re-paired"
+    "$LOGGER" -t rgterra-fwd-heal "re-paired"
 else
-  logger -t rgterra-fwd-heal "re-pair FAILED (surf hop or terra down); manual attention needed"
-  exit 1
+    "$LOGGER" -t rgterra-fwd-heal "re-pair FAILED (surf hop or terra down); manual attention needed"
+    exit 1
 fi

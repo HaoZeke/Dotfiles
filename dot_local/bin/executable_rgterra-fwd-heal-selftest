@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Offline heal: a stale mux or proxychains must not hide a dead forward.
+set -euo pipefail
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+dir=$(cd "$(dirname "$0")" && pwd)
+script="$dir/executable_rgterra-fwd-heal"
+[ -f "$script" ] || fail "missing rgterra-fwd-heal"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/bin"
+ssh_log="$tmp/ssh.log"
+sys_log="$tmp/systemctl.log"
+log_log="$tmp/logger.log"
+: >"$ssh_log"; : >"$sys_log"; : >"$log_log"
+
+cat >"$tmp/bin/ssh" <<'SH'
+#!/bin/sh
+printf '%s\n' "$*" >>"$RG_FAKE_SSH_LOG"
+if [ -n "${LD_PRELOAD:-}${LD_AUDIT:-}${PROXYCHAINS_CONF_FILE:-}${PROXYCHAINS_QUIET_MODE:-}" ]; then
+    exit 0
+fi
+case "$*" in
+    *ControlMaster=no*ControlPath=none*-S\ none*) ;;
+    *) exit 0 ;;
+esac
+case "$*" in
+    *rg.surf*) exit 0 ;;
+esac
+n=$(grep -c 'rg.terra true' "$RG_FAKE_SSH_LOG" || true)
+if [ "$n" -eq 1 ]; then
+    exit 1
+fi
+exit 0
+SH
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"$RG_FAKE_SYSTEMCTL_LOG"\n' >"$tmp/bin/systemctl"
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"$RG_FAKE_LOGGER_LOG"\n' >"$tmp/bin/logger"
+printf '#!/bin/sh\nexit 0\n' >"$tmp/bin/sleep"
+chmod +x "$tmp/bin/"*
+
+run() {
+    RG_TERRA_SSH="$tmp/bin/ssh" \
+    RG_TERRA_SYSTEMCTL="$tmp/bin/systemctl" \
+    RG_TERRA_LOGGER="$tmp/bin/logger" \
+    RG_TERRA_SLEEP="$tmp/bin/sleep" \
+    RG_FAKE_SSH_LOG="$ssh_log" \
+    RG_FAKE_SYSTEMCTL_LOG="$sys_log" \
+    RG_FAKE_LOGGER_LOG="$log_log" \
+        "$@"
+}
+
+run env LD_PRELOAD=/nonexistent/libproxychains.so \
+    LD_AUDIT=/nonexistent/audit.so \
+    PROXYCHAINS_CONF_FILE=/nonexistent/pc.conf \
+    PROXYCHAINS_QUIET_MODE=1 \
+    bash "$script" >/dev/null 2>"$tmp/heal.err" \
+    || fail "heal failed when the forward was dead: $(cat "$tmp/heal.err"; echo; cat "$ssh_log")"
+rg -q 'ControlMaster=no' "$ssh_log" || fail "heal probe can reuse a stale ControlMaster"
+rg -q 'ControlPath=none' "$ssh_log" || fail "heal probe can reuse a mux socket"
+rg -q -- '-S none' "$ssh_log" || fail "heal probe did not pass -S none"
+rg -q 'rg.surf' "$ssh_log" || fail "heal did not restart terra through the surf hop"
+rg -q 'ControlMaster=no' "$ssh_log" || fail "remote heal ssh can reuse a stale ControlMaster"
+rg -q -- '--user restart cosmoet-ssh-fwd-local.service' "$sys_log" \
+    || fail "local forward was not restarted"
+rg -q 're-paired' "$log_log" || fail "heal did not record a successful re-pair"
+printf 'ok\n'

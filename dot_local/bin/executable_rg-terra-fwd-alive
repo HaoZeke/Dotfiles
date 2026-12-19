@@ -12,8 +12,28 @@ set -u
 host="${1:-127.0.0.1}"
 port="${2:-22222}"
 wait_s="${3:-3}"
-banner=""
-exec 3<>"/dev/tcp/$host/$port" 2>/dev/null || exit 1
-IFS= read -r -t "$wait_s" -n 4 banner <&3 || true
-exec 3<&- 3>&-
+# /dev/tcp interpolates these into a path. Reject anything that is not an
+# address or a port so a caller cannot point the probe at another file.
+case "$host" in
+    ''|*[!A-Za-z0-9.:-]*) exit 2 ;;
+esac
+case "$port" in
+    ''|*[!0-9]*) exit 2 ;;
+esac
+case "$wait_s" in
+    ''|*[!0-9]*) exit 2 ;;
+esac
+# bash /dev/tcp has no connect timeout: a dropped SYN never fails, so Match
+# exec never reaches the tailnet. Bound connect and the banner read together.
+# Strip proxychains hooks so an ambient LD_PRELOAD cannot answer from
+# somewhere other than this loopback forward.
+banner="$(
+    env -u LD_PRELOAD -u LD_AUDIT -u PROXYCHAINS_CONF_FILE -u PROXYCHAINS_QUIET_MODE \
+        timeout "$wait_s" bash -c '
+            exec 3<>"/dev/tcp/$1/$2" || exit 1
+            IFS= read -r -t "$3" -n 4 banner <&3 || true
+            exec 3<&- 3>&-
+            printf %s "$banner"
+        ' _ "$host" "$port" "$wait_s" 2>/dev/null
+)" || exit 1
 [ "$banner" = "SSH-" ]

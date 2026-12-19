@@ -13,10 +13,12 @@
 #   rg-wifi forget NAME          drop a remembered network
 set -euo pipefail
 
-if [ "$(id -u)" -ne 0 ]; then
-    exec sudo /usr/local/sbin/rg-wifi "$@"
+if [ "$(id -u)" -ne 0 ] && [ "${RG_WIFI_UNPRIVILEGED_TEST:-0}" != 1 ]; then
+    exec sudo -- /usr/local/sbin/rg-wifi "$@"
 fi
 PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/bin
+IWCTL="${RG_WIFI_IWCTL:-iwctl}"
+SYS_NET="${RG_WIFI_SYS_NET:-/sys/class/net}"
 
 usage() {
     sed -n '8,13s/^# \{0,3\}//p' "$0" >&2
@@ -25,7 +27,7 @@ usage() {
 
 iface() {
     local d
-    for d in /sys/class/net/*/wireless; do
+    for d in "$SYS_NET"/*/wireless; do
         [ -d "$d" ] || continue
         d=${d%/wireless}
         printf '%s\n' "${d##*/}"
@@ -35,16 +37,36 @@ iface() {
     return 1
 }
 
+# A leading dash is an iwctl option, not a network name. A newline breaks the
+# command line. Spaces are fine and stay one argument.
+require_ssid() {
+    case "$1" in
+        -*)
+            printf 'rg-wifi: SSID must not start with -\n' >&2
+            exit 2
+            ;;
+        *$'\n'*|*$'\r'*)
+            printf 'rg-wifi: SSID must not contain a newline\n' >&2
+            exit 2
+            ;;
+    esac
+}
+
+# A stuck iwd must not hang the helper. timeout execs $IWCTL from PATH.
+run_iwctl() {
+    command timeout "${RG_WIFI_TIMEOUT:-25}" "$IWCTL" "$@"
+}
+
 scan() {
     # A scan already under way is refused; its results serve as well.
-    iwctl station "$1" scan >/dev/null 2>&1 || true
+    run_iwctl station "$1" scan >/dev/null 2>&1 || true
     sleep 4
 }
 
 joined() {
     # The fence keeps a table of wireless links; a new association changes it.
     systemctl start rg-wifi-fence-refresh.service >/dev/null 2>&1 || true
-    iwctl station "$1" show | grep -E 'State|Connected network' || true
+    run_iwctl station "$1" show | grep -E 'State|Connected network' || true
 }
 
 cmd="${1:-}"
@@ -53,30 +75,32 @@ case "$cmd" in
         [ $# -eq 1 ] || usage
         dev="$(iface)"
         scan "$dev"
-        iwctl station "$dev" get-networks
+        run_iwctl station "$dev" get-networks
         ;;
     join|join-hidden)
         [ $# -eq 2 ] || usage
+        require_ssid "$2"
         dev="$(iface)"
         scan "$dev"
         if [ "$cmd" = join ]; then
-            iwctl station "$dev" connect "$2"
+            run_iwctl station "$dev" connect "$2"
         else
-            iwctl station "$dev" connect-hidden "$2"
+            run_iwctl station "$dev" connect-hidden "$2"
         fi
         joined "$dev"
         ;;
     status)
         [ $# -eq 1 ] || usage
-        iwctl station "$(iface)" show
+        run_iwctl station "$(iface)" show
         ;;
     known)
         [ $# -eq 1 ] || usage
-        iwctl known-networks list
+        run_iwctl known-networks list
         ;;
     forget)
         [ $# -eq 2 ] || usage
-        iwctl known-networks "$2" forget
+        require_ssid "$2"
+        run_iwctl known-networks "$2" forget
         ;;
     *)
         usage

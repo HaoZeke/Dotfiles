@@ -36,11 +36,15 @@ conf="$conf_dir/$name.conf"
 
 # tcp_open SECONDS HOST PORT
 tcp_open() {
+    # An ambient proxychains/LD_PRELOAD hook makes a blocked VPN port look
+    # open (or hides the local relay), so the direct/relay choice lies.
     if [ -n "$probe" ]; then
-        "$probe" "$2" "$3"
+        env -u LD_PRELOAD -u LD_AUDIT -u PROXYCHAINS_CONF_FILE -u PROXYCHAINS_QUIET_MODE \
+            "$probe" "$2" "$3"
         return
     fi
-    timeout "$1" bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$2" "$3" 2>/dev/null
+    env -u LD_PRELOAD -u LD_AUDIT -u PROXYCHAINS_CONF_FILE -u PROXYCHAINS_QUIET_MODE \
+        timeout "$1" bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$2" "$3" 2>/dev/null
 }
 
 remote_host=""

@@ -5,6 +5,9 @@ SSH="${RG_TERRA_SSH:-/usr/bin/ssh}"
 SS="${RG_TERRA_SS:-/usr/bin/ss}"
 NOTIFY="${RG_TERRA_SYSTEMD_NOTIFY:-/usr/bin/systemd-notify}"
 SLEEP="${RG_TERRA_SLEEP:-/usr/bin/sleep}"
+TIMEOUT="${RG_TERRA_TIMEOUT:-timeout}"
+PROBE_TIMEOUT="${RG_TERRA_PROBE_TIMEOUT:-12}"
+PROBE_KILL_AFTER="${RG_TERRA_PROBE_KILL_AFTER:-1}"
 LAN_TARGET="${RG_TERRA_LAN_TARGET:-rgoswami@192.168.68.65}"
 TAILNET_TARGET="${RG_TERRA_TAILNET_TARGET:-rg.terra.ts}"
 RELAY_TARGET="${RG_TERRA_RELAY_TARGET:-rg.terra}"
@@ -16,6 +19,20 @@ READY_ATTEMPTS="${RG_TERRA_READY_ATTEMPTS:-40}"
 die() {
     printf 'rg-terra-tunnel: %s\n' "$*" >&2
     exit 1
+}
+
+# Probes and the tunnel itself must not inherit a connect(2) hook.
+# LD_PRELOAD / LD_AUDIT / PROXYCHAINS_* (proxychains) can make a dead LAN
+# path look up, or stall the probe so Tailscale and the relay are never tried.
+run_clean() {
+    local -a cmd=(env -u LD_PRELOAD -u LD_AUDIT -u PROXYCHAINS_CONF_FILE -u PROXYCHAINS_QUIET_MODE)
+    local name
+    while IFS= read -r name; do
+        case "$name" in
+            PROXYCHAINS_*) cmd+=(-u "$name") ;;
+        esac
+    done < <(compgen -e || true)
+    "${cmd[@]}" "$@"
 }
 
 identity_args_for() {
@@ -58,11 +75,17 @@ probe_target() {
     local kind="$1" candidate="$2"
     local -a identity_args
     identity_args_for "$kind" "$candidate"
-    "$SSH" \
+    # ConnectTimeout does not cover a stall after TCP accept, and a stale
+    # ControlMaster ignores it. Bound the whole probe and refuse mux reuse
+    # so a hung LAN candidate falls through to Tailscale, then the relay.
+    run_clean "$TIMEOUT" --kill-after="$PROBE_KILL_AFTER" "$PROBE_TIMEOUT" \
+        "$SSH" \
         -o BatchMode=yes \
         -o ConnectTimeout=6 \
         -o ConnectionAttempts=1 \
         -o ControlMaster=no \
+        -o ControlPath=none \
+        -o ClearAllForwardings=yes \
         -o ForwardAgent=no \
         -o ForwardX11=no \
         -o PermitLocalCommand=no \
@@ -82,22 +105,31 @@ select_target() {
     return 1
 }
 
+have_local() {
+    # Match the ss local-address field exactly. A substring test treats
+    # 127.0.0.1:11430 as the mail forward on :1143 and reports ready while
+    # the real loopback forward is absent.
+    awk -v want="$1" 'BEGIN { found = 0 }
+        { for (i = 1; i <= NF; i++) if ($i == want) found = 1 }
+        END { exit found ? 0 : 1 }'
+}
+
 listener_ready() {
     local kind="$1" listeners
     listeners="$($SS -H -ltn 2>/dev/null || true)"
     case "$kind" in
         caldav)
-            printf '%s\n' "$listeners" | grep -q '127\.0\.0\.1:42731'
+            printf '%s\n' "$listeners" | have_local '127.0.0.1:42731'
             ;;
         iceland)
-            printf '%s\n' "$listeners" | grep -q "127\\.0\\.0\\.1:${ICELAND_PORT}"
+            printf '%s\n' "$listeners" | have_local "127.0.0.1:${ICELAND_PORT}"
             ;;
         mail)
-            printf '%s\n' "$listeners" | grep -q '127\.0\.0\.1:1143' \
-                && printf '%s\n' "$listeners" | grep -q '\[::1\]:1143'
+            printf '%s\n' "$listeners" | have_local '127.0.0.1:1143' \
+                && printf '%s\n' "$listeners" | have_local '[::1]:1143'
             ;;
         netdata)
-            printf '%s\n' "$listeners" | grep -q '127\.0\.0\.1:19999'
+            printf '%s\n' "$listeners" | have_local '127.0.0.1:19999'
             ;;
         *) return 2 ;;
     esac
@@ -149,6 +181,7 @@ run_tunnel() {
         -o Tunnel=no
         -o PermitLocalCommand=no
         -o ControlMaster=no
+        -o ControlPath=none
         -o ExitOnForwardFailure=yes
         -o ServerAliveInterval=30
         -o ServerAliveCountMax=3
@@ -166,7 +199,7 @@ run_tunnel() {
         return 0
     fi
 
-    "$SSH" "${ssh_args[@]}" &
+    run_clean "$SSH" "${ssh_args[@]}" &
     ssh_pid=$!
     trap 'kill "$ssh_pid" 2>/dev/null || true; wait "$ssh_pid" 2>/dev/null || true; exit 143' TERM HUP INT
 

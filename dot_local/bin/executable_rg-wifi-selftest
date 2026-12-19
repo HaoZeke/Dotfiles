@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Offline rg-wifi: SSID argv stays intact, a dash is rejected, iwctl is bounded.
+set -euo pipefail
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+dir=$(cd "$(dirname "$0")" && pwd)
+script="$dir/executable_rg-wifi"
+[ -f "$script" ] || fail "missing rg-wifi"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/sys/wlan0/wireless"
+log="$tmp/iwctl.log"
+: >"$log"
+cat >"$tmp/iwctl" <<'SH'
+#!/bin/bash
+if [ "${RG_WIFI_FAKE_SLEEP:-0}" = 1 ]; then
+    sleep 5
+fi
+printf '%s\0' "$@" >>"$RG_WIFI_LOG"
+exit 0
+SH
+chmod +x "$tmp/iwctl"
+
+run() {
+    RG_WIFI_UNPRIVILEGED_TEST=1 \
+    RG_WIFI_SYS_NET="$tmp/sys" \
+    RG_WIFI_IWCTL="$tmp/iwctl" \
+    RG_WIFI_LOG="$log" \
+        bash "$script" "$@"
+}
+
+run join 'Cafe WiFi'
+python3 - "$log" 'Cafe WiFi' <<'PY'
+import sys
+data = open(sys.argv[1], "rb").read().split(b"\0")
+ssid = sys.argv[2].encode()
+if ssid not in data:
+    raise SystemExit("SSID was not one argument: %r" % data)
+if b"connect" not in data:
+    raise SystemExit("connect was not invoked")
+PY
+
+if run join --hidden-net >/dev/null 2>"$tmp/dash.err"; then
+    fail "SSID starting with a dash was accepted"
+fi
+rg -q 'must not start with' "$tmp/dash.err" || fail "dash SSID was not rejected"
+
+if run forget $'Cafe\nWiFi' >/dev/null 2>"$tmp/nl.err"; then
+    fail "SSID containing a newline was accepted"
+fi
+rg -q 'newline' "$tmp/nl.err" || fail "newline SSID was not rejected"
+
+start=$(date +%s)
+if RG_WIFI_TIMEOUT=1 RG_WIFI_FAKE_SLEEP=1 run known >/dev/null 2>"$tmp/time.err"; then
+    fail "a stuck iwctl was not timed out"
+fi
+end=$(date +%s)
+[ $((end - start)) -lt 3 ] || fail "iwctl timeout took too long"
+printf 'ok\n'
