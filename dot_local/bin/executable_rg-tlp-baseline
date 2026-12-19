@@ -6,6 +6,7 @@
 # Host mapping:
 #   rgx1gen11  -> share/rgx1gen11/tlp-00-base.conf
 #   rgSURFLat  -> share/rgsurflat/tlp-00-base.conf
+#   rglat5340  -> share/rglat5340/tlp-00-base.conf
 # Override with RG_TLP_BASELINE or RG_TLP_HOST_SLUG / --host.
 
 set -euo pipefail
@@ -16,7 +17,7 @@ usage: rg-tlp-baseline [--path|cat] [--host HOST]
 
   --path   Print the resolved absolute path to the baseline conf (default).
   cat      Print the conf file contents (for installers).
-  --host   Force host slug (rgx1gen11|rgsurflat) or hostname (rgSURFLat).
+  --host   Force host slug (rgx1gen11|rgsurflat|rglat5340) or hostname (rgSURFLat).
 USAGE
 }
 
@@ -52,16 +53,23 @@ while [[ $# -gt 0 ]]; do
 done
 
 host_slug() {
-    local h=${1:-}
+    local h=${1:-} detected
     case "$h" in
     rgx1gen11 | x1 | thinkpad) printf 'rgx1gen11\n' ;;
     rgSURFLat | rgsurflat | rg.surf | surf | latitude) printf 'rgsurflat\n' ;;
+    rglat5340 | lat5340) printf 'rglat5340\n' ;;
     "")
         if [[ -n ${RG_TLP_HOST_SLUG:-} ]]; then
             host_slug "$RG_TLP_HOST_SLUG"
             return
         fi
-        host_slug "$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)"
+        detected=$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)
+        # An empty hostname must not recurse back into this arm.
+        if [[ -z $detected ]]; then
+            printf 'unknown\n'
+            return
+        fi
+        host_slug "$detected"
         ;;
     *)
         printf '%s\n' "$h"
@@ -78,14 +86,20 @@ fi
 
 # Known hosts only resolve their own share (never cross-host).
 # Unknown hosts: try nothing except RG_TLP_BASELINE so mis-host is loud.
+# Installed share paths win. The copy beside this script is the source-tree
+# fallback when chezmoi's default source dir is not ~/.local/share/chezmoi.
 case "$slug" in
-rgx1gen11 | rgsurflat)
+rgx1gen11 | rgsurflat | rglat5340)
     share=$slug
     candidates+=(
         "${XDG_DATA_HOME:-$HOME/.local/share}/${share}/tlp-00-base.conf"
         "$HOME/.local/share/${share}/tlp-00-base.conf"
         "$HOME/.local/share/chezmoi/dot_local/share/${share}/tlp-00-base.conf"
     )
+    share_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../share/${share}" 2>/dev/null && pwd || true)
+    if [[ -n $share_dir ]]; then
+        candidates+=("${share_dir}/tlp-00-base.conf")
+    fi
     ;;
 esac
 

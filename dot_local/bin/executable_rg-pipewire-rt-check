@@ -132,7 +132,7 @@ printf '\n== user group ==\n'
 groups=$(groups_for_user)
 printf 'user: %s\n' "$user_name"
 printf 'groups: %s\n' "${groups:-unavailable}"
-if printf '%s\n' "$groups" | grep -qw audio; then
+if grep -qw audio <<< "$groups"; then
     pass "user is in audio group"
 else
     fail "user is not in audio group"
@@ -169,9 +169,13 @@ done
 
 printf '\n== pulse compatibility ==\n'
 # pactl waits without limit on a pulse server that has stopped answering.
-if timeout 5 pactl info >/tmp/rg-pipewire-rt-pactl.out 2>/tmp/rg-pipewire-rt-pactl.err; then
-    sed -n '1,20p' /tmp/rg-pipewire-rt-pactl.out
-    if rg -q 'Server Name: PulseAudio \\(on PipeWire' /tmp/rg-pipewire-rt-pactl.out; then
+# Private temps: a fixed /tmp path is a symlink target for any local user.
+pactl_out=$(mktemp)
+pactl_err=$(mktemp)
+trap 'rm -f "$pactl_out" "$pactl_err"' EXIT
+if timeout 5 pactl info >"$pactl_out" 2>"$pactl_err"; then
+    sed -n '1,20p' "$pactl_out"
+    if rg -q 'Server Name: PulseAudio \(on PipeWire' "$pactl_out"; then
         pass "PulseAudio compatibility is backed by PipeWire"
     else
         warn "pactl did not report PipeWire as the PulseAudio backend"
@@ -180,9 +184,12 @@ else
     warn "pactl info unavailable"
 fi
 
-if (( check == 1 && failures > 0 )); then
+if (( failures > 0 )); then
     printf '\nPipeWire RT policy failed: %d issue(s)\n' "$failures" >&2
-    exit 1
+    if (( check == 1 )); then
+        exit 1
+    fi
+    exit 0
 fi
 
 printf '\nPipeWire RT policy: ok\n'
