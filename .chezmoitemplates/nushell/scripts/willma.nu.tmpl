@@ -1,0 +1,549 @@
+# Mirrors dot_config/shellrc/posix.d/08_willma.sh.
+# Bash and zsh shadow omp, opencode, and hermes with functions. Nushell would
+# otherwise exec the real binaries and skip rg-omp-cursor, rg-opencode-cursor,
+# and rg-hermes-cursor. Keep the refusal text and the branch order in step
+# with that file.
+
+# Bash `case` globs. Nushell `like` is a regex and rejects a leading `*`.
+def rg-glob [text: string, pat: string] {
+    let rx = (
+        $pat
+        | split chars
+        | each {|c|
+            if $c == "*" {
+                ".*"
+            } else if $c == "?" {
+                "."
+            } else if ($c in ['.' '+' '(' ')' '|' '[' ']' '\' '^' '$' '{' '}']) {
+                $"\\($c)"
+            } else {
+                $c
+            }
+        }
+        | str join ""
+    )
+    $text =~ $"^($rx)$"
+}
+
+def rg-any [text: string, patterns: list<string>] {
+    for pat in $patterns {
+        if (rg-glob $text $pat) {
+            return true
+        }
+    }
+    false
+}
+
+def rg-is-exec [p: string] {
+    if (($p | path expand | path type) != "file") {
+        return false
+    }
+    if $nu.os-info.family == "windows" {
+        return true
+    }
+    let probe = (try { ^test -x $p | complete } catch { null })
+    if $probe == null {
+        return true
+    }
+    $probe.exit_code == 0
+}
+
+def rg-external-bin [name: string] {
+    let cur = ($env.PATH? | default [])
+    let kind = ($cur | describe)
+    let dirs = if ($kind | str starts-with "list") {
+        $cur
+    } else if ($kind | str starts-with "string") and (not ($cur | is-empty)) {
+        $cur | split row (char esep)
+    } else {
+        []
+    }
+    let suffixes = if $nu.os-info.family == "windows" {
+        [".exe" ".cmd" ".bat" ""]
+    } else {
+        [""]
+    }
+    for dir in $dirs {
+        if ($dir | is-empty) {
+            continue
+        }
+        for suf in $suffixes {
+            let cand = ($dir | path join $"($name)($suf)")
+            if (rg-is-exec $cand) {
+                return $cand
+            }
+        }
+    }
+    null
+}
+
+def rg-which-external [name: string] {
+    let rows = (
+        which $name
+        | where type == "external"
+        | where {|row| not ($row.path | is-empty)}
+    )
+    if ($rows | is-empty) {
+        return null
+    }
+    $rows | get path | first
+}
+
+def rg-fail [code: int, msg: string] {
+    print -e $msg
+    let sh = (rg-external-bin "sh")
+    if $sh != null {
+        ^$sh -c $"exit ($code)"
+    } else {
+        error make --unspanned {msg: $msg}
+    }
+}
+
+# Same proxy spellings as _rg_cursor_session_pinned. The backslashes in the
+# bash `case` arms only escape glob brackets; the values themselves contain
+# literal [ and ].
+def rg-cursor-session-pinned [] {
+    if ($env.RG_CURSOR_ACTIVE? | default "0") != "1" {
+        return false
+    }
+    let https = ($env.HTTPS_PROXY? | default "")
+    let all = ($env.ALL_PROXY? | default "")
+    if ($https | is-empty) or ($all | is-empty) {
+        return false
+    }
+    if ($env.RG_CURSOR_ALLOW_ANY_US? | default "0") == "1" {
+        return true
+    }
+    if ($env.RG_CURSOR_GRUND_PINNED? | default "0") != "1" {
+        return false
+    }
+    let https_ok = [
+        "http://127.0.0.1:11082"
+        "http://127.0.0.1:11082/"
+        "http://localhost:11082"
+        "http://localhost:11082/"
+        "http://[::1]:11082"
+        "http://[::1]:11082/"
+    ]
+    if not ($https in $https_ok) {
+        return false
+    }
+    let all_ok = [
+        "socks5h://127.0.0.1:11082"
+        "socks5h://127.0.0.1:11082/"
+        "socks5h://localhost:11082"
+        "socks5h://localhost:11082/"
+        "socks5h://[::1]:11082"
+        "socks5h://[::1]:11082/"
+        "http://127.0.0.1:11082"
+        "http://127.0.0.1:11082/"
+        "http://localhost:11082"
+        "http://localhost:11082/"
+        "http://[::1]:11082"
+        "http://[::1]:11082/"
+    ]
+    $all in $all_ok
+}
+
+def rg-strip-quotes [value: string] {
+    mut s = ($value | str replace --all "\r" "")
+    if (($s | str starts-with "'") or ($s | str starts-with '"')) and (not ($s | is-empty)) {
+        $s = ($s | str substring 1..)
+    }
+    if (($s | str ends-with "'") or ($s | str ends-with '"')) and (not ($s | is-empty)) {
+        $s = ($s | str substring ..<-1)
+    }
+    $s
+}
+
+# awk in _omp_targets_cursor_sdk: under modelRoles, an explicit role wins,
+# including a non-cursor role; otherwise the default role decides.
+def rg-omp-config-is-cursor [role: string] {
+    let cfg = ($env.HOME | path join ".omp/agent/config.yml")
+    if ($cfg | path type) != "file" {
+        return false
+    }
+    let raw = (try { open --raw $cfg } catch { null })
+    if $raw == null {
+        return false
+    }
+    let text = if (($raw | describe) | str starts-with "string") {
+        $raw
+    } else {
+        $raw | decode utf-8
+    }
+    mut in_roles = false
+    mut role_seen = false
+    mut role_is_cursor = false
+    mut default_is_cursor = false
+    for line in ($text | lines) {
+        let line = ($line | str replace --all "\r" "")
+        if $line =~ '^modelRoles:\s*$' {
+            $in_roles = true
+            continue
+        }
+        if $in_roles and ($line =~ '^\S') {
+            $in_roles = false
+        }
+        if $in_roles and ($line =~ '^\s+[A-Za-z0-9_.-]+:') {
+            let trimmed = ($line | str replace --regex '^\s+' '')
+            let colon = ($trimmed | str index-of ":")
+            if $colon < 0 {
+                continue
+            }
+            let k = ($trimmed | str substring ..<$colon)
+            let v = (rg-strip-quotes ($trimmed | str substring ($colon + 1).. | str replace --regex '^\s+' ''))
+            let cursorish = $v =~ '^(cursor-sdk|cursor)/'
+            if $k == $role {
+                $role_seen = true
+                if $cursorish {
+                    $role_is_cursor = true
+                }
+            }
+            if ($k == "default") and $cursorish {
+                $default_is_cursor = true
+            }
+        }
+    }
+    if $role_seen {
+        $role_is_cursor
+    } else {
+        $default_is_cursor
+    }
+}
+
+def rg-omp-targets-cursor [args: list<string>] {
+    if ($args | length) == 1 {
+        if (rg-any ($args | first) ["--help" "-h" "--version" "-v" "-V"]) {
+            return false
+        }
+    }
+    for name in [
+        PI_DEFAULT_MODEL PI_ADVISOR_MODEL PI_SMOL_MODEL PI_SLOW_MODEL PI_PLAN_MODEL
+        PI_TASK_MODEL PI_COMMIT_MODEL PI_FALLBACK_MODEL PI_VISION_MODEL
+    ] {
+        let arg = (try { $env | get $name } catch { "" })
+        if (rg-any $arg ["cursor-sdk/*" "cursor/*"]) {
+            return true
+        }
+    }
+    mut model_arg = ""
+    mut provider_arg = ""
+    mut expect_model = false
+    mut expect_provider = false
+    mut expect_aux = false
+    for arg in $args {
+        if $expect_model {
+            $model_arg = $arg
+            $expect_model = false
+            continue
+        }
+        if $expect_provider {
+            $provider_arg = $arg
+            $expect_provider = false
+            continue
+        }
+        if $expect_aux {
+            $expect_aux = false
+            if (rg-any $arg ["*cursor-sdk/*" "*cursor/*" "cursor-sdk" "cursor"]) {
+                return true
+            }
+            continue
+        }
+        if ($arg == "-m") or ($arg == "--model") {
+            $expect_model = true
+        } else if (rg-glob $arg "--model=*") {
+            $model_arg = ($arg | str replace "--model=" "")
+        } else if (rg-glob $arg "-m?*") {
+            $model_arg = ($arg | str replace --regex '^-m' '')
+        } else if $arg == "--provider" {
+            $expect_provider = true
+        } else if (rg-glob $arg "--provider=*") {
+            $provider_arg = ($arg | str replace "--provider=" "")
+        } else if (
+            (rg-any $arg ["--smol" "--slow" "--plan" "--advisor-model" "--prewalk-into" "--plan-yolo-into" "--models"])
+        ) {
+            $expect_aux = true
+        } else if (
+            (rg-any $arg ["--smol=*" "--slow=*" "--plan=*" "--advisor-model=*" "--prewalk-into=*" "--plan-yolo-into=*" "--models=*"])
+        ) {
+            let value = ($arg | split row "=" | skip 1 | str join "=")
+            if (rg-any $value ["*cursor-sdk/*" "*cursor/*" "cursor-sdk" "cursor"]) {
+                return true
+            }
+        } else if (rg-any $arg ["cursor-sdk" "cursor-sdk/*" "cursor" "cursor/*"]) {
+            return true
+        }
+    }
+    if not ($provider_arg | is-empty) {
+        return (rg-any $provider_arg ["cursor-sdk" "cursor"])
+    }
+    mut role = "default"
+    if not ($model_arg | is-empty) {
+        if (rg-any $model_arg ["cursor-sdk/*" "cursor/*"]) {
+            return true
+        }
+        if (rg-glob $model_arg "*/*") {
+            return false
+        }
+        $role = $model_arg
+    }
+    rg-omp-config-is-cursor $role
+}
+
+def rg-opencode-targets-cursor [args: list<string>] {
+    mut expect_model = false
+    mut saw_models = false
+    for arg in $args {
+        if $expect_model {
+            $expect_model = false
+            if (rg-any $arg ["cursor/*" "cursor-sdk/*"]) {
+                return true
+            }
+            continue
+        }
+        if $saw_models {
+            $saw_models = false
+            if (rg-any $arg ["cursor" "cursor-sdk"]) {
+                return true
+            }
+            continue
+        }
+        if $arg == "--" {
+            break
+        }
+        if $arg == "models" {
+            $saw_models = true
+        } else if ($arg == "-m") or ($arg == "--model") {
+            $expect_model = true
+        } else if (rg-any $arg ["--model=cursor/*" "--model=cursor-sdk/*" "-mcursor/*" "-mcursor-sdk/*"]) {
+            return true
+        }
+    }
+    false
+}
+
+def rg-hermes-targets-cursor [args: list<string>] {
+    mut expect_provider = false
+    mut expect_model = false
+    for arg in $args {
+        if $expect_provider {
+            $expect_provider = false
+            if (rg-any $arg ["cursor" "cursor-sdk" "cursor-subscription"]) {
+                return true
+            }
+            continue
+        }
+        if $expect_model {
+            $expect_model = false
+            if (rg-any $arg ["cursor/*" "cursor-sdk/*"]) {
+                return true
+            }
+            continue
+        }
+        if $arg == "--" {
+            break
+        }
+        if $arg == "--provider" {
+            $expect_provider = true
+        } else if (rg-any $arg ["--provider=cursor" "--provider=cursor-sdk" "--provider=cursor-subscription"]) {
+            return true
+        } else if ($arg == "-m") or ($arg == "--model") {
+            $expect_model = true
+        } else if (rg-any $arg ["--model=cursor/*" "--model=cursor-sdk/*" "-mcursor/*" "-mcursor-sdk/*"]) {
+            return true
+        }
+    }
+    false
+}
+
+# Bun sits ahead of x-cmd's bun and behind ~/.local/bin and the rg-* shims.
+def rg-path-with-bun [] {
+    let home = $env.HOME
+    let bun_bin = ($home | path join ".bun/bin")
+    let cur = ($env.PATH? | default [])
+    let kind = ($cur | describe)
+    let entries = if ($kind | str starts-with "list") {
+        $cur
+    } else if ($kind | str starts-with "string") and (not ($cur | is-empty)) {
+        $cur | split row (char esep)
+    } else {
+        []
+    }
+    if ($bun_bin | path type) != "dir" and (($bun_bin | path expand | path type) != "dir") {
+        return $entries
+    }
+    let local_bin = ($home | path join ".local/bin")
+    let shim_prefix = ($home | path join ".local/libexec/rg-")
+    mut out = []
+    mut inserted = false
+    for entry in $entries {
+        if ($entry | is-empty) or ($entry == $bun_bin) {
+            continue
+        }
+        if ($entry | str starts-with $shim_prefix) or ($entry == $local_bin) {
+            $out = ($out | append $entry)
+        } else {
+            if not $inserted {
+                $out = ($out | append $bun_bin)
+                $inserted = true
+            }
+            $out = ($out | append $entry)
+        }
+    }
+    if not $inserted {
+        $out = ($out | append $bun_bin)
+    }
+    $out
+}
+
+def rg-cursor-door-present [] {
+    let rg_cursor = ($env.HOME | path join ".local/bin/rg-cursor")
+    let egress = ($env.HOME | path join ".config/rg-us-egress")
+    (rg-is-exec $rg_cursor) or (($egress | path type) == "dir") or (($egress | path expand | path type) == "dir")
+}
+
+def rg-redirect-cursor [launcher: string, refuse: string, args: list<string>] {
+    if (rg-cursor-session-pinned) {
+        return false
+    }
+    let bin = (rg-which-external $launcher)
+    if $bin != null {
+        ^$bin ...$args
+        return true
+    }
+    if (rg-cursor-door-present) {
+        rg-fail 2 $refuse
+        return true
+    }
+    false
+}
+
+def rg-trim-key [text: string] {
+    $text | str replace --regex '[\r\n]+$' ''
+}
+
+# willma-key stays in the parent environment. CURSOR_API_KEY is dropped only
+# for the child, and only when this session is not already pinned to the door.
+def rg-launch-omp [bin: string, args: list<string>] {
+    $env.PATH = (rg-path-with-bun)
+    let captured = (try { ^willma-key | complete } catch { null })
+    mut key = ""
+    mut have_key = false
+    if $captured != null {
+        if $captured.exit_code == 0 {
+            $have_key = true
+            $key = (rg-trim-key $captured.stdout)
+        }
+    }
+    let unset_cursor = not (rg-cursor-session-pinned)
+    if not $have_key {
+        if $unset_cursor {
+            hide-env --ignore-errors CURSOR_API_KEY
+        }
+        ^$bin ...$args
+        return
+    }
+    let bash = (rg-which-external "bash")
+    if $bash != null {
+        # Bash $'...' interprets \n. Nushell single quotes keep those two characters,
+        # and '' is not a quote escape, so the script is a double-quoted string.
+        let script = if $unset_cursor {
+            "exec env -u OMP_MNEMOPI_KEY -u CURSOR_API_KEY \"\$0\" --config <(printf \$'mnemopi:\\n  embeddingApiKey: \"%s\"\\n' \"\$OMP_MNEMOPI_KEY\") \"\$@\""
+        } else {
+            "exec env -u OMP_MNEMOPI_KEY \"\$0\" --config <(printf \$'mnemopi:\\n  embeddingApiKey: \"%s\"\\n' \"\$OMP_MNEMOPI_KEY\") \"\$@\""
+        }
+        with-env {OMP_MNEMOPI_KEY: $key} {
+            ^$bash --noprofile --norc -c $script $bin ...$args
+        }
+        return
+    }
+    let tmp_root = ($nu.temp-dir? | default ($nu.temp-path? | default "/tmp"))
+    let tmp_n = (random int 0..999999999)
+    let tmp = ($tmp_root | path join $"rg-omp-mnemopi-($tmp_n).yml")
+    $"mnemopi:\n  embeddingApiKey: \"($key)\"\n" | save -f $tmp
+    try { ^chmod 600 $tmp } catch { }
+    if $unset_cursor {
+        hide-env --ignore-errors CURSOR_API_KEY
+    }
+    try {
+        ^$bin --config $tmp ...$args
+    } catch {|err|
+        try { rm $tmp } catch { }
+        error make --unspanned {msg: ($err.msg? | default "omp failed")}
+    }
+    try { rm $tmp } catch { }
+}
+
+def rg-launch-willma [tool: string, args: list<string>] {
+    let bin = (rg-external-bin $tool)
+    if $bin == null {
+        rg-fail 127 $"($tool): not found on PATH"
+        return
+    }
+    if not (rg-cursor-session-pinned) {
+        hide-env --ignore-errors CURSOR_API_KEY
+    }
+    ^willma-run $bin ...$args
+}
+
+def --wrapped omp [...rest: string] {
+    if ($env.PI_CURSOR_PI_TOOL_BRIDGE? | default "") == "" {
+        $env.PI_CURSOR_PI_TOOL_BRIDGE = "0"
+    }
+    if (rg-omp-targets-cursor $rest) {
+        let redirected = (
+            rg-redirect-cursor
+            "rg-omp-cursor"
+            "omp: refusing to run cursor/cursor-sdk outside rg-omp-cursor / rg-cursor"
+            $rest
+        )
+        if $redirected {
+            return
+        }
+    }
+    let bun_omp = ($env.HOME | path join ".bun/bin/omp")
+    let bun_omp_exe = ($env.HOME | path join ".bun/bin/omp.exe")
+    mut real = "omp"
+    if (rg-is-exec $bun_omp) {
+        $real = $bun_omp
+    } else if (rg-is-exec $bun_omp_exe) {
+        $real = $bun_omp_exe
+    } else {
+        let found = (rg-external-bin "omp")
+        if $found != null {
+            $real = $found
+        }
+    }
+    rg-launch-omp $real $rest
+}
+
+def --wrapped opencode [...rest: string] {
+    if (rg-opencode-targets-cursor $rest) {
+        let redirected = (
+            rg-redirect-cursor
+            "rg-opencode-cursor"
+            "opencode: refusing to run cursor/* outside rg-opencode-cursor / rg-cursor"
+            $rest
+        )
+        if $redirected {
+            return
+        }
+    }
+    rg-launch-willma "opencode" $rest
+}
+
+def --wrapped hermes [...rest: string] {
+    if (rg-hermes-targets-cursor $rest) {
+        let redirected = (
+            rg-redirect-cursor
+            "rg-hermes-cursor"
+            "hermes: refusing to run cursor provider outside rg-hermes-cursor / rg-cursor"
+            $rest
+        )
+        if $redirected {
+            return
+        }
+    }
+    rg-launch-willma "hermes" $rest
+}

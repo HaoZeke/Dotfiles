@@ -21,12 +21,17 @@ $env.config.show_banner = false
 $env.config.buffer_editor = ["nvim"]
 # $env.config.buffer_editor = ["emacsclient", "-s", "light", "-t"]
 
-# # Setup Starship Prompt
-source ~/.cache/starship/init.nu
-# # Setup Atuin History Search
-source ~/.local/share/atuin/init.nu
-# Setup zoxide
-source ~/.config/nushell/zoxide.nu
+# Init scripts are written by env.nu under Nushell's own dirs. `source` is
+# resolved at parse time, and a const null is a no-op when the file is absent.
+const starship_init = ($nu.cache-dir | path join "starship/init.nu")
+const atuin_init = ($nu.data-dir | path join "atuin/init.nu")
+const zoxide_init = ($nu.default-config-dir | path join "zoxide.nu")
+const starship_src = if ($starship_init | path exists) { $starship_init } else { null }
+const atuin_src = if ($atuin_init | path exists) { $atuin_init } else { null }
+const zoxide_src = if ($zoxide_init | path exists) { $zoxide_init } else { null }
+source $starship_src
+source $atuin_src
+source $zoxide_src
 
 # Delegate (pixi-completions.nu is auto-loaded from $nu.data-dir/vendor/autoload when present)
 const NU_LIB_DIRS = [
@@ -40,9 +45,11 @@ source systemctlAlias.nu
 source pacman.nu
 {{ end -}}
 
-{{ if ne .have_cuda "yes" -}}
-$env.PIP_EXTRA_INDEX_URL = "https://download.pytorch.org/whl/cpu"
-{{ end }}
+# Same cursor-door guards as posix.d/08_willma.sh. Missing file is a no-op so a
+# config dir that has not been applied yet still starts.
+const willma_nu = ($nu.default-config-dir | path join "scripts/willma.nu")
+const willma_src = if ($willma_nu | path exists) { $willma_nu } else { null }
+source $willma_src
 
 {{ if eq .setup_mamba "yes" -}}
 # Micromamba integration (templated on .setup_mamba)
