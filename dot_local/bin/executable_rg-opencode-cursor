@@ -39,7 +39,7 @@ die() {
 # Never inherit a non-grund, non-loopback, or unfenced door override into the grund-only launcher.
 if [ -n "${RG_CURSOR_DOOR:-}" ] && [ "${RG_CURSOR_ALLOW_ANY_US:-0}" != "1" ] && [ "${RG_CURSOR_ALLOW_TEST_LOOPBACK_PORT:-0}" != "1" ]; then
     case "$RG_CURSOR_DOOR" in
-        socks5h://127.0.0.1:11082|socks5h://127.0.0.1:11082/*|socks5h://localhost:11082|socks5h://localhost:11082/*) ;;
+        socks5h://127.0.0.1:11082|socks5h://127.0.0.1:11082/) ;;
         *)
             unset RG_CURSOR_DOOR
             ;;
@@ -65,7 +65,7 @@ if [ "${RG_OPENCODE_REFRESH_CONFIG:-0}" = "1" ] \
     esac
     tmp_cfg="$(mktemp "$state_dir/opencode.json.XXXXXX")"
     chmod 600 "$tmp_cfg"
-    env -u LD_PRELOAD -u PROXYCHAINS_CONF_FILE -u PROXYCHAINS_QUIET_MODE \
+    env -u LD_PRELOAD -u LD_AUDIT -u PROXYCHAINS_CONF_FILE -u PROXYCHAINS_QUIET_MODE \
         python3 -I - "$tmp_cfg" "$default_model" "$plugin_key" "$plugin_dir" <<'PY'
 import json, sys
 out_path, default_model, plugin_key, plugin_dir = sys.argv[1:5]
@@ -92,7 +92,7 @@ PY
     mv -f "$tmp_fp" "$fp_path"
 fi
 
-key="$(env -u LD_PRELOAD -u PROXYCHAINS_CONF_FILE -u PROXYCHAINS_QUIET_MODE pass show "$entry" 2>/dev/null | head -n 1 || true)"
+key="$(env -u LD_PRELOAD -u LD_AUDIT -u PROXYCHAINS_CONF_FILE -u PROXYCHAINS_QUIET_MODE pass show "$entry" 2>/dev/null | head -n 1 || true)"
 [ -n "$key" ] || die "pass entry $entry is empty or unreadable"
 export CURSOR_API_KEY="$key"
 unset key
@@ -164,7 +164,8 @@ if [ "${RG_CURSOR_NO_SLICE:-0}" != "1" ] && ! _in_managed_slice; then
         fi
         if ! _in_managed_slice \
             && [ "$(cat "/sys/fs/cgroup${cg}/cgroup.type" 2>/dev/null || true)" != "domain threaded" ] \
-            && command -v systemd-run >/dev/null 2>&1; then
+            && command -v systemd-run >/dev/null 2>&1 \
+            && systemd-run --user --scope --quiet --collect --slice=agent.slice -- true >/dev/null 2>&1; then
             exec systemd-run --user --scope --quiet --collect --slice=agent.slice \
                 --unit="opencode-cursor-$$" -- "$rg_cursor" "${args[@]}"
         fi

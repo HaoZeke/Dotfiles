@@ -28,7 +28,7 @@ trap 'rm -rf -- "$tmp"' EXIT
 cat >"$tmp/cursor" <<'SH'
 #!/bin/sh
 echo "reached-cli $*"
-env | grep -E '^(HTTPS_PROXY|HTTP_PROXY|ALL_PROXY|NO_PROXY|BROWSER|TZ|LANG|RG_LOCATION_NAME|RG_LOCATION_LAT|LIBVA_DRIVER_NAME|NODE_USE_ENV_PROXY|RG_CURSOR_PROFILE|RG_CURSOR_ACTIVE|RG_CURSOR_GRUND_PINNED|PI_CURSOR_PI_TOOL_BRIDGE|CURSOR_CURL_PROXY|LD_PRELOAD|PROXYCHAINS_CONF_FILE)=' | sort
+env | grep -E '^(HTTPS_PROXY|HTTP_PROXY|ALL_PROXY|NO_PROXY|BROWSER|TZ|LANG|RG_LOCATION_NAME|RG_LOCATION_LAT|LIBVA_DRIVER_NAME|NODE_USE_ENV_PROXY|RG_CURSOR_PROFILE|RG_CURSOR_ACTIVE|RG_CURSOR_GRUND_PINNED|PI_CURSOR_PI_TOOL_BRIDGE|CURSOR_CURL_PROXY|LD_PRELOAD|LD_AUDIT|PROXYCHAINS_CONF_FILE)=' | sort
 echo "PATH0=${PATH%%:*}"
 SH
 cat >"$tmp/profile" <<'SH'
@@ -136,6 +136,15 @@ if [[ "$out_nested" == *"LD_PRELOAD="* ]] || [[ "$out_nested" == *"PROXYCHAINS_C
     fail=1
 else
     printf 'ok   inherited LD_PRELOAD and PROXYCHAINS_CONF_FILE stripped before preflight and exec\n'
+fi
+
+out_audit="$(run LD_AUDIT="/no/such/libaudit.so")" \
+    || { printf 'FAIL LD_AUDIT blocked launch: %s\n' "$out_audit" >&2; fail=1; }
+if [[ "$out_audit" == *"LD_AUDIT="* ]] || [[ "$out_audit" != *"reached-cli"* ]]; then
+    printf 'FAIL inherited LD_AUDIT was not stripped: %s\n' "$out_audit" >&2
+    fail=1
+else
+    printf 'ok   inherited LD_AUDIT stripped before preflight and exec\n'
 fi
 
 refused "non-grund US exit (e.g. Windscribe)" RG_EGRESS_GEO="$tmp/geo-wrong-us"
@@ -288,7 +297,10 @@ YAML
     expect "omp runs directly inside verified grund-pinned rg-cursor session" \
         "VIA_REAL_OMP bridge=0 key=pinned-key" 0 \
         env -i HOME="$tmp/omp-home" PATH="$omp_path" RG_CURSOR_ACTIVE=1 RG_CURSOR_GRUND_PINNED=1 \
-        HTTPS_PROXY="http://127.0.0.1:11082" ALL_PROXY="socks5h://127.0.0.1:11082" \
+        HTTPS_PROXY="http://127.0.0.1:11082" HTTP_PROXY="http://127.0.0.1:11082" \
+        https_proxy="http://127.0.0.1:11082" http_proxy="http://127.0.0.1:11082" \
+        ALL_PROXY="socks5h://127.0.0.1:11082" all_proxy="socks5h://127.0.0.1:11082" \
+        NO_PROXY="localhost,127.0.0.1,::1" no_proxy="localhost,127.0.0.1,::1" \
         CURSOR_API_KEY="pinned-key" \
         bash "$omp_wrapper" -p hi
     expect "omp allows non-Cursor role alias (-m surf) directly without CURSOR_API_KEY" \
@@ -351,6 +363,13 @@ SH
         "RG_CURSOR door=default bridge=0 args=-m smol" 0 \
         env -i HOME="$tmp/roc-home" PATH="$tmp/roc-bin:/usr/bin:/bin" \
         RG_CURSOR_DOOR="socks5h://10.201.0.2:1080" \
+        RG_OMP_CURSOR_LAUNCHER="$tmp/roc-bin/fake-rg-cursor" \
+        RG_OMP_REAL_BIN="$tmp/roc-bin/fake-omp" \
+        bash "$rg_omp_cursor_src" -m smol
+    expect "rg-omp-cursor strips localhost door (it resolves to ::1)" \
+        "RG_CURSOR door=default bridge=0 args=-m smol" 0 \
+        env -i HOME="$tmp/roc-home" PATH="$tmp/roc-bin:/usr/bin:/bin" \
+        RG_CURSOR_DOOR="socks5h://localhost:11082" \
         RG_OMP_CURSOR_LAUNCHER="$tmp/roc-bin/fake-rg-cursor" \
         RG_OMP_REAL_BIN="$tmp/roc-bin/fake-omp" \
         bash "$rg_omp_cursor_src" -m smol
@@ -574,6 +593,106 @@ SH
         printf 'FAIL %s\n' "rg-hermes-cursor leaked orphan pid=${orphan_pid:-none} or workspace $hermes_orphan_ws" >&2
         fail=1
     fi
+
+    sigf="$tmp/hermes-sigs"
+    cat >"$tmp/fleet-bin/fake-hermes-sig" <<'PY'
+#!/usr/bin/env python3
+import os, signal, sys, time
+path = sys.argv[1]
+def rec(sig, frame):
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(f"{sig}\n")
+    if sig in (signal.SIGINT, signal.SIGTERM):
+        raise SystemExit(128 + sig)
+for s in (signal.SIGINT, signal.SIGTERM, signal.SIGWINCH, signal.SIGHUP):
+    signal.signal(s, rec)
+open(path, "w").close()
+open(path + ".ready", "w").write(str(os.getpid()))
+time.sleep(15)
+PY
+    cat >"$tmp/fleet-bin/fake-hermes-sig-launch" <<EOF
+#!/bin/sh
+exec python3 "$tmp/fleet-bin/fake-hermes-sig" "$sigf"
+EOF
+    chmod 755 "$tmp/fleet-bin/fake-hermes-sig" "$tmp/fleet-bin/fake-hermes-sig-launch"
+    rm -f "$sigf" "$sigf.ready"
+    set +e
+    timeout 8 env -i HOME="$tmp/fleet-home" PATH="$tmp/fleet-bin:/usr/bin:/bin" \
+        RG_HERMES_CURSOR_LAUNCHER="$tmp/fleet-bin/fake-hermes-sig-launch" \
+        RG_HERMES_REAL_BIN="$tmp/fleet-bin/fake-hermes" \
+        RG_HERMES_CURSOR_PYTHON="$tmp/fleet-bin/fake-py" \
+        RG_HERMES_CURSOR_PLUGIN="$tmp/fake-hermes-plugin" \
+        RG_HERMES_CURSOR_HOME="$tmp/hermes-iso-home" \
+        RG_CURSOR_NO_SLICE=1 \
+        bash "$rg_hc_src" -z hi >/dev/null 2>&1 &
+    hsig_pid=$!
+    i=0
+    while [ "$i" -lt 40 ] && [ ! -s "$sigf.ready" ]; do
+        sleep 0.05
+        i=$((i + 1))
+    done
+    if [ -s "$sigf.ready" ]; then
+        hsig_child="$(cat "$sigf.ready")"
+        hsig_parent="$(ps -o ppid= -p "$hsig_child" | tr -d ' ')"
+        kill -WINCH "$hsig_parent" 2>/dev/null || true
+        sleep 0.15
+        kill -INT "$hsig_parent" 2>/dev/null || true
+    fi
+    wait "$hsig_pid"
+    hsig_rc=$?
+    set -e
+    if [ "$hsig_rc" -eq 130 ] && grep -qx 28 "$sigf" && grep -qx 2 "$sigf"; then
+        printf 'ok   %s\n' "rg-hermes-cursor reaper forwards SIGWINCH and SIGINT and exits 130"
+    else
+        printf 'FAIL %s: exit %s sigs=%s\n' "rg-hermes-cursor signal forward" "$hsig_rc" "$(tr '\n' ' ' <"$sigf" 2>/dev/null || true)" >&2
+        fail=1
+    fi
+
+    race_home="$tmp/hermes-race-home"
+    race_victim="$race_home/cache/cursor-sdk/runtime-victim"
+    race_empty="$race_home/cache/cursor-sdk/runtime-empty"
+    rm -rf "$race_home"
+    mkdir -p "$race_home/cache/cursor-sdk"
+    cat >"$tmp/fleet-bin/fake-hermes-slow" <<EOF
+#!/bin/sh
+: >"$race_home/started"
+i=0
+while [ "\$i" -lt 100 ] && [ ! -e "$race_home/go" ]; do
+    sleep 0.05
+    i=\$((i + 1))
+done
+exit 0
+EOF
+    chmod 755 "$tmp/fleet-bin/fake-hermes-slow"
+    env -i HOME="$tmp/fleet-home" PATH="$tmp/fleet-bin:/usr/bin:/bin" \
+        RG_HERMES_CURSOR_LAUNCHER="$tmp/fleet-bin/fake-hermes-slow" \
+        RG_HERMES_REAL_BIN="$tmp/fleet-bin/fake-hermes" \
+        RG_HERMES_CURSOR_PYTHON="$tmp/fleet-bin/fake-py" \
+        RG_HERMES_CURSOR_PLUGIN="$tmp/fake-hermes-plugin" \
+        RG_HERMES_CURSOR_HOME="$race_home" \
+        RG_CURSOR_NO_SLICE=1 \
+        bash "$rg_hc_src" -z hi >/dev/null 2>&1 &
+    race_pid=$!
+    i=0
+    while [ "$i" -lt 100 ] && [ ! -e "$race_home/started" ]; do
+        sleep 0.05
+        i=$((i + 1))
+    done
+    mkdir -p "$race_victim" "$race_empty"
+    (cd "$race_victim" && exec sleep 30) </dev/null >/dev/null 2>&1 &
+    race_sleep=$!
+    : >"$race_home/go"
+    wait "$race_pid" || true
+    if [ -d "$race_victim" ] && [ ! -d "$race_empty" ]; then
+        printf 'ok   %s\n' "rg-hermes-cursor reaper keeps a live sibling runtime and deletes an unused one"
+    else
+        printf 'FAIL %s victim=%s empty=%s\n' "rg-hermes-cursor runtime cleanup race" \
+            "$([ -d "$race_victim" ] && echo kept || echo deleted)" \
+            "$([ -d "$race_empty" ] && echo kept || echo deleted)" >&2
+        fail=1
+    fi
+    kill "$race_sleep" 2>/dev/null || true
+    wait "$race_sleep" 2>/dev/null || true
 fi
 
 # executable_rg-pi-cursor: injects -e extension, defaults to cursor/default,
@@ -717,7 +836,43 @@ SH
         env -i HOME="$tmp/fleet-home" PATH="/usr/bin:/bin" \
         CURSOR_API_KEY="pinned-ok" \
         RG_CURSOR_ACTIVE=1 RG_CURSOR_GRUND_PINNED=1 \
-        HTTPS_PROXY="http://127.0.0.1:11082" ALL_PROXY="socks5h://127.0.0.1:11082" \
+        HTTPS_PROXY="http://127.0.0.1:11082" HTTP_PROXY="http://127.0.0.1:11082" \
+        https_proxy="http://127.0.0.1:11082" http_proxy="http://127.0.0.1:11082" \
+        ALL_PROXY="socks5h://127.0.0.1:11082" all_proxy="socks5h://127.0.0.1:11082" \
+        NO_PROXY="localhost,127.0.0.1,::1" no_proxy="localhost,127.0.0.1,::1" \
+        RG_OPENCODE_REAL_BIN="$tmp/oc-shim-bin/fake-real-opencode" \
+        RG_OPENCODE_CURSOR_BIN="$tmp/oc-shim-bin/fake-rg-opencode-cursor" \
+        bash "$oc_shim_src" -m cursor/grok-4.7
+    expect "opencode PATH shim re-gates [::1] door spoof" \
+        "RG_OC_CURSOR args=-m cursor/grok-4.7" 0 \
+        env -i HOME="$tmp/fleet-home" PATH="/usr/bin:/bin" \
+        RG_CURSOR_ACTIVE=1 RG_CURSOR_GRUND_PINNED=1 \
+        HTTPS_PROXY="http://[::1]:11082" HTTP_PROXY="http://[::1]:11082" \
+        https_proxy="http://[::1]:11082" http_proxy="http://[::1]:11082" \
+        ALL_PROXY="socks5h://[::1]:11082" all_proxy="socks5h://[::1]:11082" \
+        NO_PROXY="localhost,127.0.0.1,::1" no_proxy="localhost,127.0.0.1,::1" \
+        RG_OPENCODE_REAL_BIN="$tmp/oc-shim-bin/fake-real-opencode" \
+        RG_OPENCODE_CURSOR_BIN="$tmp/oc-shim-bin/fake-rg-opencode-cursor" \
+        bash "$oc_shim_src" -m cursor/grok-4.7
+    expect "opencode PATH shim re-gates no_proxy=*" \
+        "RG_OC_CURSOR args=-m cursor/grok-4.7" 0 \
+        env -i HOME="$tmp/fleet-home" PATH="/usr/bin:/bin" \
+        RG_CURSOR_ACTIVE=1 RG_CURSOR_GRUND_PINNED=1 \
+        HTTPS_PROXY="http://127.0.0.1:11082" HTTP_PROXY="http://127.0.0.1:11082" \
+        https_proxy="http://127.0.0.1:11082" http_proxy="http://127.0.0.1:11082" \
+        ALL_PROXY="socks5h://127.0.0.1:11082" all_proxy="socks5h://127.0.0.1:11082" \
+        NO_PROXY="*" no_proxy="*" \
+        RG_OPENCODE_REAL_BIN="$tmp/oc-shim-bin/fake-real-opencode" \
+        RG_OPENCODE_CURSOR_BIN="$tmp/oc-shim-bin/fake-rg-opencode-cursor" \
+        bash "$oc_shim_src" -m cursor/grok-4.7
+    expect "opencode PATH shim re-gates https_proxy override" \
+        "RG_OC_CURSOR args=-m cursor/grok-4.7" 0 \
+        env -i HOME="$tmp/fleet-home" PATH="/usr/bin:/bin" \
+        RG_CURSOR_ACTIVE=1 RG_CURSOR_GRUND_PINNED=1 \
+        HTTPS_PROXY="http://127.0.0.1:11082" HTTP_PROXY="http://127.0.0.1:11082" \
+        https_proxy="http://evil.example:8080" http_proxy="http://127.0.0.1:11082" \
+        ALL_PROXY="socks5h://127.0.0.1:11082" all_proxy="socks5h://127.0.0.1:11082" \
+        NO_PROXY="localhost,127.0.0.1,::1" no_proxy="localhost,127.0.0.1,::1" \
         RG_OPENCODE_REAL_BIN="$tmp/oc-shim-bin/fake-real-opencode" \
         RG_OPENCODE_CURSOR_BIN="$tmp/oc-shim-bin/fake-rg-opencode-cursor" \
         bash "$oc_shim_src" -m cursor/grok-4.7
@@ -776,7 +931,29 @@ SH
         env -i HOME="$tmp/fleet-home" PATH="/usr/bin:/bin" \
         CURSOR_API_KEY="pinned-ok" \
         RG_CURSOR_ACTIVE=1 RG_CURSOR_GRUND_PINNED=1 \
-        HTTPS_PROXY="http://127.0.0.1:11082" ALL_PROXY="socks5h://127.0.0.1:11082" \
+        HTTPS_PROXY="http://127.0.0.1:11082" HTTP_PROXY="http://127.0.0.1:11082" \
+        https_proxy="http://127.0.0.1:11082" http_proxy="http://127.0.0.1:11082" \
+        ALL_PROXY="socks5h://127.0.0.1:11082" all_proxy="socks5h://127.0.0.1:11082" \
+        NO_PROXY="localhost,127.0.0.1,::1" no_proxy="localhost,127.0.0.1,::1" \
+        RG_HERMES_REAL_BIN="$tmp/hm-shim-bin/fake-real-hermes" \
+        RG_HERMES_CURSOR_BIN="$tmp/hm-shim-bin/fake-rg-hermes-cursor" \
+        bash "$hm_shim_src" --provider cursor -z hi
+    expect "hermes PATH shim re-gates localhost door spoof" \
+        "RG_HM_CURSOR args=--provider cursor -z hi" 0 \
+        env -i HOME="$tmp/fleet-home" PATH="/usr/bin:/bin" \
+        RG_CURSOR_ACTIVE=1 RG_CURSOR_GRUND_PINNED=1 \
+        HTTPS_PROXY="http://localhost:11082" HTTP_PROXY="http://localhost:11082" \
+        https_proxy="http://localhost:11082" http_proxy="http://localhost:11082" \
+        ALL_PROXY="socks5h://localhost:11082" all_proxy="socks5h://localhost:11082" \
+        NO_PROXY="localhost,127.0.0.1,::1" no_proxy="localhost,127.0.0.1,::1" \
+        RG_HERMES_REAL_BIN="$tmp/hm-shim-bin/fake-real-hermes" \
+        RG_HERMES_CURSOR_BIN="$tmp/hm-shim-bin/fake-rg-hermes-cursor" \
+        bash "$hm_shim_src" --provider cursor -z hi
+    expect "hermes PATH shim re-gates ALLOW_ANY_US with an unfenced proxy" \
+        "RG_HM_CURSOR args=--provider cursor -z hi" 0 \
+        env -i HOME="$tmp/fleet-home" PATH="/usr/bin:/bin" \
+        RG_CURSOR_ACTIVE=1 RG_CURSOR_ALLOW_ANY_US=1 \
+        HTTPS_PROXY="http://evil.example:8080" ALL_PROXY="http://evil.example:8080" \
         RG_HERMES_REAL_BIN="$tmp/hm-shim-bin/fake-real-hermes" \
         RG_HERMES_CURSOR_BIN="$tmp/hm-shim-bin/fake-rg-hermes-cursor" \
         bash "$hm_shim_src" --provider cursor -z hi
@@ -932,6 +1109,12 @@ expect "rg-cursor refuses 0.0.0.0 door even when RG_CURSOR_ALLOW_ANY_US=1" \
     "unspecified address 0.0.0.0" 2 \
     run RG_CURSOR_NO_SLICE=1 RG_CURSOR_ALLOW_ANY_US=1 RG_CURSOR_DOOR="socks5h://0.0.0.0:11082"
 
+refused "localhost door resolves away from 127.0.0.1" RG_CURSOR_NO_SLICE=1 RG_CURSOR_DOOR="socks5h://localhost:11082"
+refused "IPv6 [::1] door even with RG_CURSOR_ALLOW_ANY_US=1" RG_CURSOR_NO_SLICE=1 RG_CURSOR_ALLOW_ANY_US=1 RG_CURSOR_DOOR="socks5h://[::1]:11082"
+refused "IPv6 [::] door even with RG_CURSOR_ALLOW_ANY_US=1" RG_CURSOR_NO_SLICE=1 RG_CURSOR_ALLOW_ANY_US=1 RG_CURSOR_DOOR="socks5h://[::]:11082"
+refused "dual-port door socks5h://127.0.0.1:9999:11082" RG_CURSOR_NO_SLICE=1 RG_CURSOR_DOOR="socks5h://127.0.0.1:9999:11082"
+refused "door userinfo" RG_CURSOR_NO_SLICE=1 RG_CURSOR_DOOR="socks5h://user@127.0.0.1:11082"
+
 expect "rg-cursor refuses non-loopback door when grund-pinned" \
     "not a loopback Cursor door" 2 \
     run RG_CURSOR_NO_SLICE=1 RG_CURSOR_DOOR="socks5h://203.0.113.9:11082"
@@ -1019,6 +1202,92 @@ SH
         fail=1
     fi
     rm -rf -- "$pcache_dir"
+fi
+
+# Inherited NO_PROXY=* must not make the egress probe skip the door.
+np_log="$tmp/np-via"
+python3 -I - "$np_log" <<'PY' >/dev/null 2>&1 &
+import socket, sys, threading
+log = sys.argv[1]
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 0))
+s.listen(32)
+with open(log + ".port", "w", encoding="utf-8") as fh:
+    fh.write(str(s.getsockname()[1]))
+def handle(conn):
+    data = b""
+    while b"\r\n\r\n" not in data and len(data) < 4096:
+        chunk = conn.recv(1024)
+        if not chunk:
+            break
+        data += chunk
+    first = data.split(b"\r\n", 1)[0]
+    if first.startswith(b"GET http") or first.startswith(b"CONNECT "):
+        via = b"PROXY"
+        body = b'{"country":"US","ip":"198.51.100.94"}'
+    elif first.startswith(b"GET "):
+        via = b"DIRECT"
+        body = b'{"country":"DE","ip":"203.0.113.9"}'
+    else:
+        conn.close()
+        return
+    with open(log, "a", encoding="utf-8") as fh:
+        fh.write(via.decode() + "\n")
+    conn.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+    conn.close()
+while True:
+    client, _addr = s.accept()
+    threading.Thread(target=handle, args=(client,), daemon=True).start()
+PY
+np_pid=$!
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ -s "$np_log.port" ] && break
+    sleep 0.05
+done
+np_port="$(cat "$np_log.port" 2>/dev/null || true)"
+cat >"$tmp/geo-urllib" <<EOF
+import sys, urllib.request
+proxy = sys.argv[sys.argv.index("--proxy") + 1]
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+sys.stdout.write(opener.open("http://127.0.0.1:${np_port}/ip", timeout=2).read().decode())
+EOF
+if [ -n "$np_port" ]; then
+    out_np="$(run RG_CURSOR_NO_SLICE=1 \
+        RG_CURSOR_DOOR="socks5h://127.0.0.1:${np_port}" \
+        RG_EGRESS_GEO="$tmp/geo-urllib" \
+        NO_PROXY='*' no_proxy='*')" || { printf 'FAIL NO_PROXY=* blocked a door that returns US: %s\n' "$out_np" >&2; fail=1; }
+    if [[ "$out_np" == *"reached-cli"* ]] && [[ "$out_np" == *"NO_PROXY=localhost,127.0.0.1,::1"* ]] \
+        && grep -qx PROXY "$np_log" && ! grep -qx DIRECT "$np_log"; then
+        printf 'ok   %s\n' "rg-cursor ignores inherited NO_PROXY=* and probes through the door"
+    else
+        printf 'FAIL %s log=%s out=%s\n' "rg-cursor NO_PROXY=* bypassed the door probe" \
+            "$(tr '\n' ' ' <"$np_log" 2>/dev/null || true)" "$out_np" >&2
+        fail=1
+    fi
+else
+    printf 'FAIL %s\n' "rg-cursor NO_PROXY probe server did not start" >&2
+    fail=1
+fi
+kill "$np_pid" 2>/dev/null || true
+wait "$np_pid" 2>/dev/null || true
+
+if [[ "$(< /proc/self/cgroup)" =~ /(agent|campaign)\.slice(/|$) ]]; then
+    printf 'ok   %s\n' "rg-cursor REQUIRE_SLICE already inside a managed slice"
+else
+    mkdir -p "$tmp/slice-fake"
+    printf '#!/bin/sh\nexit 0\n' >"$tmp/slice-fake/systemctl"
+    printf '#!/bin/sh\nexit 1\n' >"$tmp/slice-fake/systemd-run"
+    chmod 755 "$tmp/slice-fake/systemctl" "$tmp/slice-fake/systemd-run"
+    expect "rg-cursor REQUIRE_SLICE=1 dies when systemd-run cannot enter agent.slice" \
+        "failed to enter agent.slice" 2 \
+        env -i HOME="$tmp" PATH="$tmp/slice-fake:$tmp/bin:/usr/bin:/bin" \
+            RG_CURSOR_BIN="$tmp/cursor" RG_CURSOR_PROFILE="$tmp/profile" \
+            RG_CURSOR_DOOR="socks5h://127.0.0.1:9" RG_CURSOR_ALLOW_TEST_LOOPBACK_PORT=1 \
+            RG_EGRESS_GEO="$tmp/geo-grund" RG_CURSOR_SHIM="$tmp/shims" \
+            RG_CURSOR_PROXYCHAINS="$tmp/proxychains" \
+            RG_CURSOR_REQUIRE_SLICE=1 \
+            bash "$script" --flag
 fi
 
 [ "$fail" -eq 0 ] && echo ok

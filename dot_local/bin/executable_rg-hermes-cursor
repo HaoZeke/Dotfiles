@@ -35,7 +35,7 @@ die() {
 [ -f "$plugin_src/plugin.yaml" ] && [ -f "$plugin_src/__init__.py" ] \
     || die "cursor provider plugin is missing at $plugin_src"
 
-key="$(env -u LD_PRELOAD -u PROXYCHAINS_CONF_FILE -u PROXYCHAINS_QUIET_MODE pass show "$entry" 2>/dev/null | head -n 1 || true)"
+key="$(env -u LD_PRELOAD -u LD_AUDIT -u PROXYCHAINS_CONF_FILE -u PROXYCHAINS_QUIET_MODE pass show "$entry" 2>/dev/null | head -n 1 || true)"
 [ -n "$key" ] || die "pass entry $entry is empty or unreadable"
 export CURSOR_API_KEY="$key"
 unset key
@@ -43,7 +43,7 @@ unset key
 # Never inherit a non-grund, non-loopback, or unfenced door override into the grund-only launcher.
 if [ -n "${RG_CURSOR_DOOR:-}" ] && [ "${RG_CURSOR_ALLOW_ANY_US:-0}" != "1" ] && [ "${RG_CURSOR_ALLOW_TEST_LOOPBACK_PORT:-0}" != "1" ]; then
     case "$RG_CURSOR_DOOR" in
-        socks5h://127.0.0.1:11082|socks5h://127.0.0.1:11082/*|socks5h://localhost:11082|socks5h://localhost:11082/*) ;;
+        socks5h://127.0.0.1:11082|socks5h://127.0.0.1:11082/) ;;
         *)
             unset RG_CURSOR_DOOR
             ;;
@@ -165,8 +165,32 @@ def _reap_zombies():
         except OSError:
             break
 
+def _runtime_in_use(real):
+    """True when a live process still references this workspace.
+
+    The cmdline substring check misses a sibling launch whose cwd or environ
+    holds the directory, which previously let this reaper rmtree it.
+    """
+    needle = real.encode()
+    for proc in glob.glob("/proc/[0-9]*"):
+        for name in ("cmdline", "environ"):
+            try:
+                with open(os.path.join(proc, name), "rb") as fh:
+                    if needle in fh.read():
+                        return True
+            except OSError:
+                continue
+        try:
+            cwd = os.readlink(os.path.join(proc, "cwd"))
+        except OSError:
+            continue
+        if cwd == real or cwd.startswith(real + os.sep):
+            return True
+    return False
+
 def _cleanup_orphans():
     workspaces = set()
+    sweep_dirs = set()
     for _ in range(8):
         _reap_zombies()
         kids = _direct_children()
@@ -212,23 +236,50 @@ def _cleanup_orphans():
                 except OSError:
                     continue
             for real in new_dirs:
-                if not any(real in cmdline for cmdline in active_cmds):
-                    workspaces.add(real)
+                if any(real in cmdline for cmdline in active_cmds):
+                    continue
+                if _runtime_in_use(real):
+                    continue
+                sweep_dirs.add(real)
+                workspaces.add(real)
     for ws in sorted(workspaces):
+        if ws in sweep_dirs and _runtime_in_use(ws):
+            continue
         if os.path.isdir(ws) and not os.path.islink(ws):
             shutil.rmtree(ws, ignore_errors=True)
 
 child_pid = None
 def _forward(signum, _frame):
-    if child_pid is not None:
-        try:
-            os.kill(child_pid, signum)
-        except OSError:
-            pass
+    if child_pid is None:
+        return
+    try:
+        os.kill(child_pid, signum)
+    except OSError:
+        pass
 
-signal.signal(signal.SIGINT, lambda *_: None)
-signal.signal(signal.SIGTERM, _forward)
-signal.signal(signal.SIGHUP, _forward)
+def _on_tstp(signum, frame):
+    _forward(signum, frame)
+    signal.signal(signal.SIGTSTP, signal.SIG_DFL)
+    try:
+        os.kill(os.getpid(), signal.SIGTSTP)
+    except OSError:
+        pass
+    signal.signal(signal.SIGTSTP, _on_tstp)
+
+def _on_cont(signum, frame):
+    try:
+        signal.signal(signal.SIGTSTP, _on_tstp)
+    except (OSError, ValueError):
+        pass
+    _forward(signum, frame)
+
+for _sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGWINCH):
+    signal.signal(_sig, _forward)
+try:
+    signal.signal(signal.SIGTSTP, _on_tstp)
+    signal.signal(signal.SIGCONT, _on_cont)
+except (OSError, ValueError):
+    pass
 
 proc = subprocess.Popen(cmd)
 child_pid = proc.pid
@@ -239,13 +290,14 @@ try:
             rc = proc.wait()
             break
         except KeyboardInterrupt:
+            _forward(signal.SIGINT, None)
             continue
 finally:
     _cleanup_orphans()
 
 sys.exit(rc if rc >= 0 else 128 + (-rc))
 PY
-        exec env -u LD_PRELOAD -u PROXYCHAINS_CONF_FILE -u PROXYCHAINS_QUIET_MODE \
+        exec env -u LD_PRELOAD -u LD_AUDIT -u PROXYCHAINS_CONF_FILE -u PROXYCHAINS_QUIET_MODE \
             python3 -I -c "$_reaper_py" "$hermes_home" "$@"
     fi
     exec "$@"
@@ -343,7 +395,8 @@ if [ "${RG_CURSOR_NO_SLICE:-0}" != "1" ] && ! _in_managed_slice; then
         fi
         if ! _in_managed_slice \
             && [ "$(cat "/sys/fs/cgroup${cg}/cgroup.type" 2>/dev/null || true)" != "domain threaded" ] \
-            && command -v systemd-run >/dev/null 2>&1; then
+            && command -v systemd-run >/dev/null 2>&1 \
+            && systemd-run --user --scope --quiet --collect --slice=agent.slice -- true >/dev/null 2>&1; then
             _exec_reaped systemd-run --user --scope --quiet --collect --slice=agent.slice \
                 --unit="hermes-cursor-$$" -- "$rg_cursor" "${args[@]}"
         fi

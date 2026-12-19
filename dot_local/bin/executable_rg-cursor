@@ -133,23 +133,40 @@ for name in cursor-agent agent; do
     fi
 done
 
-case "$door" in
-    socks5h://*:*/*|socks5h://*@*|socks5h://*:*) ;;
+# Canonical socks5h://host:port only. One optional trailing slash is dropped.
+# Userinfo, paths, a second colon (socks5h://127.0.0.1:11081:11082), IPv6
+# literals, and whitespace are refused so the allowlist, the egress probe,
+# proxychains, and ALL_PROXY cannot disagree about the socket.
+door_raw="$door"
+case "$door_raw" in
+    */) door_raw="${door_raw%/}" ;;
+esac
+case "$door_raw" in
+    socks5h://*) ;;
     *) die "door '$door' is not socks5h://host:port" ;;
 esac
-door_rest="${door#socks5h://}"
-door_rest="${door_rest%%/*}"
+door_rest="${door_raw#socks5h://}"
 case "$door_rest" in
-    *@*) die "door '$door' is not socks5h://host:port" ;;
+    ''|*'/'*|*'?'*|*'#'*|*'@'*|*'['*|*' '*|*$'\t'*|*$'\n'*|*$'\r'*|*'\'*)
+        die "door '$door' is not socks5h://host:port"
+        ;;
+esac
+case "$door_rest" in
+    *:*) ;;
+    *) die "door '$door' is not socks5h://host:port" ;;
 esac
 door_host="${door_rest%%:*}"
-door_port="${door_rest##*:}"
+door_port="${door_rest#*:}"
 case "$door_host" in
-    ""|*:*) die "door '$door' is not socks5h://host:port" ;;
+    ''|*[!A-Za-z0-9.-]*|-*|.*) die "door '$door' is not socks5h://host:port" ;;
 esac
 case "$door_port" in
-    ""|*[!0-9]*) die "door '$door' is not socks5h://host:port" ;;
+    ''|*[!0-9]*|0*) die "door '$door' is not socks5h://host:port" ;;
 esac
+if [ "$door_port" -gt 65535 ]; then
+    die "door '$door' is not socks5h://host:port"
+fi
+door="socks5h://${door_host}:${door_port}"
 door_http_proxy="http://${door_host}:${door_port}"
 
 [ -x "$profile" ] || die "rg-livingston-profile is not executable at $profile"
@@ -160,10 +177,15 @@ done
 if [ "$door_host" = "0.0.0.0" ]; then
     die "door '$door' uses unspecified address 0.0.0.0; use socks5h://127.0.0.1:11082"
 fi
+# localhost is ::1 first on this host's resolver. That is a different socket
+# from the fenced IPv4 door, including when ALLOW_ANY_US is set.
+if [ "$door_host" = "localhost" ]; then
+    die "door '$door' is not a loopback Cursor door; use socks5h://127.0.0.1:11082"
+fi
 
 if [ "${RG_CURSOR_ALLOW_ANY_US:-0}" != "1" ]; then
     case "$door_host" in
-        127.0.0.1|localhost) ;;
+        127.0.0.1) ;;
         *)
             die "door '$door' is not a loopback Cursor door; use socks5h://127.0.0.1:11082"
             ;;
@@ -195,13 +217,36 @@ if [ "${RG_CURSOR_ALLOW_ANY_US:-0}" != "1" ] \
     fi
 fi
 
-# Strip any inherited proxychains preload or stale proxy env (for example when
-# launched from an older :11081 proxychains4 session) before running host
-# preflight checks or re-wrapping with our own proxychains4 config.
+# Strip inherited loader hooks and every proxy-case variant before host
+# preflight. urllib honors NO_PROXY even with an explicit ProxyHandler, so a
+# caller-supplied NO_PROXY=* makes the geo probe measure the host path and
+# can launder a non-US door. LD_AUDIT is the same class of hook as LD_PRELOAD.
 _had_preload=0
 [ -n "${LD_PRELOAD:-}" ] && _had_preload=1
-unset LD_PRELOAD PROXYCHAINS_CONF_FILE PROXYCHAINS_QUIET_MODE \
-    HTTPS_PROXY HTTP_PROXY ALL_PROXY https_proxy http_proxy all_proxy || true
+_strip_inherited_net_hooks() {
+    local name lower
+    local -a names=()
+    unset LD_PRELOAD LD_AUDIT || true
+    unset GLOBAL_AGENT_HTTP_PROXY GLOBAL_AGENT_HTTPS_PROXY GLOBAL_AGENT_NO_PROXY || true
+    while IFS= read -r name; do
+        [ -n "$name" ] || continue
+        names+=("$name")
+    done < <(compgen -e || true)
+    local i
+    for i in "${!names[@]}"; do
+        name="${names[$i]}"
+        case "$name" in
+            PROXYCHAINS_*) unset "$name" || true ;;
+        esac
+        lower="${name,,}"
+        case "$lower" in
+            http_proxy|https_proxy|all_proxy|no_proxy|ftp_proxy|socks_proxy|rsync_proxy)
+                unset "$name" || true
+                ;;
+        esac
+    done
+}
+_strip_inherited_net_hooks
 
 door_unit=""
 case "$door" in
@@ -673,7 +718,10 @@ if [ "${RG_CURSOR_NO_SLICE:-0}" != "1" ] && ! _in_managed_slice; then
         fi
         if ! _in_managed_slice \
             && [ "$(cat "/sys/fs/cgroup${cg}/cgroup.type" 2>/dev/null || true)" != "domain threaded" ] \
-            && command -v systemd-run >/dev/null 2>&1; then
+            && command -v systemd-run >/dev/null 2>&1 \
+            && systemd-run --user --scope --quiet --collect --slice=agent.slice -- true >/dev/null 2>&1; then
+            # Probe first. exec of a failing systemd-run would replace this
+            # process and skip both the direct launch and the REQUIRE_SLICE die.
             exec systemd-run --user --scope --quiet --collect --slice=agent.slice \
                 --unit="rg-cursor-$$" -- "$proxychains_bin" -q -f "$conf" "$cursor_bin" "$@"
         fi
