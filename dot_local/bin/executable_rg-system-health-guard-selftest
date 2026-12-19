@@ -63,6 +63,9 @@ def sample(root=mount, report=usage):
         return subprocess.CompletedProcess(argv, 0, report)
 
     def read(path):
+        if path.name == "exclusive_operation":
+            assert str(path.parent) == f"/sys/fs/btrfs/{mount.split()[1]}"
+            return "balance"
         assert str(path.parent) == f"/sys/fs/btrfs/{mount.split()[1]}/allocation/metadata"
         return str(values.get(path.name, ""))
 
@@ -73,6 +76,7 @@ assert sample("ext4 other") is None
 assert "error" in sample("btrfs ../wrong")
 pressure = sample()
 assert pressure["alert"] == "critical"
+assert "exclusive operation balance" in guard["describe_btrfs"](pressure)
 assert pressure["device_unallocated_bytes"] == 1052672
 assert sample(report=None)["device_unallocated_bytes"] is None
 assert sample(report="Device unallocated: 4294967296")["alert"] == "normal"
