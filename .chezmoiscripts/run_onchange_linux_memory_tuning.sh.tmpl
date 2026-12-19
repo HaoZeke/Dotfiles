@@ -27,12 +27,18 @@ SYSCTL_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linux_memory_
 #
 # Tuned for a zram-equipped Rust/Linux workstation on rgx1gen11. Anchored on:
 #   * /dev/zram0 at prio 100, zstd compression (see zram-generator.conf)
-#   * systemd-oomd on user-.slice is installed, then 60-no-autokill.conf
-#     turns the cgroup kill off so a session scope that also holds herdr
-#     is not the kill target. earlyoom is the process killer instead:
+#   * systemd-oomd on user-.slice is installed as 50-oomd.conf, then
+#     60-no-autokill.conf (written below) turns the cgroup kill off so a
+#     session scope that also holds herdr is not the kill target.
+#     earlyoom is the process killer instead:
 #     one hog, before swap hits zero. Meta oomd stays required
 #     (run_onchange_linux_rgx1gen11_oomd.sh.tmpl + /etc/oomd/oomd.json).
 #   * Per-workload caps via browser.slice, build.slice, rust-analyzer.slice
+#   * browser.slice MemoryLow is paired with MemoryLow=infinity on
+#     user.slice, user-.slice (user-UID.slice), and user@.service. The
+#     vendor user@.service delegates the memory controller; it does not
+#     pass a protection budget down. An ancestor memory.low of 0 makes
+#     the kernel effective low of browser.slice 0.
 #   * Profile sizing overrides in zram-generator.conf.d/10-rg-profile.conf from
 #     rg-x1gen11-profile apply
 #
@@ -99,12 +105,39 @@ USER_SLICE_OOMD_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linu
 # Enable systemd-oomd PSI-based kills on every user-UID.slice. Kills the
 # largest process inside the user session when memory-pressure stall
 # averages exceed 50% for the duration configured in oomd.conf.d.
-# 60-no-autokill.conf overrides this on rgx1gen11. earlyoom is the live killer.
+# 60-no-autokill.conf, installed below, overrides this. earlyoom is the live killer.
 [Slice]
 ManagedOOMMemoryPressure=kill
 ManagedOOMMemoryPressureLimit=50%
 '
 {{- end }}
+
+# browser.slice sets MemoryLow=4G. Kernel effective protection is capped by
+# every ancestor, and a direct child of the root uses its own memory.low.
+# infinity on these three units is the budget: children that leave MemoryLow
+# unset (agent.slice) stay reclaimable, and browsers keep the 4G they claim.
+# MemoryLow is best-effort. MemoryMin would pin pages until the OOM killer.
+ANCESTOR_SLICE_LOW_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linux_memory_tuning.sh.tmpl)
+# Pass a memory.low budget down so browser.slice MemoryLow=4G is effective.
+[Slice]
+MemoryAccounting=yes
+MemoryLow=infinity
+'
+ANCESTOR_SERVICE_LOW_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linux_memory_tuning.sh.tmpl)
+# vendor user@.service Delegate= includes memory, so the user manager can
+# write browser.slice memory.low. This is the budget that makes it effective.
+[Service]
+MemoryAccounting=yes
+MemoryLow=infinity
+'
+# Overrides 50-oomd.conf. Same policy on rglat5340, where 50-oomd.conf is
+# already auto: a session scope that also holds herdr is not a kill target.
+NO_AUTOKILL_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linux_memory_tuning.sh.tmpl)
+# Overrides 50-oomd.conf. Leftover farm CLIs and herdr are not kill targets.
+[Slice]
+ManagedOOMMemoryPressure=auto
+ManagedOOMSwap=auto
+'
 
 EARLYOOM_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linux_memory_tuning.sh.tmpl)
 # Process killer. user-.slice systemd-oomd kills are off (60-no-autokill.conf)
@@ -160,6 +193,10 @@ write_if_diff /etc/systemd/zram-generator.conf                 "$ZRAM_CONTENT"  
 sudo install -d -m 0755 /etc/systemd/zram-generator.conf.d 2>/dev/null || true
 write_if_diff /etc/systemd/oomd.conf.d/aggressive.conf         "$OOMD_CONF_CONTENT"      && OOMD_CHANGED=1   || true
 write_if_diff /etc/systemd/system/user-.slice.d/50-oomd.conf   "$USER_SLICE_OOMD_CONTENT" && OOMD_CHANGED=1   || true
+write_if_diff /etc/systemd/system/user-.slice.d/60-no-autokill.conf "$NO_AUTOKILL_CONTENT" && OOMD_CHANGED=1 || true
+write_if_diff /etc/systemd/system/user.slice.d/50-rg-memory-low.conf "$ANCESTOR_SLICE_LOW_CONTENT" && OOMD_CHANGED=1 || true
+write_if_diff /etc/systemd/system/user-.slice.d/50-rg-memory-low.conf "$ANCESTOR_SLICE_LOW_CONTENT" && OOMD_CHANGED=1 || true
+write_if_diff /etc/systemd/system/user@.service.d/50-rg-memory-low.conf "$ANCESTOR_SERVICE_LOW_CONTENT" && OOMD_CHANGED=1 || true
 write_if_diff /etc/default/earlyoom                            "$EARLYOOM_CONTENT"       && EARLYOOM_CHANGED=1 || true
 write_if_diff /etc/tmpfiles.d/99-rg-thp.conf                   "$THP_TMPFILES_CONTENT"   && THP_CHANGED=1 || true
 if [ "$THP_CHANGED" = "1" ] || ! grep -q '\[madvise\]' /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null; then
@@ -197,6 +234,13 @@ fi
 if [ "$OOMD_CHANGED" = "1" ]; then
     sudo systemctl daemon-reload
     sudo systemctl restart systemd-oomd
+    # Drop-ins apply on next boot. --runtime updates the live cgroups
+    # without writing a second drop-in. A missing user session must not
+    # fail the apply.
+    rg_uid=$(id -u)
+    sudo systemctl set-property --runtime user.slice MemoryLow=infinity || true
+    sudo systemctl set-property --runtime "user-${rg_uid}.slice" MemoryLow=infinity || true
+    sudo systemctl set-property --runtime "user@${rg_uid}.service" MemoryLow=infinity || true
 elif ! systemctl is-active systemd-oomd >/dev/null 2>&1; then
     sudo systemctl start systemd-oomd
 fi

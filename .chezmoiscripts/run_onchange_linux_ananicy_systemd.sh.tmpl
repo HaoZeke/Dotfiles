@@ -18,20 +18,55 @@ if command -v ananicy-cpp >/dev/null 2>&1; then
         sudo systemctl disable --now ananicy.service >/dev/null 2>&1 || true
     fi
 
-    # Prevent ananicy-cpp's default BG_CPUIO rule (cgroup: cpu80) from evicting
-    # node and local tool runtimes out of systemd user agent.slice / campaign.slice.
+    # ananicy-cpp moves a process when the merged rule contains "cgroup"
+    # (BG_CPUIO historically sets cgroup cpu80). The v2 cgroup is created at
+    # /sys/fs/cgroup/<name>, a sibling of user.slice, so the process leaves
+    # agent.slice, browser.slice, and campaign.slice and drops their memory
+    # policy. Rule files are loaded with an unsorted directory walk, so a
+    # 99- name does not reliably beat 00-default. apply_cgroup=false is the
+    # guarantee; the rules below keep nice policy when they win the race and
+    # never name a cgroup. The comm "rust" is the Steam game rule and is left
+    # alone; the toolchain comms are rustc, cargo, and rust-analyzer.
     tmp_types=$(mktemp --suffix=.types)
     tmp_rules=$(mktemp --suffix=.rules)
-    trap 'rm -f -- "$tmp_types" "$tmp_rules"' EXIT
+    tmp_conf=$(mktemp --suffix=.conf)
+    trap 'rm -f -- "$tmp_types" "$tmp_rules" "$tmp_conf" "${tmp_conf}.new"' EXIT
     cat >"$tmp_types" <<'TYPES'
 # Preserve systemd slice cgroup placement while retaining background nice/ionice.
 { "type": "RG_BG_NO_CGROUP", "nice": 19, "ioclass": "idle", "sched": "idle" }
+{ "type": "RG_FG_NO_CGROUP", "nice": -4 }
 TYPES
     cat >"$tmp_rules" <<'RULES'
-# Override 00-default/node.rules so systemd slice accounting is preserved.
+# No cgroup key: slice membership stays with systemd.
 { "name": "node", "type": "RG_BG_NO_CGROUP" }
 { "name": "bun", "type": "RG_BG_NO_CGROUP" }
+{ "name": "python", "type": "RG_BG_NO_CGROUP" }
+{ "name": "python3", "type": "RG_BG_NO_CGROUP" }
+{ "name": "rustc", "type": "RG_BG_NO_CGROUP" }
+{ "name": "cargo", "type": "RG_BG_NO_CGROUP" }
+{ "name": "rust-analyzer", "type": "RG_BG_NO_CGROUP" }
+{ "name": "codex", "type": "RG_BG_NO_CGROUP" }
+{ "name": "smelt", "type": "RG_BG_NO_CGROUP" }
+{ "name": "maki", "type": "RG_BG_NO_CGROUP" }
+{ "name": "jcode", "type": "RG_BG_NO_CGROUP" }
+{ "name": "goose", "type": "RG_BG_NO_CGROUP" }
+{ "name": "rpi", "type": "RG_BG_NO_CGROUP" }
+{ "name": "opencode", "type": "RG_BG_NO_CGROUP" }
+{ "name": "hermes", "type": "RG_BG_NO_CGROUP" }
+{ "name": "claude", "type": "RG_BG_NO_CGROUP" }
+{ "name": "chromium", "type": "RG_FG_NO_CGROUP" }
+{ "name": "vivaldi", "type": "RG_FG_NO_CGROUP" }
+{ "name": "firefox", "type": "RG_FG_NO_CGROUP" }
+{ "name": "chrome", "type": "RG_FG_NO_CGROUP" }
 RULES
+    if sudo test -r /etc/ananicy.d/ananicy.conf; then
+        # dd runs as root so it can read the root-owned file. The mktemp
+        # inode stays owned by this user, so the rewrite below needs no sudo.
+        sudo dd if=/etc/ananicy.d/ananicy.conf of="$tmp_conf" status=none
+    fi
+    grep -v -E '^[[:space:]]*apply_cgroup[[:space:]]*=' "$tmp_conf" >"${tmp_conf}.new" || true
+    mv "${tmp_conf}.new" "$tmp_conf"
+    printf '%s\n' 'apply_cgroup=false' >>"$tmp_conf"
     rules_changed=0
     if ! sudo cmp -s "$tmp_types" /etc/ananicy.d/99-rg-slice-preserve.types 2>/dev/null; then
         sudo install -D -m 0644 -o root -g root \
@@ -41,6 +76,11 @@ RULES
     if ! sudo cmp -s "$tmp_rules" /etc/ananicy.d/99-rg-slice-preserve.rules 2>/dev/null; then
         sudo install -D -m 0644 -o root -g root \
             "$tmp_rules" /etc/ananicy.d/99-rg-slice-preserve.rules
+        rules_changed=1
+    fi
+    if ! sudo cmp -s "$tmp_conf" /etc/ananicy.d/ananicy.conf 2>/dev/null; then
+        sudo install -D -m 0644 -o root -g root \
+            "$tmp_conf" /etc/ananicy.d/ananicy.conf
         rules_changed=1
     fi
     sudo systemctl enable --now ananicy-cpp.service >/dev/null 2>&1 || true

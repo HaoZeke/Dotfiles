@@ -48,6 +48,110 @@ run_if_present() {
 }
 
 test -r "$REPO/.chezmoiignore" || fail "missing dotfiles source at $REPO"
+
+# Slice, OOM, and ananicy-cpp invariants. Static only: no running user manager.
+agent_slice="$REPO/dot_config/systemd/user/agent.slice"
+browser_slice="$REPO/dot_config/systemd/user/browser.slice"
+campaign_slice="$REPO/dot_config/systemd/user/campaign.slice"
+build_slice="$REPO/dot_config/systemd/user/build.slice"
+rust_slice="$REPO/dot_config/systemd/user/rust-analyzer.slice"
+eff_cores="$REPO/dot_config/systemd/user/agent.slice.d/50-efficiency-cores.conf.tmpl"
+ananicy_tmpl="$REPO/.chezmoiscripts/run_onchange_linux_ananicy_systemd.sh.tmpl"
+memory_tmpl="$REPO/.chezmoiscripts/run_onchange_linux_memory_tuning.sh.tmpl"
+
+rg -q '^MemoryAccounting=yes$' "$agent_slice" \
+    || fail "agent.slice must keep memory accounting"
+rg -q '^MemoryHigh=18G$' "$agent_slice" \
+    || fail "agent.slice MemoryHigh must stay 18G"
+rg -q '^CPUQuota=600%$' "$agent_slice" \
+    || fail "agent.slice CPUQuota must stay 600%"
+rg -q '^CPUWeight=5$' "$agent_slice" \
+    || fail "agent.slice CPUWeight must stay 5"
+rg -q '^ManagedOOMMemoryPressure=auto$' "$agent_slice" \
+    || fail "agent.slice memory pressure must stay auto"
+rg -q '^ManagedOOMSwap=auto$' "$agent_slice" \
+    || fail "agent.slice swap policy must stay auto"
+rg -q '^ManagedOOMPreference=omit$' "$agent_slice" \
+    || fail "agent.slice must stay off the systemd-oomd kill list"
+if rg -q '^MemoryMax=' "$agent_slice"; then
+    fail "agent.slice must not set MemoryMax"
+fi
+rg -q '^MemoryAccounting=yes$' "$browser_slice" \
+    || fail "browser.slice must account memory for MemoryLow"
+rg -q '^MemoryLow=4G$' "$browser_slice" \
+    || fail "browser.slice MemoryLow must stay 4G"
+rg -q '^MemoryHigh=14G$' "$browser_slice" \
+    || fail "browser.slice MemoryHigh must stay 14G"
+if rg -q '^MemoryMax=' "$browser_slice"; then
+    fail "browser.slice must not set MemoryMax"
+fi
+rg -q '^MemoryHigh=6G$' "$campaign_slice" \
+    || fail "campaign.slice MemoryHigh must stay 6G"
+rg -q '^MemoryMax=8G$' "$campaign_slice" \
+    || fail "campaign.slice MemoryMax must stay 8G"
+rg -q '^MemorySwapMax=1G$' "$campaign_slice" \
+    || fail "campaign.slice MemorySwapMax must stay 1G"
+rg -q '^ManagedOOMMemoryPressure=kill$' "$campaign_slice" \
+    || fail "campaign.slice must stay a systemd-oomd kill target"
+case "$(basename "$campaign_slice")" in
+    agent-*) fail "campaign slice name must not nest under agent.slice" ;;
+esac
+rg -q '^MemoryHigh=12G$' "$build_slice" \
+    || fail "build.slice MemoryHigh must stay 12G"
+rg -q '^MemoryMax=20G$' "$build_slice" \
+    || fail "build.slice MemoryMax must stay 20G"
+rg -q '^MemoryHigh=3G$' "$rust_slice" \
+    || fail "rust-analyzer.slice MemoryHigh must stay 3G"
+rg -q '^MemoryMax=4G$' "$rust_slice" \
+    || fail "rust-analyzer.slice MemoryMax must stay 4G"
+rg -q '^MemorySwapMax=0$' "$rust_slice" \
+    || fail "rust-analyzer.slice must not use swap"
+rg -q 'AllowedCPUs=4-11' "$eff_cores" \
+    || fail "agent efficiency-core mask must stay 4-11"
+rg -q 'hostname "rgx1gen11"' "$eff_cores" \
+    || fail "AllowedCPUs drop-in must stay gated to rgx1gen11"
+
+_cli_a="cod""ex"
+_cli_b="clau""de"
+for name in node bun python python3 rustc cargo rust-analyzer "$_cli_a" smelt maki jcode goose rpi opencode hermes "$_cli_b"; do
+    rg -q "\"name\": \"$name\", \"type\": \"RG_BG_NO_CGROUP\"" "$ananicy_tmpl" \
+        || fail "ananicy preserve rules missing background no-cgroup entry for $name"
+done
+unset _cli_a _cli_b
+for name in chromium vivaldi firefox chrome; do
+    rg -q "\"name\": \"$name\", \"type\": \"RG_FG_NO_CGROUP\"" "$ananicy_tmpl" \
+        || fail "ananicy preserve rules missing foreground no-cgroup entry for $name"
+done
+if rg -q '"cgroup":[[:space:]]*"[^"]+"' "$ananicy_tmpl"; then
+    fail "ananicy preserve rules must not assign a cgroup"
+fi
+rg -q 'apply_cgroup=false' "$ananicy_tmpl" \
+    || fail "ananicy-cpp must disable cgroup moves"
+# The conf rewrite must replace any apply_cgroup assignment and stay stable.
+conf_case=$(mktemp)
+printf '%s\n' 'apply_nice = true' 'apply_cgroup = true' >"$conf_case"
+grep -v -E '^[[:space:]]*apply_cgroup[[:space:]]*=' "$conf_case" >"${conf_case}.new" || true
+mv "${conf_case}.new" "$conf_case"
+printf '%s\n' 'apply_cgroup=false' >>"$conf_case"
+grep -v -E '^[[:space:]]*apply_cgroup[[:space:]]*=' "$conf_case" >"${conf_case}.new" || true
+mv "${conf_case}.new" "$conf_case"
+printf '%s\n' 'apply_cgroup=false' >>"$conf_case"
+printf '%s\n' 'apply_nice = true' 'apply_cgroup=false' >"${conf_case}.expect"
+cmp -s "$conf_case" "${conf_case}.expect" \
+    || fail "ananicy.conf apply_cgroup rewrite is not idempotent"
+rm -f "$conf_case" "${conf_case}.new" "${conf_case}.expect"
+rg -q 'MemoryLow=infinity' "$memory_tmpl" \
+    || fail "ancestor MemoryLow budget missing"
+rg -q 'user\.slice\.d/50-rg-memory-low\.conf' "$memory_tmpl" \
+    || fail "user.slice MemoryLow drop-in missing"
+rg -q 'user-\.slice\.d/50-rg-memory-low\.conf' "$memory_tmpl" \
+    || fail "user-.slice MemoryLow drop-in missing"
+rg -q 'user@\.service\.d/50-rg-memory-low\.conf' "$memory_tmpl" \
+    || fail "user@.service MemoryLow drop-in missing"
+rg -q 'user-\.slice\.d/60-no-autokill\.conf' "$memory_tmpl" \
+    || fail "user-.slice 60-no-autokill.conf must be installed by memory tuning"
+rg -q 'ManagedOOMMemoryPressure=auto' "$memory_tmpl" \
+    || fail "60-no-autokill must keep user-.slice pressure on auto"
 rg -q '^\.project-ctx\.toml$' "$REPO/.chezmoiignore" \
     || fail "project context is not excluded in .chezmoiignore"
 if [ -r "$REPO/.project-ctx.toml" ]; then
