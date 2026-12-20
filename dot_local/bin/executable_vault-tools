@@ -6,6 +6,43 @@ VT_MANIFEST="${VAULT_TOOLS_MANIFEST:-$VAULT_ROOT/tools/vault-tools/Cargo.toml}"
 VT_INSTALL_ROOT="${VAULT_TOOLS_INSTALL_ROOT:-${XDG_CACHE_HOME:-$HOME/.cache}/vault-tools-install}"
 VT_INSTALL_BIN="$VT_INSTALL_ROOT/bin/vault-tools"
 VT_INSTALL_STAMP="$VT_INSTALL_ROOT/.vault-tools-source.sha256"
+VT_INSTALL_LOCK="$VT_INSTALL_ROOT/.vault-tools-install.lock"
+
+vt_stamp_matches() {
+    [[ -x "$VT_INSTALL_BIN" && -f "$VT_INSTALL_STAMP" && -r "$VT_INSTALL_STAMP" ]] \
+        && [[ "$(cat "$VT_INSTALL_STAMP")" == "$VT_SOURCE_HASH" ]]
+}
+
+vt_local_build_allowed() {
+    case "${VAULT_TOOLS_ALLOW_LOCAL_BUILD:-}" in
+        1) return 0 ;;
+        0) return 1 ;;
+    esac
+    case "$vt_host" in
+        rgx1gen11|rgx1gen11.*|rglat5340|rglat5340.*|rgSURFLat|rgSURFLat.*)
+            return 1
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+}
+
+vt_install_from_source() {
+    if vt_stamp_matches; then
+        return 0
+    fi
+    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/vault-tools-target}"
+    cargo install --path "$VT_SOURCE_DIR" --root "$VT_INSTALL_ROOT" --locked --force 9>&-
+    if [[ ! -x "$VT_INSTALL_BIN" ]]; then
+        printf 'vault-tools install did not create executable: %s\n' "$VT_INSTALL_BIN" >&2
+        return 127
+    fi
+    local tmp_stamp
+    tmp_stamp="$(mktemp "$VT_INSTALL_ROOT/.vault-tools-source.sha256.XXXXXX")"
+    printf '%s\n' "$VT_SOURCE_HASH" > "$tmp_stamp"
+    mv -f "$tmp_stamp" "$VT_INSTALL_STAMP"
+}
 
 if [[ -n "${VAULT_TOOLS_BIN:-}" ]]; then
     if [[ ! -x "$VAULT_TOOLS_BIN" ]]; then
@@ -24,10 +61,6 @@ for vt_bin in \
 done
 
 if [[ -r "$VT_MANIFEST" ]]; then
-    if ! command -v cargo >/dev/null 2>&1; then
-        printf 'vault-tools source exists, but cargo is not available: %s\n' "$VT_MANIFEST" >&2
-        exit 127
-    fi
     VT_SOURCE_DIR="$(cd -- "$(dirname -- "$VT_MANIFEST")" && pwd)"
     VT_SOURCE_HASH=$(
         {
@@ -35,19 +68,37 @@ if [[ -r "$VT_MANIFEST" ]]; then
             if [[ -d "$VT_SOURCE_DIR/src" ]]; then
                 find "$VT_SOURCE_DIR/src" -type f -print0
             fi
-        } | sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}'
+        } | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}'
     )
-    if [[ -x "$VT_INSTALL_BIN" && -r "$VT_INSTALL_STAMP" ]] \
-       && [[ "$(cat "$VT_INSTALL_STAMP")" == "$VT_SOURCE_HASH" ]]; then
+    if vt_stamp_matches; then
         exec "$VT_INSTALL_BIN" --root "$VAULT_ROOT" "$@"
     fi
-    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/vault-tools-target}"
-    cargo install --path "$VT_SOURCE_DIR" --root "$VT_INSTALL_ROOT" --locked --force
-    if [[ ! -x "$VT_INSTALL_BIN" ]]; then
-        printf 'vault-tools install did not create executable: %s\n' "$VT_INSTALL_BIN" >&2
+
+    vt_host="${VAULT_TOOLS_HOST:-$(hostname -s 2>/dev/null || uname -n)}"
+    if ! vt_local_build_allowed; then
+        if [[ -x "$VT_INSTALL_BIN" ]]; then
+            printf 'vault-tools: local cargo build disabled on %s (source hash mismatch or missing stamp); using %s -- rebuild on rg.terra under Slurm (srun/sbatch) and copy to %s, or set VAULT_TOOLS_BIN / VAULT_TOOLS_ALLOW_LOCAL_BUILD=1.\n' \
+                "$vt_host" "$VT_INSTALL_BIN" "$VT_INSTALL_BIN" >&2
+            exec "$VT_INSTALL_BIN" --root "$VAULT_ROOT" "$@"
+        fi
+        printf 'vault-tools: local cargo build disabled on %s and %s is missing; build on rg.terra under Slurm (srun/sbatch) and install into %s, or set VAULT_TOOLS_BIN.\n' \
+            "$vt_host" "$VT_INSTALL_BIN" "$VT_INSTALL_BIN" >&2
         exit 127
     fi
-    printf '%s\n' "$VT_SOURCE_HASH" > "$VT_INSTALL_STAMP"
+
+    if ! command -v cargo >/dev/null 2>&1; then
+        printf 'vault-tools source exists, but cargo is not available: %s\n' "$VT_MANIFEST" >&2
+        exit 127
+    fi
+    mkdir -p "$VT_INSTALL_ROOT"
+    if command -v flock >/dev/null 2>&1; then
+        (
+            flock 9
+            vt_install_from_source
+        ) 9>"$VT_INSTALL_LOCK"
+    else
+        vt_install_from_source
+    fi
     exec "$VT_INSTALL_BIN" --root "$VAULT_ROOT" "$@"
 fi
 

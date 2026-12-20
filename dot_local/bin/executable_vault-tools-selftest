@@ -6,7 +6,11 @@ set -euo pipefail
 SCRIPT="${1:-}"
 if [ -z "$SCRIPT" ]; then
     here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-    SCRIPT="$here/executable_vault-tools"
+    if [ -r "$here/executable_vault-tools" ]; then
+        SCRIPT="$here/executable_vault-tools"
+    else
+        SCRIPT="$here/vault-tools"
+    fi
 fi
 
 fail() {
@@ -23,13 +27,20 @@ fake_bin="$tmp_home/bin"
 fake_vault="$tmp_home/Git/Gitlab/obsidian-notes"
 fake_manifest="$fake_vault/tools/vault-tools/Cargo.toml"
 fake_source="$(dirname "$fake_manifest")"
-mkdir -p "$fake_bin" "$fake_source"
+mkdir -p "$fake_bin" "$fake_source/src"
 printf '[package]\nname = "vault-tools"\n' > "$fake_manifest"
+printf 'pub const A_UPPER: u8 = 1;\n' > "$fake_source/src/A.rs"
+printf 'pub const A_LOWER: u8 = 2;\n' > "$fake_source/src/a.rs"
+printf 'pub const A_UNDERSCORE: u8 = 3;\n' > "$fake_source/src/a_b.rs"
+printf 'pub const A_DASH: u8 = 4;\n' > "$fake_source/src/a-c.rs"
 
 cat > "$fake_bin/cargo" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [ -n "${RG_VAULT_TOOLS_CARGO_SLEEP:-}" ]; then
+    sleep "$RG_VAULT_TOOLS_CARGO_SLEEP"
+fi
 printf '%s\n' "$*" > "$RG_VAULT_TOOLS_ARG_LOG"
 printf 'cargo\n' >> "$RG_VAULT_TOOLS_CALL_LOG"
 printf '%s\n' "${CARGO_TARGET_DIR:-}" > "$RG_VAULT_TOOLS_TARGET_LOG"
@@ -51,18 +62,34 @@ arg_log="$tmp_home/args"
 call_log="$tmp_home/calls"
 target_log="$tmp_home/target"
 exec_log="$tmp_home/exec"
+stderr_log="$tmp_home/stderr"
 install_root="$tmp_home/cache/vault-tools-install"
-HOME="$tmp_home" \
-PATH="$fake_bin:$PATH" \
-VAULT_ROOT="$fake_vault" \
-XDG_CACHE_HOME="$tmp_home/cache" \
-VAULT_TOOLS_INSTALL_ROOT="$install_root" \
-RG_VAULT_TOOLS_ARG_LOG="$arg_log" \
-RG_VAULT_TOOLS_CALL_LOG="$call_log" \
-RG_VAULT_TOOLS_TARGET_LOG="$target_log" \
-RG_VAULT_TOOLS_EXEC_LOG="$exec_log" \
-RG_VAULT_TOOLS_INSTALL_ROOT="$install_root" \
-    bash "$SCRIPT" issue list --project chezmoi
+
+run_wrapper() {
+    HOME="$tmp_home" \
+    PATH="$fake_bin:$PATH" \
+    VAULT_ROOT="$fake_vault" \
+    XDG_CACHE_HOME="$tmp_home/cache" \
+    VAULT_TOOLS_INSTALL_ROOT="$install_root" \
+    RG_VAULT_TOOLS_ARG_LOG="$arg_log" \
+    RG_VAULT_TOOLS_CALL_LOG="$call_log" \
+    RG_VAULT_TOOLS_TARGET_LOG="$target_log" \
+    RG_VAULT_TOOLS_EXEC_LOG="$exec_log" \
+    RG_VAULT_TOOLS_INSTALL_ROOT="$install_root" \
+        bash "$SCRIPT" "$@"
+}
+
+cargo_call_count() {
+    if [ -f "$call_log" ]; then
+        wc -l < "$call_log" | tr -d ' '
+    else
+        printf '0\n'
+    fi
+}
+
+# 1. Builder host builds once under en_US.UTF-8.
+LC_ALL=en_US.UTF-8 VAULT_TOOLS_HOST=rg.terra VAULT_TOOLS_ALLOW_LOCAL_BUILD='' \
+    run_wrapper issue list --project chezmoi 2>"$stderr_log"
 
 expected="install --path $fake_source --root $install_root --locked --force"
 actual=$(cat "$arg_log")
@@ -77,43 +104,144 @@ expected_exec="--root $fake_vault issue list --project chezmoi"
 actual_exec=$(cat "$exec_log")
 [ "$actual_exec" = "$expected_exec" ] || fail "expected exec '$expected_exec', got '$actual_exec'"
 
-HOME="$tmp_home" \
-PATH="$fake_bin:$PATH" \
-VAULT_ROOT="$fake_vault" \
-XDG_CACHE_HOME="$tmp_home/cache" \
-VAULT_TOOLS_INSTALL_ROOT="$install_root" \
-RG_VAULT_TOOLS_ARG_LOG="$arg_log" \
-RG_VAULT_TOOLS_CALL_LOG="$call_log" \
-RG_VAULT_TOOLS_TARGET_LOG="$target_log" \
-RG_VAULT_TOOLS_EXEC_LOG="$exec_log" \
-RG_VAULT_TOOLS_INSTALL_ROOT="$install_root" \
-    bash "$SCRIPT" issue ready --project chezmoi
+# 2. Locale invariance: switching from en_US.UTF-8 to C hits the stamp cache (still 1 cargo call).
+LC_ALL=C VAULT_TOOLS_HOST=rg.terra VAULT_TOOLS_ALLOW_LOCAL_BUILD='' \
+    run_wrapper issue ready --project chezmoi 2>"$stderr_log"
 
-cargo_calls=$(wc -l < "$call_log")
-[ "$cargo_calls" = "1" ] || fail "expected cargo to run once, got $cargo_calls calls"
+cargo_calls=$(cargo_call_count)
+[ "$cargo_calls" = "1" ] || fail "expected locale-invariant cache hit (1 cargo call), got $cargo_calls calls"
 
 expected_exec="--root $fake_vault issue ready --project chezmoi"
 actual_exec=$(cat "$exec_log")
 [ "$actual_exec" = "$expected_exec" ] || fail "expected cached exec '$expected_exec', got '$actual_exec'"
 
-printf '\n[dependencies]\n' >> "$fake_manifest"
-HOME="$tmp_home" \
-PATH="$fake_bin:$PATH" \
-VAULT_ROOT="$fake_vault" \
-XDG_CACHE_HOME="$tmp_home/cache" \
-VAULT_TOOLS_INSTALL_ROOT="$install_root" \
-RG_VAULT_TOOLS_ARG_LOG="$arg_log" \
-RG_VAULT_TOOLS_CALL_LOG="$call_log" \
-RG_VAULT_TOOLS_TARGET_LOG="$target_log" \
-RG_VAULT_TOOLS_EXEC_LOG="$exec_log" \
-RG_VAULT_TOOLS_INSTALL_ROOT="$install_root" \
-    bash "$SCRIPT" issue list --project chezmoi
+# 3. Non-builder host with matching stamp runs quietly with zero cargo calls.
+LC_ALL=C VAULT_TOOLS_HOST=rgx1gen11 VAULT_TOOLS_ALLOW_LOCAL_BUILD='' \
+    run_wrapper issue list --project chezmoi 2>"$stderr_log"
 
-cargo_calls=$(wc -l < "$call_log")
+cargo_calls=$(cargo_call_count)
+[ "$cargo_calls" = "1" ] || fail "expected fresh laptop run to make 0 extra cargo calls, got $cargo_calls"
+[ ! -s "$stderr_log" ] || fail "expected no stderr on fresh laptop run, got: $(cat "$stderr_log")"
+
+# 4. Source change on builder host rebuilds once.
+printf '\n[dependencies]\n' >> "$fake_manifest"
+LC_ALL=C VAULT_TOOLS_HOST=rg.terra VAULT_TOOLS_ALLOW_LOCAL_BUILD='' \
+    run_wrapper issue list --project chezmoi 2>"$stderr_log"
+
+cargo_calls=$(cargo_call_count)
 [ "$cargo_calls" = "2" ] || fail "expected source change to reinstall once, got $cargo_calls cargo calls"
 
 expected_exec="--root $fake_vault issue list --project chezmoi"
 actual_exec=$(cat "$exec_log")
 [ "$actual_exec" = "$expected_exec" ] || fail "expected refreshed exec '$expected_exec', got '$actual_exec'"
+
+# 5. Non-builder hosts (rgx1gen11, rglat5340, rgSURFLat) with stale binary:
+#    zero extra cargo calls, one-line warning naming host + rg.terra/Slurm, still execs existing binary.
+printf '# stale source edit\n' >> "$fake_manifest"
+for blocked_host in rgx1gen11 rglat5340 rgSURFLat; do
+    : > "$exec_log"
+    LC_ALL=C VAULT_TOOLS_HOST="$blocked_host" VAULT_TOOLS_ALLOW_LOCAL_BUILD='' \
+        run_wrapper issue show "$blocked_host" 2>"$stderr_log"
+
+    cargo_calls=$(cargo_call_count)
+    [ "$cargo_calls" = "2" ] || fail "expected $blocked_host with stale binary to skip cargo, got $cargo_calls calls"
+
+    expected_exec="--root $fake_vault issue show $blocked_host"
+    actual_exec=$(cat "$exec_log")
+    [ "$actual_exec" = "$expected_exec" ] || fail "expected stale $blocked_host exec '$expected_exec', got '$actual_exec'"
+
+    warn_lines=$(wc -l < "$stderr_log" | tr -d ' ')
+    [ "$warn_lines" = "1" ] || fail "expected 1 warning line on $blocked_host, got $warn_lines: $(cat "$stderr_log")"
+    grep -q "$blocked_host" "$stderr_log" || fail "expected host '$blocked_host' in stderr: $(cat "$stderr_log")"
+    grep -q 'rg\.terra' "$stderr_log" || fail "expected rg.terra guidance in stderr: $(cat "$stderr_log")"
+    grep -q 'Slurm' "$stderr_log" || fail "expected Slurm guidance in stderr: $(cat "$stderr_log")"
+done
+
+# 6. VAULT_TOOLS_ALLOW_LOCAL_BUILD=0 disables local build even on builder host.
+: > "$exec_log"
+LC_ALL=C VAULT_TOOLS_HOST=rg.terra VAULT_TOOLS_ALLOW_LOCAL_BUILD=0 \
+    run_wrapper issue ready --project chezmoi 2>"$stderr_log"
+
+cargo_calls=$(cargo_call_count)
+[ "$cargo_calls" = "2" ] || fail "expected VAULT_TOOLS_ALLOW_LOCAL_BUILD=0 to block cargo, got $cargo_calls calls"
+grep -q 'rg\.terra' "$stderr_log" || fail "expected warning when VAULT_TOOLS_ALLOW_LOCAL_BUILD=0: $(cat "$stderr_log")"
+
+# 7. VAULT_TOOLS_ALLOW_LOCAL_BUILD=1 overrides non-builder host block and rebuilds once.
+LC_ALL=C VAULT_TOOLS_HOST=rgx1gen11 VAULT_TOOLS_ALLOW_LOCAL_BUILD=1 \
+    run_wrapper issue list --project chezmoi 2>"$stderr_log"
+
+cargo_calls=$(cargo_call_count)
+[ "$cargo_calls" = "3" ] || fail "expected VAULT_TOOLS_ALLOW_LOCAL_BUILD=1 to allow rebuild (3 calls), got $cargo_calls"
+
+# 8. Non-builder host with missing binary: exits 127, zero cargo calls, prints rg.terra Slurm instructions.
+missing_root="$tmp_home/cache/vault-tools-missing"
+set +e
+HOME="$tmp_home" \
+PATH="$fake_bin:$PATH" \
+VAULT_ROOT="$fake_vault" \
+XDG_CACHE_HOME="$tmp_home/cache" \
+VAULT_TOOLS_INSTALL_ROOT="$missing_root" \
+VAULT_TOOLS_HOST=rgx1gen11 \
+VAULT_TOOLS_ALLOW_LOCAL_BUILD='' \
+RG_VAULT_TOOLS_ARG_LOG="$arg_log" \
+RG_VAULT_TOOLS_CALL_LOG="$call_log" \
+RG_VAULT_TOOLS_TARGET_LOG="$target_log" \
+RG_VAULT_TOOLS_EXEC_LOG="$exec_log" \
+RG_VAULT_TOOLS_INSTALL_ROOT="$missing_root" \
+    bash "$SCRIPT" issue list --project chezmoi 2>"$stderr_log"
+rc=$?
+set -e
+
+[ "$rc" = "127" ] || fail "expected exit 127 when binary missing on non-builder host, got $rc"
+cargo_calls=$(cargo_call_count)
+[ "$cargo_calls" = "3" ] || fail "expected 0 cargo calls when binary missing on rgx1gen11, got $cargo_calls"
+grep -q 'rg\.terra' "$stderr_log" || fail "expected rg.terra instructions on missing binary: $(cat "$stderr_log")"
+grep -q 'Slurm' "$stderr_log" || fail "expected Slurm instructions on missing binary: $(cat "$stderr_log")"
+
+# 9. Parallel builder invocations serialize with flock and run cargo only once.
+if command -v flock >/dev/null 2>&1; then
+    parallel_root="$tmp_home/cache/vault-tools-parallel"
+    parallel_calls="$tmp_home/calls-parallel"
+    exec_log_a="$tmp_home/exec-a"
+    exec_log_b="$tmp_home/exec-b"
+    HOME="$tmp_home" \
+    PATH="$fake_bin:$PATH" \
+    VAULT_ROOT="$fake_vault" \
+    XDG_CACHE_HOME="$tmp_home/cache" \
+    VAULT_TOOLS_INSTALL_ROOT="$parallel_root" \
+    VAULT_TOOLS_HOST=rg.terra \
+    VAULT_TOOLS_ALLOW_LOCAL_BUILD='' \
+    RG_VAULT_TOOLS_CARGO_SLEEP=0.2 \
+    RG_VAULT_TOOLS_ARG_LOG="$arg_log" \
+    RG_VAULT_TOOLS_CALL_LOG="$parallel_calls" \
+    RG_VAULT_TOOLS_TARGET_LOG="$target_log" \
+    RG_VAULT_TOOLS_EXEC_LOG="$exec_log_a" \
+    RG_VAULT_TOOLS_INSTALL_ROOT="$parallel_root" \
+        bash "$SCRIPT" issue list --project a &
+    pid_a=$!
+    HOME="$tmp_home" \
+    PATH="$fake_bin:$PATH" \
+    VAULT_ROOT="$fake_vault" \
+    XDG_CACHE_HOME="$tmp_home/cache" \
+    VAULT_TOOLS_INSTALL_ROOT="$parallel_root" \
+    VAULT_TOOLS_HOST=rg.terra \
+    VAULT_TOOLS_ALLOW_LOCAL_BUILD='' \
+    RG_VAULT_TOOLS_CARGO_SLEEP=0.2 \
+    RG_VAULT_TOOLS_ARG_LOG="$arg_log" \
+    RG_VAULT_TOOLS_CALL_LOG="$parallel_calls" \
+    RG_VAULT_TOOLS_TARGET_LOG="$target_log" \
+    RG_VAULT_TOOLS_EXEC_LOG="$exec_log_b" \
+    RG_VAULT_TOOLS_INSTALL_ROOT="$parallel_root" \
+        bash "$SCRIPT" issue list --project b &
+    pid_b=$!
+    wait "$pid_a"
+    wait "$pid_b"
+    p_calls=$(wc -l < "$parallel_calls" | tr -d ' ')
+    [ "$p_calls" = "1" ] || fail "expected parallel builder runs to serialize to 1 cargo call, got $p_calls"
+    [ "$(cat "$exec_log_a")" = "--root $fake_vault issue list --project a" ] \
+        || fail "unexpected parallel exec a: $(cat "$exec_log_a")"
+    [ "$(cat "$exec_log_b")" = "--root $fake_vault issue list --project b" ] \
+        || fail "unexpected parallel exec b: $(cat "$exec_log_b")"
+fi
 
 printf 'ok\n'
