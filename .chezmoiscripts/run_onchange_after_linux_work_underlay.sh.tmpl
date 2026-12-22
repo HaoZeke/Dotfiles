@@ -171,6 +171,11 @@ StartLimitIntervalSec=0
 
 [Service]
 NetworkNamespacePath=/run/netns/livingston
+# /etc/resolv.conf links into this directory. A private one keeps the file
+# below in place: mounted over the machine's own, the kernel drops it as soon
+# as systemd-resolved replaces that, for example for a new search domain.
+TemporaryFileSystem=/run/systemd/resolve:ro
+BindReadOnlyPaths=/etc/netns/livingston/resolv.conf:/run/systemd/resolve/stub-resolv.conf
 BindReadOnlyPaths=/etc/netns/livingston/resolv.conf:/etc/resolv.conf
 BindReadOnlyPaths=/etc/netns/livingston/nsswitch.conf:/etc/nsswitch.conf
 RestartSec=5
@@ -214,9 +219,12 @@ sudo install -D -m 0644 -o root -g root "$work/nsguard-refresh.service" /etc/sys
 for unit in rg-work-socks.socket rg-work-socks.service rg-work-http.socket rg-work-http.service; do
     sudo install -D -m 0644 -o root -g root "$work/$unit" "/etc/systemd/system/$unit"
 done
+# Only a daemon that still runs on the host has to stop here. Any other change
+# of its settings counts from its next start.
+nsdropin=/etc/systemd/system/tailscaled.service.d/50-rg-work-netns.conf
 moved=1
-sudo cmp -s "$work/nsdropin" /etc/systemd/system/tailscaled.service.d/50-rg-work-netns.conf || moved=0
-sudo install -D -m 0644 -o root -g root "$work/nsdropin" /etc/systemd/system/tailscaled.service.d/50-rg-work-netns.conf
+grep -qsx 'NetworkNamespacePath=/run/netns/livingston' "$nsdropin" || moved=0
+sudo install -D -m 0644 -o root -g root "$work/nsdropin" "$nsdropin"
 sudo systemctl daemon-reload
 sudo systemctl enable --now rg-work-netns-guard.service rg-work-netns-guard.path
 sudo systemctl reload rg-work-netns-guard.service
