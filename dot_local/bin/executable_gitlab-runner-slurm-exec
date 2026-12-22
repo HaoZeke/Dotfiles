@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Minimal GitLab Runner custom executor (run_exec): runs every CI stage inside
+# a bounded Slurm allocation (cgroup v2 CPU/RAM/swap/device caps).
+set -euo pipefail
+
+script="${1:?missing script path}"
+stage="${2:-unknown}"
+
+export SLURM_CONF="${SLURM_CONF:-/etc/slurm-llnl/slurm.conf}"
+export PATH="$HOME/.local/bin:$HOME/.pixi/bin:$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
+export TMPDIR="/var/lib/builds/tmp"
+export PIXI_CACHE_DIR="/var/lib/builds/gitlab-runner/pixi-cache"
+export SCCACHE_DIR="/var/cache/sccache"
+export SCCACHE_CACHE_SIZE="50G"
+export SCCACHE_IDLE_TIMEOUT="0"
+export RUSTC_WRAPPER="sccache"
+mkdir -p "$TMPDIR" "$PIXI_CACHE_DIR"
+
+partition="cpu"
+ci_job="${CUSTOM_ENV_CI_JOB_NAME:-ci}"
+ci_id="${CUSTOM_ENV_CI_JOB_ID:-0}"
+safe_job="$(printf %s "${ci_job}" | tr -cd A-Za-z0-9._-)"
+job_name="gl-${safe_job:0:20}-${ci_id}"
+
+measure=()
+case "$stage" in
+  step_script|build_script)
+    # The job log ends with the memory the stage used, for the next --mem.
+    if command -v rg-job-peak >/dev/null; then measure=(rg-job-peak); fi
+    case "$ci_job" in
+      validate)
+        cpus="${CUSTOM_ENV_SLURM_CPUS:-4}"
+        mem="${CUSTOM_ENV_SLURM_MEM:-8G}"
+        time_limit="${CUSTOM_ENV_SLURM_TIME:-01:00:00}"
+        ;;
+      *)
+        # The full page build peaks at 3.8 GiB. A larger request only keeps
+        # other jobs waiting: all jobs on this host share 22 GiB.
+        cpus="${CUSTOM_ENV_SLURM_CPUS:-4}"
+        mem="${CUSTOM_ENV_SLURM_MEM:-5G}"
+        time_limit="${CUSTOM_ENV_SLURM_TIME:-02:30:00}"
+        ;;
+    esac
+    # Clamp CPUs to 1..8 so CI never starves interactive/HPC work on Terra.
+    if ! [[ "$cpus" =~ ^[0-9]+$ ]] || (( cpus < 1 )); then cpus=4; fi
+    if (( cpus > 8 )); then cpus=8; fi
+    ;;
+  *)
+    cpus=2
+    mem="2G"
+    time_limit="00:20:00"
+    ;;
+esac
+
+export CARGO_BUILD_JOBS="$cpus"
+
+/usr/bin/srun \
+  --job-name="$job_name" \
+  --partition="$partition" \
+  --cpus-per-task="$cpus" \
+  --mem="$mem" \
+  --time="$time_limit" \
+  -- "${measure[@]}" /usr/bin/bash "$script" </dev/null &
+child=$!
+
+trap 'kill -TERM "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; exit 143' TERM INT
+
+set +e
+wait "$child"
+rc=$?
+set -e
+
+if (( rc != 0 )); then
+  case "$stage" in
+    prepare_script|get_sources|restore_cache|download_artifacts)
+      exit "${SYSTEM_FAILURE_EXIT_CODE:-2}"
+      ;;
+    *)
+      exit "${BUILD_FAILURE_EXIT_CODE:-1}"
+      ;;
+  esac
+fi
