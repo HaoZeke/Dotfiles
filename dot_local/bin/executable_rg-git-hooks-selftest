@@ -54,14 +54,35 @@ Details: https://app.devin.ai/sessions/0123456789abcdef
 https://jules.google.com/task/1234567890
 https://cursor.com/agents/bc-0123
 AI-Assisted: yes
-Agent-Model: any'
+Agent-Model: any
+Generated with AI'
 stay='Session: handle the empty list
 The session id: 12 bytes, not 16.
 Chat: internationalization
 Discussion-thread: https://lore.example.org/git/20261101120000.1234@example.org/
 See https://docs.example.org/code/session for the format.
 Traeger and Hellmann sent the numbers from vortex.ai.
-Built with OMP_NUM_THREADS=4'
+Built with OMP_NUM_THREADS=4
+The value is overwritten by an AI agent.'
+# The first of the names that people carry too, taken from the hook: alone it is
+# an agent, within a person's name or address it is not.
+# shellcheck source=/dev/null disable=SC2154
+first="$(. "$shared/commit-msg" && printf %s "$agent_first")"
+gone="$gone
+Co-authored-by: ${first^} <any@example.org>
+Co-authored-by:${first^} <any@example.org>
+Assisted-by: ${first^}
+Written by ${first^}."
+stay="$stay
+Written by Jean-${first^} Martin.
+Co-authored-by: Jean ${first^} Martin <jm@example.org>
+Co-authored-by: ${first^} Martin <${first}@example.org>
+Co-authored-by: Martin ${first^} <martin@example.org>
+Co-authored-by: Mori <${first}.rc@example.org>
+Reviewed-by: Axel Lowkamp <lowkamp@example.org>
+Reviewed-by: Jules <jules@example.org>
+Tested-by: Jan Raider <raider@example.org>
+Tested-by: Ada <ada@gemini.edu>"
 fail=0
 ok() { printf 'ok   %s\n' "$1"; }
 bad() { printf 'FAIL %s\n' "$1" >&2; fail=1; }
@@ -136,7 +157,19 @@ $line" 2>/dev/null
     clean "commit with the hooks skipped" four
     edit "+$line" && GIT_EDITOR="sed -i '1i five\n\n$line'" "${git[@]}" commit -q 2>/dev/null
     clean "commit in the editor, with the diff below" five
-    refused "a trailer inside the subject" "${git[@]}" commit --allow-empty -m "six\\n\\n$line"
+    edit 6 && "${git[@]}" commit -q -m "✨ Add six" -m "$line" 2>/dev/null
+    clean "commit with an emoji in the subject" "✨ Add six"
+    "${git[@]}" commit -q --allow-empty -m "six\\n\\n$line" 2>/dev/null
+    clean "a trailer inside the subject" six
+    "${git[@]}" commit -q --allow-empty -m "docs: a page written by a language model" -m "$human" 2>/dev/null
+    clean "a credit in the subject" "docs: a page"
+    keeps "a human co-author below it" "$human"
+    "${git[@]}" commit -q --allow-empty -m "Written by a language model" -m "six again" 2>/dev/null
+    clean "a subject that is nothing else" "six again"
+    "${git[@]}" commit -q --allow-empty -m six -m "a line\\n\\n$line" -m "${line/ngu/n$'\u200b'gu}" 2>/dev/null
+    clean "a trailer inside a line, and a name split by an invisible character" six
+    keeps "the text before it" "a line"
+    if grep -q 'credit\|<lm@' <<<"$(raw log -1 --format=%B)"; then bad "$kind: nothing else is left"; else ok "$kind: nothing else is left"; fi
 
     raw commit -q --allow-empty -m seven -m "$line"
     "${git[@]}" commit -q --amend --no-edit --allow-empty 2>/dev/null
@@ -173,6 +206,8 @@ $line" 2>/dev/null
     raw commit -q --allow-empty -m "twelve" --author "${line#*: }"
     refused "push of a commit with an agent as author" "${git[@]}" push origin main
     raw reset -q --hard HEAD~1
+    raw commit -q --allow-empty -m "twelve" --author "Martin ${first^} <${first}@example.org>"
+    passes "push of a commit by a person with such a name" "${git[@]}" push -q origin main
     raw commit -q --allow-empty -m "thirteen" --author "dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>"
     passes "push of a version bump by a bot" "${git[@]}" push -q origin main
     raw tag -a -m "v1" -m "$line" v1

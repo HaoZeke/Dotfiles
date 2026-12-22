@@ -6,8 +6,8 @@
 # line, a `Co-authored-by:` or `Generated with` line inside `-m`, a footer in
 # an edited message. All of them are in the message file by the time this hook
 # runs. The hook removes those lines and says so on stderr, so the commit lands
-# as the person's own and the harness sees what was taken out. A human
-# co-author never matches: only the agent identities below do.
+# as the person's own and the harness sees what was taken out. A person stays,
+# also one whose name or address holds the name of an agent.
 #
 # Three hooks beside this file source it for the same definitions.
 # prepare-commit-msg also runs when the hooks are skipped, and in a rebase or a
@@ -20,12 +20,15 @@
 
 set -u
 
-# Agent identities as they appear in attribution lines. A word that is also
-# an ordinary word or a name is bound to its trailer form: `cursor` is a word
-# in editor code, `devin` and `jules` are first names, `amp`, `omp`, `cline`
-# and `roo` sit inside other words. One line: the git shim reads it from here.
+# Agent identities as they appear in attribution lines. The first brackets hold
+# names that people carry too, or that end a surname: those count only where
+# they stand alone. The rest counts anywhere in a credit, so each word has the
+# boundary that keeps it out of a name or an address. One line: the git shim
+# reads it from here.
 # shellcheck disable=SC2034
-agent_ident='cursoragent|cursor\.com|cursor\[bot\]|cursor <|cursor agent|cursor ai|cursor composer|composer[- ][0-9]|noreply@anthropic\.com|claude|anthropic|(opus|sonnet|haiku)[- ][0-9]|copilot|codex|openai|chatgpt|gemini|google-labs|jules\[bot\]|jules <|jules\.google|grok|xai\.com|(^|[^a-z0-9])[xz]\.ai([^a-z]|$)|devin-ai|devin ai|devin\.ai|aider|windsurf|codeium|cascade <|gpt-|gpt[0-9]|opencode|ampcode|amp <|sourcegraph|kiro\.dev|kiro <|amazon q|amazonq|q developer|codewhisperer|tabnine|qwen|deepseek|mistral|codestral|llama|kimi|moonshot|chatglm|glm-[0-9]|zhipu|minimax-|minimax <|minimaxi|muse[- ](spark|ember|wonder)|hermes-agent|hermes agent|nousresearch|(^|[^a-z])omp( <|\]|[[:space:]]*$)|oh-my-pi|cline <|cline\.bot|roo code|roo-code|roocode|kilo code|kilocode|continue\.dev|charm\.land|replit|lovable|bolt\.new|v0\.dev|zed ai|zed agent|goose <|block-goose|swe-agent|openhands|all-hands|factory-droid|droid <|augment code|augmentcode|warp agent|trae <|trae ai|trae\.ai|junie|(ai|coding)[- ](assistant|agent)|\[bot\]@users\.noreply|language model|(^|[^a-z])llms?([^a-z]|$)'
+agent_ident='cursoragent|cursor\.com|(claude|cursor|amp|cline|cascade|goose|droid|trae|kiro|junie|kimi|mistral|minimax|omp|crush|ai)\[bot\]|(^|[^a-z])(agent|assistant|bot|build|claude|codex|gpt|no-?reply|support)[^ @<]*@([a-z0-9-]+\.)*(anthropic|openai|x|xai|z)\.(ai|com)|(^|[^@.a-z])(anthropic|openai|sourcegraph|xai\.com)|chat\.openai|claude[-_: ]*(agent|ai|and|api|assistant|bot|cli|code|cowork|desktop|fable|flow|haiku|instant|model|mythos|opus|sonnet)([^a-z]|$)|claude([-_: ]+v?[0-9]|[0-9]([-. ]|$)| [a-z]+ [0-9])|(^|[^<@a-z])claude\.(ai|com)|(^|[^a-z])(opus|sonnet|haiku)[- ][3-9]|cursor (agent|ai|bot|cloud|composer)([^a-z]|$)|composer[- ][0-9]|copilot|codex|chatgpt|(^|[^a-z])gpt(-| ?[0-9])|(^|[^a-z])gemini([^a-z.]|\.([^e]|$)|$)|google-labs|jules@google|jules\.google|grok|(^|[^a-z0-9@])[xz]\.ai([^a-z]|$)|devin[- ]ai([^a-z]|$)|devin\.ai|(^|[^a-z])aider([^a-z]|$)|windsurf|codeium|opencode|ampcode|kiro\.dev|amazon q([^a-z]|$)|amazonq|(^|[^a-z])q developer|codewhisperer|tabnine|qwen|deepseek|codestral|devstral|(^|[^@.a-z])mistral[. -](ai|code|large|medium|small|vibe)([^a-z]|$)|meta-llama|(^|[^a-z])(o|code)?llama([^a-z.]|\.([^c]|$)|$)|kimi[- ]?(k[0-9]|(ai|cli|code)([^a-z]|$))|kimi\.(ai|com)|moonshot|chatglm|glm-[0-9]|zhipu|minimax[- ](m[0-9]|(agent|ai|text)([^a-z]|$))|minimaxi|muse[- ](spark|ember|wonder)|hermes[- ]agent|nousresearch|oh-my-pi|cline\.bot|(^|[^a-z])roo[- ]?code|kilo[- ]?code|continue\.dev|replit|lovable|bolt\.new|v0\.dev|(^|[^a-z])zed (ai|agent)([^a-z]|$)|block-goose|swe-agent|openhands|all-hands|factory[- ]droid|augment ?code|warp agent|trae[. -]ai([^a-z]|$)|(^|[^a-z])(ai|coding)[- ](assistant|agent)|\[bot\]@users\.noreply|language model|(^|[^a-z_])llms?([^a-z_.]|\.([^a-z]|$)|$)'
+agent_names="${agent_ident#*(}" && agent_names="${agent_names%%)*}"
+agent_first="${agent_names%%|*}"
 
 # The person these hooks speak for, beside the configured address.
 # shellcheck disable=SC2034
@@ -36,22 +39,34 @@ own_ident='rohit goswami|haozeke|rgoswami'
 # line that says the commit was generated, assisted or written by one. A
 # trailer key may carry leading blanks: git folds an indented line into the
 # trailer before it.
+ws='[[:space:]]'
 trailer_keys='co-?authored-by|co-?author|authored-by|generated-(by|with)|assisted-by|helped-by|signed-off-by|reviewed-by|suggested-by|reported-by|tested-by|acked-by|committed-by|written-by|created-by|made-(by|with)|built-with|powered-by'
 agent_keys='(ai|llm)-(assisted|generated|authored|written|model|tool|assistant)(-(by|with))?|agent-(session|model|name|id)'
-session='([a-z0-9]+[- ])*(session|thread|conversation|transcript|chat)([- ](id|url|link))?[[:space:]]*:[[:space:]]*[a-z_-]*[0-9][^[:space:]:/]{11,}[[:space:]]*$'
-session_link="https?://[^[:space:]/]*(${agent_ident})[^[:space:]]*/(code[a-z]*|chat|share|c|threads?|sessions?|tasks?|agents|background-agent)([/?#[:space:]]|\$)"
-attribution_re="^[[:space:]]*(${trailer_keys})[[:space:]]*:.*(${agent_ident})|^[[:space:]]*(with|agent|model|tool|ai|via)[[:space:]]*:[[:space:]].*(${agent_ident})|^[[:space:]]*(${agent_keys})[[:space:]]*:|^[[:space:]]*${session}|${session_link}|(generated|assisted|co-?authored|authored|written|co-?written|pair-?programmed|made|created|drafted|built|produced|committed)[[:space:]]+(with|by|using|via)[[:space:]].*(${agent_ident})|^[[:space:]]*(🤖|✨)"
+# After a shared name: no second word of a person's name and no address.
+alone="(${ws}+[^a-z.@[:space:]-]|[^a-z0-9.@[:space:]-]|[.[:space:]]*\$)"
+credit=":(.*(${agent_ident})|[^a-z]*(${agent_names})${alone})"
+session="([a-z0-9]+[- ])*(session|thread|conversation|transcript|chat)([- ](id|url|link))?${ws}*:${ws}*[a-z_-]*[0-9][^[:space:]:/]{11,}${ws}*\$"
+session_link="https?:/(/[^[:space:]/]*)?(${agent_ident}|${agent_first}\\.)[^[:space:]]*/(code[a-z]*|chat|share|c|threads?|sessions?|tasks?|agents|background-agent)[/?#][^[:space:]\"]*[0-9]"
+made='(^|[^a-z])(re-?|auto-?)?(generated|assisted|co-?authored|authored|written|co-?written|pair-?programmed|coded|implemented|developed|made|created|drafted|built|produced|committed|powered)'
+by="${ws}+(with|by|using|via)"
+attribution_re="^${ws}*(${trailer_keys})${ws}*${credit}\
+|^${ws}*(with|agent|model|tool|ai|via)${ws}*:[^a-z]*([a-z0-9.-]+/)*((${agent_ident})|(${agent_names})[^a-z]*\$)\
+|^${ws}*(${agent_keys})${ws}*:|^${ws}*${session}|${session_link}\
+|${made}${by}([^a-z].*)?(${agent_ident}|[^a-z]${agent_first}([^a-z]|\$))\
+|(^|[^a-z])(re-?|auto-?|co-?)?(generated|written|assisted|authored|drafted)${by}(([^a-z].*)?[^a-z](${agent_names})[^a-z]*\$|${ws}+((the|an?)${ws}+)?ai([[:space:].,)]|\$))\
+|^${ws}*🤖.*(${agent_ident})"
 
 # What no message may keep. Beyond the lines above this finds a trailer in the
 # middle of a line, as in `-m "fix\n\nCo-authored-by: ..."` where the \n stayed
-# two characters. Taking out that line would take the subject with it, so the
-# hooks refuse it instead.
-credit_re="${attribution_re}|co-?authored-by[[:space:]]*:.*(${agent_ident})"
+# two characters.
+credit_re="${attribution_re}|co-?authored-by${ws}*${credit}"
 
-# Zero-width and bidirectional control characters, removed before matching so
-# that a name split by one still matches.
-strip_invisible() {
-    LC_ALL=C sed -e 's/\xe2\x80[\x8b-\x8f\xaa-\xae]//g' -e 's/\xe2\x81[\xa0-\xa9]//g' -e 's/\xef\xbb\xbf//g' -e 's/\xc2\xad//g'
+# The text as it is compared: without zero-width and bidirectional control
+# characters, which would split a name, with a blank after the key of a trailer,
+# and without the common first name that ends in the first shared name.
+comparable() {
+    LC_ALL=C sed -e 's/\xe2\x80[\x8b-\x8f\xaa-\xae]//g' -e 's/\xe2\x81[\xa0-\xa9]//g' -e 's/\xef\xbb\xbf//g' -e 's/\xc2\xad//g' \
+        -e 's,^\([[:space:]]*[[:alpha:]-]*\):\([^/[:space:]]\),\1: \2,' -e "s/jean[- ]*${agent_first}//Ig"
 }
 
 # The message without the diff that `git commit -v` puts below its scissors
@@ -60,24 +75,30 @@ message_text() {
     sed '/ -\{24\} >8 -\{24\}$/,$d' "$1"
 }
 
-# Take the attribution lines out of the message file $1 and name them as $2.
-# Fails, so that git stops, when the message still credits an agent. Bytes are
+# The lines of the message file $1 that match $2, with their numbers. Bytes are
 # compared as bytes, so the answer does not depend on the caller's locale.
+lines_with() {
+    message_text "$1" | comparable | LC_ALL=C grep -a -n -i -E "$2"
+}
+
+# Take every agent credit out of the message file $1 and name what went as $2.
+# It never stops the commit. A line of attribution goes as a whole. The subject,
+# and a line with a trailer in its middle, keep what stands before the credit.
 drop_attribution() {
-    local hits tmp
-    hits="$(message_text "$1" | strip_invisible | LC_ALL=C grep -a -n -i -E "$attribution_re")"
-    if [ -n "$hits" ]; then
-        tmp="$(mktemp "$1.XXXXXX")" || return 1
-        # By line number, so the kept lines are byte for byte the author's.
-        sed "$(printf '%s\n' "$hits" | sed 's/:.*/d/')" "$1" >"$tmp" && cat "$tmp" >"$1"
-        rm -f "$tmp"
-        echo "$2: agent attribution removed from the message:" >&2
-        printf '%s\n' "$hits" | sed "s/^[0-9]*:/$2:   /" >&2
-    fi
-    if message_text "$1" | strip_invisible | LC_ALL=C grep -a -q -i -E "$credit_re"; then
-        echo "$2: the message still credits an agent; write it without that and commit again." >&2
-        return 1
-    fi
+    local hits tmp n
+    hits="$(lines_with "$1" "$credit_re")" || return 0
+    tmp="$(mktemp "$1.XXXXXX")" || return 0
+    {
+        lines_with "$1" "$attribution_re" | LC_ALL=C sed -n '/^1:/!s/:.*/d/p'
+        while IFS=: read -r n _; do
+            printf '%ss%%(\\\\n|[[:space:]])*(%s).*%%%%I\n' "$n" "$credit_re"
+        done <<<"$hits"
+    } | LC_ALL=C sed -E -f - "$1" >"$tmp" && cat "$tmp" >"$1"
+    # An invisible character inside a name hides a credit from that.
+    lines_with "$1" "$credit_re" | LC_ALL=C sed 's/:.*/d/' | sed -f - "$1" >"$tmp" && cat "$tmp" >"$1"
+    rm -f "$tmp"
+    echo "$2: agent attribution removed from the message:" >&2
+    printf '%s\n' "$hits" | sed "s/^[0-9]*:/$2:   /" >&2
 }
 
 # Read git's push list on standard input. Fail when a commit or an annotated
@@ -114,7 +135,7 @@ refuse_attribution_in_push() {
             git log --format="%x01%cn <%ce>%x01%h %s%n%B" "${range[@]}" || echo "${mark}failed"
             git log --format="%x01new%x01%h %s%nAuthored-by: %an <%ae>%nCommitted-by: %cn <%ce>" \
                 "$lsha" --not --remotes | sed 's/\[bot\]@users\.noreply[^>]*//'
-        } | strip_invisible | LC_ALL=C grep -a -i -E "^${mark}|${credit_re}" |
+        } | comparable | LC_ALL=C grep -a -i -E "^${mark}|${credit_re}" |
             who="$who" LC_ALL=C awk -F "$mark" '
                 $0 == FS "failed" { print "  the commits cannot be read"; next }
                 index($0, FS) == 1 {
@@ -144,7 +165,7 @@ if [ -z "$msg" ] || [ ! -f "$msg" ]; then
     exit 0
 fi
 
-drop_attribution "$msg" commit-msg || exit 1
+drop_attribution "$msg" commit-msg
 
 # ljos:begin git-hook
 if command -v ljos >/dev/null 2>&1; then
