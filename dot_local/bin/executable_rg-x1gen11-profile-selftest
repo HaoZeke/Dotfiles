@@ -99,6 +99,23 @@ fi
 rg -q 'iw dev' "$tmpdir/root-helper" \
     || fail "root helper must set iwlwifi power save through iw"
 
+# The profiles are user-owned and the helper runs as root. A size with a second
+# line would add a directive to the zram generator's configuration.
+python3 - "$profiles" "$tmpdir/hostile.json" <<'PY'
+import json
+import sys
+
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+data["profiles"]["travel"]["zram_size"] = "ram / 4\nset!x = true"
+json.dump(data, open(sys.argv[2], "w", encoding="utf-8"))
+PY
+rc=0
+RG_X1GEN11_PROFILES="$tmpdir/hostile.json" bash "$tmpdir/root-helper" travel \
+    >/dev/null 2>"$tmpdir/hostile.err" || rc=$?
+[ "$rc" -eq 2 ] || fail "root helper accepted a zram size with a second line (exit $rc)"
+rg -q 'zram_size is not a size expression' "$tmpdir/hostile.err" \
+    || fail "root helper must say why it refuses a zram size"
+
 cat >"$tmpdir/bin/fake-sudo" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail

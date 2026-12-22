@@ -606,6 +606,7 @@ fi
 
 profile_data=$(python3 - "$PROFILES_JSON" "$profile" <<'PY'
 import json
+import re
 import shlex
 import sys
 
@@ -618,6 +619,14 @@ if profile not in profiles:
     raise SystemExit(2)
 
 spec = profiles[profile]
+
+# The size reaches the zram generator's configuration as text, and a line of
+# that file can also name a program that systemd runs as root. The profiles
+# belong to the user account, so nothing but one arithmetic expression passes.
+if not re.fullmatch(r"[A-Za-z0-9_ .()+*/,-]+", str(spec["zram_size"])):
+    print(f"profile {profile}: zram_size is not a size expression", file=sys.stderr)
+    raise SystemExit(2)
+
 values = {
     "platform": spec["platform_profile"],
     "governor": spec["scaling_governor"],
