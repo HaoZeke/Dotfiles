@@ -39,6 +39,12 @@ git config --global init.defaultBranch main
 git config --global commit.verbose true
 git config --global advice.detachedHead false
 
+# A repository on another machine: git gives this program the command to run
+# there, and it runs it here.
+printf '#!/bin/sh\nshift\nexec sh -c "$1"\n' >"$work/ssh"
+chmod 755 "$work/ssh"
+export GIT_SSH_COMMAND="$work/ssh" GIT_SSH_VARIANT=simple
+
 line='Co-authored-by: A Language Model <lm@example.invalid>'
 human='Co-authored-by: Till Hellmann <till@vortex.ai>'
 # Lines that point at an agent or its session, and lines that only look so.
@@ -97,7 +103,8 @@ for kind in shared own-folder own-git-dir; do
     raw init -q --bare "$repo.git"
     cd "$repo"
     raw commit -q --allow-empty -m base
-    raw remote add origin "$repo.git"
+    there="host.invalid:$repo.git"
+    raw remote add origin "$there"
     raw push -q origin main
     git=(git)
     if [ "$kind" != shared ]; then
@@ -156,7 +163,9 @@ $line" 2>/dev/null
     raw commit -q --allow-empty -m ten -m "$line"
     refused "push of a commit with the line" "${git[@]}" push origin main
     refused "push of it to a new branch" "${git[@]}" push origin main:other
-    refused "push of it to an address" "${git[@]}" push "$repo.git" main:other
+    refused "push of it to an address" "${git[@]}" push "$there" main:other
+    passes "push of it to a folder on this machine" "${git[@]}" push -q "$repo.git" main:here
+    passes "push of it to the address of such a folder" "${git[@]}" push -q "file://$repo.git" main:here-too
     raw reset -q --hard HEAD~1
     raw -c user.name=B -c user.email=b@example.org commit -q --allow-empty -m eleven -m "$line"
     passes "push of another person's commit" "${git[@]}" push -q origin main

@@ -81,13 +81,21 @@ drop_attribution() {
 }
 
 # Read git's push list on standard input. Fail when a commit or an annotated
-# tag that this person made, on its way to remote $1, credits an agent, when
-# an agent is the author or committer of a commit that no remote has yet, and
-# when the commits cannot be read. $2 is the name to complain under. What
-# other people committed goes through untouched, and so do the bots that only
-# bump versions.
+# tag that this person made, on its way to remote $1 at address $2, credits an
+# agent, when an agent is the author or committer of a commit that no remote
+# has yet, and when the commits cannot be read. $3 is the name to complain
+# under. What other people committed goes through untouched, and so do the bots
+# that only bump versions. A push to a folder on this machine publishes
+# nothing, and test suites make many of those.
 refuse_attribution_in_push() {
     local mark=$'\001' found="" hits lref lsha rsha range who
+    # git takes an address for a folder when it has no scheme and no colon
+    # before the first slash.
+    case "$2" in
+    file://*) return 0 ;;
+    "" | *://*) ;;
+    *) [[ "${2%%/*}" == *:* ]] || return 0 ;;
+    esac
     who="$(git config user.email 2>/dev/null | sed 's/[][\.*^$+?(){}|]/\\&/g')"
     who="${own_ident}${who:+|$who}"
     while read -r lref lsha _ rsha; do
@@ -117,11 +125,11 @@ refuse_attribution_in_push() {
     done
     [ -z "$found" ] && return 0
     {
-        echo "$2: these commits credit an agent harness; nothing was pushed."
+        echo "$3: these commits credit an agent harness; nothing was pushed."
         printf '%s' "$found"
-        echo "$2: the hooks remove the lines when a commit is made again:"
-        echo "$2:   git rebase --exec 'git commit --amend --no-edit --allow-empty' BASE"
-        echo "$2: add --reset-author where an agent is the author."
+        echo "$3: the hooks remove the lines when a commit is made again:"
+        echo "$3:   git rebase --exec 'git commit --amend --no-edit --allow-empty' BASE"
+        echo "$3: add --reset-author where an agent is the author."
     } >&2
     return 1
 }
