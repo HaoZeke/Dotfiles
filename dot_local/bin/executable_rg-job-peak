@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# What a Slurm job really used, read while its control group still exists.
+#
+#   srun -c 4 --mem=4G -t 30 rg-job-peak CMD [ARG...]   run CMD, then report
+#   rg-job-peak                                         the job around this shell
+#   rg-job-peak JOBID                                   a running job on this host
+#
+# Slurm without accounting keeps no figures of a finished job. The kernel's own
+# peak counts file cache as well, which gives way when memory is short. The
+# memory that programs held is therefore sampled besides, and the advice for the
+# next --mem rests on it. The report goes to stderr, and the exit status is the
+# one of CMD.
+set -u
+
+readonly MIB=$((1 << 20))
+group=
+held=0
+
+say() { printf 'rg-job-peak: %s\n' "$*" >&2; }
+
+usage() { sed -n '2,/^set /{/^#/s/^# \{0,1\}//p}' "$0"; }
+
+# Point $group at the control group of the job that process $1 belongs to.
+find_group() {
+    local line
+    [ -r "/proc/$1/cgroup" ] || return 1
+    while IFS= read -r line; do
+        case $line in
+        0::*/step_*)
+            line=${line#0::}
+            group=/sys/fs/cgroup${line%%/step_*}
+            [ -r "$group/memory.peak" ]
+            return
+            ;;
+        esac
+    done <"/proc/$1/cgroup"
+    return 1
+}
+
+# Bytes in the group apart from file cache, into $held.
+read_held() {
+    local key value cache=0
+    while read -r key value; do
+        case $key in
+        active_file | inactive_file | slab_reclaimable) cache=$((cache + value)) ;;
+        esac
+    done <"$group/memory.stat" || return
+    read -r value <"$group/memory.current" || return
+    held=$((value > cache ? value - cache : 0))
+}
+
+# Print the largest $held once told to stop. Short jobs are read more often.
+watch_held() {
+    local most=0 reads=0
+    trap 'printf "%s\n" "$most"; exit 0' TERM
+    while read_held; do
+        ((held <= most)) || most=$held
+        if ((reads++ < 50)); then sleep 0.1 & else sleep 1 & fi >/dev/null
+        wait $!
+    done
+    printf '%s\n' "$most"
+}
+
+# The number behind key $2 in file $1 of the group, or 0.
+figure() {
+    local key value
+    while read -r key value; do
+        [ "$key" != "$2" ] || {
+            printf '%s' "$value"
+            return
+        }
+    done <"$group/$1"
+    printf 0
+}
+
+allowed() {
+    local limit
+    read -r limit <"$group/memory.max"
+    if [ "$limit" = max ]; then printf 'without a limit'; else printf 'of %d MiB allowed' $((limit / MIB)); fi
+}
+
+# $1 programs held at most, $2 the kernel's peak, $3 processes killed.
+advise() {
+    local next limit
+    # Half as much again, because sampling misses short peaks. The kernel's
+    # peak misses none, so nothing far above it is needed.
+    next=$(($1 * 3 / 2))
+    ((next <= $2 * 5 / 4)) || next=$(($2 * 5 / 4))
+    if (($3 > 0)); then
+        read -r limit <"$group/memory.max"
+        [ "$limit" = max ] || next=$((limit * 3 / 2))
+    fi
+    next=$(((next / MIB + 127) / 128 * 128))
+    printf '%s' "--mem=$((next < 256 ? 256 : next))M"
+}
+
+report_running() {
+    local peak
+    read_held
+    read -r peak <"$group/memory.peak"
+    say "programs hold $((held / MIB)) MiB now; the peak with file cache is $((peak / MIB)) MiB $(allowed)"
+    say "$(figure memory.events oom_kill) processes killed for memory"
+}
+
+run() {
+    local reader most peak kills cpu wall status busy
+    exec {reader}< <(watch_held)
+    local watcher=$!
+    # Slurm signals every process of the step. Stay for the report.
+    trap : TERM INT HUP
+    cpu=$(figure cpu.stat usage_usec)
+    wall=${EPOCHREALTIME/[.,]/}
+    "$@"
+    status=$?
+    wall=$((${EPOCHREALTIME/[.,]/} - wall))
+    cpu=$(($(figure cpu.stat usage_usec) - cpu))
+    kill -TERM "$watcher" 2>/dev/null
+    read -r -t 5 most <&"$reader" || most=0
+    read -r peak <"$group/memory.peak"
+    kills=$(figure memory.events oom_kill)
+    busy=$((cpu * 10 / (wall > 0 ? wall : 1)))
+
+    say "programs held up to $((most / MIB)) MiB, $((peak / MIB)) MiB with file cache, $(allowed)"
+    say "$((busy / 10)).$((busy % 10)) of ${SLURM_CPUS_ON_NODE:-?} cores busy over $((wall / 1000000)) s"
+    ((kills == 0)) || say "$kills processes were killed because the limit was too low"
+    say "next time $(advise "$most" "$peak" "$kills")"
+    return "$status"
+}
+
+case ${1-} in
+-h | --help)
+    usage
+    exit 0
+    ;;
+'')
+    find_group self || {
+        say "this shell is not in a Slurm job with control groups v2"
+        exit 1
+    }
+    report_running
+    exit 0
+    ;;
+esac
+
+if [ $# -eq 1 ] && [[ $1 =~ ^[0-9]+$ ]]; then
+    while read -r pid _; do
+        [[ $pid =~ ^[0-9]+$ ]] && find_group "$pid" && report_running && exit 0
+    done < <(scontrol listpids "$1" 2>/dev/null)
+    say "job $1 does not run on this host"
+    exit 1
+fi
+
+if find_group self; then
+    run "$@"
+else
+    say "not in a Slurm job with control groups v2: running without figures"
+    exec "$@"
+fi

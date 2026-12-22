@@ -4,11 +4,12 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=4
-#SBATCH --mem=8G
-#SBATCH --time=01:00:00
+#SBATCH --mem=4G
+#SBATCH --time=00:30:00
 #SBATCH --output=%x-%j.out
-# Hygiene: explicit resources, no interactive GPU hogging
+# All jobs share about 22 GB, so memory runs out long before cores do.
+# rg-job-peak ends with the --mem to ask for next time.
 set -euo pipefail
-echo "host=$(hostname) job=$SLURM_JOB_ID cpus=$SLURM_CPUS_ON_NODE"
-# insert workload
-sleep 1
+echo "host=$(hostname) job=$SLURM_JOB_ID cpus=$SLURM_CPUS_PER_TASK"
+# insert workload; take parallelism from the job: -j "$SLURM_CPUS_PER_TASK"
+rg-job-peak sleep 1

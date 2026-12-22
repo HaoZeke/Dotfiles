@@ -7,6 +7,17 @@ sshd hardening drop-ins, nix.conf fragment.
 
 Secrets: `~/.config/borgmatic/config.yaml` via **nimvault** (passphrase via `pass`, not git).
 
+## Building
+
+- Builds and tests run in Slurm, with `-c`, `--mem` and `-t`. Nothing limits
+  the memory of a login shell.
+- All jobs share about 22 GB, so memory runs out long before the 32 threads
+  do. `srun -c 4 --mem=4G -t 30 rg-job-peak CMD` runs CMD and ends with the
+  memory it held and the `--mem` to ask for next time. `rg-job-peak JOBID`
+  reads a running job. Slurm keeps no accounting here, so `sacct` is empty.
+- `gitlab-runner-slurm-exec` puts each stage of the documentation pipeline
+  into such a job.
+
 ## Storage
 
 - Push source, build definitions, and reproducibility manifests to their GitHub
