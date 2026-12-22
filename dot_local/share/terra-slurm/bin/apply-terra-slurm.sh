@@ -15,8 +15,8 @@ HN=$(hostname -s)
 # Memory Slurm never hands to jobs: services (mongo, cite search, mail,
 # webtop), ssh sessions and the zram pool live here. Offering jobs all of
 # MemTotal lets full allocations meet host load in a global OOM, which
-# kills jobs and services alike.
-HOST_RESERVE_MB=${TERRA_HOST_RESERVE_MB:-8192}
+# kills jobs and services alike. The default is what the host runs with.
+HOST_RESERVE_MB=${TERRA_HOST_RESERVE_MB:-24576}
 JOB_MEM_MB=$((MEM_MB - HOST_RESERVE_MB))
 (( JOB_MEM_MB > 0 )) || { echo "TERRA_HOST_RESERVE_MB=$HOST_RESERVE_MB leaves no memory for jobs"; exit 1; }
 
