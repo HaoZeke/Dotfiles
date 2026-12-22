@@ -6,14 +6,15 @@
 
 set -euo pipefail
 
+if ! command -v ananicy-cpp >/dev/null 2>&1 && ! command -v ananicy >/dev/null 2>&1; then
+    exit 0
+fi
+
+{{ template "sudo-or-skip.sh" "run_onchange_linux_ananicy_systemd.sh.tmpl" }}
+
 # Prefer C++ ananicy-cpp (<0.1% CPU) over legacy Python ananicy 2.2.1 (~15% CPU)
 # whenever ananicy-cpp is installed.
 if command -v ananicy-cpp >/dev/null 2>&1; then
-    if ! sudo -n true 2>/dev/null; then
-        printf '%s\n' \
-            'chezmoi: no cached sudo credentials; skipping ananicy-cpp unit switch and cgroup-preserve rules' >&2
-        exit 0
-    fi
     if systemctl is-active --quiet ananicy.service 2>/dev/null || systemctl is-enabled --quiet ananicy.service 2>/dev/null; then
         sudo systemctl disable --now ananicy.service >/dev/null 2>&1 || true
     fi
@@ -27,6 +28,11 @@ if command -v ananicy-cpp >/dev/null 2>&1; then
     # guarantee; the rules below keep nice policy when they win the race and
     # never name a cgroup. The comm "rust" is the Steam game rule and is left
     # alone; the toolchain comms are rustc, cargo, and rust-analyzer.
+    #
+    # apply_cgroup does not cover cgroup_realtime_workaround, which is on by
+    # default and moves every realtime process to the root cgroup. That is
+    # sway, so everything sway starts would begin outside of any slice. It only
+    # helps kernels built with CONFIG_RT_GROUP_SCHED, and these are not.
     tmp_types=$(mktemp --suffix=.types)
     tmp_rules=$(mktemp --suffix=.rules)
     tmp_conf=$(mktemp --suffix=.conf)
@@ -60,13 +66,15 @@ TYPES
 { "name": "chrome", "type": "RG_FG_NO_CGROUP" }
 RULES
     if sudo test -r /etc/ananicy.d/ananicy.conf; then
-        # dd runs as root so it can read the root-owned file. The mktemp
-        # inode stays owned by this user, so the rewrite below needs no sudo.
-        sudo dd if=/etc/ananicy.d/ananicy.conf of="$tmp_conf" status=none
+        # This shell opens the temporary file and root only reads. With
+        # fs.protected_regular=1 even root may not open a file in /tmp that
+        # belongs to somebody else.
+        sudo cat /etc/ananicy.d/ananicy.conf >"$tmp_conf"
     fi
-    grep -v -E '^[[:space:]]*apply_cgroup[[:space:]]*=' "$tmp_conf" >"${tmp_conf}.new" || true
+    grep -v -E '^[[:space:]]*(apply_cgroup|cgroup_realtime_workaround)[[:space:]]*=' \
+        "$tmp_conf" >"${tmp_conf}.new" || true
     mv "${tmp_conf}.new" "$tmp_conf"
-    printf '%s\n' 'apply_cgroup=false' >>"$tmp_conf"
+    printf '%s\n' 'apply_cgroup=false' 'cgroup_realtime_workaround=false' >>"$tmp_conf"
     rules_changed=0
     if ! sudo cmp -s "$tmp_types" /etc/ananicy.d/99-rg-slice-preserve.types 2>/dev/null; then
         sudo install -D -m 0644 -o root -g root \
@@ -87,15 +95,6 @@ RULES
     if [ "$rules_changed" -eq 1 ]; then
         sudo systemctl restart ananicy-cpp.service >/dev/null 2>&1 || true
     fi
-    exit 0
-fi
-
-if ! command -v ananicy >/dev/null 2>&1; then
-    exit 0
-fi
-if ! sudo -n true 2>/dev/null; then
-    printf '%s\n' \
-        'chezmoi: no cached sudo credentials; skipping ananicy unit repair' >&2
     exit 0
 fi
 

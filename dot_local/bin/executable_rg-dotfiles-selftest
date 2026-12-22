@@ -125,21 +125,23 @@ done
 if rg -q '"cgroup":[[:space:]]*"[^"]+"' "$ananicy_tmpl"; then
     fail "ananicy preserve rules must not assign a cgroup"
 fi
-rg -q 'apply_cgroup=false' "$ananicy_tmpl" \
-    || fail "ananicy-cpp must disable cgroup moves"
-# The conf rewrite must replace any apply_cgroup assignment and stay stable.
-conf_case=$(mktemp)
-printf '%s\n' 'apply_nice = true' 'apply_cgroup = true' >"$conf_case"
-grep -v -E '^[[:space:]]*apply_cgroup[[:space:]]*=' "$conf_case" >"${conf_case}.new" || true
-mv "${conf_case}.new" "$conf_case"
-printf '%s\n' 'apply_cgroup=false' >>"$conf_case"
-grep -v -E '^[[:space:]]*apply_cgroup[[:space:]]*=' "$conf_case" >"${conf_case}.new" || true
-mv "${conf_case}.new" "$conf_case"
-printf '%s\n' 'apply_cgroup=false' >>"$conf_case"
-printf '%s\n' 'apply_nice = true' 'apply_cgroup=false' >"${conf_case}.expect"
-cmp -s "$conf_case" "${conf_case}.expect" \
-    || fail "ananicy.conf apply_cgroup rewrite is not idempotent"
-rm -f "$conf_case" "${conf_case}.new" "${conf_case}.expect"
+# Root may not open a file of this user in /tmp (fs.protected_regular=1).
+if rg -q 'sudo (dd|tee) .*tmp_' "$ananicy_tmpl"; then
+    fail "the ananicy installer lets root write to a temporary file of the user"
+fi
+# Run the installer's own rewrite of ananicy.conf twice: it must replace both
+# settings and stay stable.
+conf_rewrite=$(sed -n '/^    grep -v -E .*apply_cgroup/,/^    printf .*>>"\$tmp_conf"$/p' "$ananicy_tmpl")
+[ -n "$conf_rewrite" ] || fail "the ananicy installer no longer rewrites ananicy.conf"
+tmp_conf=$(mktemp)
+printf '%s\n' 'apply_nice = true' 'apply_cgroup = true' ' cgroup_realtime_workaround=true' >"$tmp_conf"
+eval "$conf_rewrite"
+eval "$conf_rewrite"
+printf '%s\n' 'apply_nice = true' 'apply_cgroup=false' 'cgroup_realtime_workaround=false' \
+    | cmp -s - "$tmp_conf" \
+    || fail "ananicy-cpp must neither move processes to its own cgroups nor to the root cgroup"
+rm -f "$tmp_conf"
+unset conf_rewrite tmp_conf
 rg -q 'MemoryLow=infinity' "$memory_tmpl" \
     || fail "ancestor MemoryLow budget missing"
 rg -q 'user\.slice\.d/50-rg-memory-low\.conf' "$memory_tmpl" \
