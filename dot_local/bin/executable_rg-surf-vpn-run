@@ -30,6 +30,7 @@ openvpn="${RG_SURF_RUN_OPENVPN:-/usr/bin/openvpn}"
 relay_host="${RG_SURF_RUN_RELAY_HOST:-127.0.0.1}"
 relay_port="${RG_SURF_RUN_RELAY_PORT:-1088}"
 probe="${RG_SURF_RUN_PROBE:-}"
+getent="${RG_SURF_RUN_GETENT:-getent}"
 conf="$conf_dir/$name.conf"
 
 [ -r "$conf" ] || { echo "rg-surf-vpn-run: $conf is not readable" >&2; exit 1; }
@@ -47,6 +48,18 @@ tcp_open() {
         timeout "$1" bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$2" "$3" 2>/dev/null
 }
 
+# After a boot, or when the memory guard took the resolver, the client starts
+# before names resolve. A name without an address looks like a blocked port, and
+# the client would take the relay and start over two minutes later.
+wait_for_name() {
+    local _
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        timeout 3 "$getent" ahosts "$1" >/dev/null 2>&1 && return 0
+        sleep "${RG_SURF_RUN_NAME_INTERVAL:-1}"
+    done
+    echo "rg-surf-vpn-run: no address for $1 so far"
+}
+
 remote_host=""
 remote_port=""
 while read -r key host port _; do
@@ -56,6 +69,8 @@ while read -r key host port _; do
         break
     fi
 done <"$conf"
+
+[ -z "$remote_host" ] || wait_for_name "$remote_host"
 
 args=(--suppress-timestamps --nobind --config "$name.conf")
 if [ -z "$remote_host" ]; then

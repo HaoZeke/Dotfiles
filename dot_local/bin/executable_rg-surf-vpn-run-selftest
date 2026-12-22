@@ -32,9 +32,18 @@ fi
 case " ${RG_TEST_OPEN:-} " in *" $1:$2 "*) exit 0 ;; esac
 exit 1
 P
-chmod +x "$tmp/openvpn" "$tmp/probe"
+# Mock getent: the name has an address from call number RG_TEST_NAME_AT on.
+cat >"$tmp/getent" <<'P'
+#!/bin/sh
+[ "$1" = ahosts ] || exit 2
+echo "$2" >>"$RG_TEST_NAME_LOG"
+[ "$(wc -l <"$RG_TEST_NAME_LOG")" -ge "${RG_TEST_NAME_AT:-1}" ]
+P
+chmod +x "$tmp/openvpn" "$tmp/probe" "$tmp/getent"
+export RG_SURF_RUN_GETENT="$tmp/getent" RG_SURF_RUN_NAME_INTERVAL=0 RG_TEST_NAME_LOG="$tmp/names"
 
 go() {
+    : >"$tmp/names"
     RG_SURF_RUN_WATCH_INTERVAL=0 \
     RG_SURF_RUN_CONF_DIR="$tmp/client" RG_SURF_RUN_OPENVPN="$tmp/openvpn" \
         RG_SURF_RUN_PROBE="$tmp/probe" RG_TEST_OPEN="$1" bash "$run" "${2:-surf-split}" 2>&1
@@ -59,7 +68,20 @@ grep -q -- '--config surf-split.conf$' <<<"$out" \
     || fail "blocked port without a relay must start unchanged: $out"
 grep -q -- '--socks-proxy' <<<"$out" && fail "no relay listening, yet a proxy was added"
 
+# Names that do not resolve yet: the choice waits for them, but not forever.
+out=$(RG_TEST_NAME_AT=4 go "vpn.example.net:1197 127.0.0.1:1088")
+[ "$(sort "$tmp/names" | uniq -c | tr -s ' ')" = " 4 vpn.example.net" ] \
+    || fail "the wrapper must ask until the name has an address, then stop: $(<"$tmp/names")"
+grep -q -- '--config surf-split.conf$' <<<"$out" \
+    || fail "a late resolver must not send the client over the relay: $out"
+out=$(RG_TEST_NAME_AT=99 go "127.0.0.1:1088")
+[ "$(wc -l <"$tmp/names")" -eq 10 ] || fail "the wait for a name must end"
+grep -q 'no address for vpn.example.net' <<<"$out" || fail "a missing address must be said: $out"
+grep -q -- '--socks-proxy 127.0.0.1 1088$' <<<"$out" \
+    || fail "without an address the relay still gets its chance: $out"
+
 out=$(go "127.0.0.1:1088" no-remote)
+[ ! -s "$tmp/names" ] || fail "a profile without a remote has no name to wait for"
 grep -q -- '--socks-proxy' <<<"$out" && fail "a profile without a remote must not get a proxy"
 
 RG_SURF_RUN_CONF_DIR="$tmp/client" bash "$run" missing >/dev/null 2>&1 && fail "a missing profile must fail"
