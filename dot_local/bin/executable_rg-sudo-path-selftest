@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# Managed by dotfiles (dot_local/bin/executable_rg-sudo-path-selftest).
+# A passwordless sudo rule is only as narrow as the PATH its command runs with.
+set -euo pipefail
+
+fail() {
+    printf 'FAIL: %s\n' "$*" >&2
+    exit 1
+}
+
+repo=${1:-"${CHEZMOI_SOURCE_DIR:-$HOME/.local/share/chezmoi}"}
+scripts="$repo/.chezmoiscripts/"
+include='{{ template "sudo-secure-path.sh" . }}'
+
+# --- Every script that grants passwordless root fixes sudo's PATH first. ----
+mapfile -t granting < <(rg --no-ignore --hidden -l 'NOPASSWD:' "$scripts" | sort)
+test "${#granting[@]}" -gt 0 || fail "found no script that writes a passwordless rule"
+
+for script in "${granting[@]}"; do
+    name=${script##*/}
+    pinned=$(rg -n -F -- "$include" "$script" | head -1 | cut -d: -f1 || true)
+    test -n "$pinned" || fail "$name grants passwordless root without fixing sudo's PATH"
+    written=$(rg -n '(^|\s)(install|install_root|tee|cp|mv)\s.*/etc/sudoers\.d/' "$script" \
+        | head -1 | cut -d: -f1 || true)
+    test -n "$written" || fail "$name: cannot tell where it writes its rules"
+    test "$pinned" -lt "$written" || fail "$name writes its rules before it fixes sudo's PATH"
+
+    # A rule may only name a command that root owns, and one that exists: a
+    # rule for a helper nobody installs waits for whoever creates that file.
+    while IFS= read -r command; do
+        case "$command" in
+            /usr/bin/*) ;;
+            /usr/local/sbin/*)
+                rg --no-ignore --hidden -q \
+                    "(install|write_executable_if_diff)[^#]* \"?${command//./\\.}(\"|\s|\$)" "$scripts" \
+                    || fail "$name has a passwordless rule for $command, which no script installs"
+                ;;
+            *) fail "$name has a passwordless rule for $command, outside root's directories" ;;
+        esac
+    done < <(rg -N 'NOPASSWD:' "$script" | rg -o '(NOPASSWD:|,)\s*/[^ ,]+' | sed 's/^[^/]*//' | sort -u)
+done
+
+# --- The snippet itself, against a stand-in sudo. ----------------------------
+work=$(mktemp -d)
+trap 'rtrash -rf "$work"' EXIT
+mkdir -p "$work/bin" "$work/etc"
+snippet="$work/snippet.sh"
+chezmoi --source "$repo" execute-template "$include" >"$snippet" || fail "missing the shared secure_path snippet"
+bash -n "$snippet"
+
+cat >"$work/bin/id" <<'SH'
+#!/bin/sh
+echo 1000
+SH
+cat >"$work/bin/sudo" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+args=("$@")
+target="$STUB_ETC/${args[-1]##*/}"
+case "$1" in
+    -l) printf '%s\n' "$STUB_LIST" ;;
+    cmp) cmp -s "${args[-2]}" "$target" ;;
+    visudo) [ "$STUB_VISUDO" = valid ] ;;
+    install)
+        printf '%s\n' "$*" >>"$STUB_LOG"
+        cp "${args[-2]}" "$target"
+        ;;
+    *) exit 99 ;;
+esac
+SH
+chmod +x "$work/bin/"*
+
+pinned_list='    secure_path=/usr/local/sbin\:/usr/local/bin\:/usr/bin'
+run_snippet() {
+    PATH="$work/bin:$PATH" STUB_ETC="$work/etc" STUB_LOG="$work/log" \
+        STUB_LIST="$1" STUB_VISUDO="$2" bash -euo pipefail "$snippet"
+}
+
+: >"$work/log"
+out=$(run_snippet "$pinned_list" valid) || fail "the snippet fails on a machine that lacks the file"
+rg -q 'updated /etc/sudoers\.d/00-rg-secure-path' <<<"$out" || fail "a new sudoers file goes unreported"
+rg -q -- '-m 0440 -o root -g root .* /etc/sudoers\.d/00-rg-secure-path$' "$work/log" \
+    || fail "the sudoers file is not installed root-owned and 0440"
+
+installed="$work/etc/00-rg-secure-path"
+path_value=$(rg -N -o '^Defaults secure_path="([^"]+)"$' -r '$1' "$installed") \
+    || fail "the installed file does not set secure_path"
+IFS=: read -r -a dirs <<<"$path_value"
+for dir in "${dirs[@]}"; do
+    case "$dir" in
+        /usr/local/sbin | /usr/local/bin | /usr/bin) ;;
+        *) fail "secure_path contains $dir, which is not one of root's directories" ;;
+    esac
+done
+if command -v visudo >/dev/null 2>&1; then
+    visudo -cf "$installed" >/dev/null || fail "visudo rejects the installed file"
+fi
+
+: >"$work/log"
+out=$(run_snippet "$pinned_list" valid) || fail "the snippet fails when nothing changed"
+test ! -s "$work/log" || fail "an unchanged sudoers file is written again"
+test -z "$out" || fail "an unchanged sudoers file is reported as updated"
+
+if run_snippet '    env_reset, insults' valid >/dev/null 2>"$work/err"; then
+    fail "rules are added while sudo still passes the caller's PATH on"
+fi
+rg -q "still passes the caller's PATH on" "$work/err" || fail "the refusal does not say why"
+
+unlink "$installed"
+: >"$work/log"
+if run_snippet "$pinned_list" broken >/dev/null 2>&1; then
+    fail "a file visudo rejects does not stop the script"
+fi
+test ! -e "$installed" || fail "a file visudo rejects is installed anyway"
+
+printf 'rg-sudo-path-selftest: ok (%d scripts)\n' "${#granting[@]}"
