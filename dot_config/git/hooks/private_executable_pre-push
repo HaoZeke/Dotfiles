@@ -1,8 +1,23 @@
 #!/bin/bash
+# ljos:begin git-hook
+_ljos_in=$(mktemp) || exit 1
+trap 'rm -f -- "$_ljos_in"' 0
+trap 'exit 1' HUP INT TERM
+cat > "$_ljos_in" || exit 1
+exec < "$_ljos_in" || exit 1
+if command -v ljos >/dev/null 2>&1; then
+    ljos git-hook pre-push "$@" < "$_ljos_in" >&2 || exit 1
+elif [ -x "$HOME/.local/bin/ljos" ]; then
+    "$HOME/.local/bin/ljos" git-hook pre-push "$@" < "$_ljos_in" >&2 || exit 1
+fi
+rm -f -- "$_ljos_in" || exit 1
+trap - 0 HUP INT TERM
+unset _ljos_in
+# ljos:end git-hook
 # Global pre-push hook, two duties in order.
 #
-# 1. Refuse a push that carries one of this person's commits whose message
-#    credits an agent harness.
+# 1. Refuse a push that carries one of this person's commits or tags whose
+#    message credits an agent harness.
 # 2. In a Tardigrade-managed repository (one with `.ttech-sync.toml` at its
 #    root), publish the routed data before Git publishes the manifests that
 #    reference it, so a clone made from the pushed commits never meets a stub
@@ -10,21 +25,13 @@
 #    one publish serves every push waiting on the repository.
 #
 # The commit-msg hook removes such lines when a commit is made. A commit made
-# with the hooks skipped, or by a git binary that ignores them, still has to
-# pass here before it leaves the machine. Only commits this person committed
-# are read, so history written by others goes through untouched.
+# by a program that ignores the hooks, and a tag, for which git has no hook,
+# still have to pass here before they leave the machine.
 set -u
 
 unset LD_PRELOAD LD_AUDIT; for _h in $(compgen -e || true); do case $_h in PROXYCHAINS_*) unset "$_h";; esac; done; unset _h
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-remote="${1-}"
-
-# Fail closed: without this copy the attribution scan does not run.
-_ljos_in="$(mktemp)" || { echo "pre-push: cannot store push list; nothing was pushed." >&2; exit 1; }
-trap 'rm -f "$_ljos_in"' EXIT
-cat >"$_ljos_in" || { echo "pre-push: cannot read push list; nothing was pushed." >&2; exit 1; }
-
 if [ ! -r "$here/commit-msg" ]; then
     echo "pre-push: $here/commit-msg is missing, so messages cannot be checked; nothing was pushed." >&2
     exit 1
@@ -33,68 +40,17 @@ fi
 # shellcheck source=private_executable_commit-msg
 . "$here/commit-msg"
 
-me="$(git config user.email 2>/dev/null || true)"
-mark=$'\001'
-found=""
-if [ -n "$_ljos_in" ]; then
-    while read -r _lref lsha _rref rsha; do
-        [ -n "${lsha:-}" ] || continue
-        case "$lsha" in *[!0]*) ;; *) continue ;; esac
-        range=("$lsha" --not "--remotes=$remote")
-        case "$rsha" in
-            *[!0]*) git cat-file -e "${rsha}^{commit}" 2>/dev/null && range=("${rsha}..${lsha}") ;;
-        esac
-        hits="$(git log --max-count=5000 -F ${me:+"--committer=$me"} --format="${mark}%h %s%n%B" "${range[@]}" 2>/dev/null |
-            strip_invisible | LC_ALL=C grep -a -i -E "^${mark}|${attribution_re}" |
-            LC_ALL=C awk -v m="$mark" 'index($0, m) == 1 { head = substr($0, 2); next } { print "  " head; print "      " $0 }')"
-        [ -n "$hits" ] && found="${found}${hits}"$'\n'
-    done <"$_ljos_in"
-fi
-if [ -n "$found" ]; then
-    {
-        echo "pre-push: these commits credit an agent harness; nothing was pushed."
-        printf '%s' "$found"
-        echo "pre-push: remake them through the commit-msg hook, which removes the lines:"
-        echo "pre-push:   git rebase --exec 'git commit --amend --no-edit --allow-empty' BASE"
-    } >&2
-    exit 1
-fi
-
-# ljos:begin git-hook
-if [ -z "${_ljos_in:-}" ]; then
-	_ljos_in=$(mktemp 2>/dev/null || true)
-	if [ -n "$_ljos_in" ]; then
-		cat > "$_ljos_in" || true
-	fi
-fi
-if command -v ljos >/dev/null 2>&1; then
-	if [ -n "${_ljos_in:-}" ]; then
-		ljos git-hook pre-push "$@" < "$_ljos_in" >&2 || exit 1
-	else
-		ljos git-hook pre-push "$@" >&2 || exit 1
-	fi
-elif [ -x "$HOME/.local/bin/ljos" ]; then
-	if [ -n "${_ljos_in:-}" ]; then
-		"$HOME/.local/bin/ljos" git-hook pre-push "$@" < "$_ljos_in" >&2 || exit 1
-	else
-		"$HOME/.local/bin/ljos" git-hook pre-push "$@" >&2 || exit 1
-	fi
-fi
-# ljos:end git-hook
+# The push list arrives once on standard input; both duties read it.
+mapfile -t refs
+printf '%s\n' "${refs[@]}" | refuse_attribution_in_push "${1-}" pre-push || exit 1
 
 # The data publish. Every exit below is this hook's exit.
-refs=()
-if [ -n "${_ljos_in:-}" ]; then
-    while IFS= read -r line || [ -n "$line" ]; do refs+=("$line"); done <"$_ljos_in"
-fi
 root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
 [ -f "$root/.ttech-sync.toml" ] || exit 0
 bin=$(command -v tt || true)
 [ -z "$bin" ] && [ -x "$HOME/.local/bin/tt" ] && bin="$HOME/.local/bin/tt"
 cd -- "$root" || exit 1
 mkdir -p "$root/.ttech-sync"
-
-# The ref lines were read above.
 
 # 0 when the commits being pushed still need a data publish.
 needs_publish() {

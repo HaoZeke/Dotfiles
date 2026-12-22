@@ -1,0 +1,67 @@
+#!/bin/bash
+# The hooks folder for a repository that sets its own core.hooksPath.
+#
+# git runs exactly one hooks folder. A repository with its own one would run
+# none of the shared hooks, and a commit there could carry an agent's
+# signature. The git wrapper therefore puts this folder in front, on the
+# command line, where it wins over the repository's config.
+#
+# Every hook name in here is a link to this file. It runs the hook git would
+# have run, with the same arguments and input, and adds the attribution filter
+# and the push check. The other duties of the shared hooks stay out: such a
+# repository chose its own hooks.
+set -u
+
+name="${0##*/}"
+here="${0%/*}"
+shared="$HOME/.config/git/hooks"
+
+# What git would have used: the last folder configured that is not this one,
+# else the repository's own.
+dir=""
+while IFS= read -r path; do
+    [ "$path" -ef "$here" ] || dir="$path"
+done < <(git config --type=path --get-all core.hooksPath 2>/dev/null)
+[ -n "$dir" ] || dir="$(git rev-parse --git-common-dir)/hooks"
+hook="$dir/$name"
+[ -f "$hook" ] && [ -x "$hook" ] || hook=""
+
+# A hook that runs git in another repository hands this folder on to it. One
+# that uses the shared hooks gets them as they are.
+if [ "$dir" -ef "$shared" ]; then
+    [ -z "$hook" ] || exec "$hook" "$@"
+    exit 0
+fi
+
+case "$name" in
+applypatch-msg | prepare-commit-msg | commit-msg | pre-push)
+    if [ ! -r "$shared/commit-msg" ]; then
+        echo "$name: $shared/commit-msg is missing, so messages cannot be checked; stopped." >&2
+        exit 1
+    fi
+    # shellcheck source=/dev/null
+    . "$shared/commit-msg"
+    ;;
+*)
+    [ -z "$hook" ] || exec "$hook" "$@"
+    exit 0
+    ;;
+esac
+
+own_hook() { [ -z "$hook" ] || "$hook" "$@"; }
+
+case "$name" in
+commit-msg)
+    own_hook "$@" || exit
+    exec "$shared/commit-msg" "$@"
+    ;;
+pre-push)
+    list="$(cat)"
+    refuse_attribution_in_push "${1-}" "$name" <<<"$list" || exit 1
+    own_hook "$@" < <([ -z "$list" ] || printf '%s\n' "$list")
+    ;;
+*)
+    own_hook "$@" || exit
+    drop_attribution "$1" "$name"
+    ;;
+esac

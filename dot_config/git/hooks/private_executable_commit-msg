@@ -5,15 +5,16 @@
 # Every agent harness tries to sign its commits: a `--trailer` on the command
 # line, a `Co-authored-by:` or `Generated with` line inside `-m`, a footer in
 # an edited message. All of them are in the message file by the time this hook
-# runs, for every git binary on the machine, because core.hooksPath is global.
-# The hook removes those lines and says so on stderr, so the commit lands as
-# the person's own and the harness sees what was taken out. A human co-author
-# never matches: only the agent identities below do.
+# runs. The hook removes those lines and says so on stderr, so the commit lands
+# as the person's own and the harness sees what was taken out. A human
+# co-author never matches: only the agent identities below do.
 #
-# The pre-push hook beside this file sources it for the same definitions and
-# refuses a push that still carries such a line, which covers a commit made
-# with the hooks skipped. A repository that sets its own core.hooksPath runs
-# neither hook.
+# Three hooks beside this file source it for the same definitions.
+# prepare-commit-msg also runs when the hooks are skipped, and in a rebase or a
+# cherry-pick. applypatch-msg runs for `git am`. pre-push refuses a push that
+# still carries such a line. A repository that sets its own core.hooksPath
+# would run none of them: the git wrapper gives it ../hooks-chain, which runs
+# the repository's own hooks and this filter.
 #
 # The pre-commit hook covers SOURCE; this hook covers the MESSAGE.
 
@@ -22,15 +23,30 @@ set -u
 # Agent identities as they appear in attribution lines. A word that is also
 # an ordinary word or a name is bound to its trailer form: `cursor` is a word
 # in editor code, `devin` and `jules` are first names, `amp`, `omp`, `cline`
-# and `roo` sit inside other words.
+# and `roo` sit inside other words. One line: the git shim reads it from here.
 # shellcheck disable=SC2034
-agent_ident='cursoragent|cursor\.com|cursor <|cursor agent|cursor ai|noreply@anthropic\.com|claude|anthropic|copilot|codex|openai|chatgpt|gemini|google-labs|jules\[bot\]|jules <|grok|xai\.com|x\.ai|devin-ai|devin ai|aider|windsurf|codeium|cascade <|gpt-|opencode|ampcode|amp <|sourcegraph|kiro\.dev|kiro <|amazon q|amazonq|q developer|codewhisperer|tabnine|qwen|deepseek|mistral|codestral|llama|hermes-agent|nousresearch|(^|[^a-z])omp([^a-z]|$)|oh-my-pi|cline <|cline\.bot|roo code|roo-code|roocode|kilo code|kilocode|continue\.dev|replit|lovable|bolt\.new|v0\.dev|zed ai|zed agent|goose <|block-goose|swe-agent|openhands|all-hands|factory-droid|droid <|augment code|augmentcode|warp agent|trae|junie|ai assistant|ai agent|coding agent|\[bot\]@users\.noreply|language model|llm'
+agent_ident='cursoragent|cursor\.com|cursor\[bot\]|cursor <|cursor agent|cursor ai|cursor composer|composer[- ][0-9]|noreply@anthropic\.com|claude|anthropic|(opus|sonnet|haiku)[- ][0-9]|copilot|codex|openai|chatgpt|gemini|google-labs|jules\[bot\]|jules <|jules\.google|grok|xai\.com|(^|[^a-z0-9])[xz]\.ai([^a-z]|$)|devin-ai|devin ai|devin\.ai|aider|windsurf|codeium|cascade <|gpt-|gpt[0-9]|opencode|ampcode|amp <|sourcegraph|kiro\.dev|kiro <|amazon q|amazonq|q developer|codewhisperer|tabnine|qwen|deepseek|mistral|codestral|llama|kimi|moonshot|chatglm|glm-[0-9]|zhipu|minimax-|minimax <|minimaxi|muse[- ](spark|ember|wonder)|hermes-agent|hermes agent|nousresearch|(^|[^a-z])omp( <|\]|[[:space:]]*$)|oh-my-pi|cline <|cline\.bot|roo code|roo-code|roocode|kilo code|kilocode|continue\.dev|charm\.land|replit|lovable|bolt\.new|v0\.dev|zed ai|zed agent|goose <|block-goose|swe-agent|openhands|all-hands|factory-droid|droid <|augment code|augmentcode|warp agent|trae <|trae ai|trae\.ai|junie|(ai|coding)[- ](assistant|agent)|\[bot\]@users\.noreply|language model|(^|[^a-z])llms?([^a-z]|$)'
 
-# A trailer whose value credits an agent, or a free line that says the
-# commit was generated, assisted or written by one. A trailer key may carry
-# leading blanks: git folds an indented line into the trailer before it.
-trailer_keys='co-?authored-by|co-?author|authored-by|generated-(by|with)|assisted-by|helped-by|signed-off-by|reviewed-by|suggested-by|reported-by|tested-by|acked-by|committed-by|written-by|created-by|made-(by|with)|built-with|powered-by|with|agent|model|tool|ai|via'
-attribution_re="^[[:space:]]*(${trailer_keys})[[:space:]]*:[[:space:]].*(${agent_ident})|(generated|assisted|co-?authored|authored|written|made|created|drafted|built|produced|committed)[[:space:]]+(with|by|using|via)[[:space:]].*(${agent_ident})|^[[:space:]]*(🤖|✨)"
+# The person these hooks speak for, beside the configured address.
+# shellcheck disable=SC2034
+own_ident='rohit goswami|haozeke|rgoswami'
+
+# What counts as attribution: a trailer whose value credits an agent, a trailer
+# whose key speaks of one, the address or the number of its session, and a free
+# line that says the commit was generated, assisted or written by one. A
+# trailer key may carry leading blanks: git folds an indented line into the
+# trailer before it.
+trailer_keys='co-?authored-by|co-?author|authored-by|generated-(by|with)|assisted-by|helped-by|signed-off-by|reviewed-by|suggested-by|reported-by|tested-by|acked-by|committed-by|written-by|created-by|made-(by|with)|built-with|powered-by'
+agent_keys='(ai|llm)-(assisted|generated|authored|written|model|tool|assistant)(-(by|with))?|agent-(session|model|name|id)'
+session='([a-z0-9]+[- ])*(session|thread|conversation|transcript|chat)([- ](id|url|link))?[[:space:]]*:[[:space:]]*[a-z_-]*[0-9][^[:space:]:/]{11,}[[:space:]]*$'
+session_link="https?://[^[:space:]/]*(${agent_ident})[^[:space:]]*/(code[a-z]*|chat|share|c|threads?|sessions?|tasks?|agents|background-agent)([/?#[:space:]]|\$)"
+attribution_re="^[[:space:]]*(${trailer_keys})[[:space:]]*:.*(${agent_ident})|^[[:space:]]*(with|agent|model|tool|ai|via)[[:space:]]*:[[:space:]].*(${agent_ident})|^[[:space:]]*(${agent_keys})[[:space:]]*:|^[[:space:]]*${session}|${session_link}|(generated|assisted|co-?authored|authored|written|co-?written|pair-?programmed|made|created|drafted|built|produced|committed)[[:space:]]+(with|by|using|via)[[:space:]].*(${agent_ident})|^[[:space:]]*(🤖|✨)"
+
+# What no message may keep. Beyond the lines above this finds a trailer in the
+# middle of a line, as in `-m "fix\n\nCo-authored-by: ..."` where the \n stayed
+# two characters. Taking out that line would take the subject with it, so the
+# hooks refuse it instead.
+credit_re="${attribution_re}|co-?authored-by[[:space:]]*:.*(${agent_ident})"
 
 # Zero-width and bidirectional control characters, removed before matching so
 # that a name split by one still matches.
@@ -38,13 +54,79 @@ strip_invisible() {
     LC_ALL=C sed -e 's/\xe2\x80[\x8b-\x8f\xaa-\xae]//g' -e 's/\xe2\x81[\xa0-\xa9]//g' -e 's/\xef\xbb\xbf//g' -e 's/\xc2\xad//g'
 }
 
-# Line numbers and text of the attribution lines on standard input. Bytes are
-# compared as bytes, so the answer does not depend on the caller's locale.
-attribution_lines() {
-    strip_invisible | LC_ALL=C grep -a -n -i -E "$attribution_re" || true
+# The message without the diff that `git commit -v` puts below its scissors
+# line. Only the end is cut, so line numbers stay those of the file.
+message_text() {
+    sed '/ -\{24\} >8 -\{24\}$/,$d' "$1"
 }
 
-# Sourced by pre-push for the definitions above.
+# Take the attribution lines out of the message file $1 and name them as $2.
+# Fails, so that git stops, when the message still credits an agent. Bytes are
+# compared as bytes, so the answer does not depend on the caller's locale.
+drop_attribution() {
+    local hits tmp
+    hits="$(message_text "$1" | strip_invisible | LC_ALL=C grep -a -n -i -E "$attribution_re")"
+    if [ -n "$hits" ]; then
+        tmp="$(mktemp "$1.XXXXXX")" || return 1
+        # By line number, so the kept lines are byte for byte the author's.
+        sed "$(printf '%s\n' "$hits" | sed 's/:.*/d/')" "$1" >"$tmp" && cat "$tmp" >"$1"
+        rm -f "$tmp"
+        echo "$2: agent attribution removed from the message:" >&2
+        printf '%s\n' "$hits" | sed "s/^[0-9]*:/$2:   /" >&2
+    fi
+    if message_text "$1" | strip_invisible | LC_ALL=C grep -a -q -i -E "$credit_re"; then
+        echo "$2: the message still credits an agent; write it without that and commit again." >&2
+        return 1
+    fi
+}
+
+# Read git's push list on standard input. Fail when a commit or an annotated
+# tag that this person made, on its way to remote $1, credits an agent, when
+# an agent is the author or committer of a commit that no remote has yet, and
+# when the commits cannot be read. $2 is the name to complain under. What
+# other people committed goes through untouched, and so do the bots that only
+# bump versions.
+refuse_attribution_in_push() {
+    local mark=$'\001' found="" hits lref lsha rsha range who
+    who="$(git config user.email 2>/dev/null | sed 's/[][\.*^$+?(){}|]/\\&/g')"
+    who="${own_ident}${who:+|$who}"
+    while read -r lref lsha _ rsha; do
+        # An empty line, or a ref that the push deletes.
+        case "${lsha:-}" in *[!0]*) ;; *) continue ;; esac
+        if [ -n "${rsha//0/}" ] && git cat-file -e "${rsha}^{commit}" 2>/dev/null; then
+            range=("${rsha}..${lsha}")
+        elif git remote | grep -q -x -F -- "$1"; then
+            range=("$lsha" --not "--remotes=$1")
+        else
+            range=("$lsha" --not --remotes)
+        fi
+        hits="$({
+            # Prints nothing for a branch or a lightweight tag: no tagger.
+            git for-each-ref --format="%01%(taggername) %(taggeremail)%01tag %(refname:short)%0a%(contents)" "$lref"
+            git log --format="%x01%cn <%ce>%x01%h %s%n%B" "${range[@]}" || echo "${mark}failed"
+            git log --format="%x01new%x01%h %s%nAuthored-by: %an <%ae>%nCommitted-by: %cn <%ce>" \
+                "$lsha" --not --remotes | sed 's/\[bot\]@users\.noreply[^>]*//'
+        } | strip_invisible | LC_ALL=C grep -a -i -E "^${mark}|${credit_re}" |
+            who="$who" LC_ALL=C awk -F "$mark" '
+                $0 == FS "failed" { print "  the commits cannot be read"; next }
+                index($0, FS) == 1 {
+                    own = $2 == "new" || tolower($2) ~ tolower(ENVIRON["who"]); head = $3; next
+                }
+                own { print "  " head; print "      " $0 }')"
+        [ -n "$hits" ] && found="${found}${hits}"$'\n'
+    done
+    [ -z "$found" ] && return 0
+    {
+        echo "$2: these commits credit an agent harness; nothing was pushed."
+        printf '%s' "$found"
+        echo "$2: the hooks remove the lines when a commit is made again:"
+        echo "$2:   git rebase --exec 'git commit --amend --no-edit --allow-empty' BASE"
+        echo "$2: add --reset-author where an agent is the author."
+    } >&2
+    return 1
+}
+
+# Sourced for the definitions above.
 if [ "${BASH_SOURCE[0]}" != "$0" ]; then
     return 0
 fi
@@ -54,21 +136,7 @@ if [ -z "$msg" ] || [ ! -f "$msg" ]; then
     exit 0
 fi
 
-# Match on a copy with invisible characters removed; delete by line number so
-# the kept lines are byte-for-byte the author's.
-hits="$(attribution_lines <"$msg")"
-if [ -n "$hits" ]; then
-    drop="$(printf '%s\n' "$hits" | cut -d: -f1 | sed 's/$/d/' | paste -sd';')"
-    tmp="$(mktemp "${msg}.XXXXXX")" || exit 1
-    sed "$drop" "$msg" >"$tmp" && cat "$tmp" >"$msg"
-    rm -f "$tmp"
-    echo "commit-msg: agent attribution removed from the message:" >&2
-    printf '%s\n' "$hits" | sed 's/^/commit-msg:   /' >&2
-    if [ -n "$(attribution_lines <"$msg")" ]; then
-        echo "commit-msg: attribution is still present after removal; refusing the commit." >&2
-        exit 1
-    fi
-fi
+drop_attribution "$msg" commit-msg || exit 1
 
 # ljos:begin git-hook
 if command -v ljos >/dev/null 2>&1; then

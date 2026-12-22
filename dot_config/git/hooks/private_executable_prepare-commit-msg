@@ -1,0 +1,22 @@
+#!/bin/bash
+# Global prepare-commit-msg hook: strip agent attribution from the message
+# before the editor and before commit-msg.
+#
+# git's hook skip flag bypasses pre-commit and commit-msg, but not this hook,
+# and a rebase or a cherry-pick runs no other hook on the message. A
+# `--trailer` or an `-m` footer is already in the message file by then. The
+# definitions are the commit-msg hook's own, so there is one list.
+set -u
+
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=private_executable_commit-msg
+. "${0%/*}/commit-msg" || exit 1
+drop_attribution "$1" prepare-commit-msg || exit 1
+
+# ljos:begin git-hook
+if command -v ljos >/dev/null 2>&1; then
+	ljos git-hook prepare-commit-msg "$@" >&2 || true
+elif [ -x "$HOME/.local/bin/ljos" ]; then
+	"$HOME/.local/bin/ljos" git-hook prepare-commit-msg "$@" >&2 || true
+fi
+# ljos:end git-hook

@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+# Managed by chezmoi (dot_local/bin/executable_rg-git-hooks-selftest).
+#
+# Runs the shared git hooks (dot_config/git/hooks) and the folder for
+# repositories with their own hooks (dot_config/git/hooks-chain) with real git
+# in a scratch home. Every way to write a commit must drop an attribution line,
+# and a push must refuse one that got in another way.
+#
+# usage: rg-git-hooks-selftest [CONFIG_GIT_DIR]
+#   CONFIG_GIT_DIR  a source dot_config/git or a deployed ~/.config/git;
+#                   default: the one beside this script, else the deployed one
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+from="${1:-}"
+[ -n "$from" ] || { [ -d "$here/../../dot_config/git" ] && from="$here/../../dot_config/git"; } || from="$HOME/.config/git"
+
+work="$(mktemp -d "${TMPDIR:-/tmp}/rg-git-hooks-selftest.XXXXXX")"
+trap 'rm -rf -- "$work"' EXIT
+export HOME="$work/home" PATH=/usr/bin:/bin LC_ALL=C.UTF-8
+unset GIT_CONFIG_GLOBAL GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_DIR GIT_EDITOR LEAKGUARD_BIN XDG_CONFIG_HOME
+shared="$HOME/.config/git/hooks"
+chain="$HOME/.config/git/hooks-chain"
+mkdir -p "$shared" "$chain"
+for f in "$from"/hooks/*; do
+    n="${f##*/}"
+    install -m 755 "$f" "$shared/${n#private_executable_}"
+done
+install -m 755 "$from/hooks-chain/run" "$chain/run" 2>/dev/null ||
+    install -m 755 "$from/hooks-chain/executable_run" "$chain/run"
+for f in "$from"/hooks-chain/*; do
+    n="${f##*/}" && n="${n#symlink_}"
+    case "$n" in run | executable_run) ;; *) ln -sf run "$chain/$n" ;; esac
+done
+git config --global user.name "A Person"
+git config --global user.email person@example.org
+git config --global core.hooksPath "$shared"
+git config --global init.defaultBranch main
+git config --global commit.verbose true
+git config --global advice.detachedHead false
+
+line='Co-authored-by: A Language Model <lm@example.invalid>'
+human='Co-authored-by: Till Hellmann <till@vortex.ai>'
+# Lines that point at an agent or its session, and lines that only look so.
+gone='Amp-Thread-ID: https://ampcode.com/threads/T-019b2c5e-7a10-7c43-9f21-0c5d6a7b8e90
+Session ID: 94d660d3-1dcb-4b01-ba06-154125db6f95
+Details: https://app.devin.ai/sessions/0123456789abcdef
+https://jules.google.com/task/1234567890
+https://cursor.com/agents/bc-0123
+AI-Assisted: yes
+Agent-Model: any'
+stay='Session: handle the empty list
+The session id: 12 bytes, not 16.
+Chat: internationalization
+Discussion-thread: https://lore.example.org/git/20261101120000.1234@example.org/
+See https://docs.example.org/code/session for the format.
+Traeger and Hellmann sent the numbers from vortex.ai.
+Built with OMP_NUM_THREADS=4'
+fail=0
+ok() { printf 'ok   %s\n' "$1"; }
+bad() { printf 'FAIL %s\n' "$1" >&2; fail=1; }
+raw() { git -c core.hooksPath=/dev/null "$@"; }
+
+# clean LABEL SUBJECT: HEAD has that subject and no attribution line.
+clean() {
+    local body
+    body="$(raw log -1 --format=%B)"
+    if [ "${body%%$'\n'*}" = "$2" ] && ! grep -qi 'language model' <<<"$body"; then
+        ok "$kind: $1"
+    else
+        bad "$kind: $1: $body"
+    fi
+}
+# keeps LABEL LINE: the message of HEAD still has that line.
+keeps() {
+    if grep -qxF -- "$2" <<<"$(raw log -1 --format=%B)"; then ok "$kind: $1 stays"; else bad "$kind: $1 stays"; fi
+}
+# refused LABEL COMMAND...: it fails and HEAD stays.
+refused() {
+    local label=$1 before after out
+    shift
+    before="$(raw rev-parse HEAD)"
+    if out="$("$@" 2>&1)"; then bad "$kind: $label was let through"; return; fi
+    after="$(raw rev-parse HEAD)"
+    if [ "$before" = "$after" ] && grep -q 'credit' <<<"$out"; then ok "$kind: $label"; else bad "$kind: $label: $out"; fi
+}
+passes() {
+    local label=$1 out
+    shift
+    if out="$("$@" 2>&1)"; then ok "$kind: $label"; else bad "$kind: $label: $out"; fi
+}
+edit() { echo "$1" >>file && raw add file; }
+
+for kind in shared own-folder own-git-dir; do
+    repo="$work/$kind"
+    raw init -q "$repo"
+    raw init -q --bare "$repo.git"
+    cd "$repo"
+    raw commit -q --allow-empty -m base
+    raw remote add origin "$repo.git"
+    raw push -q origin main
+    git=(git)
+    if [ "$kind" != shared ]; then
+        # The repository's own hooks write down what they were given.
+        own=.githooks
+        [ "$kind" = own-folder ] || own="$repo/.git/hooks"
+        mkdir -p "$own"
+        for n in pre-commit prepare-commit-msg commit-msg post-commit applypatch-msg pre-push; do
+            printf '#!/bin/sh\n{ echo "%s $#"; [ "%s" = pre-push ] && cat; } >>"%s"\nexit 0\n' \
+                "$n" "$n" "$work/$kind.ran" >"$own/$n"
+            chmod 755 "$own/$n"
+        done
+        raw config core.hooksPath "$own"
+        git=(git -c "core.hooksPath=$chain")
+    fi
+
+    edit 1 && "${git[@]}" commit -q -m one -m "$human
+$line" 2>/dev/null
+    clean "commit -m" one
+    keeps "a human co-author" "$human"
+    edit 2 && printf 'two\n\nGenerated with a language model\n%s\n%s\n' "$gone" "$stay" | "${git[@]}" commit -q -F - 2>/dev/null
+    clean "commit -F -" two
+    left="$(raw log -1 --format=%b)"
+    if [ "$left" = "$stay" ]; then ok "$kind: sessions go, ordinary lines stay"; else bad "$kind: sessions go, ordinary lines stay: $left"; fi
+    edit 3 && "${git[@]}" commit -q -m three --trailer "$line" 2>/dev/null
+    clean "commit --trailer" three
+    edit 4 && "${git[@]}" commit -q --no-verify -m four -m "$line" 2>/dev/null
+    clean "commit with the hooks skipped" four
+    edit "+$line" && GIT_EDITOR="sed -i '1i five\n\n$line'" "${git[@]}" commit -q 2>/dev/null
+    clean "commit in the editor, with the diff below" five
+    refused "a trailer inside the subject" "${git[@]}" commit --allow-empty -m "six\\n\\n$line"
+
+    raw commit -q --allow-empty -m seven -m "$line"
+    "${git[@]}" commit -q --amend --no-edit --allow-empty 2>/dev/null
+    clean "commit --amend" seven
+
+    raw checkout -q -b side HEAD~1
+    echo s >side && raw add side && raw commit -q -m eight -m "$line"
+    raw format-patch -q -1 -o "$work/$kind.patch"
+    raw checkout -q main
+    "${git[@]}" cherry-pick side >/dev/null 2>&1
+    clean "cherry-pick" eight
+    raw reset -q --hard HEAD~1
+    "${git[@]}" merge -q --no-ff side -m nine -m "$line" 2>/dev/null
+    clean "merge" nine
+    raw reset -q --hard HEAD~1
+    "${git[@]}" am -q "$work/$kind.patch"/*.patch 2>/dev/null
+    clean "am" eight
+    raw reset -q --hard HEAD~1
+    raw checkout -q side
+    "${git[@]}" rebase -q main 2>/dev/null
+    clean "rebase" eight
+    raw checkout -q main
+
+    passes "push of clean commits" "${git[@]}" push -q origin main side
+    raw commit -q --allow-empty -m ten -m "$line"
+    refused "push of a commit with the line" "${git[@]}" push origin main
+    refused "push of it to a new branch" "${git[@]}" push origin main:other
+    refused "push of it to an address" "${git[@]}" push "$repo.git" main:other
+    raw reset -q --hard HEAD~1
+    raw -c user.name=B -c user.email=b@example.org commit -q --allow-empty -m eleven -m "$line"
+    passes "push of another person's commit" "${git[@]}" push -q origin main
+    raw commit -q --allow-empty -m "twelve" --author "${line#*: }"
+    refused "push of a commit with an agent as author" "${git[@]}" push origin main
+    raw reset -q --hard HEAD~1
+    raw commit -q --allow-empty -m "thirteen" --author "dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>"
+    passes "push of a version bump by a bot" "${git[@]}" push -q origin main
+    raw tag -a -m "v1" -m "$line" v1
+    refused "push of a tag with the line" "${git[@]}" push origin v1
+    raw tag -d v1 >/dev/null
+    raw tag -a -m v2 v2 && raw tag light
+    passes "push of other tags" "${git[@]}" push -q origin v2 light
+    passes "push that deletes a branch" "${git[@]}" push -q origin :side
+
+    [ "$kind" = shared ] && continue
+    for n in "pre-commit 0" "prepare-commit-msg 2" "commit-msg 1" "post-commit 0" "applypatch-msg 1" "pre-push 2" "refs/tags/v2 "; do
+        if grep -q "^$n" "$work/$kind.ran"; then ok "$kind: its own hook got $n"; else bad "$kind: its own hook got $n"; fi
+    done
+    printf '#!/bin/sh\necho no credit; exit 1\n' >"$own/pre-commit"
+    refused "its own hook can stop a commit" "${git[@]}" commit --allow-empty -m x
+    # A hook that commits in a repository with the shared hooks.
+    printf '#!/bin/sh\nexit 0\n' >"$own/pre-commit"
+    # shellcheck disable=SC2016
+    printf '#!/bin/sh\nunset GIT_DIR GIT_INDEX_FILE\ncd "%s" && git commit -q --allow-empty -m nested -m "%s"\n' \
+        "$work/shared" "$line" >"$own/post-commit"
+    "${git[@]}" commit -q --allow-empty -m fourteen 2>/dev/null
+    (cd "$work/shared" && clean "a commit by its hook in another repository" nested)
+done
+
+[ "$fail" -eq 0 ] && echo ok
+exit "$fail"
