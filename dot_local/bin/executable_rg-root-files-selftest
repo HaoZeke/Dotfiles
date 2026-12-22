@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+# Managed by dotfiles (dot_local/bin/executable_rg-root-files-selftest).
+# Root runs only files that root owns. The first half reads what the installers
+# write. The second runs rg-root-files, and a whole apply, as root of a user
+# namespace on a small home of its own with a stand-in for sudo.
+set -euo pipefail
+
+fail() {
+    printf 'FAIL: %s\n' "$*" >&2
+    exit 1
+}
+
+repo=${1:-"${CHEZMOI_SOURCE_DIR:-$HOME/.local/share/chezmoi}"}
+[ "$(id -u)" -eq 0 ] || exec unshare -r -- bash "$0" "$repo"
+
+scripts="$repo/.chezmoiscripts/"
+command_src="$repo/dot_local/bin/executable_rg-root-files"
+
+# --- What the installers write. ----------------------------------------------
+find_in_scripts() { rg --no-ignore --hidden "$@" "$scripts" || true; }
+
+users=$(find_in_scripts -o 'template "sudo-or-skip\.sh" "([^"]+)"' -r '$1' --no-heading)
+test -n "$users" || fail "no installer uses the shared sudo check"
+while IFS=: read -r file name; do
+    file=${file##*/}
+    # The note carries this name, and a wrong one would run another installer.
+    test "$file" = "$name" || fail "$file leaves its note under the name $name"
+    gate=$(rg -n -F 'template "sudo-or-skip.sh"' "$scripts$file" | head -1 | cut -d: -f1)
+    first=$(rg -n '^[^#]*\bsudo\b' "$scripts$file" | rg -v 'sudo -n|template "' | head -1 | cut -d: -f1 || true)
+    test -z "$first" || test "$gate" -lt "$first" || fail "$file asks for a password before it checks for one"
+done <<<"$users"
+
+in_home='(\$\{?HOME\}?|\{\{[^}]*homeDir[^}]*\}\}|/home/|~)'
+# Only where a command starts: messages may well tell the reader to run one.
+command_start='(^|[;&|(!]|\b(then|do|else|if|elif|while|until|exec)) *'
+offending=$(find_in_scripts -n "${command_start}sudo [^|;&]*$in_home/\.local/bin/" \
+    | rg -v 'sudo (-n )?(install|cmp) ' || true)
+test -z "$offending" || fail "an installer runs a file from home through sudo: $offending"
+
+# A unit in /etc/systemd/system runs as root unless it names a user.
+while IFS= read -r script; do
+    offending=$(in_home="$in_home" awk '
+        function judge() { if (program != "" && !user) print NR ": " program; program = ""; user = 0 }
+        /<<-?.?[A-Z_]+/ || /^[A-Z_]+=.$/ || /CONTENT=/ { judge() }
+        /^User=/ { user = 1 }
+        /^Exec[A-Za-z]*=/ {
+            line = $0
+            sub(/^Exec[A-Za-z]*=[-@:+!|]*/, "", line)
+            if (line ~ "^" ENVIRON["in_home"]) program = $0
+        }
+        END { judge() }' "$script")
+    test -z "$offending" || fail "${script##*/} defines a unit that runs a file from home as root: $offending"
+done < <(find_in_scripts -l '/etc/systemd/system/')
+
+last=$(rg -N '^  "\.chezmoiscripts/' "$repo/dot_config/rg-net/private_config.toml" 2>/dev/null | tail -1 || true)
+case "$last" in
+    "" | *run_after_linux_root_files.sh.tmpl*) ;;
+    *) fail "rg-net provision does not end with the root-file check" ;;
+esac
+
+# --- A home, a root and stand-ins. -------------------------------------------
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+home="$work/home"
+root="$work/root"
+source_dir="$home/.local/share/chezmoi"
+notes="$home/.local/state/rg-root-files/skipped"
+mkdir -p "$work/bin" "$home/.local/bin" "$source_dir/.chezmoiscripts/" \
+    "$root/usr/local/sbin" "$root/usr/local/bin" "$root/etc/systemd/system" \
+    "$root/usr/lib/systemd/system-sleep" "$root/etc/NetworkManager/dispatcher.d"
+
+# Credentials are "cached" while $work/cached exists.
+cat >"$work/bin/sudo" <<SH
+#!/bin/sh
+[ "\$1" != -n ] || shift
+if [ "\$1" = -l ]; then cat "$work/rights" 2>/dev/null; exit; fi
+[ -e "$work/cached" ] || { echo "sudo: a password is required" >&2; exit 1; }
+exec "\$@"
+SH
+cat >"$work/bin/systemctl" <<SH
+#!/bin/sh
+cat "$work/units" 2>/dev/null
+SH
+chmod 755 "$work/bin/"*
+
+as_user() { env -i HOME="$home" RG_ROOT_PREFIX="$root" PATH="$work/bin:$PATH" "$@"; }
+root_files() { as_user bash "$command_src" "$@"; }
+says() { grep -F -- "$1" <<<"$out" >/dev/null || fail "$2; it said: $out"; }
+silent_on() { ! grep -F -- "$1" <<<"$out" >/dev/null || fail "$2; it said: $out"; }
+
+# --- check -------------------------------------------------------------------
+echo 'echo new' >"$home/.local/bin/rg-demo"
+echo 'echo only in home' >"$home/.local/bin/rg-home-only"
+install -m 755 "$home/.local/bin/rg-demo" "$root/usr/local/sbin/rg-demo"
+install -m 755 /dev/null "$root/usr/local/sbin/rg-root-only"
+echo '    secure_path=/usr/local/sbin\:/usr/local/bin\:/usr/bin' >"$work/rights"
+cat >"$work/units" <<'EOF'
+Id=good.service
+User=
+ExecStart={ path=/usr/local/sbin/rg-demo ; argv[]=/usr/local/sbin/rg-demo /home/me/data ; ignore_errors=no }
+
+Id=as-the-user.service
+User=me
+ExecStart={ path=/home/me/.local/bin/x ; argv[]=/home/me/.local/bin/x ; ignore_errors=no }
+EOF
+printf '#!/bin/sh\n# once ran /home/me/.local/bin/x\n/usr/local/sbin/rg-demo\n' \
+    >"$root/usr/lib/systemd/system-sleep/50-good"
+out=$(root_files check) || fail "a clean machine is reported as bad: $out"
+test -z "$out" || fail "a clean machine is not silent: $out"
+
+echo 'echo old' >"$root/usr/local/sbin/rg-demo"
+out=$(root_files check) && fail "an outdated copy passes"
+says 'outdated copy of rg-demo' "an outdated copy is not named"
+silent_on rg-home-only "a script root never had is asked for"
+silent_on rg-root-only "a file only root has is compared with nothing"
+
+ln -sf "$home/.local/bin/rg-demo" "$root/usr/local/sbin/rg-demo"
+out=$(root_files check) && fail "a link into the home directory passes as a copy"
+says 'outdated copy of rg-demo' "a link in place of a copy is not named"
+unlink "$root/usr/local/sbin/rg-demo"
+install -m 775 "$home/.local/bin/rg-demo" "$root/usr/local/sbin/rg-demo"
+out=$(root_files check) && fail "a group-writable copy passes"
+says '/usr/local/sbin/rg-demo can be changed without root' "a writable file on root's PATH is not named"
+install -m 755 "$home/.local/bin/rg-demo" "$root/usr/local/sbin/rg-demo"
+
+ln -s /home/me/.cache/tool "$root/usr/local/bin/tool"
+cat >>"$work/units" <<'EOF'
+
+Id=bad.service
+User=
+ExecStart={ path=/home/me/.local/bin/x ; argv[]=/home/me/.local/bin/x up ; ignore_errors=no }
+
+Id=bad-shell.service
+User=root
+ExecStartPre={ path=/usr/bin/bash ; argv[]=/usr/bin/bash /home/me/.local/bin/y up ; ignore_errors=no }
+ExecStart={ path=/usr/bin/true ; argv[]=/usr/bin/true ; ignore_errors=no }
+EOF
+printf '#!/bin/sh\n/home/me/.local/bin/x\n' >"$root/etc/NetworkManager/dispatcher.d/50-bad"
+echo '    env_reset, insults' >"$work/rights"
+out=$(root_files check) && fail "root running files from home passes"
+says 'bad.service runs /home/me/.local/bin/x' "a unit that runs a file from home is not named"
+says 'bad-shell.service runs /home/me/.local/bin/y' "a unit that runs a home script through a shell is not named"
+says '/etc/NetworkManager/dispatcher.d/50-bad' "a hook that runs a file from home is not named"
+says '/usr/local/bin/tool is a link to /home/me/.cache/tool' "a link out of root's directories is not named"
+says 'no secure_path' "sudo passing on the caller's PATH is not named"
+for quiet in good.service as-the-user.service 50-good; do
+    silent_on "$quiet" "$quiet is reported although nothing is wrong with it"
+done
+: >"$work/units"
+unlink "$work/rights"
+unlink "$root/usr/local/bin/tool"
+unlink "$root/etc/NetworkManager/dispatcher.d/50-bad"
+out=$(root_files check) || fail "a user without sudo rules is reported as bad: $out"
+
+# --- A whole apply: skipped without sudo, caught up with it. ------------------
+mkdir -p "$source_dir/dot_local/bin"
+cp "$command_src" "$source_dir/dot_local/bin/executable_rg-root-files"
+echo 'echo newest' >"$source_dir/dot_local/bin/executable_rg-demo"
+chezmoi --source "$repo" execute-template >"$source_dir/.chezmoiscripts/run_onchange_demo.sh.tmpl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+{{ template "sudo-or-skip.sh" "run_onchange_demo.sh.tmpl" }}
+echo ran >>"$RG_ROOT_PREFIX/installer"
+[ ! -e "$RG_ROOT_PREFIX/break-installer" ] || exit 7
+EOF
+printf '#!/usr/bin/env bash\nexec "$HOME/.local/bin/rg-root-files" update\n' \
+    >"$source_dir/.chezmoiscripts/run_after_root_files.sh"
+apply() { out=$(as_user chezmoi --no-tty --force apply 2>&1); }
+
+apply || fail "an apply without sudo does not finish: $out"
+says 'skipping run_onchange_demo.sh.tmpl' "the installer does not say that it was skipped"
+says 'waiting for sudo: rg-demo run_onchange_demo.sh.tmpl' "the apply does not list what waits for sudo"
+test -f "$notes/run_onchange_demo.sh.tmpl" || fail "a skipped installer leaves no note"
+test ! -e "$root/installer" || fail "the installer ran without sudo"
+grep -x 'echo new' "$root/usr/local/sbin/rg-demo" >/dev/null || fail "root's copy changed without sudo"
+
+apply || fail "a second apply without sudo does not finish: $out"
+silent_on 'skipping run_onchange_demo.sh.tmpl' "a skipped installer runs again by itself; the note is not needed"
+says 'waiting for sudo: rg-demo run_onchange_demo.sh.tmpl' "the reminder is not repeated"
+
+: >"$work/cached"
+: >"$root/break-installer"
+apply && fail "an installer that fails after it was skipped goes unnoticed"
+says 'run_onchange_demo.sh.tmpl failed and stays on the list' "the failed installer is not named"
+test -f "$notes/run_onchange_demo.sh.tmpl" || fail "a failed installer is dropped from the list"
+cmp -s "$home/.local/bin/rg-demo" "$root/usr/local/sbin/rg-demo" || fail "root's copy is not refreshed"
+test "$(stat -c '%u %a' "$root/usr/local/sbin/rg-demo")" = "0 755" || fail "root's copy has the wrong owner or mode"
+
+unlink "$root/break-installer"
+apply || fail "the installer does not run once sudo is ready: $out"
+test "$(wc -l <"$root/installer")" -eq 2 || fail "the installer did not run again after it failed"
+test ! -e "$notes/run_onchange_demo.sh.tmpl" || fail "the note outlives the run it asked for"
+test ! -e "$root/usr/local/sbin/rg-home-only" || fail "a script root never had was installed"
+
+apply || fail "an apply with nothing to do fails: $out"
+test -z "$out" || fail "an apply with nothing to do is not silent: $out"
+
+ln -sf "$home/.local/bin/rg-demo" "$root/usr/local/sbin/rg-demo"
+apply || fail "a link in place of a copy stops the apply: $out"
+test ! -L "$root/usr/local/sbin/rg-demo" || fail "a link into the home directory is left in place"
+
+: >"$notes/run_onchange_retired.sh.tmpl"
+apply || fail "a note for a retired installer stops the apply: $out"
+test ! -e "$notes/run_onchange_retired.sh.tmpl" || fail "a note for a retired installer is kept for ever"
+
+printf 'rg-root-files-selftest: ok\n'

@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+# Managed by dotfiles (dot_local/bin/executable_rg-root-files).
+# Root runs its own copies of the managed scripts, never the files in the home
+# directory. This finds where that is not so, and catches up.
+#
+#   rg-root-files check     one line per problem, exit 1 if there is any
+#   rg-root-files update    refresh the copies and run the installers that were
+#                           skipped; without cached sudo credentials, say so
+#
+# Copies fall behind in two ways. An installer that finds no cached sudo
+# credentials skips itself and still counts as done; it leaves a note for this
+# command (the shared text sudo-or-skip.sh). And a script can change without its
+# installer changing, so the copies are compared each time: the same name in
+# both directories means that one is a copy of the other. First installs stay
+# with the installers.
+set -euo pipefail
+
+root="${RG_ROOT_PREFIX:-}"
+root_bin="$root/usr/local/sbin"
+home_bin="$HOME/.local/bin"
+notes="${XDG_STATE_HOME:-$HOME/.local/state}/rg-root-files/skipped"
+
+stale_copies() {
+    local copy name
+    for copy in "$root_bin"/rg-* "$root_bin/rtrash"; do
+        name=${copy##*/}
+        [ -f "$home_bin/$name" ] || continue
+        [ -e "$copy" ] || [ -L "$copy" ] || continue
+        # A link, another owner or a writable file is no copy of root's own.
+        if [ -L "$copy" ] || [ "$(stat -c '%u %a' "$copy")" != "0 755" ] \
+            || ! cmp -s "$home_bin/$name" "$copy"; then
+            printf '%s\n' "$name"
+        fi
+    done
+}
+
+skipped_installers() {
+    local note
+    for note in "$notes"/*; do
+        [ ! -f "$note" ] || printf '%s\n' "${note##*/}"
+    done
+}
+
+# Services that start, as root, a program the user could replace: all that are
+# loaded, and those this machine defines itself even if they are not.
+units_outside_root() {
+    local unit
+    local -a units=('*.service')
+    for unit in "$root"/etc/systemd/system/*.service; do
+        case "$unit" in
+            *@.service) ;;
+            *) units+=("${unit##*/}") ;;
+        esac
+    done
+    systemctl show "${units[@]}" -p Id -p User -p ExecCondition -p ExecStartPre -p ExecStart \
+        -p ExecStartPost -p ExecReload -p ExecStop -p ExecStopPost 2>/dev/null | awk '
+        function flush() {
+            if (program != "" && (user == "" || user == "root")) print id " runs " program
+            id = user = program = ""
+        }
+        /^$/ { flush(); next }
+        /^Id=/ { id = substr($0, 4); next }
+        /^User=/ { user = substr($0, 6); next }
+        /^Exec[A-Za-z]*=[{] path=\/(home|tmp|var\/tmp)\// {
+            program = $0
+            sub(/^[^/]*/, "", program)
+            sub(/ ;.*/, "", program)
+        }
+        # The same through an interpreter.
+        /^Exec[A-Za-z]*=[{] path=[^ ]*\/(ba|da|z)?sh ;/ || /^Exec[A-Za-z]*=[{] path=[^ ]*\/(env|perl|python[0-9.]*) ;/ {
+            if (match($0, /argv\[\]=[^;]*[ "'\''=]\/(home|tmp|var\/tmp)\/[^ ;"'\'']*/)) {
+                program = substr($0, RSTART, RLENGTH)
+                sub(/^.*[ "'\''=]\//, "/", program)
+            }
+        }
+        END { flush() }' | sort -u
+}
+
+# Hooks for suspend and for network changes run as root too.
+hooks_outside_root() {
+    local hook
+    for hook in "$root"/usr/lib/systemd/system-sleep/* "$root"/etc/NetworkManager/dispatcher.d/* \
+        "$root"/etc/NetworkManager/dispatcher.d/*.d/*; do
+        [ -f "$hook" ] || continue
+        if sed 's/^[[:space:]]*#.*//' "$hook" 2>/dev/null | grep '/home/[^ ]*/\.local/bin/' >/dev/null; then
+            printf '%s\n' "${hook#"$root"} names a program in a home directory"
+        fi
+    done
+}
+
+# Everything in these directories is on root's PATH.
+strays_on_root_path() {
+    find "$root/usr/local/bin" "$root_bin" -maxdepth 1 \
+        \( -lname '/home/*' -printf '%p is a link to %l\n' \) -o \
+        \( ! -type l \( ! -user root -o -perm /022 \) -printf '%p can be changed without root\n' \) 2>/dev/null \
+        | sed "s|^$root/|/|" || true
+}
+
+check() {
+    local problems rights
+    problems="$(
+        stale_copies | sed 's/^/root runs an outdated copy of /'
+        skipped_installers | sed 's/$/ was skipped without sudo and has not run since/'
+        units_outside_root
+        hooks_outside_root
+        strays_on_root_path
+    )"
+    # Without a passwordless rule sudo does not list anything here, and then
+    # there is no rule to misuse either.
+    if rights="$(sudo -n -l 2>/dev/null)" && [[ "$rights" != *secure_path=* ]]; then
+        problems+=$'\n'"sudo passes the caller's PATH on to root commands (no secure_path)"
+    fi
+    problems="$(sed '/^$/d' <<<"$problems")"
+    [ -n "$problems" ] || return 0
+    printf '%s\n' "$problems"
+    return 1
+}
+
+run_installer() {
+    local source script ok=1
+    # An apply names the source directory to its scripts. Asking for it there
+    # would wait for the lock that the same apply holds.
+    source="${CHEZMOI_SOURCE_DIR:-$(chezmoi source-path)}" || return 1
+    source+="/.chezmoiscripts/$1"
+    if [ ! -f "$source" ]; then
+        # The installer was renamed or retired: nothing is waiting any more.
+        unlink "$notes/$1"
+        return 0
+    fi
+    echo "chezmoi: running $1, which was skipped without sudo"
+    script="$(mktemp)"
+    chezmoi --no-tty --refresh-externals=never execute-template <"$source" >"$script" \
+        && bash "$script" || ok=0
+    unlink "$script"
+    [ "$ok" -eq 0 ] || return 0
+    # The installer took its note away when it started.
+    : >"$notes/$1"
+    echo "chezmoi: $1 failed and stays on the list" >&2
+    return 1
+}
+
+update() {
+    local name failed=0
+    local -a copies installers waiting
+    mapfile -t copies < <(stale_copies)
+    mapfile -t installers < <(skipped_installers)
+    waiting=("${copies[@]}" "${installers[@]}")
+    [ "${#waiting[@]}" -gt 0 ] || return 0
+    if ! sudo -n true 2>/dev/null; then
+        echo "chezmoi: waiting for sudo: ${waiting[*]} (run: rg-net provision)" >&2
+        return 0
+    fi
+    for name in "${copies[@]}"; do
+        echo "chezmoi: updating $root_bin/$name"
+        sudo install -D -m 0755 -o root -g root "$home_bin/$name" "$root_bin/$name"
+    done
+    for name in "${installers[@]}"; do
+        run_installer "$name" || failed=1
+    done
+    return "$failed"
+}
+
+case "${1:-}" in
+    check) check ;;
+    update) update ;;
+    *)
+        echo "usage: rg-root-files check|update" >&2
+        exit 2
+        ;;
+esac
