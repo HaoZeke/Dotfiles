@@ -10,12 +10,15 @@ Managed by dotfiles (dot_local/bin/executable_rg-sessions).
   rg-sessions refresh PANE...   reopen these windows in place, same conversation
   rg-sessions refresh --all     the same for every window older than its settings
       --when-idle               wait for busy windows, take each one when it rests
+      --between-steps           also stop a running turn between two steps, reopen the
+                                window and tell it to go on
       --dry-run                 only say what would happen
 
 A window reads its settings when it starts. A reopened one redraws less often,
 starts fewer helper processes and begins with a small heap. Only a window at
 rest is closed: no turn, no helper and no command of its own is running, and
-nothing is typed. The command asks once in the terminal before it begins.
+nothing is typed. With --all the window you are in stays open while you are at
+the keyboard. The command asks once in the terminal before it begins.
 
 With the cache on, a window opened from then on keeps in memory what it has
 read of its history, instead of reading all of it again at every step. To try
@@ -70,7 +73,10 @@ NO_BOX = "its input box is not on the screen"
 # Between two steps of a turn only the model's next words are awaited. The time
 # of the whole turn follows; in its first minute it may not have made a step yet.
 BETWEEN_STEPS = re.compile(r"Waiting for response… [0-3](\.\d)?s +\d+[hm]")
+CANCELLED = "Turn cancelled by user"
 STARTS = 10
+# Without a key for ten minutes nobody is at the windows.
+AWAY = 600
 
 
 class HerdrError(Exception):
@@ -97,6 +103,9 @@ class Window:
     age: float = 0.0
     outdated: bool = False
     cached: bool = False
+    # When its turn was told to stop, and what to type once the window is open again.
+    stopped: float = 0.0
+    onward: str = ""
 
 
 def herdr(*args: str) -> str:
@@ -590,25 +599,36 @@ def reopen(window: Window) -> tuple[bool, str]:
     return False, f"closed, and it does not start again. Type there: {again(window)}"
 
 
-def reopen_between_steps(window: Window) -> tuple[bool, str]:
-    """Stop the turn where only the model's next words are awaited, reopen, and let it go on."""
-    goal = "/goal pause" in herdr("pane", "read", window.pane, "--source", "visible")
-    herdr("pane", "send-keys", window.pane, "ctrl+c")
-    if not wait(lambda: at_rest(window), 300, 1):
-        return False, "its turn was stopped, but it does not rest. Look at it"
+def reopen_and_go_on(window: Window) -> tuple[bool | None, str]:
+    """Reopen a window. A running turn is stopped first and told to go on afterwards.
+
+    None: the turn did not stop at once. Either a step still ends, or the key
+    came too late and the turn goes on. The next looks show which.
+    """
+    screen = herdr("pane", "read", window.pane, "--source", "visible")
+    if window.state == "working":
+        window.stopped = time.monotonic()
+        window.onward = "/goal resume" if "/goal pause" in screen else "go on"
+        herdr("pane", "send-keys", window.pane, "ctrl+c")
+        if not wait(lambda: at_rest(window), 60, 1):
+            return None, "its turn did not stop at once, so it is looked at again"
+    elif time.monotonic() - window.stopped > 300 or CANCELLED not in screen:
+        window.onward = ""
     done, text = reopen(window)
-    if not at_rest(window):
+    if not window.onward or not at_rest(window):
         return done, text
-    herdr("pane", "run", window.pane, "/goal resume" if goal else "go on")
+    herdr("pane", "run", window.pane, window.onward)
     return done, f"{text}, and told to go on"
 
 
-def reopen_undisturbed(window: Window) -> tuple[bool, str, bool]:
+def reopen_undisturbed(window: Window) -> tuple[bool | None, str, bool]:
     """Ctrl+C must not leave a window closed: it counts once this one is open again."""
     pressed: list[int] = []
     before = signal.signal(signal.SIGINT, lambda number, _: pressed.append(number))
     try:
-        done, text = reopen_between_steps(window) if window.state == "working" else reopen(window)
+        done, text = reopen_and_go_on(window)
+        if done is None and pressed:
+            text = f"when its turn has stopped, type there: {window.onward}"
     except HerdrError as error:
         done, text = False, f"{error}. If the pane shows a shell, type there: {again(window)}"
     finally:
@@ -628,9 +648,24 @@ def choose(found: list[Window], args: argparse.Namespace) -> list[Window]:
     return [window for window in chosen if window.pane != here]
 
 
+def last_key() -> float:
+    """Seconds since a key was pressed in a terminal that shows the windows, 0 when that is unknown."""
+    ages = []
+    for name in (ROOT / "proc").glob("[0-9]*/comm"):
+        terminal = name.parent / "fd/0"
+        try:
+            if name.read_text() == "herdr\n" and terminal.resolve() != Path(os.devnull):
+                ages.append(time.time() - terminal.stat().st_atime)
+        except OSError:
+            continue
+    return max(0.0, min(ages, default=0.0))
+
+
 def verdict(window: Window, args: argparse.Namespace) -> str:
-    if window.focused and args.all:
+    if window.focused and args.all and last_key() < AWAY:
         return "you are in this window"
+    if window.state == "working" and window.onward and time.monotonic() - window.stopped < 180:
+        return "its turn was told to stop"
     return busy(window, args.between_steps)
 
 
@@ -675,6 +710,7 @@ def refresh(waiting: dict[str, Window], args: argparse.Namespace, patient: bool)
                 del waiting[pane]
                 continue
             window.pid, window.shell, window.group = old.pid, old.shell, old.group
+            window.stopped, window.onward = old.stopped, old.onward
             try:
                 why = verdict(window, args)
             except HerdrError as error:
@@ -693,6 +729,9 @@ def refresh(waiting: dict[str, Window], args: argparse.Namespace, patient: bool)
             print(f"{pane}: {text} | {window.title[:60]}", flush=True)
             if stop:
                 raise KeyboardInterrupt
+            if done is None:
+                waiting[pane] = window
+                continue
             failed += not done
             del waiting[pane]
         if waiting:

@@ -106,6 +106,7 @@ def turn(status, *below, footer=busy_foot):
 
 
 between = turn("Waiting for response… 1.2s        8h51m")
+cancelled = ("", "  Turn cancelled by user in 28s.", "")
 same(tool.on_screen(between), "a turn is running", "a turn between two steps still runs")
 same(tool.on_screen(between, True), "", "unless it may be stopped there")
 for status in (
@@ -247,10 +248,13 @@ class Panes:
             return entry["screen"] + (stops if args[2] in self.notice and self.presses.get(args[2]) else "")
         if args[1] == "send-keys" and args[3:] == ("ctrl+c",):
             same((entry["state"], tool.on_screen(entry["screen"], True)), ("working", ""), "stopped between steps only")
+            entry["asked"] = entry.get("asked", 0) + 1
+            if entry["asked"] <= entry.get("ignores", 0):
+                return ""
             goal = "/goal" in entry["screen"]
             entry["onward"] = "/goal resume" if goal else "go on"
             entry["screen"] = turn("Finishing the step… 0.1s        8h51m")
-            quiet = screen(footer=paused_foot) if goal else screen()
+            quiet = screen(above=cancelled, footer=paused_foot) if goal else screen(above=cancelled)
             later.append((clock[0] + entry.get("slow_stop", 1), lambda: entry.update(state="done", screen=quiet)))
             return ""
         if args[1] == "send-keys":
@@ -446,6 +450,55 @@ panes = long_turns()
 panes.panes["c:1"]["deaf"] = True
 code, text = run(panes, "refresh", "c:1", "--between-steps")
 same((code, panes.opened(), panes.onward), (1, [], ["c:1"]), "a turn goes on although its window did not close")
+
+# A key that came too late: the turn goes on, and so does the search for the next pause.
+panes = long_turns()
+panes.panes["c:1"]["ignores"] = 1
+until(panes, 150, "refresh", "--all", "--between-steps")
+same((sorted(panes.opened()), panes.panes["c:1"]["asked"]), (["c:3", "c:6"], 1), "it does not hold up the others")
+panes = long_turns()
+panes.panes["c:1"]["ignores"] = 1
+code, text = run(panes, "refresh", "c:1", "--between-steps")
+same((code, panes.opened(), panes.onward), (0, ["c:1"], ["c:1"]), "and is stopped at a later pause")
+same("c:1: its turn did not stop at once" in text, True, "which is said")
+
+
+def ends(pane, seconds, text):
+    """The turn of this pane ignores the key and comes to its own end."""
+    panes = long_turns()
+    panes.panes[pane]["ignores"] = 99
+    later.append((clock[0] + seconds, lambda: panes.panes[pane].update(state="done", screen=text)))
+    got = run(panes, "refresh", pane, "--between-steps")
+    return got[0], panes.opened(), panes.onward
+
+
+same(ends("c:1", 100, screen()), (0, ["c:1"], []), "a turn that ended by itself gets no message")
+panes = long_turns()
+panes.panes["c:1"].update(ignores=1)
+busy_now = turn("Running Execute code 2.0s        8h51m")
+later.append((clock[0] + 70, lambda: panes.panes["c:1"].update(screen=busy_now)))
+later.append((clock[0] + 700, lambda: panes.panes["c:1"].update(state="done", screen=screen(above=cancelled))))
+code, text = run(panes, "refresh", "c:1", "--between-steps")
+same((code, panes.opened(), panes.onward), (0, ["c:1"], []), "nor does one that was cancelled by hand much later")
+panes = long_turns()
+panes.panes["c:1"].update(ignores=99)
+later.append((clock[0] + 5, lambda: os.kill(os.getpid(), signal.SIGINT)))
+code, text = run(panes, "refresh", "c:1", "--between-steps")
+same((code, "c:1: when its turn has stopped, type there: go on" in text), (130, True), "Ctrl+C meanwhile says what is left")
+later.clear()
+
+# The window with the focus is in use only while somebody is at the keyboard.
+write("proc/70/comm", "herdr\n")
+write("proc/70/fd/0", "")
+write("proc/71/comm", "herdr\n")
+(root / "proc/71/fd").mkdir(parents=True)
+(root / "proc/71/fd/0").symlink_to(os.devnull)
+for age, want in ((30, ["a:1"]), (tool.AWAY + 60, ["a:1", "a:6"])):
+    os.utime(root / "proc/70/fd/0", (now - age, now))
+    panes = everyone()
+    run(panes, "refresh", "--all")
+    same(panes.opened(), want, f"the window with the focus, {age} seconds after the last key")
+(root / "proc/70/comm").unlink()
 
 
 # The history cache: off by default, and nothing is switched without the installed version and a yes.
