@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""What the Slurm jobs on this host ask for, and what they really use.
+
+usage: rg-jobs                 the running jobs, then every kind of job on record
+       rg-jobs NAME            the last runs of one kind of job
+       rg-jobs advise ARG...   one line for a new job with these srun or sbatch
+                               arguments; nothing when the request fits the record
+       rg-jobs watch           keep the record; rg-jobs.service runs this
+
+Slurm without accounting forgets a job when it ends, so the record is taken from
+the control groups of the running jobs every three seconds. "held" is what the
+programs had in memory without the file cache, which gives way when memory is
+short. Long numbers in a name are left out, so that `pages-1234567` and
+`pages-1234568` count as one kind of job.
+"""
+
+import os
+import re
+import shlex
+import signal
+import sys
+import time
+from pathlib import Path
+
+MIB = 1 << 20
+GROUPS = Path(os.environ.get("RG_JOBS_GROUPS", "/sys/fs/cgroup/system.slice/slurmstepd.scope"))
+STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "rg-jobs"
+RECORD = STATE / "jobs.tsv"
+# The record is cut to its newest rows, so that reading it stays cheap.
+CAP, KEEP = 4 * MIB, 3 * MIB
+EVERY = float(os.environ.get("RG_JOBS_EVERY", "3"))
+# A kind of job is judged by its newest runs only: work changes.
+RUNS = 20
+SHORT = 30  # seconds
+CPU_MIB = 1024  # DefMemPerCPU, what a job gets that does not ask
+# A job without a name is called after its program. These say nothing about the work.
+GENERIC = {"bash", "sh", "env", "cargo", "python", "python3", "uv", "make", "ninja", "cmake", "wrap", "timeout",
+           "time", "nice", "podman", "node", "npm", "just", "pixi", "rg-job-peak"}  # fmt: skip
+
+FIELDS = ("kind", "name", "id", "end", "wall", "cpus", "cpu", "asked", "held", "peak", "kills")
+LONG_NAME = {"J": "job-name", "c": "cpus-per-task", "n": "ntasks", "W": "wait"}
+WITH_VALUE = set("ABCDFGJLMNSTabcdeimnopqrtwx")
+LONG_FLAGS = {
+    "contiguous", "disable-status", "exclusive", "get-user-env", "hold", "ignore-pbs", "immediate",
+    "kill-on-bad-exit", "label", "multi-prog", "nice", "no-allocate", "no-kill", "no-requeue", "overcommit",
+    "overlap", "oversubscribe", "parsable", "preserve-env", "propagate", "pty", "quiet", "quit-on-interrupt",
+    "reboot", "requeue", "spread-job", "stepmgr", "test-only", "unbuffered", "use-min-nodes", "verbose",
+}  # fmt: skip
+
+
+def kind_of(name):
+    return re.sub(r"[0-9a-f]{8,}|\d{4,}", "#", name.replace("\t", " "))
+
+
+def number(path, default=0):
+    try:
+        return int(path.read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def table(path):
+    """The `key value` lines of one control group file."""
+    try:
+        return {k: int(v) for k, v in (line.split() for line in path.read_text().splitlines())}
+    except (OSError, ValueError):
+        return {}
+
+
+# --- the record -----------------------------------------------------------------
+
+
+class Job:
+    """One running job, as its control group shows it."""
+
+    def __init__(self, group):
+        self.group, self.name, self.id = group, None, "?"
+        self.asked = self.now = self.held = self.peak = self.kills = self.cpu = 0
+        self.cpus = "?"
+        self.begin = self.seen = time.time()
+
+    def identify(self):
+        """The name and number of the job, from the environment of one of its processes."""
+        for procs in self.group.glob("step_*/user/task_*/cgroup.procs"):
+            try:
+                pids = procs.read_text().split()
+            except OSError:
+                continue
+            for pid in pids:
+                try:
+                    raw = Path(f"/proc/{pid}/environ").read_bytes()
+                except OSError:
+                    continue
+                env = dict(v.split("=", 1) for v in raw.decode("utf-8", "replace").split("\0") if "=" in v)
+                if "SLURM_JOB_ID" not in env:
+                    continue
+                self.id = env["SLURM_JOB_ID"]
+                self.name = env.get("SLURM_JOB_NAME") or "?"
+                self.cpus = env.get("SLURM_CPUS_ON_NODE", "?")
+                start = env.get("SLURM_JOB_START_TIME", "")
+                if start.isdigit():
+                    self.begin = min(self.begin, int(start))
+                return
+
+    def read(self):
+        current = number(self.group / "memory.current", -1)
+        stat = table(self.group / "memory.stat")
+        if current < 0 or not stat:
+            return
+        if self.name is None:
+            self.identify()
+        cache = sum(stat.get(k, 0) for k in ("active_file", "inactive_file", "slab_reclaimable"))
+        self.now = max(0, current - cache)
+        self.held = max(self.held, self.now)
+        self.peak = max(self.peak, number(self.group / "memory.peak"))
+        self.asked = number(self.group / "memory.max") or self.asked
+        self.kills = table(self.group / "memory.events").get("oom_kill", self.kills)
+        self.cpu = table(self.group / "cpu.stat").get("usage_usec", self.cpu)
+        self.seen = time.time()
+
+    def row(self):
+        wall = max(0, self.seen - self.begin)
+        return "\t".join(
+            str(v)
+            for v in (
+                kind_of(self.name), self.name.replace("\t", " "), self.id, int(self.seen), int(wall), self.cpus,
+                self.cpu // 1_000_000, self.asked // MIB, self.held // MIB, self.peak // MIB, self.kills,
+            )
+        )  # fmt: skip
+
+
+def write(rows):
+    STATE.mkdir(parents=True, exist_ok=True)
+    with RECORD.open("a", encoding="utf-8") as handle:
+        handle.write("".join(row + "\n" for row in rows))
+    if RECORD.stat().st_size > CAP:
+        tail = RECORD.read_bytes()[-KEEP:]
+        new = RECORD.with_suffix(".new")
+        new.write_bytes(tail[tail.index(b"\n") + 1 :])
+        new.replace(RECORD)
+
+
+def groups():
+    """The control groups of the running jobs, by name."""
+    try:
+        return {p.name: p for p in GROUPS.iterdir() if p.is_dir() and p.name != "system"}
+    except OSError:
+        return {}
+
+
+def watch():
+    jobs = {}
+    stopping = []
+    for name in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(name, lambda *_: stopping.append(1))
+    while not stopping:
+        now = groups()
+        for name, path in now.items():
+            jobs.setdefault(name, Job(path)).read()
+        ended = [jobs.pop(name) for name in list(jobs) if name not in now]
+        rows = [job.row() for job in ended if job.name]
+        if rows:
+            write(rows)
+        time.sleep(EVERY)
+
+
+def rows(kind=None):
+    """The recorded runs, oldest first."""
+    try:
+        text = RECORD.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    start = None if kind is None else kind + "\t"
+    for line in text.splitlines():
+        if start and not line.startswith(start):
+            continue
+        values = line.split("\t")
+        if len(values) != len(FIELDS):
+            continue
+        run = dict(zip(FIELDS, values, strict=True))
+        try:
+            for key in ("end", "wall", "cpu", "asked", "held", "peak", "kills"):
+                run[key] = int(run[key])
+        except ValueError:
+            continue
+        yield run
+
+
+# --- advice ---------------------------------------------------------------------
+
+
+def need(run):
+    """MiB that would have been enough for one run, with some room."""
+    if run["kills"]:
+        return run["asked"] * 3 / 2
+    # The kernel's own peak misses nothing, but counts the file cache as well.
+    whole = run["peak"] * 5 / 4
+    # A look every three seconds misses short peaks: half as much again, and in
+    # a short run it says too little to go by.
+    return whole if run["wall"] < SHORT else min(whole, run["held"] * 3 / 2)
+
+
+def advice(runs):
+    """MiB to ask for, from the newest runs of one kind of job."""
+    return max(256, -(-int(max(need(r) for r in runs[-RUNS:])) // 128) * 128)
+
+
+def mebibytes(text, default_unit="M"):
+    m = re.fullmatch(r"(\d+)([KMGT]?)B?", text.strip().upper())
+    if not m:
+        return None
+    return int(int(m[1]) * {"K": 1 / 1024, "M": 1, "G": 1024, "T": MIB}[m[2] or default_unit])
+
+
+def options(args):
+    """The options of an srun or sbatch command line, and the command behind them."""
+    found, i = {}, 0
+    while i < len(args):
+        arg = args[i]
+        i += 1
+        if arg == "--":
+            break
+        long = arg.startswith("--")
+        if long:
+            key, given, value = arg[2:].partition("=")
+        elif len(arg) > 1 and arg[0] == "-":
+            key, value = arg[1], arg[2:]
+            given = value
+        else:
+            return found, args[i - 1 :]
+        takes = key not in LONG_FLAGS if long else key in WITH_VALUE
+        key = LONG_NAME.get(key, key)
+        if key == "wait":  # seconds for srun, a plain flag for sbatch
+            takes = i < len(args) and args[i].isdigit()
+        if takes and not given and i < len(args):
+            value = args[i]
+            i += 1
+        found[key] = value
+    return found, args[i:]
+
+
+def script_options(path):
+    """The #SBATCH lines at the top of a batch script."""
+    found = {}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if line.startswith("#SBATCH"):
+                    found.update(options(shlex.split(line[7:], comments=True))[0])
+                elif line.strip() and not line.startswith("#"):
+                    break
+    except (OSError, ValueError):
+        pass
+    return found
+
+
+def request(args):
+    """Name and memory in MiB of the job that these arguments ask for."""
+    found, command = options(args)
+    program = "wrap" if "wrap" in found else command[0] if command else ""
+    if not program or (os.path.exists(program) and not os.path.isfile(program)):
+        return "", None  # a script from a pipe has options of its own, and is read only once
+    found = {**script_options(program), **found}
+    name = found.get("job-name") or os.path.basename(program)
+    try:
+        cpus = int(found.get("cpus-per-task") or 1) * int(found.get("ntasks") or 1)
+    except ValueError:
+        cpus = 1
+    if "mem" in found:
+        asked = mebibytes(found["mem"])
+    elif "mem-per-cpu" in found:
+        asked = mebibytes(found["mem-per-cpu"])
+        asked = asked and asked * cpus
+    else:
+        asked = CPU_MIB * cpus
+    return name, asked
+
+
+def advise(args):
+    name, asked = request(args)
+    if not name or not asked or name in GENERIC:
+        return
+    runs = list(rows(kind_of(name)))[-RUNS:]
+    if len(runs) < 2:
+        return
+    want = advice(runs)
+    held = max(r["held"] for r in runs)
+    killed = sum(1 for r in runs if r["kills"])
+    what = f"{name}: in its last {len(runs)} runs this job held at most {held} MiB"
+    if killed:
+        what += f" and was killed for memory {killed} times"
+    if asked > want * 3 / 2 and asked - want >= 512:
+        print(f"rg-jobs: {what}, and you ask for {asked}. With --mem={want}M it starts sooner.")
+    elif asked < want and (killed or asked < held):
+        print(f"rg-jobs: {what}, and you ask for only {asked}. Ask for --mem={want}M.")
+
+
+# --- what a person reads ----------------------------------------------------------
+
+
+def show_running():
+    jobs = [Job(path) for path in groups().values()]
+    for job in jobs:
+        job.read()
+    jobs = sorted((j for j in jobs if j.name), key=lambda j: j.held - j.asked)
+    if not jobs:
+        print("no job runs")
+        return
+    print(f"{'RUNNING NOW':34} {'JOB':>8} {'WALL s':>7} {'ASKED':>7} {'HELD':>7} {'WITH CACHE':>10}")
+    for j in jobs:
+        wall = int(j.seen - j.begin)
+        print(f"{j.name[:34]:34} {j.id:>8} {wall:7} {j.asked // MIB:7} {j.now // MIB:7} {j.peak // MIB:10}")
+    asked, held = sum(j.asked for j in jobs) // MIB, sum(j.now for j in jobs) // MIB
+    print(f"{'together':34} {'':8} {'':7} {asked:7} {held:7}")
+
+
+def show_all():
+    show_running()
+    print()
+    kinds = {}
+    for run in rows():
+        kinds.setdefault(run["kind"], []).append(run)
+    if not kinds:
+        print(f"nothing recorded yet in {RECORD}; is rg-jobs.service running?")
+        return
+    lines = []
+    for kind, runs in kinds.items():
+        idle = sum(max(0, r["asked"] - r["held"]) * r["wall"] for r in runs) / 1024 / 3600
+        lines.append((idle, kind, runs))
+    lines.sort(key=lambda line: -line[0])
+    print(f"{'JOB':34} {'RUNS':>5} {'ASKED':>7} {'HELD':>7} {'KILLED':>6} {'UNUSED':>8}  ADVICE")
+    for idle, kind, runs in lines[:30]:
+        new = runs[-RUNS:]
+        asked, held, want = new[-1]["asked"], max(r["held"] for r in new), advice(new)
+        fits = want <= asked <= want * 3 / 2 or 0 <= asked - want < 512
+        killed = sum(1 for r in new if r["kills"]) or ""
+        tip = "" if fits or kind in GENERIC else f"--mem={want}M"
+        print(f"{kind[:34]:34} {len(runs):5} {asked:7} {held:7} {killed:>6} {idle:8.1f}  {tip}".rstrip())
+    everything = [r for runs in kinds.values() for r in runs]
+    asked = sum(r["asked"] * r["wall"] for r in everything)
+    held = sum(r["held"] * r["wall"] for r in everything)
+    print(f"\n{len(everything)} runs. Memory in MiB, UNUSED in GiB times hours that were kept free for nothing.")
+    if asked:
+        print(f"Of the memory that jobs asked for, {100 * held / asked:.0f} % was used.")
+
+
+def show_one(name):
+    runs = list(rows(kind_of(name)))
+    if not runs:
+        print(f"no runs of {kind_of(name)} in the record")
+        return 1
+    print(f"{'ENDED':16} {'JOB':>8} {'WALL s':>7} {'CPUS':>5} {'BUSY':>5} {'ASKED':>7} {'HELD':>7} {'WITH CACHE':>10}")
+    for r in runs[-RUNS:]:
+        busy = r["cpu"] / max(1, r["wall"])
+        ended = time.strftime("%Y-%m-%d %H:%M", time.localtime(r["end"]))
+        print(f"{ended:16} {r['id']:>8} {r['wall']:7} {r['cpus']:>5} {busy:5.1f}", end="")
+        print(f" {r['asked']:7} {r['held']:7} {r['peak']:10}{'  killed for memory' if r['kills'] else ''}")
+    print(f"\nask for --mem={advice(runs)}M")
+    return 0
+
+
+def main(argv):
+    if not argv:
+        show_all()
+        return 0
+    if argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    if argv[0] == "watch" and len(argv) == 1:
+        watch()
+        return 0
+    if argv[0] == "advise":
+        advise(argv[1:])
+        return 0
+    if len(argv) == 1 and not argv[0].startswith("-"):
+        return show_one(argv[0])
+    print(__doc__.strip(), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(0)

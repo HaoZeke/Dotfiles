@@ -15,6 +15,14 @@ Secrets: `~/.config/borgmatic/config.yaml` via **nimvault** (passphrase via `pas
   do. `srun -c 4 --mem=4G -t 30 rg-job-peak CMD` runs CMD and ends with the
   memory it held and the `--mem` to ask for next time. `rg-job-peak JOBID`
   reads a running job. Slurm keeps no accounting here, so `sacct` is empty.
+- `rg-jobs.service` keeps the record instead: what every job asked for and
+  what it held. `rg-jobs` shows the running jobs and all kinds of jobs,
+  `rg-jobs NAME` the last runs of one kind. `srun` and `sbatch` in
+  `~/.local/bin` look into it, print one line when a request is far from what
+  the job used before, and then run the real program.
+- In its plan the queue keeps the whole machine for each waiting job. A later
+  job starts early only when it fits beside the running ones and ends before
+  the next planned start: small requests and short time limits start soonest.
 - `gitlab-runner-slurm-exec` puts each stage of the documentation pipeline
   into such a job.
 

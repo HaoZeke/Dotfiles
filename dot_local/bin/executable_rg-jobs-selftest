@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+# Managed by dotfiles (dot_local/bin/executable_rg-jobs-selftest).
+"""Runs rg-jobs and the front of srun and sbatch against made-up control groups.
+
+No real job is read, started or changed. Give a folder to test the files there.
+"""
+
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+HERE = Path(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).parent).resolve()
+TOOL, FRONT = (
+    next(p for p in (HERE / n, HERE / f"executable_{n}") if p.is_file()) for n in ("rg-jobs", "rg-slurm-front")
+)
+TMP = Path(tempfile.mkdtemp(prefix="rg-jobs-selftest."))
+os.environ["XDG_STATE_HOME"] = str(TMP / "state")
+os.environ["RG_JOBS_GROUPS"] = str(TMP / "groups")
+os.environ["RG_JOBS_EVERY"] = "0.05"
+for name in [n for n in os.environ if n.startswith("SLURM_")]:
+    del os.environ[name]
+
+loader = importlib.machinery.SourceFileLoader("rg_jobs", str(TOOL))
+tool = importlib.util.module_from_spec(importlib.util.spec_from_loader("rg_jobs", loader))
+loader.exec_module(tool)
+checks = 0
+
+
+def same(got, want, what):
+    global checks
+    checks += 1
+    if got != want:
+        sys.exit(f"FAIL: {what}\n  got  {got!r}\n  want {want!r}")
+
+
+def said(*args):
+    with contextlib.redirect_stdout(io.StringIO()) as out:
+        code = tool.main(list(args))
+    return code, out.getvalue()
+
+
+def advised(*args):
+    code, text = said("advise", *args)
+    same(code, 0, f"advice for {args} ends well")
+    return text
+
+
+def record(name, count=1, **values):
+    run = {"wall": 600, "cpus": 2, "cpu": 60, "asked": 4000, "held": 1000, "peak": 3000, "kills": 0, **values}
+    for i in range(count):
+        ids = {"kind": tool.kind_of(name), "name": name, "id": i, "end": 1_700_000_000 + i}
+        tool.write(["\t".join(str({**ids, **run}[k]) for k in tool.FIELDS)])
+
+
+def test_names():
+    for name, kind in {
+        "pages-19242680889": "pages-#",
+        "map-f553ca8287ec50f08d7555e815aee41a": "map-#",
+        "step-12-of-300": "step-12-of-300",
+        "study-v14": "study-v14",
+        "a\tb": "a b",
+    }.items():
+        same(tool.kind_of(name), kind, f"kind of {name!r}")
+
+
+def test_requests():
+    script = TMP / "job.sh"
+    script.write_text(
+        "#!/bin/bash\n#SBATCH --job-name=fromfile --mem=3G  # why\n#SBATCH -c 2\n\n# words\necho\n#SBATCH --mem=9G\n"
+    )
+    script = str(script)
+    for args, want in (
+        (["-p", "cpu", "-c", "8", "--mem=4G", "-J", "x", "cargo", "test", "--mem=1"], ("x", 4096)),
+        (["-c8", "--mem", "12G", "-t", "30", "tool"], ("tool", 12288)),
+        (["-c", "4", "/some/where/tool"], ("tool", 4096)),
+        (["--mem-per-cpu=500", "-c", "2", "-n3", "tool"], ("tool", 3000)),
+        (["--pty", "--exclusive", "--mem=2048", "-Jshell", "bash"], ("shell", 2048)),
+        (["--wrap", "echo --mem=1", "--mem=2048K", "--job-name=w"], ("w", 2)),
+        (["-W", "--wrap=echo"], ("wrap", 1024)),
+        (["--nice", "--wait", "tool"], ("tool", 1024)),
+        (["--wait", "30", "tool"], ("tool", 1024)),
+        (["-W", "30", "-W", "tool"], ("tool", 1024)),
+        (["--mem=0", "tool"], ("tool", 0)),
+        (["--mem=much", "-c", "many", "tool"], ("tool", None)),
+        (["--", "tool", "-c9"], ("tool", 1024)),
+        ([], ("", None)),
+        (["-J", "x"], ("", None)),
+        ([script], ("fromfile", 3072)),
+        (["--mem=5G", "-J", "over", script, "--mem=1G"], ("over", 5120)),
+    ):
+        same(tool.request(args), want, f"request of {args}")
+    read, write = os.pipe()
+    os.write(write, b"#SBATCH --mem=3G\n")
+    os.close(write)
+    same(tool.request([f"/dev/fd/{read}"]), ("", None), "a script from a pipe is not judged")
+    same(os.read(read, 99), b"#SBATCH --mem=3G\n", "a script from a pipe is left alone")
+    os.close(read)
+
+
+def test_advice():
+    record("fits", 3, asked=2000)
+    same(advised("--mem=2000M", "-J", "fits", "tool"), "", "nothing to say when the request fits")
+    same(advised("--mem=1200M", "-J", "fits", "tool"), "", "nothing to say when it is a little less")
+    same(
+        advised("--mem=8G", "-J", "fits", "tool"),
+        "rg-jobs: fits: in its last 3 runs this job held at most 1000 MiB, and you ask for 8192."
+        " With --mem=1536M it starts sooner.\n",
+        "too much",
+    )
+    same(
+        advised("--mem=900M", "-J", "fits", "tool"),
+        "rg-jobs: fits: in its last 3 runs this job held at most 1000 MiB, and you ask for only 900."
+        " Ask for --mem=1536M.\n",
+        "too little",
+    )
+    record("killed", 2, asked=2000, held=1990, peak=2000)
+    record("killed", 1, asked=2000, held=1990, peak=2000, kills=1)
+    same(
+        advised("--mem=2000M", "-J", "killed", "tool"),
+        "rg-jobs: killed: in its last 3 runs this job held at most 1990 MiB and was killed for memory 1 times,"
+        " and you ask for only 2000. Ask for --mem=3072M.\n",
+        "killed before",
+    )
+    record("once")
+    same(advised("--mem=20G", "-J", "once", "tool"), "", "one run says nothing")
+    record("cargo", 5)
+    same(advised("--mem=20G", "cargo"), "", "a name that says nothing about the work")
+    same(advised("--mem=20G", "-J", "unknown", "tool"), "", "a job without a record")
+    same(advised(), "", "no arguments")
+    record("pages-11112222", 2, held=100, peak=9000)
+    same("--mem=256M" in advised("--mem=4G", "-J", "pages-33334444", "tool"), True, "the same kind under a new number")
+    record("short", 2, wall=20, held=100, peak=2000)
+    same(
+        "--mem=2560M" in advised("--mem=8G", "-J", "short", "tool"), True, "a short run is judged by the kernel's peak"
+    )
+    record("grown", 25, held=6000, peak=6000)
+    record("grown", tool.RUNS, held=1000, peak=1200)
+    same("--mem=1536M" in advised("--mem=8G", "-J", "grown", "tool"), True, "only the newest runs count")
+    same(said("grown")[1].splitlines()[-1], "ask for --mem=1536M", "in the listing of one kind as well")
+
+
+def test_listing():
+    with tool.RECORD.open("a", encoding="utf-8") as handle:
+        handle.write("fits\tfits\tbroken\n" + "\t".join(["fits"] * len(tool.FIELDS)) + "\n\n")
+    code, text = said("fits")
+    same((code, text.count("\n"), text.splitlines()[-1]), (0, 6, "ask for --mem=1536M"), "the runs of one kind")
+    same(said("nothing")[0], 1, "a kind without runs")
+    code, text = said()
+    same((code, "no job runs" in text, "pages-#" in text), (0, True, True), "everything on record")
+    line = next(line for line in text.splitlines() if line.startswith("cargo "))
+    same(line.endswith("--mem=1536M"), False, "no advice for a name that says nothing")
+    same(said("--help")[0], 0, "help")
+    with contextlib.redirect_stderr(io.StringIO()):
+        same(said("--what")[0], 2, "an unknown option")
+
+
+def test_cut():
+    cap, keep = tool.CAP, tool.KEEP
+    tool.CAP, tool.KEEP = 4000, 2000
+    record("many", 200)
+    tool.CAP, tool.KEEP = cap, keep
+    text = tool.RECORD.read_text()
+    same(1000 < len(text) <= 4100, True, "the record stays small")
+    same(all(len(line.split("\t")) == len(tool.FIELDS) for line in text.splitlines()), True, "and is cut at a line")
+    same(list(tool.rows())[-1]["id"], "199", "and keeps the newest runs")
+
+
+def group(name, pid, **values):
+    folder = TMP / "groups" / name
+    task = folder / "step_0/user/task_0"
+    task.mkdir(parents=True, exist_ok=True)
+    (task / "cgroup.procs").write_text(f"{pid}\n")
+    mib = {"current": 900, "peak": 1500, "cache": 500, "max": 4000, "kills": 0, "cpu": 7_000_000, **values}
+    (folder / "memory.stat").write_text(
+        f"anon 1\nactive_file 0\ninactive_file {mib['cache'] << 20}\nslab_reclaimable 0\n"
+    )
+    (folder / "memory.peak").write_text(f"{mib['peak'] << 20}\n")
+    (folder / "memory.max").write_text(f"{mib['max'] << 20}\n")
+    (folder / "memory.events").write_text(f"low 0\noom_kill {mib['kills']}\n")
+    (folder / "cpu.stat").write_text(f"usage_usec {mib['cpu']}\n")
+    (folder / "memory.current").write_text(f"{mib['current'] << 20}\n")
+    return folder
+
+
+def test_watch():
+    tool.RECORD.unlink()
+    (TMP / "groups/system").mkdir(parents=True)
+    start = int(time.time()) - 100
+    names = {"SLURM_JOB_ID": "77", "SLURM_JOB_NAME": "build-12345678", "SLURM_CPUS_ON_NODE": "4"}
+    job = subprocess.Popen(["sleep", "60"], env={**os.environ, **names, "SLURM_JOB_START_TIME": str(start)})
+    other = subprocess.Popen(["sleep", "60"])
+    first, second = group("s1", job.pid), group("s2", other.pid)
+    code, text = said()
+    same((code, "build-12345678" in text, "together" in text), (0, True, True), "the running jobs")
+    watch = subprocess.Popen([sys.executable, str(TOOL), "watch"])
+    time.sleep(0.6)
+    group("s1", job.pid, current=3000, peak=3500)
+    time.sleep(0.4)
+    group("s1", job.pid, current=800, peak=3500, kills=1)
+    time.sleep(0.4)
+    same(tool.RECORD.exists(), False, "nothing is written while the job runs")
+    shutil.rmtree(first)
+    shutil.rmtree(second)
+    for _ in range(100):
+        if tool.RECORD.exists():
+            break
+        time.sleep(0.05)
+    runs = list(tool.rows())
+    same(len(runs), 1, "one row for the job, none for what is no job")
+    run = runs[0]
+    same(
+        [run[k] for k in ("kind", "name", "id", "cpus", "cpu", "asked", "held", "peak", "kills")],
+        ["build-#", "build-12345678", "77", "4", 7, 4000, 2500, 3500, 1],
+        "what the row says",
+    )
+    same(100 <= run["wall"] <= 110, True, "the time since the start of the job")
+    watch.send_signal(signal.SIGTERM)
+    same(watch.wait(10), 0, "the service stops when asked")
+    for process in (job, other):
+        process.kill()
+        process.wait()
+
+
+def test_front():
+    bin_, real = TMP / "bin", TMP / "real"
+    bin_.mkdir()
+    real.mkdir()
+    shutil.copyfile(FRONT, bin_ / "front")
+    (bin_ / "front").chmod(0o755)
+    for name in ("srun", "sbatch"):
+        (bin_ / name).symlink_to("front")
+        (real / name).write_text(f'#!/bin/bash\nprintf "{name}<%s>" "$@"\ncat\nexit 7\n')
+        (real / name).chmod(0o755)
+    args = ["-J", "a b", "", "x\ny", "$HOME", "--mem=1"]
+
+    def run(name="srun", **env):
+        got = subprocess.run(
+            [str(bin_ / name), *args], input="in", capture_output=True, text=True, timeout=20,
+            env={**os.environ, "RG_SLURM_BIN": str(real), **env},
+        )  # fmt: skip
+        same((got.returncode, got.stdout), (7, "".join(f"{name}<{a}>" for a in args) + "in"), f"{name} runs as asked")
+        return got.stderr
+
+    def adviser(text):
+        (bin_ / "rg-jobs").write_text("#!/bin/bash\n" + text)
+        (bin_ / "rg-jobs").chmod(0o755)
+
+    same(run(), "", "without the adviser")
+    adviser('printf "[%s]" "$@"; echo trouble >&2; cat; exit 3\n')
+    same(run(), "[advise]" + "".join(f"[{a}]" for a in args), "advice goes to stderr, its trouble nowhere")
+    same(run("sbatch"), "[advise]" + "".join(f"[{a}]" for a in args), "the same for sbatch")
+    same(run(SLURM_JOB_ID="5"), "", "no advice inside a job")
+    adviser("echo first; exec sleep 60\n")
+    began = time.monotonic()
+    same(run(), "first\n", "an adviser that hangs")
+    same(time.monotonic() - began < 5, True, "is not waited for")
+    record("front", 3)
+    adviser(f'exec {sys.executable} {TOOL} "$@"\n')
+    args[:] = ["-J", "front", "--mem=8G", "tool"]
+    same("With --mem=1536M it starts sooner." in run(), True, "with the real adviser")
+
+
+try:
+    for test in (test_names, test_requests, test_advice, test_listing, test_cut, test_watch, test_front):
+        test()
+finally:
+    shutil.rmtree(TMP)
+print(f"rg-jobs-selftest: {checks} checks passed")
