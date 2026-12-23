@@ -248,5 +248,43 @@ $line" 2>/dev/null
     (cd "$work/shared" && clean "a commit by its hook in another repository" nested)
 done
 
+# A repository with routed data. The program that publishes it always fails here,
+# so a push gets through only when it brings no manifest the remote does not have.
+kind=data
+repo="$work/$kind"
+raw init -q "$repo"
+raw init -q --bare "$repo.git"
+cd "$repo"
+raw remote add origin "host.invalid:$repo.git"
+mkdir -p .ttech-sync/manifests "$HOME/.local/bin"
+printf '#!/bin/sh\necho the store does not answer >&2\nexit 1\n' >"$HOME/.local/bin/tt"
+chmod 755 "$HOME/.local/bin/tt"
+# unpublished LABEL COMMAND...: it fails and names the manifests.
+unpublished() {
+    local label=$1 out
+    shift
+    if out="$("$@" 2>&1)"; then bad "$kind: $label was let through"; return; fi
+    if grep -q 'manifests' <<<"$out"; then ok "$kind: $label"; else bad "$kind: $label: $out"; fi
+}
+touch .ttech-sync.toml
+echo a >.ttech-sync/manifests/a
+raw add . && raw commit -q -m base
+unpublished "first push, with a manifest" git push origin main
+raw push -q origin main
+edit 1 && raw commit -q -m text
+passes "push of text" git push -q origin main
+raw checkout -q -b topic
+edit 2 && raw commit -q -m more
+passes "push of text to a new branch" git push -q origin topic
+passes "push of a tag on it" git push -q origin topic:refs/tags/text
+raw checkout -q -b data-topic
+echo b >.ttech-sync/manifests/b
+raw add . && raw commit -q -m manifest
+unpublished "push of a manifest to a new branch" git push origin data-topic
+unpublished "push of a manifest to a branch that is there" git push origin data-topic:topic
+raw checkout -q topic
+raw merge -q --no-ff -m merge data-topic
+unpublished "push of a merge that brings one" git push origin topic:merged
+
 [ "$fail" -eq 0 ] && echo ok
 exit "$fail"

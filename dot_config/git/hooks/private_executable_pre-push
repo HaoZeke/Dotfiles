@@ -52,6 +52,7 @@ bin=$(command -v tt || true)
 cd -- "$root" || exit 1
 mkdir -p "$root/.ttech-sync"
 
+remote=${1-}
 # 0 when the commits being pushed still need a data publish.
 needs_publish() {
     local touches=0 published_commit="" status_checked=0
@@ -62,7 +63,9 @@ needs_publish() {
         [ -z "${local_sha:-}" ] && continue
         case "$local_sha" in 0000000000000000000000000000000000000000) continue;; esac
         if [ "$remote_sha" = 0000000000000000000000000000000000000000 ] || ! git rev-parse -q --verify "$remote_sha^{commit}" >/dev/null 2>&1; then
-            if ! changed=$(git ls-tree -r --name-only "$local_sha" -- .ttech-sync/manifests); then
+            # A new branch. A manifest that this remote already has was published
+            # with it, so only the commits it has not seen can need a publish.
+            if ! changed=$(git log -c --format= --name-only "$local_sha" --not --remotes="$remote" -- .ttech-sync/manifests); then
                 return 0
             fi
         else
