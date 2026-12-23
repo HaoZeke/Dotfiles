@@ -10,10 +10,24 @@ set -uo pipefail
 STORES="${RG_GMAIL_STORES:-$HOME/.mail/stores}"
 GMI="${RG_GMAIL_GMI:-$HOME/.mail/.pixi/envs/default/bin/gmi}"
 LOCK="${RG_GMAIL_LOCK:-/run/user/$(id -u)/rg-gmail-sync.lock}"
+SENDMAIL="${RG_GMAIL_SENDMAIL:-rg-sendmail}"
 
 alert() {
     notify-send -u critical "Gmail sync" "$1" 2>/dev/null || true
     logger -t rg-gmail-sync -- "$1"
+}
+
+# Whether an account may only be used through a proxy. rg-sendmail holds that rule for sending;
+# it answers 77 for an account it has no rule for. Without an answer it counts as yes.
+needs_proxy() {
+    local account answer rc=0
+    account="$(jq -r '.account // empty' "$1" 2>/dev/null)" || return 0
+    answer="$("$SENDMAIL" --rg-route-only --rg-from "$account" </dev/null 2>/dev/null)" || rc=$?
+    case $rc in
+        0) ! jq -e '.require_proxychains == false' <<<"$answer" >/dev/null 2>&1 ;;
+        77) return 1 ;;
+        *) return 0 ;;
+    esac
 }
 
 if ! { exec 9>"$LOCK"; } 2>/dev/null; then
@@ -34,8 +48,14 @@ for cfg in "$STORES"/*/.gmailieer.json; do
     fi
     # A store marked .proxychains may only reach Google through the proxy
     # that file names (a proxychains config). If that proxy is down the store
-    # waits; it never falls back to a direct connection.
+    # waits; it never falls back to a direct connection. Neither does it when
+    # the mark is lost, as after setting the store up anew.
     run=("$GMI" sync)
+    if [ ! -e "$store/.proxychains" ] && needs_proxy "$cfg"; then
+        failed+=("$name")
+        alert "$name: needs a proxy, but $store/.proxychains is missing; not syncing without it"
+        continue
+    fi
     if [ -e "$store/.proxychains" ]; then
         pconf="$(head -n 1 -- "$store/.proxychains" 2>/dev/null || true)"
         pconf="${pconf/#\~/$HOME}"

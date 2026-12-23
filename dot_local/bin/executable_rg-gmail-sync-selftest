@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Selftest for rg-gmail-sync: a store that needs its proxy never goes without, and one store
+# that fails does not stop the others.
+set -euo pipefail
+
+fail() {
+    printf 'FAIL: %s\n' "$*" >&2
+    exit 1
+}
+
+here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT="${1:-$here/executable_rg-gmail-sync}"
+[ -r "$SCRIPT" ] || SCRIPT="$here/rg-gmail-sync"
+[ -r "$SCRIPT" ] || fail "missing rg-gmail-sync script"
+
+tmp=$(mktemp -d)
+door_pid=""
+trap '[ -z "$door_pid" ] || kill "$door_pid" 2>/dev/null || true; rm -rf "$tmp"' EXIT
+
+mkdir -p "$tmp/bin"
+for store in marked other norule retired; do
+    mkdir -p "$tmp/stores/$store"
+    echo "{\"account\": \"$store@example.com\"}" >"$tmp/stores/$store/.gmailieer.json"
+done
+: >"$tmp/stores/retired/.nosync"
+
+# Every program the script calls writes down its name, the store it runs in and its arguments.
+cat >"$tmp/bin/stand-in" <<'SH'
+#!/usr/bin/env bash
+printf '%s|%s|%s\n' "${0##*/}" "${PWD##*/}" "$*" >>"$CALLS"
+[ "${0##*/}|${PWD##*/}" != "${BROKEN:-}" ]
+SH
+chmod +x "$tmp/bin/stand-in"
+for name in gmi proxychains4 notmuch notify-send logger; do
+    ln -s stand-in "$tmp/bin/$name"
+done
+
+# What rg-sendmail says of each account.
+cat >"$tmp/bin/rg-sendmail" <<'SH'
+#!/usr/bin/env bash
+case "$*" in
+    "--rg-route-only --rg-from marked@example.com") echo '{"require_proxychains": true}' ;;
+    "--rg-route-only --rg-from other@example.com") echo '{"require_proxychains": false}' ;;
+    *) exit 77 ;;
+esac
+SH
+chmod +x "$tmp/bin/rg-sendmail"
+
+calls="$tmp/calls"
+sync() {
+    : >"$calls"
+    rc=0
+    env PATH="$tmp/bin:$PATH" CALLS="$calls" RG_GMAIL_STORES="$tmp/stores" RG_GMAIL_GMI="$tmp/bin/gmi" \
+        RG_GMAIL_LOCK="$tmp/lock" "$@" bash "$SCRIPT" >"$tmp/out" 2>&1 || rc=$?
+}
+called() { grep -Fxq -- "$1" "$calls"; }
+
+exec {door}< <(exec python3 -c '
+import socket, time
+door = socket.create_server(("127.0.0.1", 0))
+print(door.getsockname()[1], flush=True)
+time.sleep(120)')
+door_pid=$!
+read -r -t 10 -u "$door" port || fail "the proxy of the test did not start"
+printf 'strict_chain\n[ProxyList]\nsocks5 127.0.0.1 %s\n' "$port" >"$tmp/proxy.conf"
+marker="$tmp/stores/marked/.proxychains"
+echo "$tmp/proxy.conf" >"$marker"
+
+# 1. The marked store goes through its proxy, the others directly, the retired one not at all.
+sync
+[ "$rc" -eq 0 ] || fail "a run without a fault ended with $rc: $(cat "$tmp/out")"
+called "proxychains4|marked|-q -f $tmp/proxy.conf $tmp/bin/gmi sync" || fail "the marked store did not use its proxy"
+called "gmi|other|sync" || fail "a store that needs no proxy was not pulled"
+called "gmi|norule|sync" || fail "a store without a rule was not pulled"
+! grep -q '|retired|' "$calls" || fail "a retired store was pulled"
+
+# 2. A store that fails does not stop the others, and the run tells.
+sync BROKEN='gmi|other'
+[ "$rc" -eq 1 ] || fail "a failed store left the run with $rc"
+called "gmi|norule|sync" || fail "a failed store stopped the others"
+grep -q '^notmuch|' "$calls" || fail "a failed store kept the index from being updated"
+
+# 3. Without its mark a store that needs the proxy stays where it is.
+mv "$marker" "$tmp/marker"
+sync
+[ "$rc" -eq 1 ] || fail "a missing mark left the run with $rc"
+! grep -Eq '^(gmi|proxychains4)[|]marked[|]' "$calls" || fail "without its mark the store went out directly"
+called "gmi|other|sync" || fail "a missing mark stopped the others"
+grep -q 'marked: needs a proxy.*is missing' "$calls" || fail "nobody was told of the missing mark"
+
+# 4. If nobody can say which store needs a proxy, those without a mark stay.
+sync RG_GMAIL_SENDMAIL="$tmp/bin/none"
+[ "$rc" -eq 1 ] || fail "a run without an answer ended with $rc"
+! grep -Eq '^(gmi|proxychains4)[|]' "$calls" || fail "without an answer a store went out directly"
+mv "$tmp/marker" "$marker"
+
+# 5. With the proxy down it waits as well.
+kill "$door_pid"
+wait "$door_pid" 2>/dev/null || true
+door_pid=""
+sync
+[ "$rc" -eq 1 ] || fail "a proxy that is down left the run with $rc"
+! grep -Eq '^(gmi|proxychains4)[|]marked[|]' "$calls" || fail "with its proxy down the store went out"
+grep -q 'marked: proxy .* unreachable' "$calls" || fail "nobody was told of the proxy"
+
+echo "rg-gmail-sync selftest: ok"
