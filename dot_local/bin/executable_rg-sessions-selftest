@@ -43,6 +43,7 @@ settings = tool.SETTINGS = tmp / "pager.toml"
 settings.write_text("")
 switch = tool.SWITCH = tmp / "config/cache-on"
 tool.CACHE, tool.RUNTIMES = tmp / "history-cache.cjs", tmp / "runtime"
+tool.LEVEL = tmp / "level"
 
 checks = 0
 
@@ -336,6 +337,49 @@ same("a:4" in run(everyone(), "refresh", "--all", "--dry-run")[1], True, "one wi
 same((run(everyone(), "cache", "off", terminal=False)[0], switch.exists()), (0, False), "off needs no question")
 code, text = run(with_cache(everyone(), "a:4"), "refresh", "--all", "--dry-run")
 same("a:4" in text, True, "after that a window that still uses it is to be reopened")
+
+
+# The layers, each as it is now.
+user = f"user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service"
+parents = [user, "user.slice", user.rsplit("/", 1)[0]]
+
+
+def layers(answers, refused=True):
+    tool.begin = lambda *command: command[0]
+    tool.result = lambda job, seconds=15: answers.get(job, "")
+    tool.builds_refused = lambda: refused
+    code, text = run(everyone(), "layers")
+    same(code, 0, "the layers are always shown")
+    rows = [line for line in text.splitlines() if line[2:6].strip() in ("on", "off")]
+    return {row[7:29].strip(): (row[2:6].strip(), row[30:]) for row in rows}, text
+
+
+write("proc/swaps", "Filename Type Size Used Priority\n/dev/zram0 partition 9 9 100\n/swap/file file 9 9 -1\n")
+seen, text = layers({}, refused=False)
+in_force = [name for name, (state, _) in seen.items() if state == "on"]
+same(in_force, ["check for room", "a group per session"], "without an answer or a setting a layer is off")
+same("rg-sessions cache on" in text and "linux_memory_tuning" in text, True, "and the command for it is shown")
+
+for path in parents:
+    write(f"sys/fs/cgroup/{path}/memory.low", str(6 << 30))
+for name, value in (("cpu.max", "800000 100000\n"), ("memory.high", str(18 << 30)), ("cpuset.cpus", "4-11\n")):
+    write(f"sys/fs/cgroup/{user}/agent.slice/{name}", value)
+write("proc/swaps", "Filename Type Size Used Priority\n/dev/zram0 partition 9 9 0\n/swap/file file 9 9 20\n")
+switch.touch()
+tool.LEVEL.write_text("quiet\n")
+queue = "10/22/0/32          22658       18000       \n3\n19\n"
+cloud = '{"bcId":"a","status":"RUNNING"}\n{"bcId":"b","status":"FINISHED"}\n'
+seen, text = layers({"ssh": queue, "grok": cloud, "systemctl": "active\n"})
+same([name for name, (state, _) in seen.items() if state != "on"], ["current settings"], "every layer in force")
+same(seen["rg.terra"][1], "3 jobs hold 10 of 32 processors and 17.6 of 22.1 G, 19 wait", "the build host's queue")
+same(seen["cloud agents"][1].startswith("1 of the newest 2 run"), True, "cloud agents that still run are counted")
+same(seen["limit for all sessions"][1].startswith("8 of "), True, "the common limit")
+same(seen["memory of its own"][1], "6.0 G set aside", "the protection that reaches the desktop")
+same(seen["power level"][1], "quiet", "the power level")
+same("linux_memory_tuning" in text, False, "no command for what is in force")
+write(f"sys/fs/cgroup/{parents[1]}/memory.low", "0\n")
+same(layers({})[0]["memory of its own"], ("off", "nothing set aside"), "one parent without it takes it from all")
+switch.unlink()
 
 
 # A window changes its state while the tool looks on.

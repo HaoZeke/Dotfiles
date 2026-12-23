@@ -5,6 +5,7 @@ Managed by dotfiles (dot_local/bin/executable_rg-sessions).
 
   rg-sessions [list] [--json]   every window: memory, swap, processor, last key press
   rg-sessions room [--notify]   may one more session start here? exit 0 yes, 1 no
+  rg-sessions layers            where work goes and what protects this machine, as it is now
   rg-sessions cache [on|off]    keep what a session has read of its history
   rg-sessions refresh PANE...   reopen these windows in place, same conversation
   rg-sessions refresh --all     the same for every window older than its settings
@@ -42,6 +43,16 @@ CACHE = Path.home() / ".local/libexec/rg-grok-shim/history-cache.cjs"
 # The launcher (rg-grok-shim) looks for this file.
 SWITCH = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "rg-sessions/cache-on"
 GIB = 1 << 30
+
+# What `layers` asks of the build host, and what puts the missing protection in force.
+BUILD_HOST = os.environ.get("RG_SESSIONS_BUILD_HOST", "rg.terra")
+QUEUE = (
+    "export SLURM_CONF=${SLURM_CONF:-/etc/slurm-llnl/slurm.conf}; "
+    "sinfo -h -N -p cpu -O CPUsState:20,Memory:12,AllocMem:12; "
+    "squeue -h -t R -o %i | wc -l; squeue -h -t PD -o %i | wc -l"
+)
+LEVEL = Path.home() / ".config/rg-x1gen11/active-profile"
+MEMORY_SCRIPT = "RG_SKIP_VAULT_UNSEAL=1 chezmoi apply ~/.chezmoiscripts/linux_memory_tuning.sh"
 
 # One more session fits while programs seldom wait for memory and the largest
 # usual session, helpers included, still finds free memory.
@@ -304,6 +315,127 @@ def cmd_cache(args: argparse.Namespace) -> int:
     return 0
 
 
+# --- layers -------------------------------------------------------------------
+
+
+def begin(*command: str) -> subprocess.Popen | None:
+    quiet = subprocess.DEVNULL
+    try:
+        return subprocess.Popen(command, stdin=quiet, stdout=subprocess.PIPE, stderr=quiet, text=True)
+    except OSError:
+        return None
+
+
+def result(job: subprocess.Popen | None, seconds: float = 15) -> str:
+    """What the command printed, or nothing when it is missing or takes too long."""
+    try:
+        return job.communicate(timeout=seconds)[0] if job else ""
+    except subprocess.TimeoutExpired:
+        job.kill()
+        return ""
+
+
+def builds_refused() -> bool:
+    call = json.dumps({"tool_name": "Bash", "tool_input": {"command": "cargo build"}})
+    try:
+        done = subprocess.run(
+            ["gitguard", "hook", "pretool"], input=call, capture_output=True, text=True, timeout=10
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return '"deny"' in done.stdout
+
+
+def group_value(path: str) -> str:
+    try:
+        return (ROOT / "sys/fs/cgroup" / path).read_text().strip()
+    except OSError:
+        return ""
+
+
+def layer(on: bool, name: str, figures: str, switch: str = "") -> None:
+    print(f"  {'on' if on else 'off':4} {name:22} {figures}", flush=True)
+    if switch and not on:
+        print(f"{'':30}{switch}")
+
+
+def show_elsewhere(queue: subprocess.Popen | None, cloud: subprocess.Popen | None) -> None:
+    print("What goes elsewhere")
+    layer(builds_refused(), "builds and tests", f"refused on this machine, they go to {BUILD_HOST}")
+    told = re.search(r"(\d+)/\d+/\d+/(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)", result(queue))
+    figures = "no answer"
+    if told:
+        used, whole, memory, given, running, waiting = map(int, told.groups())
+        figures = (
+            f"{running} jobs hold {used} of {whole} processors and"
+            f" {given / 1024:.1f} of {memory / 1024:.1f} G, {waiting} wait"
+        )
+    layer(bool(told), BUILD_HOST, figures)
+    listed = result(cloud).splitlines()
+    running = sum('"RUNNING"' in line for line in listed)
+    figures = f"{running} of the newest {len(listed)} run; & in an empty prompt starts one"
+    layer(bool(listed), "cloud agents", figures if listed else "no answer")
+
+
+def show_sessions(found: list[Window]) -> None:
+    ours = [window for window in found if window.program == "grok"]
+    grouped, new = sum(bool(w.group) for w in found), sum(not w.outdated for w in ours)
+    fits, figures = room()
+    print("What may run here")
+    layer(True, "check for room", f"{'yes' if fits else 'no'}: {figures}")
+    layer(grouped == len(found), "a group per session", f"{grouped} of {len(found)} windows")
+    cached = f"{sum(w.cached for w in ours)} of {len(ours)} windows use it"
+    layer(SWITCH.exists(), "history cache", cached, "rg-sessions cache on")
+    again = "rg-sessions refresh --all --when-idle"
+    layer(new == len(ours), "current settings", f"{new} of {len(ours)} windows have them", again)
+
+
+def show_desktop() -> None:
+    user = f"user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service"
+    agents = f"{user}/agent.slice"
+    quota, _, period = group_value(f"{agents}/cpu.max").partition(" ")
+    memory = group_value(f"{agents}/memory.high")
+    limited = quota.isdigit() and memory.isdigit()
+    figures = "none"
+    if limited:
+        figures = f"{int(quota) / int(period):.0f} of {os.cpu_count()} processors, {size(int(memory))} in RAM"
+    print("What the desktop keeps")
+    layer(limited, "limit for all sessions", figures)
+    # A parent without protection takes it from everything below it.
+    chain = [user.rsplit("/", up)[0] if up else user for up in range(3)]
+    kept = min(int(group_value(f"{path}/memory.low") or 0) for path in chain)
+    layer(
+        kept > 0,
+        "memory of its own",
+        f"{size(kept)} set aside" if kept else "nothing set aside",
+        MEMORY_SCRIPT,
+    )
+    swaps = [line.split() for line in (ROOT / "proc/swaps").read_text().splitlines()[1:]]
+    disk = not swaps or "zram" not in max(swaps, key=lambda swap: int(swap[-1]))[0]
+    figures = (
+        "disk first, compressed memory in reserve" if disk else "compressed memory first, the disk after it"
+    )
+    layer(disk, "swap order", figures, "the same script, then a restart")
+    cores = group_value(f"{agents}/cpuset.cpus")
+    figures = f"sessions use {cores or 'every processor'}"
+    layer(bool(cores), "processors of its own", figures, "the same script, then a restart")
+    if LEVEL.exists():
+        layer(True, "power level", LEVEL.read_text().strip())
+    watched = result(begin("systemctl", "is-active", "earlyoom")).strip() == "active"
+    layer(watched, "last resort", "earlyoom ends the largest program before memory runs out")
+
+
+def cmd_layers(_: argparse.Namespace) -> int:
+    queue = begin("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", BUILD_HOST, QUEUE)
+    cloud = begin("grok", "cloud", "list", "--format", "json", "--limit", "40")
+    show_elsewhere(queue, cloud)
+    found = windows()
+    measure(found, 0)
+    show_sessions(found)
+    show_desktop()
+    return 0
+
+
 # --- refresh ------------------------------------------------------------------
 
 
@@ -505,6 +637,8 @@ def main() -> int:
     ask = commands.add_parser("room", help="may one more session start here?")
     ask.add_argument("--notify", action="store_true", help="also show it on the desktop when there is none")
     ask.set_defaults(run=cmd_room)
+    view = commands.add_parser("layers", help="where work goes and what protects this machine, as it is now")
+    view.set_defaults(run=cmd_layers)
     keep = commands.add_parser("cache", help="keep what a session has read of its history")
     keep.add_argument("state", nargs="?", choices=("on", "off"), help="without it: show the state")
     keep.set_defaults(run=cmd_cache)
