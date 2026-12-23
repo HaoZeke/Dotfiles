@@ -36,8 +36,18 @@ tool = importlib.util.module_from_spec(spec)
 sys.modules["rg_sessions"] = tool
 loader.exec_module(tool)
 clock = [0.0]
+later = []  # what happens by itself: (at this time, this)
+
+
+def sleep(seconds):
+    clock[0] += max(seconds, 0.01)
+    for event in [event for event in later if event[0] <= clock[0]]:
+        later.remove(event)
+        event[1]()
+
+
 tool.time.monotonic = lambda: clock[0]
-tool.time.sleep = lambda seconds: clock.__setitem__(0, clock[0] + max(seconds, 0.01))
+tool.time.sleep = sleep
 root = tmp / "root"
 settings = tool.SETTINGS = tmp / "pager.toml"
 settings.write_text("")
@@ -170,6 +180,19 @@ class Panes:
         with (root / f"sys/fs/cgroup/{entry['group']}/cgroup.procs").open("a") as members:
             members.write(f"{entry['pid'] + 3}\n")
 
+    def quit(self, entry):
+        """The window ends at once, or after the seconds it needs to save its conversation."""
+
+        def end():
+            (root / f"proc/{entry['pid']}/comm").unlink()
+            entry.update(front=entry["shell"], closing=None, screen=screen())
+
+        seconds, shown = entry.pop("slow", (0, ""))
+        if not seconds:
+            return end()
+        entry.update(closing=True, screen=shown)
+        later.append((clock[0] + seconds, end))
+
     def __call__(self, *args):
         self.calls.append(args)
         if args[:2] == ("pane", "list"):
@@ -200,10 +223,10 @@ class Panes:
             return entry["screen"] + (stops if args[2] in self.notice and self.presses.get(args[2]) else "")
         if args[1] == "send-keys":
             same(args[3:], ("ctrl+q",), "only the quit key is ever pressed")
+            same((entry["front"], entry.get("closing")), (entry["pid"], None), "and only in a window that is open")
             self.presses[args[2]] = self.presses.get(args[2], 0) + 1
             if self.presses[args[2]] == 2 and not entry.get("deaf"):
-                (root / f"proc/{entry['pid']}/comm").unlink()
-                entry["front"] = entry["shell"]
+                self.quit(entry)
             return ""
         if args[1] == "run":
             same(entry["front"], entry["shell"], "a command goes only to a shell")
@@ -300,6 +323,18 @@ panes = everyone()
 panes.panes["a:1"]["deaf"] = True
 code, text = run(panes, "refresh", "a:1")
 same((code, panes.opened()), (1, []), "a window that does not close stays as it is")
+for shown in ("  Finishing session...\n", screen() + "\n  Finishing session...", "\n\n"):
+    panes = everyone()
+    panes.panes["a:1"]["slow"] = (100, shown)
+    code, text = run(panes, "refresh", "a:1")
+    got = (code, panes.opened(), panes.presses["a:1"])
+    same(got, (0, ["a:1"], 2), "a window that saves for long is left alone until it has closed")
+panes = everyone()
+panes.panes["a:1"]["slow"] = (1000, "  Finishing session...\n")
+code, text = run(panes, "refresh", "a:1")
+same((code, panes.opened(), panes.presses["a:1"]), (1, [], 2), "one that never ends is not touched again")
+same("type there: grok --resume one" in text, True, "and the way back is shown")
+later.clear()
 
 
 # The history cache: off by default, and nothing is switched without the installed version and a yes.

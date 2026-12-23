@@ -65,6 +65,8 @@ RESTING = ("idle", "done")
 HELPERS = re.compile(r"[▾▸] ([A-Z][a-z]+) \d+$")
 # The notice after the first quit key when work would be lost.
 WOULD_STOP = re.compile(r"quitting (may )?stops? ")
+LEAVING = "Finishing session"
+NO_BOX = "its input box is not on the screen"
 
 
 class HerdrError(Exception):
@@ -466,7 +468,7 @@ def on_screen(text: str) -> str:
     bottom = max((i for i, line in enumerate(lines) if line.startswith("╰")), default=0)
     top = max((i for i, line in enumerate(lines[:bottom]) if line.startswith("╭")), default=-1)
     if top < 0:
-        return "its input box is not on the screen"
+        return NO_BOX
     if "".join(line.strip("│ ") for line in lines[top + 1 : bottom]).removeprefix("❯"):
         return "something is typed in its input box"
     if "tashed" in lines[top] + lines[bottom]:
@@ -517,26 +519,45 @@ def wait(condition, seconds: float, step: float = 0.5) -> bool:
     return condition()
 
 
-def reopen(window: Window) -> tuple[bool, str]:
-    """Close one window with its own quit key and open the conversation again."""
-    again = f"grok --resume {window.session}"
+def again(window: Window) -> str:
+    return f"grok --resume {window.session}"
+
+
+def close(window: Window) -> str:
+    """Quit a window with its own key. Returns why it is still there, or nothing."""
+
+    def ended() -> bool:
+        return not proc(window.pid, "comm")
+
     for _ in range(3):
         herdr("pane", "send-keys", window.pane, "ctrl+q")
         if WOULD_STOP.search(herdr("pane", "read", window.pane, "--source", "visible")):
-            return False, "left open: quitting would stop work that still runs"
+            return "left open: quitting would stop work that still runs"
         herdr("pane", "send-keys", window.pane, "ctrl+q")
-        if wait(lambda: not proc(window.pid, "comm"), 8):
-            break
-    else:
-        return False, "left open: it did not react to the quit key"
+        if wait(ended, 30):
+            return ""
+        # It may take minutes to save a long conversation. Another key would reach the shell behind it.
+        screen = herdr("pane", "read", window.pane, "--source", "visible")
+        if LEAVING in screen or on_screen(screen) == NO_BOX:
+            if wait(ended, 300):
+                return ""
+            return f"still closing after five minutes. When its shell is back, type there: {again(window)}"
+    return "left open: it did not react to the quit key"
+
+
+def reopen(window: Window) -> tuple[bool, str]:
+    """Close one window and open the conversation again in the same place."""
+    why = close(window)
+    if why:
+        return False, why
 
     def shell_is_back() -> bool:
         info = api("pane", "process-info", "--pane", window.pane)["process_info"]
         return [process["pid"] for process in info["foreground_processes"]] == [window.shell]
 
     if not wait(shell_is_back, 15):
-        return False, f"closed, but its shell did not come back. Type there: {again}"
-    herdr("pane", "run", window.pane, again)
+        return False, f"closed, but its shell did not come back. Type there: {again(window)}"
+    herdr("pane", "run", window.pane, again(window))
 
     def resting() -> bool:
         fresh = next((other for other in windows() if other.pane == window.pane), None)
@@ -545,7 +566,7 @@ def reopen(window: Window) -> tuple[bool, str]:
         return not on_screen(herdr("pane", "read", window.pane, "--source", "visible"))
 
     if not wait(resting, 180, 2):
-        return False, f"reopened, but it does not rest yet. Look at it, or type there: {again}"
+        return False, f"reopened, but it does not rest yet. Look at it, or type there: {again(window)}"
     return True, "reopened"
 
 
@@ -555,7 +576,7 @@ def reopen_undisturbed(window: Window) -> tuple[bool, str]:
     try:
         return reopen(window)
     except HerdrError as error:
-        return False, f"{error}. If the pane shows a shell, type there: grok --resume {window.session}"
+        return False, f"{error}. If the pane shows a shell, type there: {again(window)}"
     finally:
         signal.signal(signal.SIGINT, before)
 
