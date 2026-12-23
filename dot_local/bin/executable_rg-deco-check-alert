@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Timer wrapper for rg-deco check: verify local TP-Link Deco mesh health when
+# on-link with the configured gateway and raise deduplicated desktop alerts on
+# regression or recovery. Always logs the full check output to the journal.
+#
+# Exits 0 without alerting when rg-deco or its config is absent, when airplane
+# mode is active, when the router is not directly on-link, or when the password
+# store is locked (non-interactive GPG batch mode avoids surprise pinentry).
+set -uo pipefail
+
+BIN="${RG_DECO_BIN:-$HOME/.local/bin/rg-deco}"
+CONFIG="${RG_DECO_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/rg-deco/config.toml}"
+NOTIFY="${RG_DECO_NOTIFY:-notify-send}"
+LOGGER="${RG_DECO_LOGGER:-logger}"
+IP_CMD="${RG_DECO_IP:-ip}"
+STATE_DIR="${RG_DECO_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/rg-deco-check}"
+AIRPLANE_FILE="${RG_DECO_AIRPLANE_FILE:-${XDG_STATE_HOME:-$HOME/.local/state}/rg-airplane}"
+STATUS_FILE="$STATE_DIR/status"
+KNOWN_FILE="$STATE_DIR/known-bad"
+
+[ -x "$BIN" ] || exit 0
+[ -r "$CONFIG" ] || exit 0
+
+airplane_mode="$(cat "$AIRPLANE_FILE" 2>/dev/null || echo off)"
+[ "$airplane_mode" != "on" ] || exit 0
+
+host="${RG_DECO_HOST:-$(sed -nE 's/^[[:space:]]*host[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$CONFIG" | head -n 1)}"
+host="${host:-192.168.68.1}"
+
+route_out="$("$IP_CMD" -4 route show scope link match "$host" 2>/dev/null \
+    | grep -Ev ' dev (lo|tun[0-9]*|wg[0-9]*|tailscale[0-9]*)( |$)' || true)"
+[ -n "$route_out" ] || exit 0
+
+save() { printf '%s\n' "$2" >"$1.tmp" && mv "$1.tmp" "$1"; }
+# Counts, addresses, and MAC octets change while the failure class stays identical.
+kind() { LC_ALL=C sed -E 's/[0-9A-Fa-f]{2}([:-][0-9A-Fa-f]{2}){5}/<MAC>/g; s/[0-9]+/#/g'; }
+
+mkdir -p "$STATE_DIR"
+
+out="$(PASSWORD_STORE_GPG_OPTS="${RG_DECO_GPG_OPTS:---batch --pinentry-mode cancel}" \
+    RG_DECO_CONFIG="$CONFIG" "$BIN" check 2>&1)"
+rc=$?
+printf '%s\n' "$out" | "$LOGGER" -t rg-deco-check
+
+if [ "$rc" -ne 0 ]; then
+    if grep -qE '`pass show [^`]+` failed:.*(decryption failed|No secret key|Operation cancelled|canceled|pinentry|Timeout)' <<<"$out"; then
+        exit 0
+    fi
+
+    bad="$(printf '%s\n' "$out" | grep -E '^FAIL \[' | LC_ALL=C sort -u)"
+    if [ -z "$bad" ]; then
+        bad="$(printf '%s\n' "$out" | awk 'NF { line = $0 } END { print line }')"
+    fi
+    [ -n "$bad" ] || bad="mesh check failed; journalctl -t rg-deco-check"
+
+    new=""
+    known=""
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        if grep -qxF -- "$(kind <<<"$line")" "$KNOWN_FILE" 2>/dev/null; then
+            known+="$line"$'\n'
+        else
+            new+="$line"$'\n'
+        fi
+    done <<<"$bad"
+
+    if [ -n "$new" ] && "$NOTIFY" -u critical "rg-deco: mesh health regression" "${new%$'\n'}" 2>/dev/null; then
+        known+="$new"
+    fi
+    save "$KNOWN_FILE" "$(kind <<<"${known%$'\n'}" | LC_ALL=C sort -u)"
+    save "$STATUS_FILE" failed
+elif [ "$(cat "$STATUS_FILE" 2>/dev/null || true)" != failed ]; then
+    save "$STATUS_FILE" healthy
+elif [ -z "$(cat "$KNOWN_FILE" 2>/dev/null || true)" ] \
+    || "$NOTIFY" -u normal "rg-deco: mesh recovered" "All Deco mesh health checks have recovered." 2>/dev/null; then
+    save "$KNOWN_FILE" ""
+    save "$STATUS_FILE" healthy
+fi
+
+exit "$rc"

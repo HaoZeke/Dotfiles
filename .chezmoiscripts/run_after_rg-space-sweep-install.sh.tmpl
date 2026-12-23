@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 {{- if eq .chezmoi.os "linux" }}
 # Synchronize pre-built static-PIE musl rg-ops binaries (rg-space-sweep,
-# rg-git-shim, rg-agent-slice-classify) from ~/Git/Private/rg-ops without
-# compiling locally on laptops, and keep rg-space-sweep.timer enabled.
+# rg-git-shim, rg-agent-slice-classify, rg-deco) from ~/Git/Private/rg-ops
+# without compiling locally on laptops, and keep user timers enabled.
 
 set -euo pipefail
 
 REPO="${RG_OPS_REPO:-$HOME/Git/Private/rg-ops}"
 BIN="$HOME/.local/bin/rg-space-sweep"
+DECO_BIN="$HOME/.local/bin/rg-deco"
+DECO_CFG="${XDG_CONFIG_HOME:-$HOME/.config}/rg-deco/config.toml"
 
 if [ -x "$REPO/install.sh" ]; then
     "$REPO/install.sh" || echo "chezmoi: rg-ops install.sh failed; keeping existing binaries." >&2
@@ -16,7 +18,7 @@ else
     # Laptop without a local rg-ops checkout: fetch any missing static-PIE
     # musl binary from rg.terra without compiling locally.
     mkdir -p "$HOME/.local/bin" "$HOME/.local/state/rg-ops"
-    for _b in rg-space-sweep rg-git-shim rg-agent-slice-classify; do
+    for _b in rg-space-sweep rg-git-shim rg-agent-slice-classify rg-deco; do
         if [ ! -x "$HOME/.local/bin/$_b" ]; then
             _tmp="$(mktemp "$HOME/.local/bin/.${_b}.XXXXXX")"
             if scp -q -o BatchMode=yes -o ConnectTimeout=10 "rg.terra:.local/bin/$_b" "$_tmp"; then
@@ -31,21 +33,36 @@ else
 {{- end }}
 fi
 
-[ -x "$BIN" ] || { echo "chezmoi: no rg-space-sweep binary; timer left alone." >&2; exit 0; }
-
-# Enable the sweep timer wherever the binary is installed, gating daemon-reload
-# so steady-state `chezmoi apply` does not reload systemd needlessly.
+# Enable managed user timers wherever their binaries are installed, gating
+# daemon-reload so steady-state `chezmoi apply` does not reload systemd needlessly.
 if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
-    if ! systemctl --user is-enabled rg-space-sweep.timer >/dev/null 2>&1 \
-        || ! systemctl --user is-active rg-space-sweep.timer >/dev/null 2>&1; then
-        systemctl --user daemon-reload >/dev/null 2>&1 || true
-        if systemctl --user enable --now rg-space-sweep.timer >/dev/null 2>&1; then
-            echo "chezmoi: rg-space-sweep.timer enabled."
-        else
-            echo "chezmoi: could not enable rg-space-sweep.timer; enable it by hand." >&2
+    _reloaded=0
+    _ensure_timer() {
+        local unit="$1"
+        if ! systemctl --user is-enabled "$unit" >/dev/null 2>&1 \
+            || ! systemctl --user is-active "$unit" >/dev/null 2>&1; then
+            if [ "$_reloaded" -eq 0 ]; then
+                systemctl --user daemon-reload >/dev/null 2>&1 || true
+                _reloaded=1
+            fi
+            if systemctl --user enable --now "$unit" >/dev/null 2>&1; then
+                echo "chezmoi: $unit enabled."
+            else
+                echo "chezmoi: could not enable $unit; enable it by hand." >&2
+            fi
         fi
+    }
+
+    if [ -x "$BIN" ]; then
+        _ensure_timer rg-space-sweep.timer
+    else
+        echo "chezmoi: no rg-space-sweep binary; timer left alone." >&2
+    fi
+
+    if [ -x "$DECO_BIN" ] && [ -r "$DECO_CFG" ]; then
+        _ensure_timer rg-deco-check.timer
     fi
 else
-    echo "chezmoi: no user systemd manager; skipping rg-space-sweep.timer enable."
+    echo "chezmoi: no user systemd manager; skipping rg-ops timer enable."
 fi
 {{- end }}

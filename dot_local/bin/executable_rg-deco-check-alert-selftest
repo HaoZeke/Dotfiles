@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
+
+tmp=$(mktemp -d)
+trap 'rtrash -rf "$tmp" >/dev/null 2>&1 || true' EXIT
+
+script_dir=$(cd "$(dirname "$0")" && pwd)
+alert="${1:-$script_dir/rg-deco-check-alert}"
+if [ ! -f "$alert" ]; then
+    alert="$script_dir/executable_rg-deco-check-alert"
+fi
+test -f "$alert" || fail "alert wrapper not found"
+
+cat >"$tmp/rg-deco" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$RG_TEST_CALLS"
+printf '%b' "${RG_TEST_DECO_OUTPUT:-}"
+exit "${RG_TEST_DECO_RC:-0}"
+EOF
+cat >"$tmp/ip" <<'EOF'
+#!/usr/bin/env bash
+printf '%b' "${RG_TEST_IP_OUTPUT:-}"
+EOF
+cat >"$tmp/notify" <<'EOF'
+#!/usr/bin/env bash
+[ -z "${RG_TEST_NOTIFY_FAILS:-}" ] || exit 1
+printf '%q ' "$@" >>"$RG_TEST_NOTIFICATIONS"
+printf '\n' >>"$RG_TEST_NOTIFICATIONS"
+EOF
+cat >"$tmp/logger" <<'EOF'
+#!/usr/bin/env bash
+while [ "$#" -gt 0 ]; do shift; done
+cat >>"$RG_TEST_JOURNAL"
+EOF
+chmod 755 "$tmp/rg-deco" "$tmp/ip" "$tmp/notify" "$tmp/logger"
+
+cfg="$tmp/config.toml"
+notifications="$tmp/notifications"
+journal="$tmp/journal"
+calls="$tmp/calls"
+state="$tmp/state"
+airplane="$tmp/airplane"
+: >"$notifications"
+: >"$calls"
+
+run_alert() {
+    local rc_in="$1"
+    local out_in="$2"
+    RG_DECO_BIN="$tmp/rg-deco" \
+    RG_DECO_CONFIG="${RG_TEST_CONFIG:-$cfg}" \
+    RG_DECO_IP="$tmp/ip" \
+    RG_DECO_NOTIFY="$tmp/notify" \
+    RG_DECO_LOGGER="$tmp/logger" \
+    RG_DECO_STATE_DIR="$state" \
+    RG_DECO_AIRPLANE_FILE="$airplane" \
+    RG_TEST_NOTIFICATIONS="$notifications" \
+    RG_TEST_JOURNAL="$journal" \
+    RG_TEST_CALLS="$calls" \
+    RG_TEST_IP_OUTPUT="${RG_TEST_IP_OUTPUT:-192.168.68.0/22 dev wlan0 proto kernel src 192.168.68.59 metric 600\n}" \
+    RG_TEST_DECO_RC="$rc_in" \
+    RG_TEST_DECO_OUTPUT="$out_in" \
+        bash "$alert" >/dev/null 2>&1
+}
+
+# 1. Missing config exits 0 without calling rg-deco or notifying.
+RG_TEST_CONFIG="$tmp/missing.toml" run_alert 1 $'FAIL [unit_offline]: bedroom\n' \
+    || fail "missing config must exit 0"
+test "$(wc -l <"$calls")" = 0 || fail "missing config must not invoke rg-deco"
+test "$(wc -l <"$notifications")" = 0 || fail "missing config must not notify"
+
+cat >"$cfg" <<'EOF'
+host = "192.168.68.1"
+EOF
+
+# 2. Off-link gateway exits 0 quietly.
+RG_TEST_IP_OUTPUT="" run_alert 1 $'FAIL [unit_offline]: bedroom\n' \
+    || fail "off-link route must exit 0"
+test "$(wc -l <"$calls")" = 0 || fail "off-link route must not invoke rg-deco"
+
+# 3. Tunnel link route (wg0) is ignored as not directly on-link LAN.
+RG_TEST_IP_OUTPUT=$'192.168.68.0/22 dev wg0 proto kernel\n' \
+    run_alert 1 $'FAIL [unit_offline]: bedroom\n' \
+    || fail "tunnel route must exit 0"
+test "$(wc -l <"$calls")" = 0 || fail "tunnel route must not invoke rg-deco"
+
+# 4. Airplane mode exits 0 quietly.
+printf 'on\n' >"$airplane"
+run_alert 1 $'FAIL [unit_offline]: bedroom\n' || fail "airplane mode must exit 0"
+test "$(wc -l <"$calls")" = 0 || fail "airplane mode must not invoke rg-deco"
+printf 'off\n' >"$airplane"
+
+# 5. Locked pass store exits 0 without alerting.
+run_alert 1 $'rg-deco: `pass show websites/tplink/pass` failed: gpg: decryption failed: No secret key\n' \
+    || fail "locked pass store must exit 0"
+test "$(wc -l <"$calls")" = 1 || fail "locked pass test should invoke rg-deco"
+test "$(wc -l <"$notifications")" = 0 || fail "locked pass store must not alert"
+
+# 6. First failure notifies once; duplicate and number/MAC churn stay quiet.
+run_alert 1 $'FAIL [unit_offline]: living_room (AA-BB-CC-DD-EE-01) is offline\n'
+test "$?" -eq 1 || fail "mesh failure must return non-zero"
+test "$(wc -l <"$notifications")" = 1 || fail "first failure must notify once"
+
+run_alert 1 $'FAIL [unit_offline]: living_room (11-22-33-44-55-66) is offline\n'
+test "$(wc -l <"$notifications")" = 1 || fail "changed MAC in same finding must stay quiet"
+
+# 7. New finding notifies only the new failure.
+run_alert 1 $'FAIL [unit_offline]: living_room (11-22-33-44-55-66) is offline\nFAIL [duplicate_ip]: 192.168.68.50 claimed by 2 clients\n'
+test "$(wc -l <"$notifications")" = 2 || fail "new failure must notify"
+tail -n 1 "$notifications" | grep 'duplicate_ip' >/dev/null || fail "new finding missing from alert"
+! tail -n 1 "$notifications" | grep 'unit_offline' >/dev/null || fail "known finding repeated in alert"
+
+# 8. Lost notification is retried on next check.
+RG_TEST_NOTIFY_FAILS=1 run_alert 1 $'FAIL [duplicate_ip]: 192.168.68.50 claimed by 3 clients\nFAIL [crowded_unit]: bedroom holds 8 clients while master_bedroom holds 0\n'
+test "$(wc -l <"$notifications")" = 2 || fail "mocked notify failure did not fail"
+run_alert 1 $'FAIL [duplicate_ip]: 192.168.68.50 claimed by 3 clients\nFAIL [crowded_unit]: bedroom holds 8 clients while master_bedroom holds 0\n'
+test "$(wc -l <"$notifications")" = 3 || fail "unnotified finding must retry on next run"
+
+# 9. Recovery notifies once; repeated healthy runs stay quiet.
+run_alert 0 $'OK: 3 units healthy, 11 online clients, 14 DHCP leases, no duplicate addresses\n' \
+    || fail "healthy check must exit 0"
+test "$(wc -l <"$notifications")" = 4 || fail "first recovery must notify"
+tail -n 1 "$notifications" | grep 'recovered' >/dev/null || fail "recovery text missing"
+
+run_alert 0 $'OK: 3 units healthy, 12 online clients, 14 DHCP leases, no duplicate addresses\n' \
+    || fail "repeated healthy check must exit 0"
+test "$(wc -l <"$notifications")" = 4 || fail "repeated healthy run must stay quiet"
+
+# 10. Non-FAIL transport error still notifies once.
+run_alert 1 $'rg-deco: connect 192.168.68.1:30001: connection refused\n'
+test "$(wc -l <"$notifications")" = 5 || fail "transport error must notify"
+
+printf 'ok\n'
