@@ -25,6 +25,8 @@ DIG_BIN="${RG_CAPTIVE_DIG:-dig}"
 LEASE_DIR="${RG_CAPTIVE_LEASE_DIR:-/run/systemd/netif/leases}"
 SYS_NET="${RG_CAPTIVE_SYS_NET:-/sys/class/net}"
 DRY_RUN="${RG_CAPTIVE_DRY_RUN:-0}"
+# What a network may answer to a probe, in bytes. The runtime directory is memory.
+MAX_ANSWER=1048576
 # The shared /tmp carries a per-user quota; the runtime directory does not.
 SCRATCH_BASE="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}"
 USE_LINK_DNS=0
@@ -159,7 +161,7 @@ probe() {
 probe_once() {
     local out code url body api_json
     if [ -n "$RFC8908_API" ]; then
-        api_json="$(curl_uplink -fsS -m 5 -H 'Accept: application/captive+json' "$RFC8908_API" 2>/dev/null || true)"
+        api_json="$(curl_uplink -fsS -m 5 --max-filesize "$MAX_ANSWER" -H 'Accept: application/captive+json' "$RFC8908_API" 2>/dev/null || true)"
         if grep -q '"captive"[[:space:]]*:[[:space:]]*true' <<<"$api_json"; then
             url="$(printf '%s' "$api_json" | sed -n 's/.*"user-portal-url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)"
             [ -n "$url" ] && { printf '%s\n' "$url"; return 0; }
@@ -167,7 +169,10 @@ probe_once() {
     fi
 
     body="$(mktemp "$SCRATCH_BASE/rg-captive-body.XXXXXX")" || { echo offline; return; }
-    out="$(curl_uplink -s -m 8 -A "$UA" -o "$body" -w '%{http_code} %{redirect_url}' "$PROBE" 2>/dev/null)" || {
+    # 63 says that the answer was too long. What it told until then still counts: the right one
+    # is a single word, so this is a page of the portal.
+    out="$(curl_uplink -s -m 8 --max-filesize "$MAX_ANSWER" -A "$UA" -o "$body" \
+        -w '%{http_code} %{redirect_url}' "$PROBE" 2>/dev/null)" || [ $? -eq 63 ] || {
         rm -f "$body"
         echo offline
         return

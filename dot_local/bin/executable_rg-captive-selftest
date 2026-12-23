@@ -111,6 +111,43 @@ res=$(RG_CAPTIVE_IP="$fake_ip" RG_CAPTIVE_CURL="$fake_curl" RG_TEST_CURL_LOG="$c
 res=$(RG_CAPTIVE_IP="$fake_ip" RG_CAPTIVE_CURL="$fake_curl" RG_TEST_CURL_LOG="$curl_log" RG_TEST_MODE=rfc8908 RG_CAPTIVE_API="https://api.example/captive" bash "$SCRIPT" probe)
 [ "$res" = "https://captive.hotel.example/welcome" ] || fail "RFC 8908 portal URL not detected: $res"
 
+# 4b. A portal that never ends its page is still a portal, and fills no memory.
+if command -v python3 >/dev/null 2>&1; then
+    no_uplink="$tmp/ip-no-uplink"
+    printf '#!/usr/bin/env sh\nexit 0\n' >"$no_uplink"
+    chmod +x "$no_uplink"
+    mkdir -m 0700 "$tmp/endless"
+    exec {endless}< <(exec python3 - "$tmp/endless" 2>/dev/null <<'PY'
+import socket
+import sys
+from pathlib import Path
+
+server = socket.create_server(("127.0.0.1", 0))
+print(server.getsockname()[1], flush=True)
+client, _ = server.accept()
+client.recv(4096)
+client.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+largest = 0
+try:
+    while True:
+        client.sendall(b"<p>portal</p>\n" * 4096)
+        largest = max([largest, *(f.stat().st_size for f in Path(sys.argv[1]).iterdir())])
+except (OSError, ValueError):
+    pass
+print(largest, flush=True)
+PY
+    )
+    read -r -t 10 -u "$endless" port || fail "the endless portal did not start"
+    started=$SECONDS
+    res=$(RG_CAPTIVE_IP="$no_uplink" RG_CAPTIVE_PROBE="http://127.0.0.1:$port/success.txt" \
+        XDG_RUNTIME_DIR="$tmp/endless" bash "$SCRIPT" probe)
+    [ "$res" = "http://127.0.0.1:$port/success.txt" ] || fail "an endless portal page was not detected: $res"
+    [ $((SECONDS - started)) -le 4 ] || fail "an endless portal page was read until the time was up"
+    read -r -t 10 -u "$endless" largest || fail "the endless portal did not end"
+    [ "$largest" -le 2097152 ] || fail "an endless portal page took $largest bytes of memory"
+    exec {endless}<&-
+fi
+
 # 5. Sandboxed throwaway browser dry-run isolates $HOME via tmpfs, clears proxy env, and disables NetworkLocationProvider
 dry=$(RG_CAPTIVE_DRY_RUN=1 RG_CAPTIVE_IP="$fake_ip" RG_CAPTIVE_CURL="$fake_curl" RG_TEST_CURL_LOG="$curl_log" RG_TEST_MODE=redirect RG_CAPTIVE_BROWSER="$fake_browser" XDG_RUNTIME_DIR="$tmp" bash "$SCRIPT" browser)
 printf '%s\n' "$dry" | rg -Fq -- "--proxy-server=direct://" || fail "sandboxed browser must force direct:// proxy"
