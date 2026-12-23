@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""Behaviour check of the host firewall that both laptops load.
+
+The ruleset goes into a network namespace with a cable to a second one, and
+real connections run between them: what gets in, how large the segments of an
+IPv6 connection are, and whether a transfer survives a path that loses large
+packets without a word. Runs as root of a user namespace, so it needs no rights
+and touches nothing on the machine.
+
+    rg-host-firewall-selftest [RULESET]
+"""
+
+import contextlib
+import os
+import socket
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+REPOSITORY = Path(__file__).resolve().parent.parent.parent
+SHARED = "nftables-host.conf"
+INSTALLED = Path("/etc/nftables.conf")
+# The kernel takes the timestamps of every segment from the announced size.
+TIMESTAMPS = 12
+CAP = 1360
+# Large enough that the sender leaves the first window, whose segments can be
+# small, and reaches full size.
+TRANSFER = 400_000
+LOSSY = """
+table ip6 hole {
+  chain in  { type filter hook input priority 0;  meta length > 1420 counter drop; }
+  chain out { type filter hook output priority 0; meta length > 1420 counter drop; }
+}
+"""
+
+failures = 0
+
+
+def check(good, text, detail=""):
+    global failures
+    if good:
+        print(f"ok   {text}")
+    else:
+        failures += 1
+        print(f"FAIL {text}: {detail}", file=sys.stderr)
+
+
+def ip(*arguments):
+    subprocess.run(["ip", *arguments], check=True)
+
+
+def nft(rules):
+    subprocess.run(["nft", "-f", "-"], input=rules, text=True, check=True)
+
+
+class Bench:
+    """The machine with its firewall, and what is at the other end of its cables."""
+
+    def __init__(self, ruleset):
+        os.unshare(os.CLONE_NEWNET)
+        self.far = os.open("/proc/thread-self/ns/net", os.O_RDONLY)
+        ip("link", "set", "lo", "up")
+        os.unshare(os.CLONE_NEWNET)
+        self.near = os.open("/proc/thread-self/ns/net", os.O_RDONLY)
+        ip("link", "set", "lo", "up")
+        nft(ruleset)
+        self.links = 0
+
+    @contextlib.contextmanager
+    def away(self):
+        os.setns(self.far, os.CLONE_NEWNET)
+        try:
+            yield
+        finally:
+            os.setns(self.near, os.CLONE_NEWNET)
+
+    def cable(self, name):
+        """A link called NAME with 10.0.N.1 and fd00:N::1 here, .2 and ::2 there."""
+        self.links += 1
+        number, other = self.links, f"far{self.links}"
+        ip("link", "add", name, "type", "veth", "peer", "name", other)
+        ip("link", "set", other, "netns", f"/proc/{os.getpid()}/fd/{self.far}")
+        self.address(name, number, 1)
+        with self.away():
+            self.address(other, number, 2)
+        return number
+
+    @staticmethod
+    def address(device, number, host):
+        ip("addr", "add", f"10.0.{number}.{host}/24", "dev", device)
+        ip("addr", "add", f"fd00:{number}::{host}/64", "dev", device, "nodad")
+        # One packet per segment, so a rule on the length sees what a wire would.
+        ip("link", "set", device, "up", "gso_max_segs", "1")
+
+    def listener(self, family, away):
+        with self.away() if away else contextlib.nullcontext():
+            server = socket.create_server(("", 0), family=family)
+        server.settimeout(5)
+        return server
+
+    def dial(self, family, address, port, away, patience=5.0):
+        with self.away() if away else contextlib.nullcontext():
+            client = socket.socket(family, socket.SOCK_STREAM)
+        client.settimeout(patience)
+        client.connect((address, port))
+        return client
+
+    def outward(self, family, number):
+        """A connection from here to the far side; both ends of it."""
+        server = self.listener(family, away=True)
+        address = f"fd00:{number}::2" if family == socket.AF_INET6 else f"10.0.{number}.2"
+        client = self.dial(family, address, server.getsockname()[1], away=False)
+        accepted = server.accept()[0]
+        accepted.settimeout(client.gettimeout())
+        return client, accepted
+
+    def gets_in(self, family, number):
+        server = self.listener(family, away=False)
+        address = f"fd00:{number}::1" if family == socket.AF_INET6 else f"10.0.{number}.1"
+        try:
+            self.dial(family, address, server.getsockname()[1], away=True, patience=0.5).close()
+        except TimeoutError:
+            return False
+        return True
+
+
+def segments(ends):
+    return [end.getsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG) + TIMESTAMPS for end in ends]
+
+
+def arrives(sender, receiver):
+    def push():
+        with contextlib.suppress(OSError):
+            sender.sendall(bytes(TRANSFER))
+
+    pump = threading.Thread(target=push, daemon=True)
+    pump.start()
+    left = TRANSFER
+    try:
+        while left:
+            data = receiver.recv(65536)
+            if not data:
+                break
+            left -= len(data)
+    except TimeoutError:
+        pass
+    return TRANSFER - left
+
+
+def shared_ruleset():
+    """The text in the repository; next to an installed copy of this check, the installed file."""
+    return next(REPOSITORY.glob(f".*templates/{SHARED}"), INSTALLED)
+
+
+def installers():
+    """No script writes a ruleset of its own."""
+    for script in sorted(REPOSITORY.glob(".*scripts/*.tmpl")):
+        text = script.read_text()
+        if str(INSTALLED) in text:
+            check(
+                f'{{{{ template "{SHARED}" . }}}}' in text and "table inet filter {" not in text,
+                f"{script.name} installs the shared ruleset",
+            )
+
+
+def main():
+    source = Path(sys.argv[1]) if len(sys.argv) > 1 else shared_ruleset()
+    if os.geteuid() != 0 or os.environ.get("RG_FIREWALL_TEST") != "inside":
+        os.environ["RG_FIREWALL_TEST"] = "inside"
+        os.execvp(
+            "unshare",
+            ["unshare", "--user", "--map-root-user", "--", sys.executable, __file__, str(source)],
+        )
+    v4, v6 = socket.AF_INET, socket.AF_INET6
+    if source.name == SHARED:
+        installers()
+    bench = Bench(source.read_text())
+
+    for name in ("wlan0", "wwan0", "enp1s0", "eth0"):
+        number = bench.cable(name)
+        sizes = segments(bench.outward(v6, number))
+        check(sizes == [CAP, CAP], f"IPv6 over {name} sends {CAP} bytes a segment both ways", sizes)
+        sizes = segments(bench.outward(v4, number))
+        check(sizes == [1460, 1460], f"IPv4 over {name} keeps the size of the link", sizes)
+        check(
+            not bench.gets_in(v4, number) and not bench.gets_in(v6, number),
+            f"nobody gets in over {name}",
+        )
+
+    number = bench.cable("tailscale0")
+    sizes = segments(bench.outward(v6, number))
+    check(sizes == [1440, 1440], "a link that is no uplink keeps its size", sizes)
+    check(bench.gets_in(v4, number) and bench.gets_in(v6, number), "the tailnet gets in")
+
+    number = bench.cable("wlan1")
+    with bench.away():
+        ip("link", "set", f"far{number}", "mtu", "1280")
+    sizes = segments(bench.outward(v6, number))
+    check(sizes == [1220, 1220], "a peer that asks for less gets less", sizes)
+
+    number = bench.cable("wlan2")
+    with bench.away():
+        nft(LOSSY)
+    here, there = bench.outward(v6, number)
+    got = arrives(there, here)
+    check(got == TRANSFER, "a download passes a path that loses large packets", f"{got} bytes")
+    here, there = bench.outward(v6, number)
+    got = arrives(here, there)
+    check(got == TRANSFER, "so does an upload", f"{got} bytes")
+
+    if not failures:
+        print("ok")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
