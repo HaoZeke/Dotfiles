@@ -96,6 +96,29 @@ loading = screen(above=("", "   ⠋ Resuming session…", ""))
 same(tool.on_screen(loading), "it is still loading", "a window that still loads")
 goal_foot = "Shift+Tab:mode  │  /goal pause:pause goal  │  Ctrl+.:shortcuts"
 same(tool.on_screen(screen(footer=goal_foot)), "a goal is running", "a running goal")
+paused_foot = goal_foot.replace("pause", "resume")
+same(tool.on_screen(screen(footer=paused_foot)), "", "a paused goal does not run")
+
+
+def turn(status, *below, footer=busy_foot):
+    return screen(above=("", f"   ⠙ {status}   ⇣201k [stop]", *below), footer=footer)
+
+
+between = turn("Waiting for response… 1.2s        8h51m")
+same(tool.on_screen(between), "a turn is running", "a turn between two steps still runs")
+same(tool.on_screen(between, True), "", "unless it may be stopped there")
+for status in (
+    "Running Execute code 2.0s        8h51m",
+    "Waiting for response… 43s        8h51m",
+    "Waiting for response… 1.2s        9.0s",
+    "Waiting for subagent… 1.2s        36m7s",
+    "Compacting… 1.2s        9h17m",
+):
+    same(tool.on_screen(turn(status), True), "a step is running", f"not between two steps: {status}")
+same(tool.on_screen(screen(), True), "a step is running", "no turn at all")
+queued = turn("Waiting for response… 1.2s        8h51m", "   ▾ Queued 1", "   another request", "")
+same(tool.on_screen(queued, True) != "", True, "a message in the queue would start at once")
+same(tool.on_screen(screen(above=("", "   ▾ Queued 1", "   text", ""))), "messages wait in its queue", "a queue")
 running = ("", "   ▾ Subagents 2", "   ⁙ Subagent one    Model 24m", "   ◆ Subagent two · completed   Model 9m", "")
 same(tool.on_screen(screen(above=running)), "subagents are running", "a helper is running")
 watching = ("", "   ▾ Watchers 1", "   ⁙ Poll job finished     14m12s", "")
@@ -136,7 +159,7 @@ for some, free, fits in ((0.0, 12, True), (4.9, 4, True), (5.0, 12, False), (0.0
 class Panes:
     def __init__(self):
         self.panes, self.calls, self.presses, self.notice = {}, [], {}, set()
-        self.next_pid = 5000
+        self.next_pid, self.onward = 5000, []
 
     def process(self, pane, session, opened):
         pid = self.next_pid
@@ -221,23 +244,37 @@ class Panes:
         if args[1] == "read":
             stops = "1 workflow still running; quitting stops it. Press Ctrl+q to quit."
             return entry["screen"] + (stops if args[2] in self.notice and self.presses.get(args[2]) else "")
+        if args[1] == "send-keys" and args[3:] == ("ctrl+c",):
+            same((entry["state"], tool.on_screen(entry["screen"], True)), ("working", ""), "stopped between steps only")
+            goal = "/goal" in entry["screen"]
+            entry.update(state="done", screen=screen(footer=paused_foot) if goal else screen())
+            entry["onward"] = "/goal resume" if goal else "go on"
+            return ""
         if args[1] == "send-keys":
             same(args[3:], ("ctrl+q",), "only the quit key is ever pressed")
             same((entry["front"], entry.get("closing")), (entry["pid"], None), "and only in a window that is open")
+            same(entry["state"] in ("idle", "done"), True, "and only in a window at rest")
             self.presses[args[2]] = self.presses.get(args[2], 0) + 1
             if self.presses[args[2]] == 2 and not entry.get("deaf"):
                 self.quit(entry)
             return ""
+        if args[1] == "run" and entry["front"] != entry["shell"]:
+            same((args[3], entry.get("loading", 0)), (entry.pop("onward", None), 0), "only a stopped turn goes on, once")
+            entry["state"] = "working"
+            self.onward.append(args[2])
+            return ""
         if args[1] == "run":
-            same(entry["front"], entry["shell"], "a command goes only to a shell")
             same(args[3], f"grok --resume {entry['session']}", "the same conversation is opened")
+            if entry.get("refused", 0) > 0:
+                entry["refused"] -= 1
+                return ""
             self.process(args[2], entry["session"], 900)
             entry["loading"] = 3
             return ""
         raise AssertionError(args)
 
     def opened(self):
-        return [call[2] for call in self.calls if call[1] == "run"]
+        return [call[2] for call in self.calls if call[1] == "run" and call[3].startswith("grok ")]
 
 
 write("proc/uptime", "1000.00 0.00\n")
@@ -335,6 +372,64 @@ code, text = run(panes, "refresh", "a:1")
 same((code, panes.opened(), panes.presses["a:1"]), (1, [], 2), "one that never ends is not touched again")
 same("type there: grok --resume one" in text, True, "and the way back is shown")
 later.clear()
+panes = everyone()
+panes.panes["a:1"]["refused"] = 2
+code, text = run(panes, "refresh", "a:1")
+same((code, len(panes.opened()), "a:1: reopened" in text), (0, 3, True), "a start that is refused is tried again")
+panes = everyone()
+panes.panes["a:1"]["refused"] = 99
+code, text = run(panes, "refresh", "a:1")
+same((code, len(panes.opened())), (1, tool.STARTS), "but not for ever")
+same("does not start again. Type there: grok --resume one" in text, True, "and the way back is shown")
+
+
+# Turns that run for hours: stopped between two steps, only when asked for.
+def long_turns():
+    panes = Panes()
+    panes.add("c:1", "one", state="working", text=between)
+    panes.add("c:2", "two", state="working", text=turn("Running Execute code 2.0s        8h51m"))
+    both = "Ctrl+c:cancel  │  /goal pause:pause goal"
+    panes.add("c:3", "three", state="working", text=turn("Waiting for response… 0.3s   37m20s", footer=both))
+    panes.add("c:4", "four", state="working", text=between, focused=True)
+    panes.add("c:5", "five", state="working", text=between)
+    panes.command("c:5")
+    panes.add("c:6", "six")
+    return panes
+
+
+panes = long_turns()
+code, text = run(panes, "refresh", "--all")
+same((panes.opened(), panes.onward), (["c:6"], []), "without the option no turn is stopped")
+
+
+class Ends(Exception):
+    pass
+
+
+def until(panes, seconds, *arguments):
+    """Run the tool with patience and stop it after this time."""
+
+    def end():
+        raise Ends
+
+    later.append((clock[0] + seconds, end))
+    with contextlib.suppress(Ends):
+        run(panes, *arguments)
+    later.clear()
+    return panes
+
+
+panes = until(long_turns(), 900, "refresh", "--all", "--between-steps")
+same(sorted(panes.opened()), ["c:1", "c:3", "c:6"], "turns between two steps and windows at rest")
+same(sorted(panes.onward), ["c:1", "c:3"], "each stopped turn goes on, a window at rest gets no message")
+same([panes.panes[pane]["state"] for pane in ("c:2", "c:4", "c:5")], ["working"] * 3, "the others are left alone")
+code, text = run(long_turns(), "refresh", "--all", "--between-steps", "--dry-run")
+same(text.count(" now\n"), 3, "the dry run tells them apart")
+same("later, a step is running" in text and "later, a command of it" in text, True, "with the reason")
+panes = long_turns()
+panes.panes["c:1"]["deaf"] = True
+code, text = run(panes, "refresh", "c:1", "--between-steps")
+same((code, panes.opened(), panes.onward), (1, [], ["c:1"]), "a turn goes on although its window did not close")
 
 
 # The history cache: off by default, and nothing is switched without the installed version and a yes.

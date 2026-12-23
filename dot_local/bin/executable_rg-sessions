@@ -67,6 +67,10 @@ HELPERS = re.compile(r"[▾▸] ([A-Z][a-z]+) \d+$")
 WOULD_STOP = re.compile(r"quitting (may )?stops? ")
 LEAVING = "Finishing session"
 NO_BOX = "its input box is not on the screen"
+# Between two steps of a turn only the model's next words are awaited. The time
+# of the whole turn follows; in its first minute it may not have made a step yet.
+BETWEEN_STEPS = re.compile(r"Waiting for response… [0-3](\.\d)?s +\d+[hm]")
+STARTS = 10
 
 
 class HerdrError(Exception):
@@ -458,8 +462,11 @@ def cmd_layers(_: argparse.Namespace) -> int:
 # --- refresh ------------------------------------------------------------------
 
 
-def on_screen(text: str) -> str:
-    """What on the screen speaks against closing the window, or nothing."""
+def on_screen(text: str, in_a_turn: bool = False) -> str:
+    """What on the screen speaks against closing the window, or nothing.
+
+    With `in_a_turn` a turn may run, as long as it is between two steps.
+    """
     lines = text.splitlines()
     # A session list may stand at the left, up to the first upright line.
     if max((line.find("╰") for line in lines), default=-1) > 4:
@@ -474,9 +481,12 @@ def on_screen(text: str) -> str:
     if "tashed" in lines[top] + lines[bottom]:
         return "a draft is stashed in it"
     footer = " ".join(lines[bottom + 1 :])
-    if ":cancel" in footer:
+    if in_a_turn:
+        if ":cancel" not in footer or not any(map(BETWEEN_STEPS.search, lines[max(0, top - 3) : top])):
+            return "a step is running"
+    elif ":cancel" in footer:
         return "a turn is running"
-    if "/goal" in footer:
+    elif "/goal pause" in footer:
         return "a goal is running"
     if any("Resuming session" in line for line in lines[max(0, top - 3) : top]):
         return "it is still loading"
@@ -485,6 +495,8 @@ def on_screen(text: str) -> str:
         if heading:
             rows = lines[i + 1 : top]
             rows = rows[: rows.index("")] if "" in rows else rows
+            if heading[1] == "Queued":
+                return "messages wait in its queue"
             if not all("completed" in row for row in rows):
                 return f"{heading[1].lower()} are running"
     return ""
@@ -502,12 +514,13 @@ def own_command(window: Window) -> str:
     return ""
 
 
-def busy(window: Window) -> str:
+def busy(window: Window, between_steps: bool = False) -> str:
     """Why the window has to stay open for now, or nothing."""
-    if window.state not in RESTING:
+    in_a_turn = between_steps and window.state == "working"
+    if window.state not in RESTING and not in_a_turn:
         return "a turn is running" if window.state == "working" else f"its state is {window.state}"
     screen = herdr("pane", "read", window.pane, "--source", "visible")
-    return on_screen(screen) or own_command(window)
+    return on_screen(screen, in_a_turn) or own_command(window)
 
 
 def wait(condition, seconds: float, step: float = 0.5) -> bool:
@@ -521,6 +534,14 @@ def wait(condition, seconds: float, step: float = 0.5) -> bool:
 
 def again(window: Window) -> str:
     return f"grok --resume {window.session}"
+
+
+def at_rest(window: Window) -> bool:
+    """The same conversation is open in its pane, and nothing runs in it."""
+    fresh = next((other for other in windows() if other.pane == window.pane), None)
+    if not fresh or fresh.session != window.session or fresh.state not in RESTING:
+        return False
+    return not on_screen(herdr("pane", "read", window.pane, "--source", "visible"))
 
 
 def close(window: Window) -> str:
@@ -557,24 +578,36 @@ def reopen(window: Window) -> tuple[bool, str]:
 
     if not wait(shell_is_back, 15):
         return False, f"closed, but its shell did not come back. Type there: {again(window)}"
-    herdr("pane", "run", window.pane, again(window))
+    for start in range(STARTS):
+        # A start can be refused, for example while the network is away. Then the shell is back.
+        time.sleep(20 if start else 0)
+        herdr("pane", "run", window.pane, again(window))
+        wait(lambda: not shell_is_back(), 10)
+        if not wait(lambda: at_rest(window) or shell_is_back(), 600, 2):
+            return False, f"reopened, but it does not rest yet. Look at it, or type there: {again(window)}"
+        if not shell_is_back():
+            return True, "reopened"
+    return False, f"closed, and it does not start again. Type there: {again(window)}"
 
-    def resting() -> bool:
-        fresh = next((other for other in windows() if other.pane == window.pane), None)
-        if not fresh or fresh.session != window.session or fresh.state not in RESTING:
-            return False
-        return not on_screen(herdr("pane", "read", window.pane, "--source", "visible"))
 
-    if not wait(resting, 180, 2):
-        return False, f"reopened, but it does not rest yet. Look at it, or type there: {again(window)}"
-    return True, "reopened"
+def reopen_between_steps(window: Window) -> tuple[bool, str]:
+    """Stop the turn where only the model's next words are awaited, reopen, and let it go on."""
+    goal = "/goal pause" in herdr("pane", "read", window.pane, "--source", "visible")
+    herdr("pane", "send-keys", window.pane, "ctrl+c")
+    if not wait(lambda: at_rest(window), 20, 1):
+        return False, "its turn was stopped, but it does not rest. Look at it"
+    done, text = reopen(window)
+    if not at_rest(window):
+        return done, text
+    herdr("pane", "run", window.pane, "/goal resume" if goal else "go on")
+    return done, f"{text}, and told to go on"
 
 
 def reopen_undisturbed(window: Window) -> tuple[bool, str]:
     """Ctrl+C must not leave a window closed: hold it back until this one is open again."""
     before = signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
-        return reopen(window)
+        return reopen_between_steps(window) if window.state == "working" else reopen(window)
     except HerdrError as error:
         return False, f"{error}. If the pane shows a shell, type there: {again(window)}"
     finally:
@@ -593,10 +626,10 @@ def choose(found: list[Window], args: argparse.Namespace) -> list[Window]:
     return [window for window in chosen if window.pane != here]
 
 
-def verdict(window: Window, named: bool) -> str:
-    if window.focused and not named:
+def verdict(window: Window, args: argparse.Namespace) -> str:
+    if window.focused and args.all:
         return "you are in this window"
-    return busy(window)
+    return busy(window, args.between_steps)
 
 
 def cmd_refresh(args: argparse.Namespace) -> int:
@@ -608,23 +641,25 @@ def cmd_refresh(args: argparse.Namespace) -> int:
     if not waiting:
         print("No window needs it.")
         return 0
-    named = bool(args.panes)
+    patient = args.when_idle or args.between_steps
     print("Reopen in place, with the same conversation:")
     for window in waiting.values():
-        why = verdict(window, named)
-        when = "now" if not why else f"later, {why}" if args.when_idle else f"not now, {why}"
+        why = verdict(window, args)
+        when = "now" if not why else f"later, {why}" if patient else f"not now, {why}"
         print(f"  {window.pane:7} {window.title[:60]:60} {when}")
     if args.dry_run:
         return 0
     if not sys.stdin.isatty():
         sys.exit("rg-sessions: this closes windows, so it asks first. Run it in a terminal.")
+    if args.between_steps:
+        print("A turn that runs is stopped between two steps, and its window is told to go on afterwards.")
     if input("Go on? [y/N] ").strip().lower() not in ("y", "yes"):
         return 1
-    return refresh(waiting, named, args.when_idle)
+    return refresh(waiting, args, patient)
 
 
-def refresh(waiting: dict[str, Window], named: bool, patient: bool, pause: float = 3.0) -> int:
-    """Reopen every window of `waiting` that is at rest in two looks in a row."""
+def refresh(waiting: dict[str, Window], args: argparse.Namespace, patient: bool) -> int:
+    """Reopen every window of `waiting` that is at rest in two looks in a row, or between two steps."""
     failed = 0
     rested: set[str] = set()
     looks = 0
@@ -639,7 +674,7 @@ def refresh(waiting: dict[str, Window], named: bool, patient: bool, pause: float
                 continue
             window.pid, window.shell, window.group = old.pid, old.shell, old.group
             try:
-                why = verdict(window, named)
+                why = verdict(window, args)
             except HerdrError as error:
                 why = str(error)
             if why:
@@ -649,7 +684,7 @@ def refresh(waiting: dict[str, Window], named: bool, patient: bool, pause: float
                     del waiting[pane]
                     failed += 1
                 continue
-            if pane not in rested:
+            if window.state != "working" and pane not in rested:
                 rested.add(pane)
                 continue
             done, text = reopen_undisturbed(window)
@@ -659,7 +694,7 @@ def refresh(waiting: dict[str, Window], named: bool, patient: bool, pause: float
         if waiting:
             if patient and looks % 100 == 2:
                 print(f"waiting for {len(waiting)}: {' '.join(waiting)} (Ctrl+C stops)", flush=True)
-            time.sleep(pause)
+            time.sleep(1 if args.between_steps else 3)
     return 1 if failed else 0
 
 
@@ -684,6 +719,9 @@ def main() -> int:
     anew.add_argument("panes", nargs="*", metavar="PANE")
     anew.add_argument("--all", action="store_true", help="every window older than its settings")
     anew.add_argument("--when-idle", action="store_true", help="wait for the busy ones")
+    anew.add_argument(
+        "--between-steps", action="store_true", help="stop a turn between two steps, then let it go on"
+    )
     anew.add_argument("--dry-run", action="store_true", help="only say what would happen")
     anew.set_defaults(run=cmd_refresh)
     args = parser.parse_args()
