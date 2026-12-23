@@ -200,9 +200,14 @@ def need(run):
     return whole if run["wall"] < SHORT else min(whole, run["held"] * 3 / 2)
 
 
+def enough(runs):
+    """MiB that would have been enough for the newest runs of one kind of job."""
+    return max(need(r) for r in runs[-RUNS:])
+
+
 def advice(runs):
-    """MiB to ask for, from the newest runs of one kind of job."""
-    return max(256, -(-int(max(need(r) for r in runs[-RUNS:])) // 128) * 128)
+    """The round figure to ask for next time."""
+    return max(256, -(-int(enough(runs)) // 128) * 128)
 
 
 def mebibytes(text, default_unit="M"):
@@ -332,7 +337,7 @@ def show_all():
     for idle, kind, runs in lines[:30]:
         new = runs[-RUNS:]
         asked, held, want = new[-1]["asked"], max(r["held"] for r in new), advice(new)
-        fits = want <= asked <= want * 3 / 2 or 0 <= asked - want < 512
+        fits = asked >= enough(new) and (asked <= want * 3 / 2 or asked - want < 512)
         killed = sum(1 for r in new if r["kills"]) or ""
         tip = "" if fits or kind in GENERIC else f"--mem={want}M"
         print(f"{kind[:34]:34} {len(runs):5} {asked:7} {held:7} {killed:>6} {idle:8.1f}  {tip}".rstrip())
