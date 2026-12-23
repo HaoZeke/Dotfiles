@@ -2,7 +2,8 @@
 # Managed by chezmoi (dot_local/bin/executable_rg-zswap-tune).
 #
 # zswap/zram policy for linux-rg. The selected laptop profile keeps zswap as a
-# bounded compressed front layer and zram as the primary high-priority swap path.
+# bounded compressed front layer. zram is either the first swap device (priority
+# 100) or the reserve behind the swap files.
 
 set -euo pipefail
 
@@ -75,6 +76,16 @@ zram_priority() {
     local swaps
     swaps=$(proc_path_for /swaps)
     awk '$1 == "/dev/zram0" { print $5; found = 1 } END { if (!found) exit 1 }' "$swaps"
+}
+
+# A swap file or partition is on, and every one of them is used before zram.
+zram_is_reserve() {
+    local swaps
+    swaps=$(proc_path_for /swaps)
+    awk 'NR == 1 { next }
+        $1 == "/dev/zram0" { zram = $5; next }
+        !disks++ || $5 < lowest { lowest = $5 }
+        END { exit !(disks && zram < lowest) }' "$swaps"
 }
 
 zram_backing_dev() {
@@ -219,8 +230,10 @@ cmd_check() {
     if priority=$(zram_priority 2>/dev/null); then
         if [[ $priority == 100 ]]; then
             pass "zram0 swap priority 100"
+        elif zram_is_reserve; then
+            pass "zram0 swap priority $priority, behind the swap files"
         else
-            fail "zram0 swap priority=$priority expected=100"
+            fail "zram0 swap priority=$priority expected=100, or below every swap file"
         fi
     else
         fail "zram0 swap entry missing"

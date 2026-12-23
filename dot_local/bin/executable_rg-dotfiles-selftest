@@ -110,6 +110,14 @@ rg -q 'AllowedCPUs=4-11' "$eff_cores" \
     || fail "agent efficiency-core mask must stay 4-11"
 rg -q 'hostname "rgx1gen11"' "$eff_cores" \
     || fail "AllowedCPUs drop-in must stay gated to rgx1gen11"
+rg -q '^CPUQuota=800%$' "$eff_cores" \
+    || fail "agent CPUQuota on rgx1gen11 must cover its eight efficiency cores"
+rg -q '^Delegate=cpu cpuset io memory pids$' "$memory_tmpl" \
+    || fail "the user manager needs cpuset, or AllowedCPUs in agent.slice is ignored"
+rg -q '^swap-priority = 0$' "$memory_tmpl" \
+    || fail "zram on rgx1gen11 must come after the swap files"
+rg -q '^for entry in /btrfs/@swap/swapfile:20 /btrfs/@swap/swapfile\.24G:10; do$' "$memory_tmpl" \
+    || fail "the swap files on rgx1gen11 need priorities above zram, the hibernation file last"
 
 _cli_a="cod""ex"
 _cli_b="clau""de"
@@ -142,8 +150,26 @@ printf '%s\n' 'apply_nice = true' 'apply_cgroup=false' 'cgroup_realtime_workarou
     || fail "ananicy-cpp must neither move processes to its own cgroups nor to the root cgroup"
 rm -f "$tmp_conf"
 unset conf_rewrite tmp_conf
-rg -q 'MemoryLow=infinity' "$memory_tmpl" \
-    || fail "ancestor MemoryLow budget missing"
+# cgroup2 hands an unclaimed budget to every child by size, agent.slice included,
+# so each MemoryLow budget has to be the sum of the claims below it.
+low_mib() { awk -F= '/^MemoryLow=[0-9]+[GM]$/ { print $2 * ($2 ~ /G$/ ? 1024 : 1) }' "$@"; }
+low_of() { sed -n "/^$1='/,/^'\$/p" "$memory_tmpl" | low_mib; }
+claims=$(($(low_mib "$browser_slice") \
+    + $(low_mib "$REPO/dot_config/systemd/user/app.slice.d/50-rg-memory-low.conf") \
+    + $(low_mib "$REPO/dot_config/systemd/user/session.slice.d/50-rg-memory-low.conf")))
+session_low=$(low_of LOGIN_SCOPE_LOW_CONTENT)
+[ "$(low_of ANCESTOR_SERVICE_LOW_CONTENT)" = "$claims" ] \
+    || fail "the user@.service MemoryLow budget must be ${claims}M, the sum of the claims below it"
+[ "$(low_of ANCESTOR_SLICE_LOW_CONTENT)" = "$((claims + session_low))" ] \
+    || fail "the user.slice MemoryLow budget must be $((claims + session_low))M, the sum of the claims below it"
+[ "$(rg -c "set-property --runtime .*slice\"? MemoryLow=$((claims + session_low))M" "$memory_tmpl")" = 2 ] \
+    || fail "the live MemoryLow budget of the slices differs from their drop-in"
+rg -q "set-property --runtime .*service\" MemoryLow=${claims}M" "$memory_tmpl" \
+    || fail "the live MemoryLow budget of user@.service differs from its drop-in"
+rg -q 'session-\.scope\.d/50-rg-memory-low\.conf' "$memory_tmpl" \
+    || fail "login session MemoryLow drop-in missing"
+unset -f low_mib low_of
+unset claims session_low
 rg -q 'user\.slice\.d/50-rg-memory-low\.conf' "$memory_tmpl" \
     || fail "user.slice MemoryLow drop-in missing"
 rg -q 'user-\.slice\.d/50-rg-memory-low\.conf' "$memory_tmpl" \

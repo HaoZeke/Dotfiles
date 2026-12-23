@@ -26,7 +26,9 @@ write_if_diff() {
 SYSCTL_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linux_memory_tuning.sh.tmpl)
 #
 # Tuned for a zram-equipped Rust/Linux workstation on rgx1gen11. Anchored on:
-#   * /dev/zram0 at prio 100, zstd compression (see zram-generator.conf)
+#   * /dev/zram0, zstd compression (see zram-generator.conf). rglat5340 uses
+#     it first. rgx1gen11 uses it last, behind two swap files with zswap in
+#     front (zram-generator.conf.d/20-rgx1gen11.conf).
 #   * systemd-oomd on user-.slice is installed as 50-oomd.conf, then
 #     60-no-autokill.conf (written below) turns the cgroup kill off so a
 #     session scope that also holds herdr is not the kill target.
@@ -34,16 +36,16 @@ SYSCTL_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linux_memory_
 #     one hog, before swap hits zero. Meta oomd stays required
 #     (run_onchange_linux_rgx1gen11_oomd.sh.tmpl + /etc/oomd/oomd.json).
 #   * Per-workload caps via browser.slice, build.slice, rust-analyzer.slice
-#   * browser.slice MemoryLow is paired with MemoryLow=infinity on
-#     user.slice, user-.slice (user-UID.slice), and user@.service. The
-#     vendor user@.service delegates the memory controller; it does not
-#     pass a protection budget down. An ancestor memory.low of 0 makes
-#     the kernel effective low of browser.slice 0.
+#   * MemoryLow in browser.slice, app.slice and session.slice is paired with
+#     a budget on user.slice, user-.slice (user-UID.slice), and
+#     user@.service. The vendor user@.service delegates the memory
+#     controller; it does not pass a protection budget down. An ancestor
+#     memory.low of 0 makes the kernel effective low of the slices 0.
 #   * Profile sizing overrides in zram-generator.conf.d/10-rg-profile.conf from
 #     rg-x1gen11-profile apply
 #
-# High swappiness is correct here: swap runs at RAM-latency through zram,
-# so idle anon memory should page freely while page cache stays resident
+# High swappiness is correct here: swap runs at RAM-latency through zram or
+# zswap, so idle anon memory should page freely while page cache stays resident
 # for target/*.rlib and source trees.
 vm.swappiness = 100
 vm.page-cluster = 0
@@ -110,25 +112,51 @@ USER_SLICE_OOMD_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linu
 ManagedOOMMemoryPressure=kill
 ManagedOOMMemoryPressureLimit=50%
 '
+
+RGX_ZRAM_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linux_memory_tuning.sh.tmpl)
+# rgx1gen11: the swap files come first (priorities 20 and 10). zswap compresses
+# in front of them and moves cold pages on to disk. zram is the reserve behind
+# them. In front, it filled up with pages nobody used again and held 4 GiB of RAM.
+[zram0]
+swap-priority = 0
+'
+
+USER_CPUSET_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linux_memory_tuning.sh.tmpl)
+# The vendor unit hands the user manager cpu, memory and pids. Without cpuset it
+# accepts AllowedCPUs= in agent.slice.d/50-efficiency-cores.conf and ignores it.
+[Service]
+Delegate=cpu cpuset io memory pids
+'
 {{- end }}
 
-# browser.slice sets MemoryLow=4G. Kernel effective protection is capped by
-# every ancestor, and a direct child of the root uses its own memory.low.
-# infinity on these three units is the budget: children that leave MemoryLow
-# unset (agent.slice) stay reclaimable, and browsers keep the 4G they claim.
+# MemoryLow claims: browser.slice 4G, app.slice (terminals, herdr) 2G and
+# session.slice (audio, portals) 512M. The kernel caps a claim at what every
+# ancestor passes down, and a direct child of the root uses its own memory.low.
+# cgroup2 is mounted with memory_recursiveprot: a budget nobody claims goes to
+# all children by size. A budget of infinity would protect agent.slice as much
+# as the browser. Each budget is therefore the sum of the claims below it:
+# 6656M for the user manager, and 7168M above it, with the 512M of the login
+# session. The compositor and the bar run there, outside the user manager.
 # MemoryLow is best-effort. MemoryMin would pin pages until the OOM killer.
 ANCESTOR_SLICE_LOW_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linux_memory_tuning.sh.tmpl)
-# Pass a memory.low budget down so browser.slice MemoryLow=4G is effective.
+# Budget: 6656M for the user manager and 512M for the login session.
 [Slice]
 MemoryAccounting=yes
-MemoryLow=infinity
+MemoryLow=7168M
 '
 ANCESTOR_SERVICE_LOW_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linux_memory_tuning.sh.tmpl)
-# vendor user@.service Delegate= includes memory, so the user manager can
-# write browser.slice memory.low. This is the budget that makes it effective.
+# Budget: browser.slice 4G, app.slice 2G and session.slice 512M. The vendor
+# unit delegates the memory controller, so the user manager writes those.
 [Service]
 MemoryAccounting=yes
-MemoryLow=infinity
+MemoryLow=6656M
+'
+LOGIN_SCOPE_LOW_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linux_memory_tuning.sh.tmpl)
+# The login session holds the compositor and the bar. A paged-out compositor
+# freezes everything on the screen.
+[Scope]
+MemoryAccounting=yes
+MemoryLow=512M
 '
 # Overrides 50-oomd.conf. Same policy on rglat5340, where 50-oomd.conf is
 # already auto: a session scope that also holds herdr is not a kill target.
@@ -146,8 +174,8 @@ EARLYOOM_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linux_memor
 # under 20% / 8%. The 8%/10% pair misses this host: at the 2026-09-22
 # failure, swap was empty while file cache still kept MemAvailable near
 # 6 GiB, above an 8% line, and an iwlwifi order-6 DMA allocation failed.
-# zram is about 12 GiB of 27 GiB of swap, so intended zram use stays
-# above the 15% free-swap gate. Session programs and herdr are avoided.
+# On rgx1gen11 15% is 8 GiB of the 54 GiB of swap, so the gate opens only
+# once both swap files are full. Session programs and herdr are avoided.
 EARLYOOM_ARGS="-r 60 -m 30,20 -s 15,8 --avoid ^(init|systemd|Xorg|sway|sshd|dbus|herdr|tmux|emacs|foot|kanata|pipewire|wireplumber)$ --prefer ^(grok|rust-analyzer|rust-analyzer-proc|rustc|cargo|clangd|node|chrome|electron)$ -n --syslog"
 '
 
@@ -197,6 +225,7 @@ write_if_diff /etc/systemd/system/user-.slice.d/60-no-autokill.conf "$NO_AUTOKIL
 write_if_diff /etc/systemd/system/user.slice.d/50-rg-memory-low.conf "$ANCESTOR_SLICE_LOW_CONTENT" && OOMD_CHANGED=1 || true
 write_if_diff /etc/systemd/system/user-.slice.d/50-rg-memory-low.conf "$ANCESTOR_SLICE_LOW_CONTENT" && OOMD_CHANGED=1 || true
 write_if_diff /etc/systemd/system/user@.service.d/50-rg-memory-low.conf "$ANCESTOR_SERVICE_LOW_CONTENT" && OOMD_CHANGED=1 || true
+write_if_diff /etc/systemd/system/session-.scope.d/50-rg-memory-low.conf "$LOGIN_SCOPE_LOW_CONTENT" && OOMD_CHANGED=1 || true
 write_if_diff /etc/default/earlyoom                            "$EARLYOOM_CONTENT"       && EARLYOOM_CHANGED=1 || true
 write_if_diff /etc/tmpfiles.d/99-rg-thp.conf                   "$THP_TMPFILES_CONTENT"   && THP_CHANGED=1 || true
 if [ "$THP_CHANGED" = "1" ] || ! grep -q '\[madvise\]' /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null; then
@@ -212,6 +241,23 @@ if [ ! -f /swap/swapfile ]; then
 fi
 sudo grep -q '^/swap/swapfile ' /etc/fstab || printf '/swap/swapfile none swap defaults,pri=10 0 0\n' | sudo tee -a /etc/fstab >/dev/null
 swapon --show=NAME | grep -q '^/swap/swapfile$' || sudo swapon -p 10 /swap/swapfile
+{{- else }}
+write_if_diff /etc/systemd/zram-generator.conf.d/20-rgx1gen11.conf "$RGX_ZRAM_CONTENT" && ZRAM_CHANGED=1 || true
+write_if_diff /etc/systemd/system/user@.service.d/60-rg-delegate-cpuset.conf "$USER_CPUSET_CONTENT" && OOMD_CHANGED=1 || true
+# Both swap files stay on across restarts, at priorities above zram. The 24 GiB
+# file also takes the hibernation image, so the other one fills first. An active
+# file keeps the priority it has until the next restart.
+for entry in /btrfs/@swap/swapfile:20 /btrfs/@swap/swapfile.24G:10; do
+    swapfile=${entry%:*}
+    pri=${entry##*:}
+    sudo test -f "$swapfile" || continue
+    if ! grep -q "^${swapfile}[[:space:]]" /etc/fstab; then
+        printf '%s none swap defaults,pri=%s 0 0\n' "$swapfile" "$pri" | sudo tee -a /etc/fstab >/dev/null
+    elif ! grep -q "^${swapfile}[[:space:]].*pri=" /etc/fstab; then
+        sudo sed -i -E "s|^(${swapfile}[[:space:]]+[^[:space:]]+[[:space:]]+swap[[:space:]]+[^[:space:]]+)|\1,pri=${pri}|" /etc/fstab
+    fi
+    grep -qx "$swapfile" < <(swapon --show=NAME --noheadings) || sudo swapon -p "$pri" "$swapfile"
+done
 {{- end }}
 
 if [ "$SYSCTL_CHANGED" = "1" ]; then
@@ -238,9 +284,9 @@ if [ "$OOMD_CHANGED" = "1" ]; then
     # without writing a second drop-in. A missing user session must not
     # fail the apply.
     rg_uid=$(id -u)
-    sudo systemctl set-property --runtime user.slice MemoryLow=infinity || true
-    sudo systemctl set-property --runtime "user-${rg_uid}.slice" MemoryLow=infinity || true
-    sudo systemctl set-property --runtime "user@${rg_uid}.service" MemoryLow=infinity || true
+    sudo systemctl set-property --runtime user.slice MemoryLow=7168M || true
+    sudo systemctl set-property --runtime "user-${rg_uid}.slice" MemoryLow=7168M || true
+    sudo systemctl set-property --runtime "user@${rg_uid}.service" MemoryLow=6656M || true
 elif ! systemctl is-active systemd-oomd >/dev/null 2>&1; then
     sudo systemctl start systemd-oomd
 fi

@@ -72,6 +72,29 @@ rg -q 'ok: zram0 backing_dev none' "$tmpdir/ok.out" \
 rg -q 'ok: zram0 memory tracking visible' "$tmpdir/ok.out" \
     || fail "checker must verify zram memory tracking"
 
+cat >"$proc/swaps" <<'EOF'
+Filename				Type		Size		Used		Priority
+/dev/zram0                              partition	16248828	0	0
+/btrfs/@swap/swapfile.24G               file		25165820	1059708	10
+/btrfs/@swap/swapfile                   file		15624188	929404	10
+EOF
+RG_ZSWAP_SYSFS_ROOT="$sys" RG_ZSWAP_PROC_ROOT="$proc" "$script" check >"$tmpdir/reserve.out" 2>&1 \
+    || fail "zram behind the swap files should pass"
+rg -q 'ok: zram0 swap priority 0, behind the swap files' "$tmpdir/reserve.out" \
+    || fail "checker must report zram as the reserve"
+
+cat >"$proc/swaps" <<'EOF'
+Filename				Type		Size		Used		Priority
+/dev/zram0                              partition	16248828	1059708	0
+/btrfs/@swap/swapfile                   file		15624188	0	-1
+EOF
+if RG_ZSWAP_SYSFS_ROOT="$sys" RG_ZSWAP_PROC_ROOT="$proc" "$script" check >"$tmpdir/bad-order.out" 2>&1; then
+    fail "a swap file behind low-priority zram should fail"
+fi
+rg -q 'fail: zram0 swap priority=0 expected=100, or below every swap file' "$tmpdir/bad-order.out" \
+    || fail "wrong swap order report should be explicit"
+write_zram
+
 printf '%s\n' lz4 >"$zswap/compressor"
 if RG_ZSWAP_SYSFS_ROOT="$sys" RG_ZSWAP_PROC_ROOT="$proc" "$script" check >"$tmpdir/bad-zswap.out" 2>&1; then
     fail "wrong zswap compressor should fail"
