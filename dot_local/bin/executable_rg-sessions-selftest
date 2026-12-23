@@ -54,6 +54,7 @@ settings = tool.SETTINGS = tmp / "pager.toml"
 settings.write_text("")
 switch = tool.SWITCH = tmp / "config/cache-on"
 tool.CACHE, tool.RUNTIMES = tmp / "history-cache.cjs", tmp / "runtime"
+tool.TRANSCRIPTS = tmp / "projects"
 tool.LEVEL = tmp / "level"
 
 checks = 0
@@ -90,6 +91,9 @@ def screen(typed="", above=("",), footer="Shift+Tab:mode  │  Ctrl+.:shortcuts"
 # What a screen says.
 same(tool.on_screen(screen()), "", "an empty box and no helpers: at rest")
 same(tool.on_screen(screen(typed="half a thought")), "something is typed in its input box", "typed text")
+same(tool.on_screen(screen(typed="Build anything")), "", "the words of an empty box without the focus")
+longer = screen(typed="Build anything else")
+same(tool.on_screen(longer), "something is typed in its input box", "typed text that begins with these words")
 same(tool.on_screen(screen(edge="Stashed · Model")), "a draft is stashed in it", "a stashed draft")
 busy_foot = "Shift+Tab:mode  │  Ctrl+c:cancel  │  Ctrl+.:shortcuts"
 same(tool.on_screen(screen(footer=busy_foot)), "a turn is running", "a running turn")
@@ -129,6 +133,13 @@ finished = ("", "   ▾ Subagents 1", "   ◆ Subagent two · completed   Model 
 same(tool.on_screen(screen(above=finished)), "", "finished helpers do not count")
 hidden = ("", "   ▾ Subagents 56", "   ◆ Subagent two · completed   Model 9m", "     ▾ show 50 more", "")
 same(tool.on_screen(screen(above=hidden)), "subagents are running", "hidden rows may still run")
+same(tool.on_screen(screen(above=hidden), helpers_quiet=True), "", "unless the helpers have been quiet for long")
+same(tool.on_screen(screen(above=running), helpers_quiet=True), "subagents are running", "a row that runs counts")
+named = ("", "   ▾ Subagents 1", "   ⁙ Subagent list completed jobs    Model 24m", "")
+same(tool.on_screen(screen(above=named)), "subagents are running", "a title does not end a helper")
+for end in ("failed", "cancelled"):
+    row = f"   ◆ Subagent two · {end}   Model 9m"
+    same(tool.on_screen(screen(above=("", "   ▾ Subagents 1", row, ""))), "", f"a helper that {end} has ended")
 
 
 def beside_list(text):
@@ -341,6 +352,17 @@ same(panes.opened(), ["a:1"], "only the window at rest is reopened")
 same(code, 1, "windows that had to stay open are reported by the exit status")
 for reason in ("a turn is running", "something is typed", "a command of it is running", "you are in this window"):
     same(reason in text, True, f"the reason is given: {reason}")
+
+for minutes, opened in ((None, []), (10, []), (90, ["a:1"])):
+    panes = Panes()
+    panes.add("a:1", f"folded{minutes}", text=screen(above=hidden))
+    if minutes:
+        transcript = tool.TRANSCRIPTS / f"p/agent-transcripts/folded{minutes}/subagents/one.jsonl"
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text("")
+        os.utime(transcript, (now - 60 * minutes,) * 2)
+    run(panes, "refresh", "--all")
+    same(panes.opened(), opened, f"folded helpers that wrote {minutes} minutes ago")
 
 panes = everyone()
 same(run(panes, "refresh", "--all", answer="n")[0], 1, "no means no")

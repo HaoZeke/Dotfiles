@@ -42,6 +42,7 @@ from pathlib import Path
 ROOT = Path(os.environ.get("RG_SESSIONS_ROOT", "/"))
 SETTINGS = Path.home() / ".grok/pager.toml"
 RUNTIMES = Path.home() / ".grok/runtime"
+TRANSCRIPTS = Path.home() / ".grok/agent-host/projects"
 CACHE = Path.home() / ".local/libexec/rg-grok-shim/history-cache.cjs"
 # The launcher (rg-grok-shim) looks for this file.
 SWITCH = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "rg-sessions/cache-on"
@@ -64,8 +65,13 @@ STALLED_MAX = 5.0
 FREE_MIN = 4 * GIB
 
 RESTING = ("idle", "done")
-# A heading such as "Subagents 4" above the input box; its rows follow.
+# A heading such as "Subagents 4" above the input box; its rows follow. The last
+# one can stand for rows that are folded away.
 HELPERS = re.compile(r"[▾▸] ([A-Z][a-z]+) \d+$")
+ENDED = re.compile(r"· (completed|failed|cancelled)\b")
+FOLDED = re.compile(r"[▾▸] show \d+ more$")
+# An empty input box shows this while the focus is elsewhere.
+PLACEHOLDER = "Build anything"
 # The notice after the first quit key when work would be lost.
 WOULD_STOP = re.compile(r"quitting (may )?stops? ")
 LEAVING = "Finishing session"
@@ -473,10 +479,11 @@ def cmd_layers(_: argparse.Namespace) -> int:
 # --- refresh ------------------------------------------------------------------
 
 
-def on_screen(text: str, in_a_turn: bool = False) -> str:
+def on_screen(text: str, in_a_turn: bool = False, helpers_quiet: bool = False) -> str:
     """What on the screen speaks against closing the window, or nothing.
 
-    With `in_a_turn` a turn may run, as long as it is between two steps.
+    With `in_a_turn` a turn may run, as long as it is between two steps. With
+    `helpers_quiet` the rows that are folded away belong to helpers that ended.
     """
     lines = text.splitlines()
     # A session list may stand at the left, up to the first upright line.
@@ -487,7 +494,8 @@ def on_screen(text: str, in_a_turn: bool = False) -> str:
     top = max((i for i, line in enumerate(lines[:bottom]) if line.startswith("╭")), default=-1)
     if top < 0:
         return NO_BOX
-    if "".join(line.strip("│ ") for line in lines[top + 1 : bottom]).removeprefix("❯"):
+    typed = "".join(line.strip("│ ") for line in lines[top + 1 : bottom]).removeprefix("❯").strip()
+    if typed not in ("", PLACEHOLDER):
         return "something is typed in its input box"
     if "tashed" in lines[top] + lines[bottom]:
         return "a draft is stashed in it"
@@ -508,9 +516,22 @@ def on_screen(text: str, in_a_turn: bool = False) -> str:
             rows = rows[: rows.index("")] if "" in rows else rows
             if heading[1] == "Queued":
                 return "messages wait in its queue"
-            if not all("completed" in row for row in rows):
+            if not all(ENDED.search(row) or (helpers_quiet and FOLDED.search(row)) for row in rows):
                 return f"{heading[1].lower()} are running"
     return ""
+
+
+def helpers_are_quiet(window: Window) -> bool:
+    """The session had helpers, and none of them has written anything for an hour."""
+    transcripts = TRANSCRIPTS.glob(f"*/agent-transcripts/{window.session}/subagents/*.jsonl")
+    written = [path.stat().st_mtime for path in transcripts]
+    return bool(written) and time.time() - max(written) > 3600
+
+
+def look(window: Window, in_a_turn: bool = False) -> str:
+    """What on the screen of this window speaks against closing it, or nothing."""
+    screen = herdr("pane", "read", window.pane, "--source", "visible")
+    return on_screen(screen, in_a_turn, helpers_are_quiet(window))
 
 
 def own_command(window: Window) -> str:
@@ -530,8 +551,7 @@ def busy(window: Window, between_steps: bool = False) -> str:
     in_a_turn = between_steps and window.state == "working"
     if window.state not in RESTING and not in_a_turn:
         return "a turn is running" if window.state == "working" else f"its state is {window.state}"
-    screen = herdr("pane", "read", window.pane, "--source", "visible")
-    return on_screen(screen, in_a_turn) or own_command(window)
+    return look(window, in_a_turn) or own_command(window)
 
 
 def wait(condition, seconds: float, step: float = 0.5) -> bool:
@@ -552,7 +572,7 @@ def at_rest(window: Window) -> bool:
     fresh = next((other for other in windows() if other.pane == window.pane), None)
     if not fresh or fresh.session != window.session or fresh.state not in RESTING:
         return False
-    return not on_screen(herdr("pane", "read", window.pane, "--source", "visible"))
+    return not look(window)
 
 
 def close(window: Window) -> str:
