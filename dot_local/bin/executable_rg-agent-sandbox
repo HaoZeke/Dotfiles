@@ -35,7 +35,8 @@
 # and says so on stderr.
 #
 # The environment is cleared. A short list of names crosses (terminal,
-# locale, proxy, and the agents' own settings); --env NAME passes one more.
+# locale, proxy, and the agents' own settings); --env NAME passes one more. Of
+# what the caller has open, stdin, stdout and stderr cross.
 #
 # --no-seat-home skips ~/.grok ~/.pi ~/.hermes and places the jail in
 # campaign.slice (8G RAM, 1G swap). That slice is a kill target. The farm
@@ -717,6 +718,23 @@ elif [ "${RG_CURSOR_NO_SLICE:-0}" != "1" ] \
     fi
 fi
 
+# A directory that the caller has open would lead out of the sandbox. Bash marks
+# what it has open for itself as close-on-exec, and needs that until then.
+for fd in /proc/self/fd/*; do
+    fd="${fd##*/}"
+    [ "$fd" -gt 2 ] || continue
+    flags="$(sed -n 's/^flags:[[:space:]]*//p' "/proc/$$/fdinfo/$fd" 2>/dev/null)" || continue
+    [ $((flags & 02000000)) -ne 0 ] || exec {fd}>&-
+done
+
+# bwrap reads its options from descriptor 3, because they hold the values of
+# variables and everybody on the machine can read a command line. It starts with
+# an empty environment: its own stays readable inside, as that of process 1.
+start_bwrap() {
+    exec 3< <(printf '%s\0' "${args[@]}")
+    exec -c bwrap --args 3 --chdir "$workdir" -- "$@"
+}
+
 if [ "$net_mode" = "door" ]; then
     # Two forwarders bridge the door into a namespace with only loopback: one
     # on the host from a unix socket to the door's TCP port, one inside from
@@ -788,33 +806,36 @@ PY
         for _ in $(seq 50); do [ -S "$bridge/gw.sock" ] && break; sleep 0.05; done
         [ -S "$bridge/gw.sock" ] || die "the gateway bridge did not start"
     fi
+    args+=(--bind "$bridge" /run/rg-sandbox-door)
     status=0
-    bwrap "${args[@]}" --bind "$bridge" /run/rg-sandbox-door --chdir "$workdir" -- \
-        /bin/sh -c 'door_p="$1"; gw_p="$2"; shift 2
+    (start_bwrap /bin/sh -c 'door_p="$1"; gw_p="$2"; shift 2
             python3 -I /run/rg-sandbox-door/pump.py inner /run/rg-sandbox-door/door.sock "$door_p" /tmp/.rg-door-ready &
             i=0; while [ ! -e /tmp/.rg-door-ready ] && [ "$i" -lt 100 ]; do sleep 0.02; i=$((i + 1)); done
             if [ -n "$gw_p" ] && [ -S /run/rg-sandbox-door/gw.sock ]; then
                 python3 -I /run/rg-sandbox-door/pump.py inner /run/rg-sandbox-door/gw.sock "$gw_p" /tmp/.rg-gw-ready &
                 i=0; while [ ! -e /tmp/.rg-gw-ready ] && [ "$i" -lt 100 ]; do sleep 0.02; i=$((i + 1)); done
             fi
-            exec "$@"' rg-agent-sandbox "$door_port" "${gw_bridge_port:-}" "$@" || status=$?
+            exec "$@"' rg-agent-sandbox "$door_port" "${gw_bridge_port:-}" "$@") || status=$?
     exit "$status"
 fi
 
 if [ "$net_mode" = "isolated" ]; then
+    # pasta closes descriptor 3, so what it is made from passes in the environment.
+    RG_SANDBOX_START="$(declare -f start_bwrap && declare -p args workdir)"
+    export RG_SANDBOX_START
+    inner=(bash -c 'eval "$RG_SANDBOX_START"; start_bwrap "$@"' rg-agent-sandbox "$@")
     if [ -n "$gw_bridge_dir" ] && [ -n "$gw_bridge_port" ]; then
         trap 'rm -rf -- "$gw_bridge_dir"' EXIT
         status=0
-        "${pasta_net[@]}" -T "$gw_bridge_port" -- \
-            bwrap "${args[@]}" --chdir "$workdir" -- "$@" || status=$?
+        "${pasta_net[@]}" -T "$gw_bridge_port" -- "${inner[@]}" || status=$?
         exit "$status"
     fi
-    exec "${pasta_net[@]}" -- bwrap "${args[@]}" --chdir "$workdir" -- "$@"
+    exec "${pasta_net[@]}" -- "${inner[@]}"
 fi
 if [ -n "$gw_bridge_dir" ]; then
     trap 'rm -rf -- "$gw_bridge_dir"' EXIT
     status=0
-    bwrap "${args[@]}" --chdir "$workdir" -- "$@" || status=$?
+    (start_bwrap "$@") || status=$?
     exit "$status"
 fi
-exec bwrap "${args[@]}" --chdir "$workdir" -- "$@"
+start_bwrap "$@"

@@ -261,7 +261,9 @@ def x11():
     except OSError: return "closed"
 print("x11", x11()); print("ssh", tcp(22))
 '
+modes=(none door share)
 if pasta --config-net --quiet --no-map-gw -t none -u none -T none -U none -- true >/dev/null 2>&1; then
+    modes+=(isolated)
     out="$(sbx_run -- python3 -I -c "$netprobe" 2>&1)"
     said "isolated: host X socket unreachable" "$out" "x11 closed"
     said "isolated: host loopback services unreachable" "$out" "ssh closed"
@@ -353,6 +355,43 @@ out="$("${no_proxy[@]}" HTTPS_PROXY=http://127.0.0.1:9 bash "$sbx" --net door --
 said "door: a proxy of the caller stays" "$out" "HTTPS_PROXY=http://127.0.0.1:9"
 case "$out" in *"$door_url"*) bad "door: the door was added to the proxy of the caller: $out" ;; *) pass "door: nothing is added to it" ;; esac
 kill "$serve_pid" 2>/dev/null || true
+
+# What the caller has reaches the program by name only: no other variable in the
+# environment of a process, no open file, and no value on a command line, where
+# everybody on the machine could read it.
+value="a value $RANDOM$RANDOM \"quoted\" \$HOME"
+argument=$'two  words\n\'and\' a second line $HOME *'
+printf '%s\n' "$value" >"$work/value"
+printf '%s' "$argument" >"$work/argument"
+started='
+[ "$RG_SELFTEST_VALUE" = "$(cat "$1/value")" ] && echo "value right"
+[ "$2" = "$(cat "$1/argument")" ] && echo "argument right"
+for p in /proc/[0-9]*; do
+    tr "\0" "\n" <"$p/environ" 2>/dev/null | grep "^RG_SELFTEST_SECRET_TOKEN=" >/dev/null && echo "variable shown by $p"
+done
+for fd in /proc/self/fd/*; do
+    case "${fd##*/}" in 0 | 1 | 2) ;; *) [ -e "$fd" ] && echo "file shown: $(readlink "$fd")" ;; esac
+done
+grep -lazF -f "$1/value" /proc/[0-9]*/cmdline 2>/dev/null | sed "s/^/value shown by /"
+echo looked
+sleep 2
+exit 7'
+for mode in "${modes[@]}"; do
+    : >"$work/started.out"
+    RG_SELFTEST_SECRET_TOKEN=x RG_SELFTEST_VALUE="$value" sbx_run --net "$mode" --env RG_SELFTEST_VALUE -- \
+        sh -c "$started" sh "$work" "$argument" >"$work/started.out" 2>&1 7</ &
+    started_pid=$!
+    for _ in $(seq 100); do grep looked "$work/started.out" >/dev/null && break; sleep 0.1; done
+    outside="$(grep -lazF -f "$work/value" /proc/[0-9]*/cmdline 2>/dev/null || true)"
+    status=0
+    wait "$started_pid" || status=$?
+    out="$(cat "$work/started.out")"
+    said "$mode: the variable and the argument arrive as they are" "$out" "value right" "argument right" looked
+    [ "$status" -eq 7 ] && pass "$mode: the exit status comes back" || bad "$mode: exit status $status"
+    case "$out" in *"variable shown"*) bad "$mode: another variable of the caller is readable: $out" ;; *) pass "$mode: no other variable of the caller is readable" ;; esac
+    case "$out" in *"file shown"*) bad "$mode: an open file of the caller crosses: $out" ;; *) pass "$mode: no open file of the caller crosses" ;; esac
+    case "$out$outside" in *"value shown"* | */proc/*/cmdline*) bad "$mode: a command line shows the value: $out $outside" ;; *) pass "$mode: no command line shows the value" ;; esac
+done
 
 # The git gates come along: the shim is first on PATH and the shared hooks
 # path is configured, with signing off because the key is absent.
