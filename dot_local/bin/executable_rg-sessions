@@ -3,7 +3,7 @@
 
 Managed by dotfiles (dot_local/bin/executable_rg-sessions).
 
-  rg-sessions [list] [--json]   every window: memory, swap, processor, last key press
+  rg-sessions [list] [--json]   every window: memory, swap, processor, what it has read
   rg-sessions room [--notify]   may one more session start here? exit 0 yes, 1 no
   rg-sessions layers            where work goes and what protects this machine, as it is now
   rg-sessions cache [on|off]    keep what a session has read of its history
@@ -85,6 +85,7 @@ class Window:
     ram: int = 0
     swap: int = 0
     cpu: float = 0.0
+    read: int = 0
     key_age: float = 0.0
     age: float = 0.0
     outdated: bool = False
@@ -132,6 +133,12 @@ def hosts(window: Window) -> dict[str, str]:
     return {pid: line for pid, line in lines.items() if re.match(r"[^\0]*node\0.*agent-host", line, re.S)}
 
 
+def has_read(host: str) -> int:
+    """Bytes a session has read since it was opened, nearly all of it its own history."""
+    # The files of a process also count its helpers that have ended, those of its main thread do not.
+    return int((re.search(r"^rchar: (\d+)", proc(host, f"task/{host}/io"), re.M) or (0, 0))[1])
+
+
 # --- room ---------------------------------------------------------------------
 
 
@@ -175,7 +182,7 @@ def cmd_room(args: argparse.Namespace) -> int:
 
 
 def size(amount: float) -> str:
-    return f"{amount / GIB:.1f} G"
+    return f"{amount / GIB:.1f} G" if amount < 1000 * GIB else f"{amount / GIB / 1024:.1f} T"
 
 
 def span(seconds: float) -> str:
@@ -232,7 +239,9 @@ def measure(found: list[Window], pause: float = 1.0) -> None:
         except (OSError, IndexError):
             continue
         if window.program == "grok":
-            window.cached = any(CACHE.name in line for line in hosts(window).values())
+            running = hosts(window)
+            window.read = sum(map(has_read, running))
+            window.cached = any(CACHE.name in line for line in running.values())
             window.outdated = now - window.age < settings or window.cached != SWITCH.exists()
     before = [spent(window) for window in found]
     start = time.monotonic()
@@ -249,19 +258,19 @@ def cmd_list(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps([asdict(window) for window in found], indent=1))
         return 0
-    wide = max(20, shutil.get_terminal_size((120, 40)).columns - 72)
-    print("PANE    PROGRAM  STATE       RAM    SWAP    CPU  LAST KEY  OPENED  FOLDER AND TITLE")
+    wide = max(20, shutil.get_terminal_size((120, 40)).columns - 80)
+    print("PANE    PROGRAM  STATE       RAM    SWAP    CPU    READ  LAST KEY  OPENED  FOLDER AND TITLE")
     for w in found:
-        name = f"{Path(w.folder).name} | {w.title}"[:wide]
+        name = f"{'*' if w.outdated else ' '} {Path(w.folder).name} | {w.title}"[:wide]
         print(
             f"{w.pane:7} {w.program:8} {w.state:8} {size(w.ram):>6} {size(w.swap):>7} {w.cpu:4.0f} %"
-            f" {span(w.key_age):>9} {span(w.age):>6}{'*' if w.outdated else ' '} {name}"
+            f" {size(w.read) if w.read else '-':>7} {span(w.key_age):>9} {span(w.age):>6}{name}"
         )
-    ram, swap, cpu = (sum(getattr(w, name) for w in found) for name in ("ram", "swap", "cpu"))
+    ram, swap, cpu, read = (sum(getattr(w, name) for w in found) for name in ("ram", "swap", "cpu", "read"))
     whole = (os.cpu_count() or 1) * 100
     print(
         f"\n{len(found)} windows: {size(ram)} in RAM, {size(swap)} in swap,"
-        f" {cpu:.0f} % of {whole} % processor"
+        f" {cpu:.0f} % of {whole} % processor, {size(read)} read since they were opened"
     )
     fits, figures = room()
     print(f"Room for another session: {'yes' if fits else 'no'}, {figures}")
@@ -388,8 +397,10 @@ def show_sessions(found: list[Window]) -> None:
     if limits and all(limit.isdigit() for limit in limits):
         figures += f", each up to {size(max(map(int, limits)))} in RAM"
     layer(grouped == len(found), "a group per session", figures)
-    cached = f"{sum(w.cached for w in ours)} of {len(ours)} windows use it"
-    layer(SWITCH.exists(), "history cache", cached, "rg-sessions cache on")
+    figures = (
+        f"{sum(w.cached for w in ours)} of {len(ours)} windows use it, {size(sum(w.read for w in ours))} read"
+    )
+    layer(SWITCH.exists(), "history cache", figures, "rg-sessions cache on")
     again = "rg-sessions refresh --all --when-idle"
     layer(new == len(ours), "current settings", f"{new} of {len(ours)} windows have them", again)
 
