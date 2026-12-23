@@ -107,6 +107,41 @@ with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
     assert "btrfs-metadata-critical" in run.call_args.kwargs["input"]
     evaluate(data, state, True)
     assert run.call_count == 1
+
+# A boost nobody holds: which level the guard asks for, and what it does when refused.
+data["storage"]["btrfs"] = None
+data["thermal"].update(cpu_c=72, max_fan_rpm=6300)
+here = guard["Path"](sys.argv[2])
+
+def step(refused=(), missing=False, user_status=0, **power):
+    asked = []
+    def run(argv, **kwargs):
+        if str(here) in argv:
+            asked.append(argv)
+        status = int(argv[0] == "pgrep" or (argv[0] == "sudo" and argv[-1] in refused))
+        if argv[0] == str(here):
+            status = user_status
+        return subprocess.CompletedProcess(argv, status, "")
+    data["power"].update({"rg_profile": "memory-pressure", "hwp_dynamic_boost": 1, **power})
+    helper = here / "missing" if missing else here
+    with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False,
+                    ROOT_HELPER=helper, USER_HELPER=helper), \
+         patch("subprocess.run", run), patch("shutil.which", return_value=None):
+        actions = evaluate(data, {"hot_streak": 1}, True)[1]
+    return [a[-1] for a in asked if a[0] == "sudo"], [a[-1] for a in asked if a[0] != "sudo"], actions
+
+root, user, actions = step(ac_online=True)
+assert root == user == ["docked-office"] and "down to docked-office" in actions[0], (root, user, actions)
+root, user, actions = step(ac_online=False)
+assert root == user == ["memory-pressure"] and "down to memory-pressure" in actions[0]
+root, user, actions = step(ac_online=True, refused=("docked-office",))
+assert root == ["docked-office", "memory-pressure"] and user == ["memory-pressure"], (root, user)
+assert "down to memory-pressure" in actions[0]
+assert step(ac_online=True, refused=("docked-office", "memory-pressure"))[1:] == ([], [])
+root, user, actions = step(ac_online=True, user_status=1)
+assert root == user == ["docked-office"] and "down to docked-office" in actions[0], (root, user)
+assert step(ac_online=True, missing=True) == ([], [], [])
+assert step(ac_online=True, rg_profile="docked-office", hwp_dynamic_boost=0) == ([], [], [])
 PY
 
 printf 'ok\n'

@@ -43,6 +43,9 @@ ALERT_COOLDOWN_S = 900.0
 SWEEP_COOLDOWN_S = 1800.0
 HEAVY_DU_CACHE_S = 1800.0
 
+ROOT_HELPER = Path("/usr/local/sbin/rg-x1gen11-profile-root")
+USER_HELPER = Path.home() / ".local/bin/rg-x1gen11-profile"
+
 
 def runtime_state_dir() -> Path:
     xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
@@ -443,36 +446,37 @@ def log_and_notify(
     return True
 
 
-def step_down_to_cool_profile() -> tuple[bool, str]:
-    root_helper = "/usr/local/sbin/rg-x1gen11-profile-root"
-    user_helper = str(Path.home() / ".local/bin/rg-x1gen11-profile")
+def step_down_to_cool_profile(on_mains: bool | None) -> tuple[str | None, str]:
+    """Leave a boost that nobody holds; return the level reached, or None, and a note.
+
+    On mains the choice is docked-office. Under full load memory-pressure leaves
+    about a third of the firmware's power budget unused there, and the fan turns
+    just as fast, so it is only what remains when docked-office is refused.
+    """
+    levels = ("docked-office", "memory-pressure") if on_mains else ("memory-pressure",)
     notes: list[str] = []
-    ok = False
-    if Path(root_helper).is_file():
-        r1 = subprocess.run(
-            ["sudo", "-n", root_helper, "memory-pressure"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        if r1.returncode == 0:
-            ok = True
-            notes.append("root:memory-pressure")
-        else:
-            notes.append(f"root-rc={r1.returncode}")
-    if Path(user_helper).is_file():
-        r2 = subprocess.run(
-            [user_helper, "apply-user", "memory-pressure"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        if r2.returncode == 0:
-            ok = True
-            notes.append("user:memory-pressure")
-    return ok, ",".join(notes)
+    for level in levels:
+        reached = False
+        for label, helper, argv in (
+            ("root", ROOT_HELPER, ["sudo", "-n", str(ROOT_HELPER), level]),
+            ("user", USER_HELPER, [str(USER_HELPER), "apply-user", level]),
+        ):
+            if not helper.is_file():
+                continue
+            try:
+                status = subprocess.run(
+                    argv, capture_output=True, text=True, timeout=20, check=False
+                ).returncode
+            except (subprocess.SubprocessError, OSError):
+                status = -1
+            notes.append(f"{label}:{level}" if status == 0 else f"{label}-rc={status}:{level}")
+            if status == 0:
+                reached = True
+            elif label == "root":
+                break
+        if reached:
+            return level, ",".join(notes)
+    return None, ",".join(notes)
 
 
 def load_state(path: Path) -> dict[str, Any]:
@@ -577,14 +581,14 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
     if mutate and boost_stuck and not has_active_build_lease():
         urgent = (cpu_c is not None and cpu_c >= CPU_CRIT_C) or (max_fan >= FAN_CRIT_RPM)
         if urgent or hot_streak >= 2 or (rg_prof == "build-heavy" and max_fan >= 3800):
-            ok, detail = step_down_to_cool_profile()
-            if ok:
-                actions.append(f"stepped profile down to memory-pressure ({detail})")
+            level, detail = step_down_to_cool_profile(snap["power"].get("ac_online"))
+            if level:
+                actions.append(f"stepped profile down to {level} ({detail})")
                 log_and_notify(
                     "thermal-stepdown",
                     "normal",
                     "Thermal/Fan Guard stepped down boost",
-                    f"CPU {cpu_c}C, fan {max_fan} RPM, load {load1} -> memory-pressure",
+                    f"CPU {cpu_c}C, fan {max_fan} RPM, load {load1} -> {level}",
                     alerts_sent,
                     now,
                 )
