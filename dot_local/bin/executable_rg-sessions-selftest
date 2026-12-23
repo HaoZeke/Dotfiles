@@ -550,12 +550,39 @@ same(("it asks first" in str(code), switch.exists()), (True, False), "without a 
 same((run(everyone(), "cache", "on")[0], switch.exists()), (0, True), "a yes switches it on")
 
 
-def with_cache(panes, pane):
-    write(f"proc/{panes.panes[pane]['pid'] + 1}/cmdline", f"node\0--require\0{tool.CACHE}\0/x/agent-host.cjs\0")
+TAKEN = "[history-cache] on: session, helpers; as shipped: -\nmore\n"
+
+
+def with_cache(panes, pane, log=TAKEN):
+    """A window opened with the cache, and what its program wrote into its log, or None for a pipe."""
+    host = root / f"proc/{panes.panes[pane]['pid'] + 1}"
+    (host / "cmdline").write_text(f"node\0--require\0{tool.CACHE}\0/x/agent-host.cjs\0")
+    (host / "fd").mkdir(exist_ok=True)
+    (host / "fd/2").unlink(missing_ok=True)
+    if log is None:
+        os.mkfifo(host / "fd/2")
+    else:
+        (host / "fd/2").write_text(log)
     return panes
 
 
 same("1 of 6 use it" in run(with_cache(everyone(), "a:4"), "cache")[1], True, "windows that use it are counted")
+same("whole history" in run(with_cache(everyone(), "a:4"), "list")[1], False, "and nothing is said about them")
+for log, what in (
+    ("[history-cache] on: -; as shipped: session, helpers\n", "an unknown version"),
+    ("[history-cache] on: helpers; as shipped: session\n", "only the helpers' histories are kept"),
+    ("another line\n" + TAKEN, "the log does not begin with it"),
+    (None, "a log that is a pipe is not read"),
+):
+    panes = with_cache(everyone(), "a:4", log)
+    same("0 of 6 use it" in run(panes, "cache")[1], True, f"not counted: {what}")
+    same("1 read their whole history at every step" in run(panes, "list")[1], True, f"but named: {what}")
+    text = run(panes, "refresh", "--all", "--dry-run")[1]
+    same("a:4" in text, False, f"to reopen it would change nothing: {what}")
+panes = everyone()
+panes.add("a:8", "eight", opened=970)
+text = run(with_cache(panes, "a:8", ""), "list")[1]
+same("whole history" in text, False, "a program that has only started may still say it")
 code, text = run(with_cache(everyone(), "a:4"), "refresh", "--all", "--dry-run")
 same("a:4" in text, False, "a window that uses it is up to date")
 same("a:4" in run(everyone(), "refresh", "--all", "--dry-run")[1], True, "one without it is not")
@@ -563,17 +590,43 @@ same((run(everyone(), "cache", "off", terminal=False)[0], switch.exists()), (0, 
 code, text = run(with_cache(everyone(), "a:4"), "refresh", "--all", "--dry-run")
 same("a:4" in text, True, "after that a window that still uses it is to be reopened")
 
+# A new version of the program is looked at once, and only a version the cache does not know is worth a notice.
+told = []
+tool.notify = lambda topic, *_: told.append(topic)
+memory(0.0, 12)
+
+
+def start():
+    """What the launcher asks for every new window. Returns the notices."""
+    told.clear()
+    run(everyone(), "room", "--notify")
+    return list(told)
+
+
+unknown = program("newer", '{"on": ["helpers"], "off": ["session"]}')
+same(start(), [], "with the cache off no version is looked at")
+switch.touch()
+same((start(), start()), (["cache"], []), "a version it does not know is told once")
+os.utime(unknown, (2, 2))
+same(start(), [], "a version it knows is not worth a notice")
+silent = program("silent", "no answer")
+same((start(), start()), ([], []), "without an answer nothing is claimed")
+os.utime(silent, (3, 3))
+memory(9.0, 12)
+same(start(), ["room"], "no room is still told")
+switch.unlink()
+
 
 # The layers, each as it is now.
 user = f"user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service"
 parents = [user, "user.slice", user.rsplit("/", 1)[0]]
 
 
-def layers(answers, refused=True):
+def layers(answers, refused=True, panes=None):
     tool.begin = lambda *command: command[0]
     tool.result = lambda job, seconds=15: answers.get(job, "")
     tool.builds_refused = lambda: refused
-    code, text = run(everyone(), "layers")
+    code, text = run(panes or everyone(), "layers")
     same(code, 0, "the layers are always shown")
     rows = [line for line in text.splitlines() if line[2:6].strip() in ("on", "off")]
     return {row[7:29].strip(): (row[2:6].strip(), row[30:]) for row in rows}, text
@@ -612,6 +665,8 @@ same(seen["limit for all sessions"][1].startswith("8 of "), True, "the common li
 same(seen["memory of its own"][1], "6.0 G set aside", "the protection that reaches the desktop")
 same(seen["power level"][1], "quiet", "the power level")
 same("linux_memory_tuning" in text, False, "no command for what is in force")
+seen, text = layers({}, panes=with_cache(everyone(), "a:4", "[history-cache] on: -; as shipped: session, helpers\n"))
+same((seen["history cache"][0], tool.UNKNOWN in text), ("off", True), "an unknown version ends this layer")
 write(f"sys/fs/cgroup/{parents[1]}/memory.low", "0\n")
 same(layers({})[0]["memory of its own"], ("off", "nothing set aside"), "one parent without it takes it from all")
 switch.unlink()

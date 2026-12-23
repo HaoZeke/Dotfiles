@@ -46,6 +46,9 @@ TRANSCRIPTS = Path.home() / ".grok/agent-host/projects"
 CACHE = Path.home() / ".local/libexec/rg-grok-shim/history-cache.cjs"
 # The launcher (rg-grok-shim) looks for this file.
 SWITCH = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "rg-sessions/cache-on"
+# What the cache writes first into the log of a session whose history it keeps.
+KEEPS = re.compile(r"\[history-cache\] on: [^;]*\bsession\b")
+UNKNOWN = "the history cache does not know this version of the program, which runs as shipped"
 GIB = 1 << 30
 
 # What `layers` asks of the build host, and what puts the missing protection in force.
@@ -109,6 +112,8 @@ class Window:
     age: float = 0.0
     outdated: bool = False
     cached: bool = False
+    # Opened with the cache, but its program is a version the cache does not know.
+    unknown: bool = False
     # When its turn was told to stop, and what to type once the window is open again.
     stopped: float = 0.0
     onward: str = ""
@@ -161,6 +166,19 @@ def has_read(host: str) -> int:
     return int((re.search(r"^rchar: (\d+)", proc(host, f"task/{host}/io"), re.M) or (0, 0))[1])
 
 
+def keeps_history(host: str) -> bool:
+    """The cache has taken over in this process: the first line of its log says so."""
+    log = ROOT / f"proc/{host}/fd/2"
+    try:
+        # Reading from anything but a file would wait, and take away what is in it.
+        if not log.is_file():
+            return False
+        with log.open(errors="replace") as text:
+            return bool(KEEPS.match(text.readline(200)))
+    except OSError:
+        return False
+
+
 # --- room ---------------------------------------------------------------------
 
 
@@ -184,19 +202,23 @@ def room() -> tuple[bool, str]:
     )
 
 
+def notify(topic: str, title: str, text: str) -> None:
+    """Show it on the desktop. A later notice on the same topic takes its place."""
+    if shutil.which("notify-send"):
+        replace = f"string:x-canonical-private-synchronous:rg-sessions-{topic}"
+        subprocess.run(["notify-send", "-h", replace, title, text], check=False, timeout=5)
+
+
 def cmd_room(args: argparse.Namespace) -> int:
     fits, figures = room()
     print(f"{'yes' if fits else 'no'}: {figures}")
     if not fits:
         advice = "Start it in the cloud instead: & in an empty prompt, or close a window (rg-sessions)."
         print(advice)
-        if args.notify and shutil.which("notify-send"):
-            replace = "string:x-canonical-private-synchronous:rg-sessions"
-            subprocess.run(
-                ["notify-send", "-h", replace, "No room for another session", f"{figures}.\n{advice}"],
-                check=False,
-                timeout=5,
-            )
+        if args.notify:
+            notify("room", "No room for another session", f"{figures}.\n{advice}")
+    if args.notify:
+        check_new_version()
     return 0 if fits else 1
 
 
@@ -263,8 +285,10 @@ def measure(found: list[Window], pause: float = 1.0) -> None:
         if window.program == "grok":
             running = hosts(window)
             window.read = sum(map(has_read, running))
-            window.cached = any(CACHE.name in line for line in running.values())
-            window.outdated = now - window.age < settings or window.cached != SWITCH.exists()
+            opened_with_it = any(CACHE.name in line for line in running.values())
+            window.cached = opened_with_it and any(map(keeps_history, running))
+            window.unknown = opened_with_it and not window.cached and window.age > 60
+            window.outdated = now - window.age < settings or opened_with_it != SWITCH.exists()
     before = [spent(window) for window in found]
     start = time.monotonic()
     time.sleep(pause)
@@ -299,21 +323,45 @@ def cmd_list(args: argparse.Namespace) -> int:
     old = sum(w.outdated for w in found)
     if old:
         print(f"* {old} older than the settings. To reopen them: rg-sessions refresh --all --when-idle")
+    unknown = sum(w.unknown for w in found)
+    if unknown:
+        print(f"{unknown} read their whole history at every step: {UNKNOWN}")
     return 0
 
 
 # --- cache --------------------------------------------------------------------
 
 
-def fitting() -> list[str]:
-    """The places of the newest installed program that the cache can take over."""
+def newest() -> Path | None:
+    """The program that was installed last."""
+    programs = RUNTIMES.glob("*/host-dist/bin/*agent-host.cjs")
+    return max(programs, key=lambda path: path.stat().st_mtime, default=None)
+
+
+def fitting() -> list[str] | None:
+    """The places of the newest installed program that the cache can take over, None without an answer."""
+    program = newest()
+    if not program:
+        return None
     try:
-        program = max(RUNTIMES.glob("*/host-dist/bin/*agent-host.cjs"), key=lambda path: path.stat().st_mtime)
         check = [program.parents[2] / "node/bin/node", CACHE, program]
         done = subprocess.run(check, capture_output=True, text=True, timeout=60, check=True)
         return json.loads(done.stdout)["on"]
     except (ValueError, OSError, KeyError, subprocess.SubprocessError):
-        return []
+        return None
+
+
+def check_new_version() -> None:
+    """With the cache on: look once at every installed version, and say so if the cache does not know it."""
+    program, seen = newest(), SWITCH.with_name("checked")
+    if not program or not SWITCH.exists() or (seen.exists() and seen.read_text() == str(program)):
+        return
+    places = fitting()
+    if places is None:
+        return
+    if "session" not in places:
+        notify("cache", "Sessions read their whole history again", f"{UNKNOWN}.\nSee: rg-sessions cache")
+    seen.write_text(str(program))
 
 
 def cmd_cache(args: argparse.Namespace) -> int:
@@ -420,10 +468,10 @@ def show_sessions(found: list[Window]) -> None:
     if limits and all(limit.isdigit() for limit in limits):
         figures += f", each up to {size(max(map(int, limits)))} in RAM"
     layer(grouped == len(found), "a group per session", figures)
-    figures = (
-        f"{sum(w.cached for w in ours)} of {len(ours)} windows use it, {size(sum(w.read for w in ours))} read"
-    )
-    layer(SWITCH.exists(), "history cache", figures, "rg-sessions cache on")
+    cached, unknown = sum(w.cached for w in ours), any(w.unknown for w in ours)
+    figures = f"{cached} of {len(ours)} windows use it, {size(sum(w.read for w in ours))} read"
+    known = SWITCH.exists() and not unknown
+    layer(known, "history cache", figures, UNKNOWN if unknown else "rg-sessions cache on")
     again = "rg-sessions refresh --all --when-idle"
     layer(new == len(ours), "current settings", f"{new} of {len(ours)} windows have them", again)
 
