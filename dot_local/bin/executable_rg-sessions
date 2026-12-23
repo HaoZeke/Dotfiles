@@ -5,6 +5,7 @@ Managed by dotfiles (dot_local/bin/executable_rg-sessions).
 
   rg-sessions [list] [--json]   every window: memory, swap, processor, last key press
   rg-sessions room [--notify]   may one more session start here? exit 0 yes, 1 no
+  rg-sessions cache [on|off]    keep what a session has read of its history
   rg-sessions refresh PANE...   reopen these windows in place, same conversation
   rg-sessions refresh --all     the same for every window older than its settings
       --when-idle               wait for busy windows, take each one when it rests
@@ -14,6 +15,10 @@ A window reads its settings when it starts. A reopened one redraws less often,
 starts fewer helper processes and begins with a small heap. Only a window at
 rest is closed: no turn, no helper and no command of its own is running, and
 nothing is typed. The command asks once in the terminal before it begins.
+
+With the cache on, a window opened from then on keeps in memory what it has
+read of its history, instead of reading all of it again at every step. To try
+it in one window: RG_SESSIONS_CACHE=on grok
 """
 
 from __future__ import annotations
@@ -32,6 +37,10 @@ from pathlib import Path
 
 ROOT = Path(os.environ.get("RG_SESSIONS_ROOT", "/"))
 SETTINGS = Path.home() / ".grok/pager.toml"
+RUNTIMES = Path.home() / ".grok/runtime"
+CACHE = Path.home() / ".local/libexec/rg-grok-shim/history-cache.cjs"
+# The launcher (rg-grok-shim) looks for this file.
+SWITCH = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "rg-sessions/cache-on"
 GIB = 1 << 30
 
 # One more session fits while programs seldom wait for memory and the largest
@@ -68,6 +77,7 @@ class Window:
     key_age: float = 0.0
     age: float = 0.0
     outdated: bool = False
+    cached: bool = False
 
 
 def herdr(*args: str) -> str:
@@ -103,6 +113,12 @@ def group_file(window: Window, name: str) -> str:
         return (ROOT / "sys/fs/cgroup" / window.group / name).read_text()
     except OSError:
         return ""
+
+
+def hosts(window: Window) -> dict[str, str]:
+    """The processes that run the session itself, with their command lines."""
+    lines = {pid: proc(pid, "cmdline") for pid in group_file(window, "cgroup.procs").split()}
+    return {pid: line for pid, line in lines.items() if re.match(r"[^\0]*node\0.*agent-host", line, re.S)}
 
 
 # --- room ---------------------------------------------------------------------
@@ -204,7 +220,9 @@ def measure(found: list[Window], pause: float = 1.0) -> None:
             window.key_age = now - (ROOT / f"proc/{window.pid}/fd/0").stat().st_atime
         except (OSError, IndexError):
             continue
-        window.outdated = window.program == "grok" and now - window.age < settings
+        if window.program == "grok":
+            window.cached = any(CACHE.name in line for line in hosts(window).values())
+            window.outdated = now - window.age < settings or window.cached != SWITCH.exists()
     before = [spent(window) for window in found]
     start = time.monotonic()
     time.sleep(pause)
@@ -239,6 +257,50 @@ def cmd_list(args: argparse.Namespace) -> int:
     old = sum(w.outdated for w in found)
     if old:
         print(f"* {old} older than the settings. To reopen them: rg-sessions refresh --all --when-idle")
+    return 0
+
+
+# --- cache --------------------------------------------------------------------
+
+
+def fitting() -> list[str]:
+    """The places of the newest installed program that the cache can take over."""
+    try:
+        program = max(RUNTIMES.glob("*/host-dist/bin/*agent-host.cjs"), key=lambda path: path.stat().st_mtime)
+        check = [program.parents[2] / "node/bin/node", CACHE, program]
+        done = subprocess.run(check, capture_output=True, text=True, timeout=60, check=True)
+        return json.loads(done.stdout)["on"]
+    except (ValueError, OSError, KeyError, subprocess.SubprocessError):
+        return []
+
+
+def cmd_cache(args: argparse.Namespace) -> int:
+    if args.state == "off":
+        SWITCH.unlink(missing_ok=True)
+        print("Off. Windows opened from now on run as shipped.")
+        return 0
+    places = fitting()
+    if args.state == "on":
+        if not places:
+            print("It does not fit the installed version, so it would change nothing. Left off.")
+            return 1
+        if not sys.stdin.isatty():
+            sys.exit("rg-sessions: this changes how new windows run, so it asks first. Run it in a terminal.")
+        print(
+            "Windows opened from now on keep what they have read of their history. For that, their\n"
+            "program is changed in memory while it loads; its files stay as they are."
+        )
+        if input("Go on? [y/N] ").strip().lower() not in ("y", "yes"):
+            return 1
+        SWITCH.parent.mkdir(parents=True, exist_ok=True)
+        SWITCH.touch()
+        print("On. For the open windows: rg-sessions refresh --all --when-idle")
+        return 0
+    found = [window for window in windows() if window.program == "grok"]
+    measure(found, 0)
+    print(f"History cache: {'on' if SWITCH.exists() else 'off'}")
+    print(f"Installed version: {'fits: ' + ', '.join(places) if places else 'does not fit, runs as shipped'}")
+    print(f"Open windows: {sum(window.cached for window in found)} of {len(found)} use it")
     return 0
 
 
@@ -281,15 +343,10 @@ def own_command(window: Window) -> str:
     """A command that the session started and that still runs, or nothing."""
     if not window.group:
         return "it has no control group of its own yet"
-    members = group_file(window, "cgroup.procs").split()
-    hosts = {
-        pid
-        for pid in members
-        if "agent-host" in proc(pid, "cmdline") and not proc(pid, "cmdline").startswith("/bin/sh")
-    }
-    for pid in members:
+    parents = hosts(window)
+    for pid in group_file(window, "cgroup.procs").split():
         parent = re.search(r"^PPid:\s+(\d+)", proc(pid, "status"), re.M)
-        if parent and parent[1] in hosts and proc(pid, "comm").strip() in ("bash", "zsh"):
+        if parent and parent[1] in parents and proc(pid, "comm").strip() in ("bash", "zsh"):
             return "a command of it is running"
     return ""
 
@@ -448,6 +505,9 @@ def main() -> int:
     ask = commands.add_parser("room", help="may one more session start here?")
     ask.add_argument("--notify", action="store_true", help="also show it on the desktop when there is none")
     ask.set_defaults(run=cmd_room)
+    keep = commands.add_parser("cache", help="keep what a session has read of its history")
+    keep.add_argument("state", nargs="?", choices=("on", "off"), help="without it: show the state")
+    keep.set_defaults(run=cmd_cache)
     anew = commands.add_parser("refresh", help="reopen windows in place")
     anew.add_argument("panes", nargs="*", metavar="PANE")
     anew.add_argument("--all", action="store_true", help="every window older than its settings")

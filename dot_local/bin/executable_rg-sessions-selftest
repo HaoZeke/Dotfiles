@@ -41,6 +41,8 @@ tool.time.sleep = lambda seconds: clock.__setitem__(0, clock[0] + max(seconds, 0
 root = tmp / "root"
 settings = tool.SETTINGS = tmp / "pager.toml"
 settings.write_text("")
+switch = tool.SWITCH = tmp / "config/cache-on"
+tool.CACHE, tool.RUNTIMES = tmp / "history-cache.cjs", tmp / "runtime"
 
 checks = 0
 
@@ -293,6 +295,47 @@ panes = everyone()
 panes.panes["a:1"]["deaf"] = True
 code, text = run(panes, "refresh", "a:1")
 same((code, panes.opened()), (1, []), "a window that does not close stays as it is")
+
+
+# The history cache: off by default, and nothing is switched without the installed version and a yes.
+def program(version, answer):
+    """A made-up installed version whose node says which places fit."""
+    host = tmp / f"runtime/{version}/host-dist/bin/x-agent-host.cjs"
+    node = tmp / f"runtime/{version}/node/bin/node"
+    for path in (host, node):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    host.write_text("")
+    node.write_text(f"#!/bin/sh\nprintf '%s' '{answer}'\n")
+    node.chmod(0o755)
+    return host
+
+
+code, text = run(everyone(), "cache")
+same((code, "cache: off" in text, "does not fit" in text), (0, True, True), "nothing installed: off, and it says so")
+same((run(everyone(), "cache", "on")[0], switch.exists()), (1, False), "it stays off while nothing fits")
+old = program("old", '{"on": []}')
+os.utime(old, (1, 1))
+program("new", '{"on": ["session", "helpers"], "off": []}')
+code, text = run(everyone(), "cache")
+same(("fits: session, helpers" in text, "0 of 6 use it" in text), (True, True), "the newest version counts")
+same((run(everyone(), "cache", "on", answer="")[0], switch.exists()), (1, False), "without a yes it stays off")
+code, text = run(everyone(), "cache", "on", terminal=False)
+same(("it asks first" in str(code), switch.exists()), (True, False), "without a terminal it stays off")
+same((run(everyone(), "cache", "on")[0], switch.exists()), (0, True), "a yes switches it on")
+
+
+def with_cache(panes, pane):
+    write(f"proc/{panes.panes[pane]['pid'] + 1}/cmdline", f"node\0--require\0{tool.CACHE}\0/x/agent-host.cjs\0")
+    return panes
+
+
+same("1 of 6 use it" in run(with_cache(everyone(), "a:4"), "cache")[1], True, "windows that use it are counted")
+code, text = run(with_cache(everyone(), "a:4"), "refresh", "--all", "--dry-run")
+same("a:4" in text, False, "a window that uses it is up to date")
+same("a:4" in run(everyone(), "refresh", "--all", "--dry-run")[1], True, "one without it is not")
+same((run(everyone(), "cache", "off", terminal=False)[0], switch.exists()), (0, False), "off needs no question")
+code, text = run(with_cache(everyone(), "a:4"), "refresh", "--all", "--dry-run")
+same("a:4" in text, True, "after that a window that still uses it is to be reopened")
 
 
 # A window changes its state while the tool looks on.
