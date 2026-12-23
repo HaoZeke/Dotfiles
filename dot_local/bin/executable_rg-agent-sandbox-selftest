@@ -119,7 +119,136 @@ if [ -n "$venv_tool" ]; then
     esac
 fi
 
-# Network isolation.
+# Network isolation. This helper serves and asks on both sides.
+cat >"$work/net.py" <<'PY'
+"""free N                          N ports that are free, outside the ephemeral range
+serve SECONDS KIND,ADDRESS,PORT...  answer "E" and what came, by tcp or udp
+ask SECONDS KIND,ADDRESS,PORT...    say what answers; keep asking what does not until then
+names ADDRESS                       a name server that knows one address for every name
+interfaces                          the network interfaces there are"""
+import random, socket, struct, sys, threading, time
+
+KINDS = {"tcp": socket.SOCK_STREAM, "udp": socket.SOCK_DGRAM}
+
+
+def bound(kind, address, port):
+    s = socket.socket(socket.AF_INET, KINDS[kind])
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((address, port))
+    if kind == "tcp":
+        s.listen(16)
+    return s
+
+
+def answer(s, kind, reply, framed=False):
+    while True:
+        if kind == "udp":
+            data, who = s.recvfrom(4096)
+            s.sendto(reply(data), who)
+            continue
+        c, _ = s.accept()
+        try:
+            data = c.recv(4096)
+            out = reply(data[2:] if framed else data)
+            c.sendall(struct.pack("!H", len(out)) + out if framed else out)
+        except OSError:
+            pass
+        c.close()
+
+
+def dns(query):
+    end = query.index(b"\0", 12) + 5
+    kind = struct.unpack("!H", query[end - 4 : end - 2])[0]
+    head = query[:2] + struct.pack("!5H", 0x8180, 1, kind == 1, 0, 0) + query[12:end]
+    record = b"\xc0\x0c" + struct.pack("!2HIH", 1, 1, 60, 4) + socket.inet_aton("192.0.2.7")
+    return head + (record if kind == 1 else b"")
+
+
+def lookup(kind, address):
+    query = struct.pack("!6H", 7, 0x0100, 1, 0, 0, 0) + b"\4name\4test\0" + struct.pack("!2H", 1, 1)
+    s = socket.socket(socket.AF_INET, KINDS[kind])
+    s.settimeout(5)
+    s.connect((address, 53))
+    s.sendall(struct.pack("!H", len(query)) + query if kind == "tcp" else query)
+    return socket.inet_ntoa(s.recv(4096)[-4:])
+
+
+def reached(kind, address, port):
+    s = socket.socket(socket.AF_INET, KINDS[kind])
+    s.settimeout(1)
+    try:
+        s.connect((address, port))
+        s.sendall(b"ping")
+        return s.recv(10) == b"Eping"
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def specs(words):
+    for word in words:
+        kind, address, port = word.split(",")
+        yield kind, address, int(port)
+
+
+what, rest = sys.argv[1], sys.argv[2:]
+if what == "free":
+    found = []
+    while len(found) < int(rest[0]):
+        port = random.randrange(20000, 30000)
+        try:
+            for kind in KINDS:
+                bound(kind, "0.0.0.0", port).close()
+        except OSError:
+            continue
+        if port not in found:
+            found.append(port)
+    print(*found)
+elif what == "serve":
+    for kind, address, port in specs(rest[1:]):
+        s = bound(kind, address, port)
+        threading.Thread(target=answer, args=(s, kind, lambda d: b"E" + d), daemon=True).start()
+    print("serving", flush=True)
+    time.sleep(float(rest[0]))
+elif what == "ask":
+    until = time.monotonic() + float(rest[0])
+    for word, spec in zip(rest[1:], specs(rest[1:])):
+        while not (ok := reached(*spec)) and time.monotonic() < until:
+            time.sleep(0.2)
+        print(word.split(",", 2)[0], word.rsplit(",", 1)[1], "open" if ok else "closed")
+elif what == "names":
+    for kind in KINDS:
+        s = bound(kind, rest[0], 53)
+        threading.Thread(target=answer, args=(s, kind, dns, kind == "tcp"), daemon=True).start()
+    print("serving", flush=True)
+    time.sleep(60)
+elif what == "lookup":
+    print("by name", socket.gethostbyname("name.test"))
+    for kind in KINDS:
+        print("by", kind, lookup(kind, rest[0]))
+elif what == "interfaces":
+    print(*sorted(name for _, name in socket.if_nameindex()))
+PY
+net() { python3 -I "$work/net.py" "$@"; }
+said() {
+    # said LABEL OUTPUT EXPECTED...: every expected text is in the output.
+    local label=$1 out=$2 text
+    shift 2
+    for text in "$@"; do
+        case "$out" in *"$text"*) ;; *) bad "$label: no '$text' in: $out"; return ;; esac
+    done
+    pass "$label"
+}
+read -r door_test host_udp host_tcp in_tcp in_udp <<<"$(net free 5)"
+net serve 600 "tcp,127.0.0.1,$door_test" "udp,127.0.0.1,$host_udp" "tcp,127.0.0.1,$host_tcp" >"$work/serve.out" &
+serve_pid=$!
+trap 'kill "$serve_pid" 2>/dev/null || true; rm -rf -- "$work" ${git_home:+"$git_home"}' EXIT
+for _ in $(seq 50); do [ -s "$work/serve.out" ] && break; sleep 0.1; done
+said "the services of the host answer on the host" \
+    "$(net ask 2 "tcp,127.0.0.1,$door_test" "udp,127.0.0.1,$host_udp" "tcp,127.0.0.1,$host_tcp")" \
+    "tcp $door_test open" "udp $host_udp open" "tcp $host_tcp open"
+
 netprobe='
 import socket
 def tcp(port):
@@ -132,16 +261,71 @@ def x11():
     except OSError: return "closed"
 print("x11", x11()); print("ssh", tcp(22))
 '
-if command -v pasta >/dev/null 2>&1; then
-    out="$(sbx_run -- python3 -I -c "$netprobe" 2>/dev/null)"
-    case "$out" in *"x11 closed"*) pass "isolated: host X socket unreachable" ;; *) bad "isolated: X socket reachable ($out)" ;; esac
-    case "$out" in *"ssh closed"*) pass "isolated: host loopback services unreachable" ;; *) bad "isolated: host loopback reachable ($out)" ;; esac
+if pasta --config-net --quiet --no-map-gw -t none -u none -T none -U none -- true >/dev/null 2>&1; then
+    out="$(sbx_run -- python3 -I -c "$netprobe" 2>&1)"
+    said "isolated: host X socket unreachable" "$out" "x11 closed"
+    said "isolated: host loopback services unreachable" "$out" "ssh closed"
+    case "$out" in *"egress door is the only way out"*) bad "the default is not isolated: $out" ;; *) pass "isolated is the default" ;; esac
+
+    # What listens inside stays inside, and of the host only the door is there.
+    # The asking lasts longer than pasta takes to notice a new listener.
+    lan="$(ip -4 -o route get 192.0.2.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')"
+    RG_AGENT_SANDBOX_DOOR_PORT="$door_test" sbx_run --net isolated -- sh -c '
+        python3 -I "$1/net.py" serve 12 "tcp,0.0.0.0,$2" "udp,0.0.0.0,$3" &
+        sleep 1
+        python3 -I "$1/net.py" ask 4 "tcp,127.0.0.1,$2" "udp,127.0.0.1,$3" "tcp,127.0.0.1,$4" "udp,127.0.0.1,$5" "tcp,127.0.0.1,$6"
+        echo asked
+        wait' sh "$work" "$in_tcp" "$in_udp" "$door_test" "$host_udp" "$host_tcp" >"$work/inside.out" 2>&1 &
+    inside_pid=$!
+    sleep 2
+    out="$(net ask 4 "tcp,127.0.0.1,$in_tcp" "udp,127.0.0.1,$in_udp" ${lan:+"tcp,$lan,$in_tcp" "udp,$lan,$in_udp"})"
+    case "$out" in *open*) bad "isolated: a listener inside is reachable from outside: $out" ;; *) pass "isolated: what listens inside cannot be reached from outside" ;; esac
+    wait "$inside_pid" || true
+    out="$(cat "$work/inside.out")"
+    said "isolated: what listens inside works inside" "$out" "tcp $in_tcp open" "udp $in_udp open"
+    said "isolated: the door is there, other services of the host are not" "$out" \
+        "tcp $door_test open" "udp $host_udp closed" "tcp $host_tcp closed" asked
+
+    if getent ahostsv4 archlinux.org >/dev/null 2>&1; then
+        said "isolated: names resolve" "$(sbx_run --net isolated -- sh -c 'getent ahostsv4 archlinux.org >/dev/null && echo resolved' 2>&1)" resolved
+    fi
+
+    # A name server at a loopback address, as systemd-resolved has it. In a
+    # namespace of its own port 53 is free and the resolver file can be another.
+    printf 'nameserver 127.0.0.53\n' >"$work/resolv.conf"
+    if unshare --map-root-user --mount --net true 2>/dev/null; then
+        out="$(unshare --map-root-user --mount --net bash -c '
+            ip link set lo up
+            ip link add up0 type veth peer name up1 && ip link set up1 up && ip link set up0 up
+            ip address add 192.0.2.2/24 dev up0 && ip route add default via 192.0.2.1
+            mount --bind "$1/resolv.conf" /etc/resolv.conf
+            python3 -I "$1/net.py" names 127.0.0.53 >"$1/names.out" &
+            for _ in $(seq 50); do [ -s "$1/names.out" ] && break; sleep 0.1; done
+            RG_CURSOR_NO_SLICE=1 bash "$2" --net isolated -- python3 -I "$1/net.py" lookup 127.0.0.53
+            kill %1' bash "$work" "$sbx" 2>&1 || true)"
+        said "isolated: a name server at a loopback address answers inside" "$out" \
+            "by name 192.0.2.7" "by udp 192.0.2.7" "by tcp 192.0.2.7"
+    fi
+else
+    echo "skip isolated: pasta cannot start here"
 fi
+
+# Where pasta cannot start, the default is the door and says so, and asking for
+# isolated is refused.
+mkdir "$work/nopasta"
+printf '#!/bin/sh\necho "netlink: Failed to send(): Operation not permitted" >&2\nexit 1\n' >"$work/nopasta/pasta"
+chmod 755 "$work/nopasta/pasta"
+out="$(PATH="$work/nopasta:$PATH" RG_AGENT_SANDBOX_DOOR_PORT="$door_test" sbx_run -- sh -c '
+    python3 -I "$1/net.py" interfaces; python3 -I "$1/net.py" ask 1 "tcp,127.0.0.1,$2" "udp,127.0.0.1,$3"' sh "$work" "$door_test" "$host_udp" 2>&1 || true)"
+said "without pasta the door is the only way out" "$out" \
+    "Operation not permitted" "egress door is the only way out" $'\nlo\n' "tcp $door_test open" "udp $host_udp closed"
+PATH="$work/nopasta:$PATH" refused "--net isolated without pasta" --net isolated
+
 out="$(sbx_run --net none -- python3 -I -c "$netprobe" 2>/dev/null)"
 case "$out" in *"x11 closed"*"ssh closed"*) pass "none: X socket and loopback unreachable" ;; *) bad "none: $out" ;; esac
 
 # --net door: only loopback inside, and 127.0.0.1:PORT forwarded to the host's
-# door. A local echo server stands in for the door.
+# door. The server above stands in for the door.
 doorprobe='
 import socket, sys
 port = int(sys.argv[1])
@@ -152,24 +336,23 @@ try:
 except OSError:
     print("direct closed")
 '
-echo_port="$(python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')"
-python3 -I -c '
-import socket, sys, threading
-s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(4)
-def h(c):
-    d = c.recv(10); c.sendall(b"E" + d); c.close()
-for _ in range(4):
-    c, _ = s.accept(); threading.Thread(target=h, args=(c,)).start()
-' "$echo_port" &
-echo_pid=$!
-sleep 0.3
-out="$(TMPDIR="$work" RG_AGENT_SANDBOX_DOOR_PORT="$echo_port" sbx_run --net door -- python3 -I -c "$doorprobe" "$echo_port" 2>&1 || true)"
-kill "$echo_pid" 2>/dev/null || true
+out="$(TMPDIR="$work" RG_AGENT_SANDBOX_DOOR_PORT="$door_test" sbx_run --net door -- python3 -I -c "$doorprobe" "$door_test" 2>&1 || true)"
 case "$out" in *"door Eping"*) pass "door: loopback port reaches the host door" ;; *) bad "door: $out" ;; esac
 case "$out" in *"direct closed"*) pass "door: no other route" ;; *) bad "door: direct route ($out)" ;; esac
 leftover="$( (ls -d "$work"/rg-agent-sandbox-door.* 2>/dev/null || true) | wc -l)"
 [ "$leftover" -eq 0 ] && pass "door: bridge directory removed" || bad "door: $leftover bridge directories left"
+
+# A caller without a proxy is given the door; a proxy of the caller stays.
+no_proxy=(env -u HTTPS_PROXY -u HTTP_PROXY -u ALL_PROXY -u NO_PROXY -u https_proxy -u http_proxy -u all_proxy -u no_proxy
+    RG_AGENT_SANDBOX_DOOR_PORT="$door_test")
+out="$("${no_proxy[@]}" bash "$sbx" --net door -- env 2>&1)"
+door_url="http://127.0.0.1:$door_test"
+said "door: the proxy variables name the door" "$out" "HTTPS_PROXY=$door_url" "HTTP_PROXY=$door_url" "ALL_PROXY=$door_url" \
+    "https_proxy=$door_url" "http_proxy=$door_url" "all_proxy=$door_url" "NO_PROXY=localhost,127.0.0.1,::1" "NODE_USE_ENV_PROXY=1"
+out="$("${no_proxy[@]}" HTTPS_PROXY=http://127.0.0.1:9 bash "$sbx" --net door -- env 2>&1)"
+said "door: a proxy of the caller stays" "$out" "HTTPS_PROXY=http://127.0.0.1:9"
+case "$out" in *"$door_url"*) bad "door: the door was added to the proxy of the caller: $out" ;; *) pass "door: nothing is added to it" ;; esac
+kill "$serve_pid" 2>/dev/null || true
 
 # The git gates come along: the shim is first on PATH and the shared hooks
 # path is configured, with signing off because the key is absent.

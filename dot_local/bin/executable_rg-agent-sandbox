@@ -19,11 +19,17 @@
 # --net isolated (the default) gives the sandbox its own network namespace
 # through pasta: outbound connections work, but the host's loopback services,
 # its abstract unix sockets (the X server among them) and its interfaces are
-# not there. Only the egress door, 127.0.0.1:11081, is forwarded in.
+# not there. Only the egress door, 127.0.0.1:11081, is forwarded in, and the
+# name server when the resolver file names one at a loopback address. Nothing
+# that listens inside can be reached from outside.
+# pasta needs the table of neighbours, and cannot start where ordinary users
+# may not read it (rg-wifi-fence). Without --net the sandbox then has the mode
+# below, and a line on stderr says so.
 # --net door leaves the sandbox with no network at all except the egress door:
 # its namespace has only loopback, and 127.0.0.1:11081 inside is forwarded over
 # a unix socket to the host's door. A tool that ignores proxy settings (ssh,
-# nc, a raw socket) has no route and fails instead of leaving from here.
+# nc, a raw socket) has no route and fails instead of leaving from here. The
+# proxy variables name the door when the caller has set none.
 # --net none is offline. --net share joins the host network, X server and
 # loopback services included; it exists for a tool that cannot work otherwise
 # and says so on stderr.
@@ -55,7 +61,7 @@ command -v bwrap >/dev/null 2>&1 || die "bubblewrap (bwrap) is not installed"
 home="$HOME"
 allow_paths=()
 extra_env=()
-net_mode="isolated"
+net_mode=""
 workdir="$PWD"
 if [ -n "${RG_AGENT_SANDBOX_DOOR_PORT:-}" ]; then
     door_port="$RG_AGENT_SANDBOX_DOOR_PORT"
@@ -86,7 +92,10 @@ while [ $# -gt 0 ]; do
             ;;
         --net)
             [ $# -ge 2 ] || die "--net needs isolated, door, none or share"
-            net_mode="$2"
+            case "$2" in
+                isolated | door | none | share) net_mode="$2" ;;
+                *) die "--net takes isolated, door, none or share" ;;
+            esac
             shift 2
             ;;
         --workdir)
@@ -99,7 +108,7 @@ while [ $# -gt 0 ]; do
             break
             ;;
         -h | --help)
-            sed -n '2,41p' "$0" | sed 's/^# \{0,1\}//'
+            awk 'NR > 1 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "$0"
             exit 0
             ;;
         *)
@@ -126,10 +135,6 @@ if [ $# -gt 0 ]; then
 fi
 
 [ $# -gt 0 ] || die "no command given (use -- COMMAND ...)"
-case "$net_mode" in
-    isolated | door | none | share) ;;
-    *) die "--net takes isolated, door, none or share" ;;
-esac
 
 # Paths whose contents must never be inside, and whose ancestors would carry
 # them in.
@@ -180,6 +185,42 @@ runtime="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 case "$workdir/" in
     "$runtime"/*) die "working directory $workdir is under $runtime, which the sandbox replaces" ;;
 esac
+
+# Every direction is named, because pasta forwards by itself what is not: what
+# listens inside would be open at the host's addresses, and the host's UDP
+# services would be open inside. -T and -U forward from the namespace's
+# loopback to the same address and port of the host. -D none: nothing inside
+# asks pasta for a name server. --no-map-gw: the gateway address is not the
+# host.
+door_ports="$door_port"
+dns_port=none
+if grep -qE '^nameserver[[:space:]]+(127\.|::1)' /etc/resolv.conf 2>/dev/null; then
+    door_ports+=",53"
+    dns_port=53
+fi
+pasta_net=(pasta --config-net --quiet --no-map-gw -D none -t none -u none -T "$door_ports" -U "$dns_port")
+
+# Why pasta cannot make a network here; nothing when it can.
+pasta_trouble() {
+    local said
+    command -v pasta >/dev/null 2>&1 || {
+        printf 'pasta (passt) is not installed'
+        return
+    }
+    said="$("${pasta_net[@]}" -- true 2>&1)" || printf 'pasta cannot start here (%s)' "${said##*$'\n'}"
+}
+
+if [ -z "$net_mode" ] || [ "$net_mode" = "isolated" ]; then
+    trouble="$(pasta_trouble)"
+    if [ -z "$trouble" ]; then
+        net_mode="isolated"
+    elif [ "$net_mode" = "isolated" ]; then
+        die "$trouble. Use --net door or --net none, or --net share knowing what it exposes"
+    else
+        echo "rg-agent-sandbox: $trouble. The egress door is the only way out of the sandbox, as with --net door" >&2
+        net_mode="door"
+    fi
+fi
 
 args=(
     --unshare-all
@@ -251,6 +292,17 @@ done
 if [ "$net_mode" = "door" ] || [ "$net_mode" = "isolated" ]; then
     args+=(--setenv RG_AGENT_SANDBOX_DOOR_PORT "$door_port")
 fi
+# With --net door no other way out exists, so a caller without a proxy gets it.
+if [ "$net_mode" = "door" ] \
+    && [ -z "${HTTPS_PROXY:-}${HTTP_PROXY:-}${ALL_PROXY:-}${https_proxy:-}${http_proxy:-}${all_proxy:-}" ]; then
+    for name in HTTPS_PROXY HTTP_PROXY ALL_PROXY https_proxy http_proxy all_proxy; do
+        args+=(--setenv "$name" "http://127.0.0.1:$door_port")
+    done
+    for name in NO_PROXY no_proxy; do
+        [ -n "${!name:-}" ] || args+=(--setenv "$name" "localhost,127.0.0.1,::1")
+    done
+    args+=(--setenv NODE_USE_ENV_PROXY 1)
+fi
 while IFS= read -r name; do
     pass_env "$name"
 done < <(compgen -e | grep -E '^(LC_[A-Z_]+|GROK_[A-Z0-9_]+|RG_GROK_[A-Z0-9_]+)$' || true)
@@ -262,7 +314,6 @@ if [ "$net_mode" = "share" ]; then
     echo "rg-agent-sandbox: --net share joins the host network: its loopback services and X server are reachable" >&2
     args+=(--share-net)
 elif [ "$net_mode" = "isolated" ]; then
-    command -v pasta >/dev/null 2>&1 || die "pasta (passt) is not installed; use --net none, or --net share knowing what it exposes"
     # bwrap joins the namespace pasta made rather than leaving it.
     args+=(--share-net)
 fi
@@ -751,20 +802,14 @@ PY
 fi
 
 if [ "$net_mode" = "isolated" ]; then
-    # --no-map-gw: the gateway address is not the host. -T forwards the
-    # namespace's loopback port to the host's, for the egress door (and
-    # bridged warm gateway when active) only.
-    pasta_ports=(-T "$door_port")
     if [ -n "$gw_bridge_dir" ] && [ -n "$gw_bridge_port" ]; then
-        pasta_ports+=(-T "$gw_bridge_port")
         trap 'rm -rf -- "$gw_bridge_dir"' EXIT
         status=0
-        pasta --config-net --quiet --no-map-gw "${pasta_ports[@]}" -- \
+        "${pasta_net[@]}" -T "$gw_bridge_port" -- \
             bwrap "${args[@]}" --chdir "$workdir" -- "$@" || status=$?
         exit "$status"
     fi
-    exec pasta --config-net --quiet --no-map-gw "${pasta_ports[@]}" -- \
-        bwrap "${args[@]}" --chdir "$workdir" -- "$@"
+    exec "${pasta_net[@]}" -- bwrap "${args[@]}" --chdir "$workdir" -- "$@"
 fi
 if [ -n "$gw_bridge_dir" ]; then
     trap 'rm -rf -- "$gw_bridge_dir"' EXIT
