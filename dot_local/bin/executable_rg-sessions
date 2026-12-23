@@ -658,10 +658,11 @@ def reopen(window: Window) -> tuple[bool, str]:
     if not wait(shell_is_back, 15):
         return False, f"closed, but its shell did not come back. Type there: {again(window)}"
     for start in range(STARTS):
-        # A start can be refused, for example while the network is away. Then the shell is back.
-        time.sleep(20 if start else 0)
-        herdr("pane", "run", window.pane, again(window))
-        wait(lambda: not shell_is_back(), 10)
+        # A start can be refused, for example while the network is away. Then the shell stays alone.
+        # A slow start looks the same for a while, and a line typed again would be a message to the program.
+        if not start or not wait(lambda: not shell_is_back(), 30):
+            herdr("pane", "run", window.pane, again(window))
+            wait(lambda: not shell_is_back(), 10)
         if not wait(lambda: at_rest(window) or shell_is_back(), 600, 2):
             return False, f"reopened, but it does not rest yet. Look at it, or type there: {again(window)}"
         if not shell_is_back():

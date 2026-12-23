@@ -243,7 +243,7 @@ class Panes:
                     "focused": entry["focused"],
                 }
                 for pane, entry in self.panes.items()
-                if entry["front"] != entry["shell"]
+                if entry["front"] == entry["pid"]
             ]
             return json.dumps({"result": {"panes": [*listed, {"pane_id": "s:1", "agent": None}]}})
         if args[1] == "process-info":
@@ -288,8 +288,18 @@ class Panes:
             if entry.get("refused", 0) > 0:
                 entry["refused"] -= 1
                 return ""
-            self.process(args[2], entry["session"], 900)
-            entry["loading"] = 3
+
+            def start():
+                self.process(args[2], entry["session"], 900)
+                entry["loading"] = 3
+
+            if "late" not in entry:
+                start()
+                return ""
+            # The shell draws its prompt with a helper, is alone again and only then starts the program.
+            entry["front"] = 1
+            later.append((clock[0] + 1, lambda: entry.update(front=entry["shell"])))
+            later.append((clock[0] + entry.pop("late"), start))
             return ""
         raise AssertionError(args)
 
@@ -412,6 +422,11 @@ panes.panes["a:1"]["refused"] = 99
 code, text = run(panes, "refresh", "a:1")
 same((code, len(panes.opened())), (1, tool.STARTS), "but not for ever")
 same("does not start again. Type there: grok --resume one" in text, True, "and the way back is shown")
+for seconds in (5, 25):
+    panes = everyone()
+    panes.panes["a:1"]["late"] = seconds
+    code, text = run(panes, "refresh", "a:1")
+    same((code, panes.opened()), (0, ["a:1"]), f"a start that takes {seconds} s is not typed twice")
 panes = Panes()
 panes.add("d:1", "one")
 panes.add("d:2", "two")
