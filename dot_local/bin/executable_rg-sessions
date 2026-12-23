@@ -594,7 +594,7 @@ def reopen_between_steps(window: Window) -> tuple[bool, str]:
     """Stop the turn where only the model's next words are awaited, reopen, and let it go on."""
     goal = "/goal pause" in herdr("pane", "read", window.pane, "--source", "visible")
     herdr("pane", "send-keys", window.pane, "ctrl+c")
-    if not wait(lambda: at_rest(window), 20, 1):
+    if not wait(lambda: at_rest(window), 300, 1):
         return False, "its turn was stopped, but it does not rest. Look at it"
     done, text = reopen(window)
     if not at_rest(window):
@@ -603,15 +603,17 @@ def reopen_between_steps(window: Window) -> tuple[bool, str]:
     return done, f"{text}, and told to go on"
 
 
-def reopen_undisturbed(window: Window) -> tuple[bool, str]:
-    """Ctrl+C must not leave a window closed: hold it back until this one is open again."""
-    before = signal.signal(signal.SIGINT, signal.SIG_IGN)
+def reopen_undisturbed(window: Window) -> tuple[bool, str, bool]:
+    """Ctrl+C must not leave a window closed: it counts once this one is open again."""
+    pressed: list[int] = []
+    before = signal.signal(signal.SIGINT, lambda number, _: pressed.append(number))
     try:
-        return reopen_between_steps(window) if window.state == "working" else reopen(window)
+        done, text = reopen_between_steps(window) if window.state == "working" else reopen(window)
     except HerdrError as error:
-        return False, f"{error}. If the pane shows a shell, type there: {again(window)}"
+        done, text = False, f"{error}. If the pane shows a shell, type there: {again(window)}"
     finally:
         signal.signal(signal.SIGINT, before)
+    return done, text, bool(pressed)
 
 
 def choose(found: list[Window], args: argparse.Namespace) -> list[Window]:
@@ -687,8 +689,10 @@ def refresh(waiting: dict[str, Window], args: argparse.Namespace, patient: bool)
             if window.state != "working" and pane not in rested:
                 rested.add(pane)
                 continue
-            done, text = reopen_undisturbed(window)
+            done, text, stop = reopen_undisturbed(window)
             print(f"{pane}: {text} | {window.title[:60]}", flush=True)
+            if stop:
+                raise KeyboardInterrupt
             failed += not done
             del waiting[pane]
         if waiting:

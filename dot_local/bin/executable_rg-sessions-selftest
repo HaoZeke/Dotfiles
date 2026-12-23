@@ -25,6 +25,7 @@ import importlib.util
 import io
 import json
 import os
+import signal
 import sys
 from pathlib import Path
 
@@ -247,13 +248,17 @@ class Panes:
         if args[1] == "send-keys" and args[3:] == ("ctrl+c",):
             same((entry["state"], tool.on_screen(entry["screen"], True)), ("working", ""), "stopped between steps only")
             goal = "/goal" in entry["screen"]
-            entry.update(state="done", screen=screen(footer=paused_foot) if goal else screen())
             entry["onward"] = "/goal resume" if goal else "go on"
+            entry["screen"] = turn("Finishing the step… 0.1s        8h51m")
+            quiet = screen(footer=paused_foot) if goal else screen()
+            later.append((clock[0] + entry.get("slow_stop", 1), lambda: entry.update(state="done", screen=quiet)))
             return ""
         if args[1] == "send-keys":
             same(args[3:], ("ctrl+q",), "only the quit key is ever pressed")
             same((entry["front"], entry.get("closing")), (entry["pid"], None), "and only in a window that is open")
             same(entry["state"] in ("idle", "done"), True, "and only in a window at rest")
+            if entry.pop("ctrl_c", False):
+                os.kill(os.getpid(), signal.SIGINT)
             self.presses[args[2]] = self.presses.get(args[2], 0) + 1
             if self.presses[args[2]] == 2 and not entry.get("deaf"):
                 self.quit(entry)
@@ -381,6 +386,13 @@ panes.panes["a:1"]["refused"] = 99
 code, text = run(panes, "refresh", "a:1")
 same((code, len(panes.opened())), (1, tool.STARTS), "but not for ever")
 same("does not start again. Type there: grok --resume one" in text, True, "and the way back is shown")
+panes = Panes()
+panes.add("d:1", "one")
+panes.add("d:2", "two")
+panes.panes["d:1"]["ctrl_c"] = True
+code, text = run(panes, "refresh", "--all", "--when-idle")
+same((code, panes.opened()), (130, ["d:1"]), "Ctrl+C counts once the window in work is open again")
+same("d:1: reopened" in text and "no window was left closed" in text, True, "and both are said")
 
 
 # Turns that run for hours: stopped between two steps, only when asked for.
@@ -426,6 +438,10 @@ same([panes.panes[pane]["state"] for pane in ("c:2", "c:4", "c:5")], ["working"]
 code, text = run(long_turns(), "refresh", "--all", "--between-steps", "--dry-run")
 same(text.count(" now\n"), 3, "the dry run tells them apart")
 same("later, a step is running" in text and "later, a command of it" in text, True, "with the reason")
+panes = long_turns()
+panes.panes["c:1"]["slow_stop"] = 200
+code, text = run(panes, "refresh", "c:1", "--between-steps")
+same((code, panes.opened(), panes.onward), (0, ["c:1"], ["c:1"]), "a turn may take minutes to end on a busy machine")
 panes = long_turns()
 panes.panes["c:1"]["deaf"] = True
 code, text = run(panes, "refresh", "c:1", "--between-steps")
