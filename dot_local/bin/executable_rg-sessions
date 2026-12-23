@@ -49,7 +49,8 @@ BUILD_HOST = os.environ.get("RG_SESSIONS_BUILD_HOST", "rg.terra")
 QUEUE = (
     "export SLURM_CONF=${SLURM_CONF:-/etc/slurm-llnl/slurm.conf}; "
     "sinfo -h -N -p cpu -O CPUsState:20,Memory:12,AllocMem:12; "
-    "squeue -h -t R -o %i | wc -l; squeue -h -t PD -o %i | wc -l"
+    "squeue -h -t R -o %i | wc -l; squeue -h -t PD -o %i | wc -l; "
+    "rg-jobs | sed -n 's/^together *//p'"
 )
 LEVEL = Path.home() / ".config/rg-x1gen11/active-profile"
 MEMORY_SCRIPT = "RG_SKIP_VAULT_UNSEAL=1 chezmoi apply ~/.chezmoiscripts/linux_memory_tuning.sh"
@@ -371,13 +372,14 @@ def layer(on: bool, name: str, figures: str, switch: str = "") -> None:
 def show_elsewhere(queue: subprocess.Popen | None, cloud: subprocess.Popen | None) -> None:
     print("What goes elsewhere")
     layer(builds_refused(), "builds and tests", f"refused on this machine, they go to {BUILD_HOST}")
-    told = re.search(r"(\d+)/\d+/\d+/(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)", result(queue))
+    told = re.search(r"(\d+)/\d+/\d+/(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)(?:\s+\d+\s+(\d+))?", result(queue))
     figures = "no answer"
     if told:
-        used, whole, memory, given, running, waiting = map(int, told.groups())
+        used, whole, memory, given, running, waiting = map(int, told.groups()[:6])
+        in_use = f" ({int(told[7]) / 1024:.1f} G in use)" if told[7] else ""
         figures = (
             f"{running} jobs hold {used} of {whole} processors and"
-            f" {given / 1024:.1f} of {memory / 1024:.1f} G, {waiting} wait"
+            f" {given / 1024:.1f} of {memory / 1024:.1f} G{in_use}, {waiting} wait"
         )
     layer(bool(told), BUILD_HOST, figures)
     listed = result(cloud).splitlines()
