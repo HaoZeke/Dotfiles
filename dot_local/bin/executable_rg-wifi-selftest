@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Offline rg-wifi: SSID argv stays intact, a dash is rejected, iwctl is bounded.
+# Offline rg-wifi: SSID argv stays intact, a dash is rejected, iwctl is bounded
+# except while it connects, and it can ask on the terminal.
 set -euo pipefail
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 dir=$(cd "$(dirname "$0")" && pwd)
@@ -15,17 +16,71 @@ cat >"$tmp/iwctl" <<'SH'
 if [ "${RG_WIFI_FAKE_SLEEP:-0}" = 1 ]; then
     sleep 5
 fi
+case "${RG_WIFI_FAKE:-} $*" in
+    'slow '*' connect '*)
+        sleep 2
+        ;;
+    'ask '*' connect '*)
+        printf 'Passphrase: ' >/dev/tty
+        IFS= read -r answer </dev/tty
+        printf 'passphrase=%s\0' "$answer" >>"$RG_WIFI_LOG"
+        ;;
+    'hang '*)
+        printf 'waiting' >/dev/tty
+        sleep 30
+        ;;
+esac
 printf '%s\0' "$@" >>"$RG_WIFI_LOG"
 exit 0
 SH
 chmod +x "$tmp/iwctl"
 
+helper=(env RG_WIFI_UNPRIVILEGED_TEST=1 RG_WIFI_SYS_NET="$tmp/sys"
+    RG_WIFI_IWCTL="$tmp/iwctl" RG_WIFI_LOG="$log" bash "$script")
 run() {
-    RG_WIFI_UNPRIVILEGED_TEST=1 \
-    RG_WIFI_SYS_NET="$tmp/sys" \
-    RG_WIFI_IWCTL="$tmp/iwctl" \
-    RG_WIFI_LOG="$log" \
-        bash "$script" "$@"
+    "${helper[@]}" "$@"
+}
+
+# on_terminal SECONDS PROMPT ANSWER ARGS...: rg-wifi ARGS on a terminal of its
+# own, where ANSWER is typed once PROMPT shows. 124 when it does not end in time.
+cat >"$tmp/terminal.py" <<'PY'
+import os
+import pty
+import select
+import signal
+import sys
+import time
+
+limit, prompt, answer, *command = sys.argv[1:]
+child, terminal = pty.fork()
+if child == 0:
+    # A test that runs in the background has these ignored, and passes that on.
+    for ending in (signal.SIGINT, signal.SIGQUIT):
+        signal.signal(ending, signal.SIG_DFL)
+    os.execvp(command[0], command)
+shown, typed = b"", False
+end = time.monotonic() + float(limit)
+while time.monotonic() < end:
+    if not select.select([terminal], [], [], 0.2)[0]:
+        continue
+    try:
+        new = os.read(terminal, 4096)
+    except OSError:  # nobody has this terminal open any more
+        new = b""
+    if not new:
+        break
+    shown += new
+    if not typed and prompt.encode() in shown:
+        os.write(terminal, answer.encode())
+        typed = True
+else:
+    os.kill(child, signal.SIGKILL)
+    os.waitpid(child, 0)
+    sys.exit(124)
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) & 0xFF)
+PY
+on_terminal() {
+    python3 "$tmp/terminal.py" "$1" "$2" "$3" "${helper[@]}" "${@:4}"
 }
 
 run join 'Cafe WiFi'
@@ -55,4 +110,20 @@ if RG_WIFI_TIMEOUT=1 RG_WIFI_FAKE_SLEEP=1 run known >/dev/null 2>"$tmp/time.err"
 fi
 end=$(date +%s)
 [ $((end - start)) -lt 3 ] || fail "iwctl timeout took too long"
+
+# A network that takes its time is still joined.
+RG_WIFI_TIMEOUT=1 RG_WIFI_FAKE=slow run join 'Slow Net' ||
+    fail "a connection slower than the time limit was cut off"
+
+# The question for the passphrase reaches the terminal, and so does the answer.
+: >"$log"
+RG_WIFI_TIMEOUT=8 RG_WIFI_FAKE=ask on_terminal 20 'Passphrase: ' $'correct horse\n' join 'Locked Net' ||
+    fail "the passphrase could not be typed on the terminal"
+grep -zqxF 'passphrase=correct horse' "$log" || fail "the passphrase did not reach iwctl"
+
+# Ctrl-C ends a call that hangs, long before its time limit.
+rc=0
+RG_WIFI_TIMEOUT=25 RG_WIFI_FAKE=hang on_terminal 10 waiting $'\003' known || rc=$?
+[ "$rc" -ne 124 ] || fail "Ctrl-C did not end a hanging iwctl"
+[ "$rc" -ne 0 ] || fail "a call that Ctrl-C ended counts as success"
 printf 'ok\n'

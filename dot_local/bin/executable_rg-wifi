@@ -52,9 +52,16 @@ require_ssid() {
     esac
 }
 
-# A stuck iwd must not hang the helper. timeout execs $IWCTL from PATH.
+# A stuck iwd must not hang the helper. timeout execs $IWCTL from PATH, and
+# leaves it in the foreground, where Ctrl-C reaches it.
 run_iwctl() {
-    command timeout "${RG_WIFI_TIMEOUT:-25}" "$IWCTL" "$@"
+    command timeout --foreground "${RG_WIFI_TIMEOUT:-25}" "$IWCTL" "$@"
+}
+
+# iwctl asks for the passphrase on the terminal, and typing one takes as long
+# as it takes: no time limit, Ctrl-C ends it.
+connect() {
+    command "$IWCTL" station "$@"
 }
 
 scan() {
@@ -65,7 +72,7 @@ scan() {
 
 joined() {
     # The fence keeps a table of wireless links; a new association changes it.
-    systemctl start rg-wifi-fence-refresh.service >/dev/null 2>&1 || true
+    systemctl --no-ask-password start rg-wifi-fence-refresh.service >/dev/null 2>&1 || true
     run_iwctl station "$1" show | grep -E 'State|Connected network' || true
 }
 
@@ -83,9 +90,9 @@ case "$cmd" in
         dev="$(iface)"
         scan "$dev"
         if [ "$cmd" = join ]; then
-            run_iwctl station "$dev" connect "$2"
+            connect "$dev" connect "$2"
         else
-            run_iwctl station "$dev" connect-hidden "$2"
+            connect "$dev" connect-hidden "$2"
         fi
         joined "$dev"
         ;;
