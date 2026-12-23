@@ -46,12 +46,12 @@ output "*" {
 
 # Special Keys
 set $WOBSOCK $XDG_RUNTIME_DIR/wob.sock
-# wob now runs as a user service tied to sway-session.target, so sway
-# only needs to publish the FIFO path for brightness/volume helpers.
+# wob.socket owns this pipe and wob.service draws the bar, so sway only needs
+# the path. The time limit ends a key press whose pipe nobody reads.
 
-bindsym XF86AudioRaiseVolume exec pamixer -ui 2 && [ -p "$WOBSOCK" ] && pamixer --get-volume > "$WOBSOCK"
-bindsym XF86AudioLowerVolume exec pamixer -ud 2 && [ -p "$WOBSOCK" ] && pamixer --get-volume > "$WOBSOCK"
-bindsym XF86AudioMute exec pamixer --toggle-mute && [ -p "$WOBSOCK" ] && ( pamixer --get-mute && echo "0 muted" > "$WOBSOCK" || pamixer --get-volume > "$WOBSOCK" )
+bindsym XF86AudioRaiseVolume exec pamixer -ui 2 && [ -p "$WOBSOCK" ] && timeout 1 sh -c "pamixer --get-volume > $WOBSOCK"
+bindsym XF86AudioLowerVolume exec pamixer -ud 2 && [ -p "$WOBSOCK" ] && timeout 1 sh -c "pamixer --get-volume > $WOBSOCK"
+bindsym XF86AudioMute exec pamixer --toggle-mute && [ -p "$WOBSOCK" ] && timeout 1 sh -c "pamixer --get-mute && echo 0 muted > $WOBSOCK || pamixer --get-volume > $WOBSOCK"
 bindsym --no-repeat XF86AudioMicMute exec pamixer --default-source --toggle-mute
 
 bindsym XF86MonBrightnessDown exec $HOME/.local/bin/brightness_sync.sh 5%- $WOBSOCK
