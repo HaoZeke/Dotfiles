@@ -17,12 +17,14 @@
 #   rg-lock-fingerprint --once     # one verify attempt against a running swaylock
 set -uo pipefail
 
-poll="${RG_LOCK_FP_POLL:-1}"
+# Each look walks the whole process table. A lock screen is up long before
+# anyone puts a finger on the sensor, so every third second is enough.
+poll="${RG_LOCK_FP_POLL:-3}"
 verify="${RG_LOCK_FP_VERIFY:-fprintd-verify}"
 once=0
 [ "${1:-}" = "--once" ] && once=1
 
-swaylock_pid() { pgrep -u "$(id -u)" -n -x swaylock 2>/dev/null || true; }
+swaylock_pid() { pgrep -u "$EUID" -n -x swaylock 2>/dev/null || true; }
 
 # SIGUSR1 unlocks swaylock, and it also unlocks whatever now owns a recycled
 # pid. Only signal a process whose comm is still swaylock.
@@ -51,7 +53,7 @@ attempt() {
                 logger -t rg-lock-fingerprint -- "unlocked swaylock $one by fingerprint" 2>/dev/null || true
             fi
         done <<EOF
-$(pgrep -u "$(id -u)" -x swaylock 2>/dev/null || true)
+$(pgrep -u "$EUID" -x swaylock 2>/dev/null || true)
 EOF
         return "$signaled"
     fi
