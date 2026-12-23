@@ -127,6 +127,13 @@ USER_CPUSET_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linux_me
 [Service]
 Delegate=cpu cpuset io memory pids
 '
+
+SWAP_ORDER_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linux_memory_tuning.sh.tmpl)
+# btrfs switches on one swap file at a time. Of two started together, one fails
+# with "Device or resource busy" and stays off until the next restart.
+[Unit]
+After=btrfs-\x40swap-swapfile.swap
+'
 {{- end }}
 
 # MemoryLow claims: browser.slice 4G, app.slice (terminals, herdr) 2G and
@@ -244,6 +251,7 @@ swapon --show=NAME | grep -q '^/swap/swapfile$' || sudo swapon -p 10 /swap/swapf
 {{- else }}
 write_if_diff /etc/systemd/zram-generator.conf.d/20-rgx1gen11.conf "$RGX_ZRAM_CONTENT" && ZRAM_CHANGED=1 || true
 write_if_diff /etc/systemd/system/user@.service.d/60-rg-delegate-cpuset.conf "$USER_CPUSET_CONTENT" && OOMD_CHANGED=1 || true
+write_if_diff '/etc/systemd/system/btrfs-\x40swap-swapfile.24G.swap.d/50-rg-one-at-a-time.conf' "$SWAP_ORDER_CONTENT" && OOMD_CHANGED=1 || true
 # Both swap files stay on across restarts, at priorities above zram. The 24 GiB
 # file also takes the hibernation image, so the other one fills first. An active
 # file keeps the priority it has until the next restart.
