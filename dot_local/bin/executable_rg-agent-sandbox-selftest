@@ -122,21 +122,28 @@ fi
 # Network isolation. This helper serves and asks on both sides.
 cat >"$work/net.py" <<'PY'
 """free N                          N ports that are free, outside the ephemeral range
-serve SECONDS KIND,ADDRESS,PORT...  answer "E" and what came, by tcp or udp
+serve SECONDS KIND,ADDRESS,PORT...  answer "E" and what came, by tcp or udp; "end" is tcp and
+                                    answers when the other side has ended, "late" after 16 seconds
 ask SECONDS KIND,ADDRESS,PORT...    say what answers; keep asking what does not until then
+crowd NUMBER ADDRESS PORT           hold so many connections at once, or as many as can be
 names ADDRESS                       a name server that knows one address for every name
 interfaces                          the network interfaces there are"""
 import random, socket, struct, sys, threading, time
 
 KINDS = {"tcp": socket.SOCK_STREAM, "udp": socket.SOCK_DGRAM}
+STREAMS = {"end": socket.SOCK_STREAM, "late": socket.SOCK_STREAM}
+
+
+def made(kind):
+    return socket.socket(socket.AF_INET, (KINDS | STREAMS)[kind])
 
 
 def bound(kind, address, port):
-    s = socket.socket(socket.AF_INET, KINDS[kind])
+    s = made(kind)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.bind((address, port))
-    if kind == "tcp":
-        s.listen(16)
+    if kind != "udp":
+        s.listen(128)
     return s
 
 
@@ -149,6 +156,10 @@ def answer(s, kind, reply, framed=False):
         c, _ = s.accept()
         try:
             data = c.recv(4096)
+            if kind == "end":
+                data += b"".join(iter(lambda: c.recv(4096), b""))
+            if kind in STREAMS:
+                time.sleep({"end": 0.5, "late": 16}[kind])
             out = reply(data[2:] if framed else data)
             c.sendall(struct.pack("!H", len(out)) + out if framed else out)
         except OSError:
@@ -174,11 +185,13 @@ def lookup(kind, address):
 
 
 def reached(kind, address, port):
-    s = socket.socket(socket.AF_INET, KINDS[kind])
-    s.settimeout(1)
+    s = made(kind)
+    s.settimeout(20 if kind in STREAMS else 1)
     try:
         s.connect((address, port))
         s.sendall(b"ping")
+        if kind == "end":
+            s.shutdown(socket.SHUT_WR)
         return s.recv(10) == b"Eping"
     except OSError:
         return False
@@ -217,6 +230,15 @@ elif what == "ask":
         while not (ok := reached(*spec)) and time.monotonic() < until:
             time.sleep(0.2)
         print(word.split(",", 2)[0], word.rsplit(",", 1)[1], "open" if ok else "closed")
+elif what == "crowd":
+    crowd = []
+    try:
+        while len(crowd) < int(rest[0]):
+            crowd.append(socket.create_connection((rest[1], int(rest[2])), timeout=1))
+    except OSError:
+        pass
+    time.sleep(1)
+    print("crowd of", len(crowd))
 elif what == "names":
     for kind in KINDS:
         s = bound(kind, rest[0], 53)
@@ -240,14 +262,20 @@ said() {
     done
     pass "$label"
 }
-read -r door_test host_udp host_tcp in_tcp in_udp <<<"$(net free 5)"
-net serve 600 "tcp,127.0.0.1,$door_test" "udp,127.0.0.1,$host_udp" "tcp,127.0.0.1,$host_tcp" >"$work/serve.out" &
+read -r door_test host_udp host_tcp in_tcp in_udp door_end door_late <<<"$(net free 7)"
+net serve 600 "tcp,127.0.0.1,$door_test" "udp,127.0.0.1,$host_udp" "tcp,127.0.0.1,$host_tcp" \
+    "end,127.0.0.1,$door_end" "late,127.0.0.1,$door_late" >"$work/serve.out" &
 serve_pid=$!
 trap 'kill "$serve_pid" 2>/dev/null || true; rm -rf -- "$work" ${git_home:+"$git_home"}' EXIT
 for _ in $(seq 50); do [ -s "$work/serve.out" ] && break; sleep 0.1; done
 said "the services of the host answer on the host" \
     "$(net ask 2 "tcp,127.0.0.1,$door_test" "udp,127.0.0.1,$host_udp" "tcp,127.0.0.1,$host_tcp")" \
     "tcp $door_test open" "udp $host_udp open" "tcp $host_tcp open"
+
+# Through the door an answer may take longer than connecting may. This check
+# takes as long as that, so it runs beside the others and is read further down.
+RG_AGENT_SANDBOX_DOOR_PORT="$door_late" sbx_run --net door -- python3 -I "$work/net.py" ask 1 "late,127.0.0.1,$door_late" >"$work/late.out" 2>&1 &
+late_pid=$!
 
 netprobe='
 import socket
@@ -343,6 +371,15 @@ case "$out" in *"door Eping"*) pass "door: loopback port reaches the host door" 
 case "$out" in *"direct closed"*) pass "door: no other route" ;; *) bad "door: direct route ($out)" ;; esac
 leftover="$( (ls -d "$work"/rg-agent-sandbox-door.* 2>/dev/null || true) | wc -l)"
 [ "$leftover" -eq 0 ] && pass "door: bridge directory removed" || bad "door: $leftover bridge directories left"
+said "door: who has sent everything still gets the answer" \
+    "$(RG_AGENT_SANDBOX_DOOR_PORT="$door_end" sbx_run --net door -- python3 -I "$work/net.py" ask 1 "end,127.0.0.1,$door_end" 2>&1 || true)" \
+    "end $door_end open"
+said "door: it goes on after more connections than it can hold" \
+    "$(ulimit -n 64; RG_AGENT_SANDBOX_DOOR_PORT="$door_test" sbx_run --net door -- sh -c '
+        python3 -I "$1/net.py" crowd 60 127.0.0.1 "$2"; python3 -I "$1/net.py" ask 5 "tcp,127.0.0.1,$2"' sh "$work" "$door_test" 2>&1 || true)" \
+    "tcp $door_test open"
+wait "$late_pid" || true
+said "door: a late answer arrives" "$(cat "$work/late.out")" "late $door_late open"
 
 # A caller without a proxy is given the door; a proxy of the caller stays.
 no_proxy=(env -u HTTPS_PROXY -u HTTP_PROXY -u ALL_PROXY -u NO_PROXY -u https_proxy -u http_proxy -u all_proxy -u no_proxy

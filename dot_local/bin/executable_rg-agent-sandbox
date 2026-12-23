@@ -742,19 +742,16 @@ if [ "$net_mode" = "door" ]; then
     # side is stopped and removed when it exits.
     bridge="$(mktemp -d "${TMPDIR:-/tmp}/rg-agent-sandbox-door.XXXXXX")"
     cat >"$bridge/pump.py" <<'PY'
-import os, socket, sys, threading
+import resource, socket, sys, threading, time
 
 
 def pump(a, b):
+    """Carry what a sends to b, and then that it has ended: b may still answer."""
     try:
-        while True:
-            d = a.recv(65536)
-            if not d:
-                break
-            b.sendall(d)
+        while data := a.recv(65536):
+            b.sendall(data)
+        b.shutdown(socket.SHUT_WR)
     except OSError:
-        pass
-    finally:
         for s in (a, b):
             try:
                 s.shutdown(socket.SHUT_RDWR)
@@ -763,25 +760,38 @@ def pump(a, b):
 
 
 def serve(listener, connect, ready=None):
+    most = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+    resource.setrlimit(resource.RLIMIT_NOFILE, (most, most))
     listener.listen(64)
     if ready:
         open(ready, "w").close()
     while True:
-        c, _ = listener.accept()
+        try:
+            c, _ = listener.accept()
+        except OSError:
+            # Every descriptor is in use; the end of a connection frees one.
+            time.sleep(0.1)
+            continue
         try:
             u = connect()
         except OSError:
             c.close()
             continue
-        threading.Thread(target=pump, args=(c, u), daemon=True).start()
-        threading.Thread(target=pump, args=(u, c), daemon=True).start()
+        for ends in ((c, u), (u, c)):
+            threading.Thread(target=pump, args=ends, daemon=True).start()
 
 
 mode, sock_path, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
 if mode == "host":
     l = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     l.bind(sock_path)
-    serve(l, lambda: socket.create_connection(("127.0.0.1", port), timeout=15))
+
+    def to_door():
+        u = socket.create_connection(("127.0.0.1", port), timeout=15)
+        # The limit is for the connecting only: an answer may take its time.
+        u.settimeout(None)
+        return u
+    serve(l, to_door)
 else:
     l = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     l.bind(("127.0.0.1", port))
