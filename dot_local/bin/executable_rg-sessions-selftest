@@ -1,0 +1,325 @@
+#!/usr/bin/env bash
+# Managed by dotfiles (dot_local/bin/executable_rg-sessions-selftest).
+#
+# Runs rg-sessions against a made-up /proc, /sys and window manager. No real
+# window is read or closed.
+
+set -euo pipefail
+
+here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+tool="${1:-}"
+if [ -z "$tool" ]; then
+    tool="$here/rg-sessions"
+    [ -f "$tool" ] || tool="$here/executable_rg-sessions"
+fi
+[ -f "$tool" ] || { printf 'FAIL: missing %s\n' "$tool" >&2; exit 1; }
+
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/rg-sessions-selftest.XXXXXX")"
+trap 'rtrash put -rf -- "$tmp"' EXIT
+export RG_SESSIONS_ROOT="$tmp/root" HERDR_PANE_ID=
+
+uv run --offline --no-project python - "$tool" "$tmp" <<'PY'
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+source, tmp = sys.argv[1], Path(sys.argv[2])
+loader = importlib.machinery.SourceFileLoader("rg_sessions", source)
+spec = importlib.util.spec_from_loader("rg_sessions", loader)
+tool = importlib.util.module_from_spec(spec)
+sys.modules["rg_sessions"] = tool
+loader.exec_module(tool)
+clock = [0.0]
+tool.time.monotonic = lambda: clock[0]
+tool.time.sleep = lambda seconds: clock.__setitem__(0, clock[0] + max(seconds, 0.01))
+root = tmp / "root"
+settings = tool.SETTINGS = tmp / "pager.toml"
+settings.write_text("")
+
+checks = 0
+
+
+def same(got, want, what):
+    global checks
+    checks += 1
+    if got != want:
+        sys.exit(f"FAIL: {what}\n  got  {got!r}\n  want {want!r}")
+
+
+def write(path, text):
+    path = root / path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+def screen(typed="", above=("",), footer="Shift+Tab:mode  │  Ctrl+.:shortcuts", edge="Model · always-approve"):
+    line = "─" * 30
+    return "\n".join(
+        [
+            "  some text of the conversation",
+            *above,
+            f"  ╭{line}╮",
+            f"  │ ❯ {typed}        │",
+            f"  ╰{line} {edge} ─╯",
+            "",
+            f"  {footer}   [unified]",
+        ]
+    )
+
+
+# What a screen says.
+same(tool.on_screen(screen()), "", "an empty box and no helpers: at rest")
+same(tool.on_screen(screen(typed="half a thought")), "something is typed in its input box", "typed text")
+same(tool.on_screen(screen(edge="Stashed · Model")), "a draft is stashed in it", "a stashed draft")
+busy_foot = "Shift+Tab:mode  │  Ctrl+c:cancel  │  Ctrl+.:shortcuts"
+same(tool.on_screen(screen(footer=busy_foot)), "a turn is running", "a running turn")
+loading = screen(above=("", "   ⠋ Resuming session…", ""))
+same(tool.on_screen(loading), "it is still loading", "a window that still loads")
+goal_foot = "Shift+Tab:mode  │  /goal pause:pause goal  │  Ctrl+.:shortcuts"
+same(tool.on_screen(screen(footer=goal_foot)), "a goal is running", "a running goal")
+running = ("", "   ▾ Subagents 2", "   ⁙ Subagent one    Model 24m", "   ◆ Subagent two · completed   Model 9m", "")
+same(tool.on_screen(screen(above=running)), "subagents are running", "a helper is running")
+watching = ("", "   ▾ Watchers 1", "   ⁙ Poll job finished     14m12s", "")
+same(tool.on_screen(screen(above=watching)), "watchers are running", "a watcher is running")
+finished = ("", "   ▾ Subagents 1", "   ◆ Subagent two · completed   Model 9m", "", "   text")
+same(tool.on_screen(screen(above=finished)), "", "finished helpers do not count")
+hidden = ("", "   ▾ Subagents 56", "   ◆ Subagent two · completed   Model 9m", "     ▾ show 50 more", "")
+same(tool.on_screen(screen(above=hidden)), "subagents are running", "hidden rows may still run")
+
+
+def beside_list(text):
+    """The same screen with the list of sessions at its left."""
+    rows = ["  ◇ another session   18m  │", "  : Subagents 3        2d  │", "               Show More   │"]
+    return "\n".join(rows[i % 3] + line for i, line in enumerate(text.splitlines()))
+
+
+for text in (screen(), screen(typed="x"), screen(above=running), screen(footer=busy_foot), screen(above=finished)):
+    same(tool.on_screen(beside_list(text)), tool.on_screen(text), "a list of sessions at the left changes nothing")
+same(tool.on_screen("$ ls\nfile\n"), "its input box is not on the screen", "a shell instead of a window")
+same(tool.on_screen(""), "its input box is not on the screen", "an empty screen")
+
+
+# Room for one more session.
+def memory(some, free_gib):
+    write(
+        "proc/pressure/memory",
+        f"some avg10=99.00 avg60={some:.2f} avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n",
+    )
+    write("proc/meminfo", f"MemTotal: 32000000 kB\nMemAvailable:   {int(free_gib * 1024 * 1024)} kB\n")
+
+
+for some, free, fits in ((0.0, 12, True), (4.9, 4, True), (5.0, 12, False), (0.0, 3.9, False)):
+    memory(some, free)
+    same(tool.room()[0], fits, f"room at {some} % waiting and {free} G free")
+
+
+# A made-up window manager.
+class Panes:
+    def __init__(self):
+        self.panes, self.calls, self.presses, self.notice = {}, [], {}, set()
+        self.next_pid = 5000
+
+    def process(self, pane, session, opened):
+        pid = self.next_pid
+        self.next_pid += 10
+        group = f"user.slice/agent.slice/agent-grok-{pid}.scope"
+        write(f"proc/{pid}/comm", "grok.real\n")
+        write(f"proc/{pid}/cgroup", f"0::/{group}\n")
+        write(f"proc/{pid}/stat", f"{pid} (gr ok) S " + " ".join(["0"] * 18) + f" {opened * 100} 0\n")
+        write(f"proc/{pid}/fd/0", "")
+        write(f"proc/{pid + 1}/comm", "node\n")
+        write(f"proc/{pid + 1}/cmdline", "node\0--flag\0/x/agent-host.cjs\0")
+        write(f"proc/{pid + 2}/comm", "sh\n")
+        write(f"proc/{pid + 2}/cmdline", "/bin/sh\0-c\0agent-host-supervisor\0")
+        write(f"proc/{pid + 2}/status", f"Name:\tsh\nPPid:\t{pid + 1}\n")
+        for name, text in (
+            ("memory.current", str(2 << 30)),
+            ("memory.swap.current", str(1 << 30)),
+            ("cpu.stat", "usage_usec 1000\n"),
+            ("cgroup.procs", f"{pid}\n{pid + 1}\n{pid + 2}\n"),
+        ):
+            write(f"sys/fs/cgroup/{group}/{name}", text)
+        self.panes[pane].update(pid=pid, front=pid, session=session, group=group)
+
+    def add(self, pane, session, state="idle", text=None, program="grok", focused=False, opened=100):
+        self.panes[pane] = {
+            "state": state,
+            "screen": text or screen(),
+            "program": program,
+            "focused": focused,
+            "shell": 100 + len(self.panes),
+        }
+        self.process(pane, session, opened)
+
+    def command(self, pane):
+        """The session of this pane starts a shell command."""
+        entry = self.panes[pane]
+        write(f"proc/{entry['pid'] + 3}/comm", "bash\n")
+        write(f"proc/{entry['pid'] + 3}/status", f"Name:\tbash\nPPid:\t{entry['pid'] + 1}\n")
+        with (root / f"sys/fs/cgroup/{entry['group']}/cgroup.procs").open("a") as members:
+            members.write(f"{entry['pid'] + 3}\n")
+
+    def __call__(self, *args):
+        self.calls.append(args)
+        if args[:2] == ("pane", "list"):
+            listed = [
+                {
+                    "pane_id": pane,
+                    "agent": entry["program"],
+                    "agent_status": entry["state"],
+                    "agent_session": {"value": entry["session"]},
+                    "terminal_title_stripped": f"title of {pane}",
+                    "cwd": "/home/me/project",
+                    "focused": entry["focused"],
+                }
+                for pane, entry in self.panes.items()
+                if entry["front"] != entry["shell"]
+            ]
+            return json.dumps({"result": {"panes": [*listed, {"pane_id": "s:1", "agent": None}]}})
+        if args[1] == "process-info":
+            entry = self.panes[args[3]]
+            info = {"shell_pid": entry["shell"], "foreground_processes": [{"pid": entry["front"]}]}
+            return json.dumps({"result": {"process_info": info}})
+        entry = self.panes[args[2]]
+        if args[1] == "read" and entry.get("loading", 0) > 0:
+            entry["loading"] -= 1
+            return loading
+        if args[1] == "read":
+            stops = "1 workflow still running; quitting stops it. Press Ctrl+q to quit."
+            return entry["screen"] + (stops if args[2] in self.notice and self.presses.get(args[2]) else "")
+        if args[1] == "send-keys":
+            same(args[3:], ("ctrl+q",), "only the quit key is ever pressed")
+            self.presses[args[2]] = self.presses.get(args[2], 0) + 1
+            if self.presses[args[2]] == 2 and not entry.get("deaf"):
+                (root / f"proc/{entry['pid']}/comm").unlink()
+                entry["front"] = entry["shell"]
+            return ""
+        if args[1] == "run":
+            same(entry["front"], entry["shell"], "a command goes only to a shell")
+            same(args[3], f"grok --resume {entry['session']}", "the same conversation is opened")
+            self.process(args[2], entry["session"], 900)
+            entry["loading"] = 3
+            return ""
+        raise AssertionError(args)
+
+    def opened(self):
+        return [call[2] for call in self.calls if call[1] == "run"]
+
+
+write("proc/uptime", "1000.00 0.00\n")
+now = tool.time.time()
+os.utime(settings, (now - 500, now - 500))  # the settings changed 500 s after boot
+memory(9.0, 12)
+
+
+def run(panes, *arguments, answer="y", terminal=True):
+    tool.herdr = panes
+    sys.argv = ["rg-sessions", *arguments]
+    sys.stdin = type("Input", (io.StringIO,), {"isatty": lambda self: terminal})(answer + "\n")
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        try:
+            code = tool.main()
+        except SystemExit as stop:
+            code = stop.code
+    return code, out.getvalue()
+
+
+def everyone():
+    panes = Panes()
+    panes.add("a:1", "one")
+    panes.add("a:2", "two", state="working")
+    panes.add("a:3", "three", text=screen(typed="draft"))
+    panes.add("a:4", "four", opened=900)
+    panes.add("a:5", "five", program="other")
+    panes.add("a:6", "six", focused=True)
+    panes.add("a:7", "seven", state="done")
+    panes.command("a:7")
+    return panes
+
+
+code, text = run(everyone(), "list")
+same(code, 0, "the list succeeds")
+same("7 windows: 14.0 G in RAM, 7.0 G in swap" in text, True, "the list adds up")
+same("* 5 older than the settings" in text, True, "windows older than their settings are counted")
+code, text = run(everyone(), "list", "--json")
+listed = {window["pane"]: window for window in json.loads(text)}
+same((listed["a:1"]["age"], listed["a:4"]["age"]), (900.0, 100.0), "the age counts from the start of the process")
+same((listed["a:1"]["outdated"], listed["a:4"]["outdated"]), (True, False), "only the older one is outdated")
+
+panes = everyone()
+code, text = run(panes, "refresh", "--all", "--dry-run")
+same((code, panes.opened(), panes.presses), (0, [], {}), "a dry run touches nothing")
+same("a:4" in text, False, "a window with the current settings is left out")
+same("you are in this window" in text, True, "the window in use is named as such")
+
+panes = everyone()
+code, text = run(panes, "refresh", "--all")
+same(panes.opened(), ["a:1"], "only the window at rest is reopened")
+same(code, 1, "windows that had to stay open are reported by the exit status")
+for reason in ("a turn is running", "something is typed", "a command of it is running", "you are in this window"):
+    same(reason in text, True, f"the reason is given: {reason}")
+
+panes = everyone()
+same(run(panes, "refresh", "--all", answer="n")[0], 1, "no means no")
+same((panes.opened(), panes.presses), ([], {}), "nothing is pressed after a no")
+panes = everyone()
+code, text = run(panes, "refresh", "--all", terminal=False)
+same("it asks first" in str(code), True, "without a terminal it refuses")
+same((panes.opened(), panes.presses), ([], {}), "nothing is pressed without a terminal")
+
+panes = everyone()
+same(run(panes, "refresh", "a:6")[0], 0, "a window named by hand may be the one in use")
+same(panes.opened(), ["a:6"], "exactly the named window is reopened")
+same("only Grok Build" in str(run(everyone(), "refresh", "a:5")[0]), True, "other programs are refused")
+same("not a session window" in str(run(everyone(), "refresh", "z:9")[0]), True, "an unknown pane is refused")
+same("or --all" in str(run(everyone(), "refresh")[0]), True, "no target is an error")
+os.environ["HERDR_PANE_ID"] = "a:1"
+same(run(everyone(), "refresh", "a:1"), (0, "No window needs it.\n"), "a session never closes its own window")
+os.environ["HERDR_PANE_ID"] = ""
+
+panes = everyone()
+panes.notice.add("a:1")
+code, text = run(panes, "refresh", "a:1")
+same((code, panes.opened(), panes.presses["a:1"]), (1, [], 1), "a warning after the first press ends it there")
+same("would stop work" in text, True, "and says why")
+panes = everyone()
+panes.panes["a:1"]["deaf"] = True
+code, text = run(panes, "refresh", "a:1")
+same((code, panes.opened()), (1, []), "a window that does not close stays as it is")
+
+
+# A window changes its state while the tool looks on.
+class Changing(Panes):
+    def __init__(self, look, state):
+        super().__init__()
+        self.looks, self.change = 0, (look, state)
+
+    def __call__(self, *args):
+        if args[:2] == ("pane", "list"):
+            self.looks += 1
+            if self.looks == self.change[0]:
+                self.panes["b:2"]["state"] = self.change[1]
+        return super().__call__(*args)
+
+
+panes = Changing(3, "working")
+panes.add("b:2", "two")
+run(panes, "refresh", "--all")
+same((panes.opened(), panes.presses), ([], {}), "a short pause between two turns is not rest")
+
+panes = Changing(8, "idle")
+panes.add("b:1", "one")
+panes.add("b:2", "two", state="working")
+code, text = run(panes, "refresh", "--all", "--when-idle")
+same((code, panes.opened()), (0, ["b:1", "b:2"]), "with patience every window is reopened, each once")
+same([panes.panes[pane]["loading"] for pane in panes.panes], [0, 0], "reopened means loaded")
+
+print(f"rg-sessions selftest OK ({checks} checks)")
+PY

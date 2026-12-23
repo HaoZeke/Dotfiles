@@ -1,0 +1,469 @@
+#!/usr/bin/env python3
+"""What each chat window costs, whether one more fits, and reopening windows at rest.
+
+Managed by dotfiles (dot_local/bin/executable_rg-sessions).
+
+  rg-sessions [list] [--json]   every window: memory, swap, processor, last key press
+  rg-sessions room [--notify]   may one more session start here? exit 0 yes, 1 no
+  rg-sessions refresh PANE...   reopen these windows in place, same conversation
+  rg-sessions refresh --all     the same for every window older than its settings
+      --when-idle               wait for busy windows, take each one when it rests
+      --dry-run                 only say what would happen
+
+A window reads its settings when it starts. A reopened one redraws less often,
+starts fewer helper processes and begins with a small heap. Only a window at
+rest is closed: no turn, no helper and no command of its own is running, and
+nothing is typed. The command asks once in the terminal before it begins.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+ROOT = Path(os.environ.get("RG_SESSIONS_ROOT", "/"))
+SETTINGS = Path.home() / ".grok/pager.toml"
+GIB = 1 << 30
+
+# One more session fits while programs seldom wait for memory and the largest
+# usual session, helpers included, still finds free memory.
+STALLED_MAX = 5.0
+FREE_MIN = 4 * GIB
+
+RESTING = ("idle", "done")
+# A heading such as "Subagents 4" above the input box; its rows follow.
+HELPERS = re.compile(r"[▾▸] ([A-Z][a-z]+) \d+$")
+# The notice after the first quit key when work would be lost.
+WOULD_STOP = re.compile(r"quitting (may )?stops? ")
+
+
+class HerdrError(Exception):
+    """The window manager gave no usable answer."""
+
+
+@dataclass
+class Window:
+    pane: str
+    program: str
+    state: str
+    session: str
+    folder: str
+    title: str
+    focused: bool
+    pid: int = 0
+    shell: int = 0
+    group: str = ""
+    ram: int = 0
+    swap: int = 0
+    cpu: float = 0.0
+    key_age: float = 0.0
+    age: float = 0.0
+    outdated: bool = False
+
+
+def herdr(*args: str) -> str:
+    try:
+        done = subprocess.run(["herdr", *args], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise HerdrError(f"herdr {args[0]} {args[1]}: {error}") from error
+    if done.returncode:
+        raise HerdrError((done.stderr or done.stdout).strip())
+    return done.stdout
+
+
+def api(*args: str) -> dict:
+    return json.loads(herdr(*args))["result"]
+
+
+def proc(pid: int | str, name: str) -> str:
+    """A file of a process, or an empty string once the process is gone."""
+    try:
+        return (ROOT / "proc" / str(pid) / name).read_text(errors="replace")
+    except OSError:
+        return ""
+
+
+def running_for(pid: int) -> float:
+    """Seconds since a process started."""
+    started = int(proc(pid, "stat").rpartition(") ")[2].split()[19]) / os.sysconf("SC_CLK_TCK")
+    return float((ROOT / "proc/uptime").read_text().split()[0]) - started
+
+
+def group_file(window: Window, name: str) -> str:
+    try:
+        return (ROOT / "sys/fs/cgroup" / window.group / name).read_text()
+    except OSError:
+        return ""
+
+
+# --- room ---------------------------------------------------------------------
+
+
+def stalled() -> float:
+    """Percent of the last minute in which at least one program waited for memory."""
+    text = (ROOT / "proc/pressure/memory").read_text()
+    return float(re.search(r"^some .*avg60=([\d.]+)", text, re.M)[1])
+
+
+def free_memory() -> int:
+    text = (ROOT / "proc/meminfo").read_text()
+    return int(re.search(r"^MemAvailable:\s+(\d+) kB", text, re.M)[1]) * 1024
+
+
+def room() -> tuple[bool, str]:
+    waited, free = stalled(), free_memory()
+    fits = waited < STALLED_MAX and free >= FREE_MIN
+    return fits, (
+        f"programs waited for memory in {waited:.1f} % of the last minute (limit {STALLED_MAX:.0f}), "
+        f"{size(free)} free (one session needs up to {size(FREE_MIN)})"
+    )
+
+
+def cmd_room(args: argparse.Namespace) -> int:
+    fits, figures = room()
+    print(f"{'yes' if fits else 'no'}: {figures}")
+    if not fits:
+        advice = "Start it in the cloud instead: & in an empty prompt, or close a window (rg-sessions)."
+        print(advice)
+        if args.notify and shutil.which("notify-send"):
+            replace = "string:x-canonical-private-synchronous:rg-sessions"
+            subprocess.run(
+                ["notify-send", "-h", replace, "No room for another session", f"{figures}.\n{advice}"],
+                check=False,
+                timeout=5,
+            )
+    return 0 if fits else 1
+
+
+# --- list ---------------------------------------------------------------------
+
+
+def size(amount: float) -> str:
+    return f"{amount / GIB:.1f} G"
+
+
+def span(seconds: float) -> str:
+    for unit, length in (("d", 86400), ("h", 3600), ("m", 60)):
+        if seconds >= length:
+            return f"{seconds / length:.0f} {unit}"
+    return f"{seconds:.0f} s"
+
+
+def locate(window: Window) -> None:
+    """Fill in the processes and the control group behind a window."""
+    info = api("pane", "process-info", "--pane", window.pane)["process_info"]
+    window.shell = info["shell_pid"]
+    front = info["foreground_processes"]
+    window.pid = front[0]["pid"] if front else 0
+    group = proc(window.pid, "cgroup").strip().rpartition("::/")[2]
+    window.group = group if Path(group).name.startswith("agent-") else ""
+
+
+def windows() -> list[Window]:
+    found = []
+    for pane in api("pane", "list")["panes"]:
+        if pane.get("agent"):
+            found.append(
+                Window(
+                    pane=pane["pane_id"],
+                    program=pane["agent"],
+                    state=pane.get("agent_status") or "unknown",
+                    session=(pane.get("agent_session") or {}).get("value") or "",
+                    folder=pane.get("cwd") or "",
+                    title=pane.get("terminal_title_stripped") or "",
+                    focused=bool(pane.get("focused")),
+                )
+            )
+    return found
+
+
+def spent(window: Window) -> int:
+    """Processor time of the whole session so far, in microseconds."""
+    return int((re.search(r"usage_usec (\d+)", group_file(window, "cpu.stat")) or (0, 0))[1])
+
+
+def measure(found: list[Window], pause: float = 1.0) -> None:
+    now = time.time()
+    settings = SETTINGS.stat().st_mtime if SETTINGS.exists() else 0.0
+    for window in found:
+        locate(window)
+        window.ram = int(group_file(window, "memory.current") or 0)
+        window.swap = int(group_file(window, "memory.swap.current") or 0)
+        try:
+            window.age = running_for(window.pid)
+            # A terminal notes when a program last read a key from it.
+            window.key_age = now - (ROOT / f"proc/{window.pid}/fd/0").stat().st_atime
+        except (OSError, IndexError):
+            continue
+        window.outdated = window.program == "grok" and now - window.age < settings
+    before = [spent(window) for window in found]
+    start = time.monotonic()
+    time.sleep(pause)
+    passed = max(1.0, (time.monotonic() - start) * 1e6)
+    for window, earlier in zip(found, before):
+        window.cpu = max(0.0, (spent(window) - earlier) / passed * 100)
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    found = windows()
+    measure(found)
+    found.sort(key=lambda window: window.ram + window.swap, reverse=True)
+    if args.json:
+        print(json.dumps([asdict(window) for window in found], indent=1))
+        return 0
+    wide = max(20, shutil.get_terminal_size((120, 40)).columns - 72)
+    print("PANE    PROGRAM  STATE       RAM    SWAP    CPU  LAST KEY  OPENED  FOLDER AND TITLE")
+    for w in found:
+        name = f"{Path(w.folder).name} | {w.title}"[:wide]
+        print(
+            f"{w.pane:7} {w.program:8} {w.state:8} {size(w.ram):>6} {size(w.swap):>7} {w.cpu:4.0f} %"
+            f" {span(w.key_age):>9} {span(w.age):>6}{'*' if w.outdated else ' '} {name}"
+        )
+    ram, swap, cpu = (sum(getattr(w, name) for w in found) for name in ("ram", "swap", "cpu"))
+    whole = (os.cpu_count() or 1) * 100
+    print(
+        f"\n{len(found)} windows: {size(ram)} in RAM, {size(swap)} in swap,"
+        f" {cpu:.0f} % of {whole} % processor"
+    )
+    fits, figures = room()
+    print(f"Room for another session: {'yes' if fits else 'no'}, {figures}")
+    old = sum(w.outdated for w in found)
+    if old:
+        print(f"* {old} older than the settings. To reopen them: rg-sessions refresh --all --when-idle")
+    return 0
+
+
+# --- refresh ------------------------------------------------------------------
+
+
+def on_screen(text: str) -> str:
+    """What on the screen speaks against closing the window, or nothing."""
+    lines = text.splitlines()
+    # A session list may stand at the left, up to the first upright line.
+    if max((line.find("╰") for line in lines), default=-1) > 4:
+        lines = [line.partition("│")[2] for line in lines]
+    lines = [line.strip() for line in lines]
+    bottom = max((i for i, line in enumerate(lines) if line.startswith("╰")), default=0)
+    top = max((i for i, line in enumerate(lines[:bottom]) if line.startswith("╭")), default=-1)
+    if top < 0:
+        return "its input box is not on the screen"
+    if "".join(line.strip("│ ") for line in lines[top + 1 : bottom]).removeprefix("❯"):
+        return "something is typed in its input box"
+    if "tashed" in lines[top] + lines[bottom]:
+        return "a draft is stashed in it"
+    footer = " ".join(lines[bottom + 1 :])
+    if ":cancel" in footer:
+        return "a turn is running"
+    if "/goal" in footer:
+        return "a goal is running"
+    if any("Resuming session" in line for line in lines[max(0, top - 3) : top]):
+        return "it is still loading"
+    for i, line in enumerate(lines[:top]):
+        heading = HELPERS.match(line)
+        if heading:
+            rows = lines[i + 1 : top]
+            rows = rows[: rows.index("")] if "" in rows else rows
+            if not all("completed" in row for row in rows):
+                return f"{heading[1].lower()} are running"
+    return ""
+
+
+def own_command(window: Window) -> str:
+    """A command that the session started and that still runs, or nothing."""
+    if not window.group:
+        return "it has no control group of its own yet"
+    members = group_file(window, "cgroup.procs").split()
+    hosts = {
+        pid
+        for pid in members
+        if "agent-host" in proc(pid, "cmdline") and not proc(pid, "cmdline").startswith("/bin/sh")
+    }
+    for pid in members:
+        parent = re.search(r"^PPid:\s+(\d+)", proc(pid, "status"), re.M)
+        if parent and parent[1] in hosts and proc(pid, "comm").strip() in ("bash", "zsh"):
+            return "a command of it is running"
+    return ""
+
+
+def busy(window: Window) -> str:
+    """Why the window has to stay open for now, or nothing."""
+    if window.state not in RESTING:
+        return "a turn is running" if window.state == "working" else f"its state is {window.state}"
+    screen = herdr("pane", "read", window.pane, "--source", "visible")
+    return on_screen(screen) or own_command(window)
+
+
+def wait(condition, seconds: float, step: float = 0.5) -> bool:
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if condition():
+            return True
+        time.sleep(step)
+    return condition()
+
+
+def reopen(window: Window) -> tuple[bool, str]:
+    """Close one window with its own quit key and open the conversation again."""
+    again = f"grok --resume {window.session}"
+    for _ in range(3):
+        herdr("pane", "send-keys", window.pane, "ctrl+q")
+        if WOULD_STOP.search(herdr("pane", "read", window.pane, "--source", "visible")):
+            return False, "left open: quitting would stop work that still runs"
+        herdr("pane", "send-keys", window.pane, "ctrl+q")
+        if wait(lambda: not proc(window.pid, "comm"), 8):
+            break
+    else:
+        return False, "left open: it did not react to the quit key"
+
+    def shell_is_back() -> bool:
+        info = api("pane", "process-info", "--pane", window.pane)["process_info"]
+        return [process["pid"] for process in info["foreground_processes"]] == [window.shell]
+
+    if not wait(shell_is_back, 15):
+        return False, f"closed, but its shell did not come back. Type there: {again}"
+    herdr("pane", "run", window.pane, again)
+
+    def resting() -> bool:
+        fresh = next((other for other in windows() if other.pane == window.pane), None)
+        if not fresh or fresh.session != window.session or fresh.state not in RESTING:
+            return False
+        return not on_screen(herdr("pane", "read", window.pane, "--source", "visible"))
+
+    if not wait(resting, 180, 2):
+        return False, f"reopened, but it does not rest yet. Look at it, or type there: {again}"
+    return True, "reopened"
+
+
+def reopen_undisturbed(window: Window) -> tuple[bool, str]:
+    """Ctrl+C must not leave a window closed: hold it back until this one is open again."""
+    before = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        return reopen(window)
+    except HerdrError as error:
+        return False, f"{error}. If the pane shows a shell, type there: grok --resume {window.session}"
+    finally:
+        signal.signal(signal.SIGINT, before)
+
+
+def choose(found: list[Window], args: argparse.Namespace) -> list[Window]:
+    known = {window.pane: window for window in found}
+    for pane in args.panes:
+        if pane not in known:
+            sys.exit(f"rg-sessions: {pane} is not a session window (see: rg-sessions)")
+        if known[pane].program != "grok" or not known[pane].session:
+            sys.exit(f"rg-sessions: only Grok Build windows can be reopened, {pane} is {known[pane].program}")
+    here = os.environ.get("HERDR_PANE_ID")
+    chosen = [known[pane] for pane in args.panes] or [w for w in found if w.outdated and w.session]
+    return [window for window in chosen if window.pane != here]
+
+
+def verdict(window: Window, named: bool) -> str:
+    if window.focused and not named:
+        return "you are in this window"
+    return busy(window)
+
+
+def cmd_refresh(args: argparse.Namespace) -> int:
+    if bool(args.panes) == args.all:
+        sys.exit("rg-sessions: name the windows to reopen, or --all")
+    found = windows()
+    measure(found, 0)
+    waiting = {window.pane: window for window in choose(found, args)}
+    if not waiting:
+        print("No window needs it.")
+        return 0
+    named = bool(args.panes)
+    print("Reopen in place, with the same conversation:")
+    for window in waiting.values():
+        why = verdict(window, named)
+        when = "now" if not why else f"later, {why}" if args.when_idle else f"not now, {why}"
+        print(f"  {window.pane:7} {window.title[:60]:60} {when}")
+    if args.dry_run:
+        return 0
+    if not sys.stdin.isatty():
+        sys.exit("rg-sessions: this closes windows, so it asks first. Run it in a terminal.")
+    if input("Go on? [y/N] ").strip().lower() not in ("y", "yes"):
+        return 1
+    return refresh(waiting, named, args.when_idle)
+
+
+def refresh(waiting: dict[str, Window], named: bool, patient: bool, pause: float = 3.0) -> int:
+    """Reopen every window of `waiting` that is at rest in two looks in a row."""
+    failed = 0
+    rested: set[str] = set()
+    looks = 0
+    while waiting:
+        looks += 1
+        current = {window.pane: window for window in windows()}
+        for pane, old in list(waiting.items()):
+            window = current.get(pane)
+            if window is None or window.session != old.session:
+                print(f"{pane}: closed or replaced by hand, skipped")
+                del waiting[pane]
+                continue
+            window.pid, window.shell, window.group = old.pid, old.shell, old.group
+            try:
+                why = verdict(window, named)
+            except HerdrError as error:
+                why = str(error)
+            if why:
+                rested.discard(pane)
+                if not patient:
+                    print(f"{pane}: left open, {why}")
+                    del waiting[pane]
+                    failed += 1
+                continue
+            if pane not in rested:
+                rested.add(pane)
+                continue
+            done, text = reopen_undisturbed(window)
+            print(f"{pane}: {text} | {window.title[:60]}", flush=True)
+            failed += not done
+            del waiting[pane]
+        if waiting:
+            if patient and looks % 100 == 2:
+                print(f"waiting for {len(waiting)}: {' '.join(waiting)} (Ctrl+C stops)", flush=True)
+            time.sleep(pause)
+    return 1 if failed else 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="rg-sessions", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.set_defaults(run=cmd_list, json=False)
+    commands = parser.add_subparsers(metavar="COMMAND")
+    show = commands.add_parser("list", help="what every window costs")
+    show.add_argument("--json", action="store_true")
+    show.set_defaults(run=cmd_list)
+    ask = commands.add_parser("room", help="may one more session start here?")
+    ask.add_argument("--notify", action="store_true", help="also show it on the desktop when there is none")
+    ask.set_defaults(run=cmd_room)
+    anew = commands.add_parser("refresh", help="reopen windows in place")
+    anew.add_argument("panes", nargs="*", metavar="PANE")
+    anew.add_argument("--all", action="store_true", help="every window older than its settings")
+    anew.add_argument("--when-idle", action="store_true", help="wait for the busy ones")
+    anew.add_argument("--dry-run", action="store_true", help="only say what would happen")
+    anew.set_defaults(run=cmd_refresh)
+    args = parser.parse_args()
+    try:
+        return args.run(args)
+    except HerdrError as error:
+        print(f"rg-sessions: {error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nstopped; no window was left closed")
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
