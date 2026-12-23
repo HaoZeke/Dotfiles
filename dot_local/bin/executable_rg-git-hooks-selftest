@@ -210,6 +210,22 @@ $line" 2>/dev/null
     passes "push of a commit by a person with such a name" "${git[@]}" push -q origin main
     raw commit -q --allow-empty -m "thirteen" --author "dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>"
     passes "push of a version bump by a bot" "${git[@]}" push -q origin main
+    # A cloud agent commits and pushes on its own machine, past these hooks.
+    raw checkout -q -b cursor/x
+    echo x >agent && raw add agent
+    raw -c user.name="A Language Model" -c user.email=lm@example.invalid commit -q -m fifteen
+    raw push -q origin cursor/x
+    refused "push of a cloud agent's branch to another one" "${git[@]}" push origin cursor/x:main
+    raw commit -q --allow-empty -m sixteen
+    passes "push back to its own branch" "${git[@]}" push -q origin cursor/x
+    raw checkout -q main
+    raw merge -q --no-ff -m seventeen cursor/x
+    refused "push of a merge of it" "${git[@]}" push origin main
+    raw reset -q --hard HEAD~1
+    raw merge -q --squash cursor/x >/dev/null
+    "${git[@]}" commit -q --no-edit 2>/dev/null
+    clean "commit of a squashed merge of it" "Squashed commit of the following:"
+    passes "push of the squashed merge" "${git[@]}" push -q origin main
     raw tag -a -m "v1" -m "$line" v1
     refused "push of a tag with the line" "${git[@]}" push origin v1
     raw tag -d v1 >/dev/null

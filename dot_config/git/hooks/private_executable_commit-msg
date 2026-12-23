@@ -40,7 +40,7 @@ own_ident='rohit goswami|haozeke|rgoswami'
 # trailer key may carry leading blanks: git folds an indented line into the
 # trailer before it.
 ws='[[:space:]]'
-trailer_keys='co-?authored-by|co-?author|authored-by|generated-(by|with)|assisted-by|helped-by|signed-off-by|reviewed-by|suggested-by|reported-by|tested-by|acked-by|committed-by|written-by|created-by|made-(by|with)|built-with|powered-by'
+trailer_keys='co-?authored-by|co-?author|author|committer|authored-by|generated-(by|with)|assisted-by|helped-by|signed-off-by|reviewed-by|suggested-by|reported-by|tested-by|acked-by|committed-by|written-by|created-by|made-(by|with)|built-with|powered-by'
 agent_keys='(ai|llm)-(assisted|generated|authored|written|model|tool|assistant)(-(by|with))?|agent-(session|model|name|id)'
 # After a shared name: no second word of a person's name and no address.
 alone="(${ws}+[^a-z.@[:space:]-]|[^a-z0-9.@[:space:]-]|[.[:space:]]*\$)"
@@ -105,11 +105,12 @@ drop_attribution() {
 # tag that this person made, on its way to remote $1 at address $2, credits an
 # agent, when an agent is the author or committer of a commit that no remote
 # has yet, and when the commits cannot be read. $3 is the name to complain
-# under. What other people committed goes through untouched, and so do the bots
-# that only bump versions. A push to a folder on this machine publishes
-# nothing, and test suites make many of those.
+# under. What a cloud agent pushed to its own branch cursor/NAME is still new
+# to every other branch. What other people committed goes through untouched,
+# and so do the bots that only bump versions. A push to a folder on this
+# machine publishes nothing, and test suites make many of those.
 refuse_attribution_in_push() {
-    local mark=$'\001' found="" hits lref lsha rsha range who
+    local mark=$'\001' found="" hits lref lsha rref rsha range cloud who
     # git takes an address for a folder when it has no scheme and no colon
     # before the first slash.
     case "$2" in
@@ -119,7 +120,7 @@ refuse_attribution_in_push() {
     esac
     who="$(git config user.email 2>/dev/null | sed 's/[][\.*^$+?(){}|]/\\&/g')"
     who="${own_ident}${who:+|$who}"
-    while read -r lref lsha _ rsha; do
+    while read -r lref lsha rref rsha; do
         # An empty line, or a ref that the push deletes.
         case "${lsha:-}" in *[!0]*) ;; *) continue ;; esac
         if [ -n "${rsha//0/}" ] && git cat-file -e "${rsha}^{commit}" 2>/dev/null; then
@@ -129,12 +130,14 @@ refuse_attribution_in_push() {
         else
             range=("$lsha" --not --remotes)
         fi
+        cloud=(--exclude='*/cursor/*')
+        case "$rref" in refs/heads/cursor/*) cloud=() ;; esac
         hits="$({
             # Prints nothing for a branch or a lightweight tag: no tagger.
             git for-each-ref --format="%01%(taggername) %(taggeremail)%01tag %(refname:short)%0a%(contents)" "$lref"
             git log --format="%x01%cn <%ce>%x01%h %s%n%B" "${range[@]}" || echo "${mark}failed"
             git log --format="%x01new%x01%h %s%nAuthored-by: %an <%ae>%nCommitted-by: %cn <%ce>" \
-                "$lsha" --not --remotes | sed 's/\[bot\]@users\.noreply[^>]*//'
+                "$lsha" --not "${cloud[@]}" --remotes | sed 's/\[bot\]@users\.noreply[^>]*//'
         } | comparable | LC_ALL=C grep -a -i -E "^${mark}|${credit_re}" |
             who="$who" LC_ALL=C awk -F "$mark" '
                 $0 == FS "failed" { print "  the commits cannot be read"; next }
@@ -151,6 +154,8 @@ refuse_attribution_in_push() {
         echo "$3: the hooks remove the lines when a commit is made again:"
         echo "$3:   git rebase --exec 'git commit --amend --no-edit --allow-empty' BASE"
         echo "$3: add --reset-author where an agent is the author."
+        echo "$3: take a cloud agent's branch over with"
+        echo "$3:   git merge --squash origin/cursor/NAME && git commit -m 'your own words'"
     } >&2
     return 1
 }
