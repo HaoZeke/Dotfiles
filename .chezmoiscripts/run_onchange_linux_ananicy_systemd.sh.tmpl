@@ -95,6 +95,18 @@ RULES
     if [ "$rules_changed" -eq 1 ]; then
         sudo systemctl restart ananicy-cpp.service >/dev/null 2>&1 || true
     fi
+
+    # Put the compositor and what it started back into the login session, where
+    # the memory set aside for the screen is. Without this they stay in the root
+    # cgroup until the next login.
+    login=$(loginctl show-seat seat0 --property=ActiveSession --value 2>/dev/null || true)
+    scope=/sys/fs/cgroup/user.slice/user-$UID.slice/session-$login.scope
+    if [ -n "$login" ] && [ -d "$scope" ]; then
+        while read -r pid; do
+            [ "$(stat -c %u "/proc/$pid" 2>/dev/null)" = "$UID" ] || continue
+            echo "$pid" | sudo tee "$scope/cgroup.procs" >/dev/null 2>&1 || true
+        done < <(cat /sys/fs/cgroup/cgroup.procs)
+    fi
     exit 0
 fi
 
