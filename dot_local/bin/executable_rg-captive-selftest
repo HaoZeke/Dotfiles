@@ -172,7 +172,192 @@ if command -v bwrap >/dev/null 2>&1; then
         || fail "sandboxed browser does not get the link resolver: $dry"
 fi
 
-# 11. Scratch files stay out of the shared /tmp.
+# 11. What a browser that a portal has taken over can reach. The stand-in browser
+#     says what it sees; a stand-in compositor says how it was connected.
+if command -v bwrap >/dev/null 2>&1; then
+    run="$tmp/run"
+    mkdir -m 0700 "$run" "$tmp/shown"
+    cat >"$tmp/compositor.py" <<'PY'
+"""compositor.py DISPLAY LOG [old]: take clients the way a compositor does; "old" has no contexts."""
+import select, socket, struct, sys, threading
+
+path, log, old = sys.argv[1], sys.argv[2], "old" in sys.argv[3:]
+
+
+def note(line):
+    with open(log, "a") as file:
+        file.write(line + "\n")
+
+
+def text(value):
+    data = value.encode() + b"\0"
+    return struct.pack("=I", len(data)) + data + bytes(-len(data) % 4)
+
+
+def say(client, target, event, body):
+    client.sendall(struct.pack("=2I", target, (8 + len(body)) << 16 | event) + body)
+
+
+def serve(client, how):
+    """Answer a stand-in browser with how it came in, and speak Wayland with others."""
+    names, unread, files = {1: "display"}, b"", []
+    while True:
+        data, came, _, _ = socket.recv_fds(client, 65536, 8)
+        if not data:
+            return
+        if data == b"who":
+            client.sendall(how.encode())
+            return
+        unread, files = unread + data, files + came
+        while len(unread) >= 8:
+            target, head = struct.unpack_from("=2I", unread)
+            body, unread = unread[8 : head >> 16], unread[head >> 16 :]
+            request, kind = head & 0xFFFF, names[target]
+            if (kind, request) == ("display", 0):
+                say(client, struct.unpack("=I", body)[0], 0, struct.pack("=I", 0))
+            elif (kind, request) == ("display", 1):
+                registry = struct.unpack("=I", body)[0]
+                names[registry] = "registry"
+                offered = ["wl_compositor", "zwlr_screencopy_manager_v1"]
+                offered += [] if old else ["wp_security_context_manager_v1"]
+                for number, name in enumerate(offered, 20):
+                    say(client, registry, 0, struct.pack("=I", number) + text(name) + struct.pack("=I", 1))
+            elif kind == "registry":
+                note(f"bound {struct.unpack_from('=I', body)[0]}")
+                names[struct.unpack("=I", body[-4:])[0]] = "manager"
+            elif (kind, request) == ("manager", 1):
+                names[struct.unpack("=I", body)[0]] = "context"
+                listener, ended = files
+            elif (kind, request) == ("context", 4):
+                note("committed")
+                contained = socket.socket(fileno=listener)
+                threading.Thread(target=accept, args=(contained, "contained"), daemon=True).start()
+                threading.Thread(target=watch, args=(ended,), daemon=True).start()
+            elif kind == "context":
+                note(["", "engine", "application", "instance"][request] + " " + body[4:].rstrip(b"\0").decode())
+
+
+def watch(ended):
+    poll = select.poll()
+    poll.register(ended, 0)
+    poll.poll()
+    note("the context has ended")
+
+
+def accept(listener, how):
+    while True:
+        client, _ = listener.accept()
+        threading.Thread(target=serve, args=(client, how), daemon=True).start()
+
+
+main = socket.socket(socket.AF_UNIX)
+main.bind(path)
+main.listen(16)
+note("ready")
+accept(main, "ordinary")
+PY
+    cat >"$tmp/shown/browser" <<'PY'
+#!/usr/bin/python3 -I
+"""Stand in for the browser: say what can be seen and reached from here."""
+import os, pathlib, socket, subprocess, sys
+
+for number in os.listdir("/proc/self/fd"):
+    try:
+        if int(number) > 2:
+            print("open", os.readlink(f"/proc/self/fd/{number}"))
+    except OSError:
+        pass
+compositor = socket.socket(socket.AF_UNIX)
+compositor.connect(os.environ["XDG_RUNTIME_DIR"] + "/" + os.environ["WAYLAND_DISPLAY"])
+compositor.sendall(b"who")
+print("client", compositor.recv(100).decode())
+print("url", sys.argv[-1])
+here = pathlib.Path(__file__).parent
+for process in pathlib.Path("/proc").glob("[0-9]*"):
+    for file in ("cmdline", "environ"):
+        try:
+            if (here / "mark").read_bytes().strip() in (process / file).read_bytes():
+                print("seen", file)
+        except OSError:
+            pass
+abstract = socket.socket(socket.AF_UNIX)
+try:
+    abstract.connect("\0" + (here / "mark").read_text().strip())
+    print("abstract socket open")
+except OSError as error:
+    print("abstract socket closed", error.strerror)
+print("own sandbox", "possible" if subprocess.run(["unshare", "-U", "true"]).returncode == 0 else "impossible")
+sys.exit(7)
+PY
+    chmod +x "$tmp/shown/browser"
+    # Shows the stand-in to the sandbox, which sees nothing of this directory.
+    cat >"$tmp/bwrap" <<SH
+#!/usr/bin/bash
+args=()
+for a in "\$@"; do
+    [ "\$a" != -- ] || args+=(--ro-bind "$tmp/shown" "$tmp/shown")
+    args+=("\$a")
+done
+exec bwrap "\${args[@]}"
+SH
+    chmod +x "$tmp/bwrap"
+    mark="rg-captive-mark-$$-$RANDOM"
+    echo "$mark" >"$tmp/shown/mark"
+    python3 -I -c 'import socket, sys, time
+s = socket.socket(socket.AF_UNIX); s.bind("\0" + sys.argv[1]); s.listen(9); print("ready", flush=True); time.sleep(300)' "$mark" >"$tmp/abstract.out" &
+    others=($!)
+    trap 'kill "${others[@]}" 2>/dev/null || true; rm -rf "$tmp"' EXIT
+    compositor() {
+        python3 -I "$tmp/compositor.py" "$run/$1" "$tmp/$1.log" ${2:+"$2"} &
+        others+=($!)
+        for _ in $(seq 100); do [ -s "$tmp/$1.log" ] && [ -s "$tmp/abstract.out" ] && return; sleep 0.1; done
+        fail "the stand-in compositor did not start"
+    }
+    browse() {
+        # browse DISPLAY: what the stand-in browser says, and the exit status.
+        local rc=0
+        env RG_CAPTIVE_IP="$fake_ip" RG_CAPTIVE_CURL="$fake_curl" RG_TEST_CURL_LOG="$curl_log" RG_TEST_MODE=redirect \
+            RG_CAPTIVE_LEASE_DIR="$tmp/none" RG_CAPTIVE_BROWSER="$tmp/shown/browser" RG_CAPTIVE_BWRAP="$tmp/bwrap" \
+            XDG_RUNTIME_DIR="$run" WAYLAND_DISPLAY="$1" RG_TEST_MARK="$mark" \
+            bash "$SCRIPT" browser 7</ 2>&1 || rc=$?
+        echo "exit $rc"
+    }
+    has() { case "$2" in *"$1"*) ;; *) fail "$3: $2" ;; esac; }
+    hasnt() { case "$2" in *"$1"*) fail "$3: $2" ;; esac; }
+
+    compositor wayland-new
+    out="$(browse wayland-new)"
+    has "url http://portal.airport.example/login" "$out" "the browser does not get the portal's address"
+    has "client contained" "$out" "the browser is an ordinary client of the compositor"
+    hasnt "seen cmdline" "$out" "the browser sees the processes of the host"
+    hasnt "seen environ" "$out" "the browser can read the environment of the caller"
+    hasnt "open /" "$out" "an open file of the caller crosses"
+    has "abstract socket closed" "$out" "the browser reaches the abstract sockets of the host"
+    has "own sandbox possible" "$out" "the browser cannot make its own sandbox"
+    has "exit 7" "$out" "the exit status of the browser is lost"
+    [ -z "$(find "$run" -name 'rg-captive-sandbox*')" ] || fail "the browser's directory is left: $(find "$run" -name 'rg-captive-sandbox*')"
+    for _ in $(seq 50); do grep ended "$tmp/wayland-new.log" >/dev/null && break; sleep 0.1; done
+    log="$(cat "$tmp/wayland-new.log")"
+    has $'bound 22\nengine rg-captive\napplication captive-portal\ninstance ' "$log" "the context is not described"
+    has $'committed\nthe context has ended' "$log" "the context does not end with the browser"
+
+    # A compositor that knows no contexts: the login goes on, with a warning.
+    compositor wayland-old old
+    out="$(browse wayland-old)"
+    has "the compositor does not contain the browser: it does not know sandboxed clients" "$out" "no warning"
+    has "client ordinary" "$out" "no display without contexts"
+    has "exit 7" "$out" "the exit status is lost without contexts"
+
+    # Without bubblewrap nothing is opened.
+    out="$(env RG_CAPTIVE_IP="$fake_ip" RG_CAPTIVE_CURL="$fake_curl" RG_TEST_CURL_LOG="$curl_log" \
+        RG_TEST_MODE=redirect RG_CAPTIVE_BROWSER="$tmp/shown/browser" RG_CAPTIVE_BWRAP="$tmp/none/bwrap" \
+        XDG_RUNTIME_DIR="$run" WAYLAND_DISPLAY=wayland-new bash "$SCRIPT" browser 2>&1 || echo "exit $?")"
+    has "bubblewrap is missing" "$out" "no reason without bubblewrap"
+    has "exit 1" "$out" "a page is opened without bubblewrap"
+    hasnt "client" "$out" "a page is opened without bubblewrap"
+fi
+
+# 12. Scratch files stay out of the shared /tmp.
 rg -Fq -- 'mktemp "$SCRATCH_BASE/rg-captive-body' "$SCRIPT" || fail "probe body must live under the runtime directory"
 
 echo "ok"

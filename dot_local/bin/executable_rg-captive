@@ -226,23 +226,142 @@ resolve_captive_browser() {
     return 1
 }
 
+# What the browser wrote is gone with it, so nothing of it goes to a trash.
 cleanup_dir() {
-    local d="$1"
-    [ -n "$d" ] || return 0
-    if [ -L "$d" ]; then
-        rm -f -- "$d"
-        return 0
-    fi
-    [ -d "$d" ] || return 0
-    if command -v rtrash >/dev/null 2>&1; then
-        rtrash -rf "$d" 2>/dev/null || rm -rf -- "$d"
-    else
-        rm -rf -- "$d"
-    fi
+    [ -z "$1" ] || rm -rf -- "$1"
 }
 
+# The browser is an ordinary client of the compositor otherwise, and such a
+# client may read the screen and the clipboard and type into other windows.
+write_starter() {
+    cat <<'PY'
+"""start.py DISPLAY LISTENER BWRAP ARGUMENT...
+
+Start bwrap with nothing of the caller's environment and open files. LISTENER
+becomes a socket whose clients the compositor at DISPLAY treats as sandboxed
+(security-context-v1). It takes them for as long as bwrap holds a pipe.
+"""
+
+import ctypes
+import os
+import socket
+import struct
+import sys
+
+MANAGER = "wp_security_context_manager_v1"
+DISPLAY, REGISTRY, LISTED, BOUND, CONTEXT, MADE = range(1, 7)
+
+
+def numbers(*values):
+    return struct.pack(f"={len(values)}I", *values)
+
+
+def text(value):
+    data = value.encode() + b"\0"
+    return numbers(len(data)) + data + bytes(-len(data) % 4)
+
+
+class Compositor:
+    def __init__(self, path):
+        self.unread = b""
+        self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.socket.settimeout(5)
+        self.socket.connect(path)
+
+    def ask(self, target, request, payload=b"", files=()):
+        head = numbers(target, (8 + len(payload)) << 16 | request)
+        socket.send_fds(self.socket, [head + payload], files)
+
+    def take(self, size):
+        while len(self.unread) < size:
+            data = self.socket.recv(65536)
+            if not data:
+                raise OSError("the compositor closed the connection")
+            self.unread += data
+        taken, self.unread = self.unread[:size], self.unread[size:]
+        return taken
+
+    def events(self, callback):
+        """What the compositor says until it has worked through all requests."""
+        self.ask(DISPLAY, 0, numbers(callback))
+        while True:
+            target, head = struct.unpack("=2I", self.take(8))
+            event, body = head & 0xFFFF, self.take((head >> 16) - 8)
+            if target == callback:
+                return
+            if (target, event) == (DISPLAY, 0):
+                raise OSError(body[12:].rstrip(b"\0").decode(errors="replace"))
+            yield target, event, body
+
+
+def sandboxed_display(display, listener):
+    """Make the socket, and return the end of the pipe that keeps it working."""
+    compositor = Compositor(display)
+    compositor.ask(DISPLAY, 1, numbers(REGISTRY))
+    offered = {}
+    for target, event, body in compositor.events(LISTED):
+        if (target, event) == (REGISTRY, 0):
+            name, size = struct.unpack_from("=2I", body)
+            offered[body[8 : 8 + size - 1].decode()] = name
+    if MANAGER not in offered:
+        raise OSError("it does not know sandboxed clients")
+    clients = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    clients.bind(listener)
+    clients.listen(16)
+    ended, running = os.pipe()
+    compositor.ask(REGISTRY, 0, numbers(offered[MANAGER]) + text(MANAGER) + numbers(1, BOUND))
+    compositor.ask(BOUND, 1, numbers(CONTEXT), [clients.fileno(), ended])
+    for request, value in enumerate(("rg-captive", "captive-portal", str(os.getpid())), 1):
+        compositor.ask(CONTEXT, request, text(value))
+    compositor.ask(CONTEXT, 4)
+    for _ in compositor.events(MADE):
+        pass
+    return running
+
+
+def scoped():
+    """Close the abstract sockets of the host, the X server's among them, and signals to it.
+
+    They belong to the network, which the browser shares. This is Landlock's scope,
+    which needs Linux 6.12; it takes no file and no port away.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    rules = struct.pack("=3Q", 0, 0, 3)
+    ruleset = libc.syscall(ctypes.c_long(444), rules, ctypes.c_size_t(len(rules)), ctypes.c_long(0))
+    if ruleset < 0 or libc.prctl(38, *map(ctypes.c_ulong, (1, 0, 0, 0))):
+        return False
+    return libc.syscall(ctypes.c_long(446), ctypes.c_long(ruleset), ctypes.c_long(0)) == 0
+
+
+def main():
+    display, listener, bwrap, *arguments = sys.argv[1:]
+    os.closerange(3, 1 << 20)
+    options = []
+    try:
+        running = sandboxed_display(display, listener)
+        os.set_inheritable(running, True)
+        options = ["--sync-fd", str(running)]
+    except OSError as error:
+        print(f"rg-captive: the compositor does not contain the browser: {error}", file=sys.stderr)
+        if os.path.lexists(listener):
+            os.unlink(listener)
+        os.symlink(display, listener)
+    if not scoped():
+        print("rg-captive: the browser can reach the X server of the host", file=sys.stderr)
+    os.execve(bwrap, [bwrap, *options, *arguments], {})
+
+
+main()
+PY
+}
+
+# The browser has an empty home and sees no process, no open file and no
+# variable of the caller, and neither the screen nor the clipboard of the
+# session. It shares the network, because the portal is on the uplink, and with
+# it the loopback services of this host.
 open_sandboxed_browser() {
-    local target_url="${1:-}" state browser_bin scratch runtime_dir wayland_sock
+    local target_url="${1:-}" state browser_bin bwrap_bin scratch runtime_dir display
     local servers server resolv_target
     local -a bwrap_cmd browser_cmd resolv_bind=()
     if [ -z "$target_url" ]; then
@@ -273,9 +392,14 @@ open_sandboxed_browser() {
         log "no Chromium/Vivaldi/Firefox binary found"
         return 1
     }
+    bwrap_bin="$(command -v "$BWRAP_BIN")" || {
+        log "bubblewrap is missing, and a portal's page is not opened without it"
+        return 1
+    }
 
     runtime_dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-    wayland_sock="${WAYLAND_DISPLAY:-wayland-1}"
+    display="${WAYLAND_DISPLAY:-wayland-1}"
+    [[ $display == /* ]] || display="$runtime_dir/$display"
     scratch="$(mktemp -d "${runtime_dir}/rg-captive-sandbox.XXXXXX" 2>/dev/null || mktemp -d "/tmp/rg-captive-sandbox.XXXXXX")"
     mkdir -p "$scratch/home" "$scratch/profile"
 
@@ -296,6 +420,8 @@ open_sandboxed_browser() {
         "--no-default-browser-check"
         "--disable-extensions"
         "--disable-sync"
+        "--disable-background-networking"
+        "--disable-component-update"
         "--proxy-server=direct://"
         "--enable-features=UseOzonePlatform,WaylandWindowDecorations"
         "--disable-features=Vulkan,NetworkLocationProvider"
@@ -303,53 +429,44 @@ open_sandboxed_browser() {
         "$target_url"
     )
 
-    if command -v "$BWRAP_BIN" >/dev/null 2>&1; then
-        bwrap_cmd=(
-            "$BWRAP_BIN"
-            --ro-bind /usr /usr
-            --symlink usr/lib /lib
-            --symlink usr/lib /lib64
-            --symlink usr/bin /bin
-            --ro-bind /etc /etc
-            "${resolv_bind[@]}"
-            --proc /proc
-            --dev /dev
-            --dev-bind-try /dev/dri /dev/dri
-            --ro-bind-try /sys/dev /sys/dev
-            --ro-bind-try /sys/devices /sys/devices
-            --tmpfs /tmp
-            --tmpfs /var
-            --tmpfs "$HOME"
-            --bind "$scratch/home" "$HOME"
-            --bind "$scratch" "$scratch"
-            --dir "$runtime_dir"
-            --ro-bind-try "$runtime_dir/$wayland_sock" "$runtime_dir/$wayland_sock"
-            --unshare-ipc
-            --unshare-uts
-            --die-with-parent
-            --clearenv
-            --setenv HOME "$HOME"
-            --setenv USER "${USER:-user}"
-            --setenv PATH "/usr/bin:/bin"
-            --setenv LANG "en_US.UTF-8"
-            --setenv XDG_RUNTIME_DIR "$runtime_dir"
-            --setenv WAYLAND_DISPLAY "$wayland_sock"
-            --setenv XDG_SESSION_TYPE "wayland"
-            --setenv LIBVA_DRIVER_NAME "iHD"
-            --
-            "${browser_cmd[@]}"
-        )
-    else
-        bwrap_cmd=(
-            env -i
-            "HOME=$scratch/home"
-            "PATH=/usr/bin:/bin"
-            "LANG=en_US.UTF-8"
-            "XDG_RUNTIME_DIR=$runtime_dir"
-            "WAYLAND_DISPLAY=$wayland_sock"
-            "${browser_cmd[@]}"
-        )
-    fi
+    bwrap_cmd=(
+        "$bwrap_bin"
+        --ro-bind /usr /usr
+        --symlink usr/lib /lib
+        --symlink usr/lib /lib64
+        --symlink usr/bin /bin
+        --ro-bind /etc /etc
+        "${resolv_bind[@]}"
+        --proc /proc
+        --dev /dev
+        --dev-bind-try /dev/dri /dev/dri
+        --ro-bind-try /sys/dev /sys/dev
+        --ro-bind-try /sys/devices /sys/devices
+        --tmpfs /tmp
+        --tmpfs /var
+        --tmpfs "$HOME"
+        --bind "$scratch/home" "$HOME"
+        --bind "$scratch" "$scratch"
+        --dir "$runtime_dir"
+        --ro-bind-try "$scratch/display" "$runtime_dir/wayland-0"
+        --unshare-ipc
+        --unshare-uts
+        --unshare-pid
+        --unshare-cgroup-try
+        --new-session
+        --die-with-parent
+        --clearenv
+        --setenv HOME "$HOME"
+        --setenv USER "${USER:-user}"
+        --setenv PATH "/usr/bin:/bin"
+        --setenv LANG "en_US.UTF-8"
+        --setenv XDG_RUNTIME_DIR "$runtime_dir"
+        --setenv WAYLAND_DISPLAY "wayland-0"
+        --setenv XDG_SESSION_TYPE "wayland"
+        --setenv LIBVA_DRIVER_NAME "iHD"
+        --
+        "${browser_cmd[@]}"
+    )
 
     if [ "$DRY_RUN" = "1" ]; then
         printf '%q ' "${bwrap_cmd[@]}"
@@ -359,7 +476,8 @@ open_sandboxed_browser() {
     fi
 
     trap 'cleanup_dir "$scratch"' EXIT HUP INT TERM
-    "${bwrap_cmd[@]}"
+    write_starter >"$scratch/start.py"
+    python3 -I "$scratch/start.py" "$display" "$scratch/display" "${bwrap_cmd[@]}"
     local rc=$?
     cleanup_dir "$scratch"
     trap - EXIT HUP INT TERM
