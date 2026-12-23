@@ -543,6 +543,19 @@ def collect_snapshot(prev: dict[str, Any], now: float) -> dict[str, Any]:
     }
 
 
+def place_sessions() -> tuple[int, str]:
+    """Give every agent session a group of its own. Returns how many were moved, and what went wrong."""
+    placer = Path.home() / ".local/bin/rg-agent-slice-classify"
+    if not placer.is_file():
+        return 0, ""
+    try:
+        done = subprocess.run([str(placer)], capture_output=True, text=True, timeout=8, check=False)
+    except (subprocess.SubprocessError, OSError) as error:
+        return 0, str(error)
+    problem = done.stderr.strip().splitlines() or [f"exit status {done.returncode}"]
+    return len(done.stdout.splitlines()), problem[-1] if done.returncode else ""
+
+
 def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -> tuple[list[str], list[str], dict[str, Any]]:
     now = float(snap["ts"])
     warnings: list[str] = []
@@ -605,13 +618,11 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
 
     # 2. Load / agent slice containment / OOM protection
     if mutate and (load1 >= 4.0 or mem_avail < 8.0):
-        classify = Path.home() / ".local/bin/rg-agent-slice-classify"
-        if classify.is_file():
-            try:
-                subprocess.run([str(classify)], capture_output=True, timeout=8, check=False)
-                actions.append("classified stray agent processes into agent.slice")
-            except (subprocess.SubprocessError, OSError):
-                pass
+        moved, problem = place_sessions()
+        if moved:
+            actions.append(f"gave {moved} agent session(s) a group of their own")
+        if problem:
+            warnings.append(f"agent sessions not all in their groups: {problem}")
 
     if mem_avail < MEM_AVAIL_WARN_GIB:
         warnings.append(f"low MemAvailable: {mem_avail} GiB")

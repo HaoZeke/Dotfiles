@@ -142,6 +142,35 @@ root, user, actions = step(ac_online=True, user_status=1)
 assert root == user == ["docked-office"] and "down to docked-office" in actions[0], (root, user)
 assert step(ac_online=True, missing=True) == ([], [], [])
 assert step(ac_online=True, rg_profile="docked-office", hwp_dynamic_boost=0) == ([], [], [])
+
+# Sessions that sit outside their groups: only what was moved or refused is reported.
+data["thermal"].update(cpu_c=51, max_fan_rpm=1500)
+data["load"].update(load1=9)
+data["power"].update(rg_profile="docked-office", hwp_dynamic_boost=0)
+
+def placed(status=0, out="", err="", late=False):
+    asked = []
+    def run(argv, **kwargs):
+        if not argv[0].endswith("/rg-agent-slice-classify"):
+            return subprocess.CompletedProcess(argv, 1, "", "")
+        asked.append(argv)
+        if late:
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return subprocess.CompletedProcess(argv, status, out, err)
+    with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+         patch("subprocess.run", run), patch("shutil.which", return_value=None), \
+         patch.object(guard["Path"], "is_file", return_value=True):
+        warnings, actions, _ = evaluate(data, {}, True)
+    assert len(asked) == 1
+    return warnings, actions
+
+assert placed() == ([], [])
+assert placed(out="one.scope: 3 processes (a)\ntwo.scope: 9 processes (b)\n") == (
+    [], ["gave 2 agent session(s) a group of their own"])
+warnings, actions = placed(1, "one.scope: 3 processes (a)\n", "placer: first\nplacer: two.scope: refused\n")
+assert warnings == ["agent sessions not all in their groups: placer: two.scope: refused"] and len(actions) == 1
+assert placed(1)[0] == ["agent sessions not all in their groups: exit status 1"]
+assert "timed out" in placed(late=True)[0][0]
 PY
 
 printf 'ok\n'
