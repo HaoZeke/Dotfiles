@@ -6,6 +6,10 @@ Managed by dotfiles (dot_local/bin/executable_rg-sessions).
   rg-sessions [list] [--json]   every window: memory, swap, processor, what it has read
   rg-sessions room [--notify]   may one more session start here? exit 0 yes, 1 no
   rg-sessions admit             reserve space before starting a window, waiting in a terminal
+  rg-sessions allow [COUNT]     let waiting terminal starts proceed, paced from one terminal
+      --pace SECONDS            delay between released starts (default 2, 0 to 15)
+      --status                  show any active allow pass and waiting starts
+      --clear                   revoke an active allow pass
   rg-sessions layers            where work goes and what protects this machine, as it is now
   rg-sessions cache [on|off]    keep what a session has read of its history
   rg-sessions refresh PANE...   reopen these windows in place, same conversation
@@ -32,6 +36,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import math
 import os
 import re
 import secrets
@@ -157,6 +162,8 @@ def running_for(pid: int) -> float:
 
 
 def group_file(window: Window, name: str) -> str:
+    if not window.group:
+        return ""
     try:
         return (ROOT / "sys/fs/cgroup" / window.group / name).read_text()
     except OSError:
@@ -261,10 +268,28 @@ def room(reserved: int | None = None) -> tuple[bool, str]:
 # A burst of restored windows can all observe the same free pages. Hold each
 # estimate for one pressure window while the new processes acquire their heap.
 START_WINDOW = 60
+ADMIT_POLL = 5.0
+ALLOW_MAX = 64
+ALLOW_PACE_DEFAULT = 2.0
+ALLOW_PACE_MAX = 15.0
+ALLOW_TTL = 60.0
+ALLOW_TTL_MAX = ALLOW_MAX * ALLOW_PACE_MAX + ALLOW_TTL
+
+
+@dataclass
+class AllowPass:
+    remaining: int
+    expires: float
+    next_at: float
+    pace: float
 
 
 def starts_file() -> Path:
     return ROOT / f"run/user/{os.getuid()}/rg-sessions-starts"
+
+
+def allow_file() -> Path:
+    return ROOT / f"run/user/{os.getuid()}/rg-sessions-allow"
 
 
 def recent_starts(file, now: float) -> list[float]:
@@ -274,19 +299,143 @@ def recent_starts(file, now: float) -> list[float]:
     return [t for t in map(float, stamps.split()) if now - START_WINDOW < t <= now]
 
 
-def start_record(*, create: bool):
-    path = starts_file()
+def runtime_record(path: Path, *, create: bool, write: bool = False):
     directory = path.parent.stat()
     if directory.st_uid != os.getuid() or directory.st_mode & 0o022:
         raise ValueError("untrusted runtime directory")
-    access = os.O_CREAT | os.O_RDWR if create else os.O_RDONLY
+    rw = create or write
+    access = (os.O_CREAT if create else 0) | (os.O_RDWR if rw else os.O_RDONLY)
     fd = os.open(path, access | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    file = os.fdopen(fd, "r+" if create else "r", encoding="ascii")
+    file = os.fdopen(fd, "r+" if rw else "r", encoding="ascii")
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_mode & 0o077:
         file.close()
-        raise ValueError("untrusted start record")
+        raise ValueError("untrusted runtime record")
     return file
+
+
+def start_record(*, create: bool):
+    return runtime_record(starts_file(), create=create)
+
+
+def parse_allow(file, now: float) -> AllowPass | None:
+    text = file.read(257)
+    if len(text) > 256:
+        raise ValueError("invalid allow record")
+    parts = text.split()
+    if not parts:
+        return None
+    if len(parts) != 4:
+        raise ValueError("invalid allow record")
+    remaining = int(parts[0])
+    expires, next_at, pace = map(float, parts[1:])
+    if not (math.isfinite(expires) and math.isfinite(next_at) and math.isfinite(pace)):
+        raise ValueError("invalid allow record")
+    if remaining < 0 or remaining > ALLOW_MAX or pace < 0 or pace > ALLOW_PACE_MAX:
+        raise ValueError("invalid allow record")
+    if expires > now + ALLOW_TTL_MAX + 5.0 or next_at > expires + ALLOW_PACE_MAX + 5.0:
+        raise ValueError("invalid allow record")
+    if remaining == 0 or now > expires:
+        return None
+    return AllowPass(remaining=remaining, expires=expires, next_at=next_at, pace=pace)
+
+
+def write_allow(file, active: AllowPass | None) -> None:
+    file.seek(0)
+    if active is not None and active.remaining > 0:
+        file.write(f"{active.remaining} {active.expires!r} {active.next_at!r} {active.pace!r}\n")
+    file.truncate()
+    file.flush()
+
+
+def allow_status(now: float | None = None) -> AllowPass | None:
+    try:
+        with runtime_record(allow_file(), create=False) as file:
+            fcntl.flock(file, fcntl.LOCK_SH)
+            return parse_allow(file, time.monotonic() if now is None else now)
+    except FileNotFoundError:
+        return None
+
+
+def grant_allow(count: int, pace: float = ALLOW_PACE_DEFAULT) -> AllowPass:
+    if not (1 <= count <= ALLOW_MAX):
+        raise ValueError(f"count must be between 1 and {ALLOW_MAX}")
+    if not (math.isfinite(pace) and 0.0 <= pace <= ALLOW_PACE_MAX):
+        raise ValueError(f"pace must be between 0 and {ALLOW_PACE_MAX:g} seconds")
+    with runtime_record(allow_file(), create=True) as file:
+        fcntl.flock(file, fcntl.LOCK_EX)
+        now = time.monotonic()
+        ttl = max(ALLOW_TTL, count * pace + ALLOW_TTL)
+        active = AllowPass(remaining=count, expires=now + ttl, next_at=now, pace=pace)
+        write_allow(file, active)
+        return active
+
+
+def clear_allow() -> bool:
+    try:
+        with runtime_record(allow_file(), create=False, write=True) as file:
+            fcntl.flock(file, fcntl.LOCK_EX)
+            try:
+                was_active = parse_allow(file, time.monotonic()) is not None
+            except ValueError:
+                was_active = True
+            write_allow(file, None)
+            return was_active
+    except FileNotFoundError:
+        return False
+
+
+def claim_allow(now: float) -> tuple[bool, float]:
+    """Take one paced slot from an owner allow pass, or return seconds until the next slot."""
+    try:
+        with runtime_record(allow_file(), create=False, write=True) as file:
+            fcntl.flock(file, fcntl.LOCK_EX)
+            active = parse_allow(file, now)
+            if active is None:
+                write_allow(file, None)
+                return False, 0.0
+            if now < active.next_at:
+                return False, min(ADMIT_POLL, max(0.1, active.next_at - now))
+            remaining = active.remaining - 1
+            if remaining > 0:
+                updated = AllowPass(
+                    remaining=remaining,
+                    expires=active.expires,
+                    next_at=now + active.pace,
+                    pace=active.pace,
+                )
+                write_allow(file, updated)
+            else:
+                write_allow(file, None)
+            return True, 0.0
+    except FileNotFoundError:
+        return False, 0.0
+
+
+def waiting_admits() -> int:
+    """Count this user's processes currently waiting in `rg-sessions admit`."""
+    uid = os.getuid()
+    total = 0
+    for cmdline in (ROOT / "proc").glob("[0-9]*/cmdline"):
+        try:
+            if cmdline.stat().st_uid != uid:
+                continue
+            parts = [part for part in cmdline.read_text(errors="replace").split("\0") if part]
+        except OSError:
+            continue
+        if not parts:
+            continue
+        prog = Path(parts[0]).name
+        direct = prog in ("rg-sessions", "executable_rg-sessions") and parts[1:] == ["admit"]
+        via_python = (
+            prog.startswith("python")
+            and len(parts) >= 3
+            and Path(parts[-2]).name in ("rg-sessions", "executable_rg-sessions")
+            and parts[-1] == "admit"
+        )
+        if direct or via_python:
+            total += 1
+    return total
 
 
 def pending_memory() -> int:
@@ -298,21 +447,39 @@ def pending_memory() -> int:
         return 0
 
 
-def reserve_start(once: bool = False) -> tuple[bool, str]:
+def _reserve_start(once: bool = False, use_allow: bool = False) -> tuple[bool, str, str, float]:
     """Check capacity and account for one start under a single lock."""
     with start_record(create=True) as file:
         fcntl.flock(file, fcntl.LOCK_EX)
         now = time.monotonic()
         recent = recent_starts(file, now)
         fits, reason = measure_room(len(recent) * FREE_MIN)
-        if fits or once:
+        source = "room" if fits else ""
+        retry_in = 0.0
+        if not fits and once:
+            fits, source = True, "once"
+        elif not fits and use_allow:
+            allowed, retry_in = claim_allow(now)
+            if allowed:
+                fits, source = True, "allow"
+        if fits:
             recent.append(now)
             file.seek(0)
             file.write("".join(f"{stamp!r}\n" for stamp in recent))
             file.truncate()
             file.flush()
-            return True, reason
-        return False, reason
+            return True, reason, source, 0.0
+        return False, reason, "", retry_in
+
+
+def reserve_start(once: bool = False) -> tuple[bool, str]:
+    """Check capacity and account for one start under a single lock."""
+    fits, reason, _, _ = _reserve_start(once=once, use_allow=False)
+    return fits, reason
+
+
+def foreground_terminal() -> bool:
+    return sys.stdin.isatty() and sys.stderr.isatty() and os.tcgetpgrp(0) == os.getpgrp()
 
 
 def admit(interactive: bool) -> int:
@@ -321,10 +488,12 @@ def admit(interactive: bool) -> int:
     challenge = ""
     while True:
         once = bool(challenge) and answer == challenge
-        fits, reason = reserve_start(once)
+        fits, reason, source, retry_in = _reserve_start(once=once, use_allow=interactive)
         if fits:
-            if challenge:
-                print("Starting this window once." if once else "There is room now.", file=sys.stderr)
+            if source == "allow":
+                print("Starting this window under owner allow.", file=sys.stderr)
+            elif challenge:
+                print("Starting this window once." if source == "once" else "There is room now.", file=sys.stderr)
             return 0
         if not challenge:
             print(f"Start held. {reason}.", file=sys.stderr)
@@ -332,11 +501,12 @@ def admit(interactive: bool) -> int:
                 return os.EX_TEMPFAIL
             challenge = "once " + secrets.token_hex(3)
             print(
-                f"Waiting for room. Ctrl+C cancels. Only the owner may type {challenge} for this start.",
+                f"Waiting for room. Ctrl+C cancels. Only the owner may type {challenge} for this start,"
+                " or run `rg-sessions allow` in another terminal.",
                 file=sys.stderr,
                 flush=True,
             )
-        readable, _, _ = select.select([sys.stdin], [], [], 5)
+        readable, _, _ = select.select([sys.stdin], [], [], retry_in or ADMIT_POLL)
         if readable:
             line = sys.stdin.readline()
             if not line:
@@ -346,15 +516,107 @@ def admit(interactive: bool) -> int:
                 print("Still waiting. Ctrl+C cancels.", file=sys.stderr)
 
 
+def allow_starts(interactive: bool, count: int | None = None, pace: float = ALLOW_PACE_DEFAULT) -> int:
+    """Grant a short-lived paced pass for foreground terminal starts."""
+    if count is not None and not (1 <= count <= ALLOW_MAX):
+        print(f"rg-sessions: count must be between 1 and {ALLOW_MAX}.", file=sys.stderr)
+        return 2
+    if not (math.isfinite(pace) and 0.0 <= pace <= ALLOW_PACE_MAX):
+        print(f"rg-sessions: pace must be between 0 and {ALLOW_PACE_MAX:g} seconds.", file=sys.stderr)
+        return 2
+    if not interactive:
+        print("rg-sessions: allowing crowded starts asks in a foreground terminal.", file=sys.stderr)
+        return os.EX_TEMPFAIL
+    waiting = waiting_admits()
+    target = waiting if count is None else count
+    if target == 0:
+        print(
+            "No windows are waiting for room. Pass a count (for example: rg-sessions allow 10)"
+            " to allow upcoming terminal starts.",
+            file=sys.stderr,
+        )
+        return 0
+    if target > ALLOW_MAX:
+        target = ALLOW_MAX
+    fits, figures = room()
+    existing = allow_status()
+    print(f"Room now: {'yes' if fits else 'no'}, {figures}.", file=sys.stderr)
+    summary = f"Allow up to {target} interactive terminal start{'s' if target != 1 else ''}"
+    if waiting:
+        summary += f" ({waiting} waiting now)"
+    summary += f", paced every {pace:g} s" if pace > 0 else ", without pacing"
+    if existing is not None:
+        summary += f" (replacing {existing.remaining} remaining)"
+    print(summary + ". Non-interactive starts stay held.", file=sys.stderr)
+    challenge = "allow " + secrets.token_hex(3)
+    print(
+        f"Only the owner may type {challenge} to proceed. Anything else cancels.",
+        file=sys.stderr,
+        flush=True,
+    )
+    line = sys.stdin.readline()
+    if line.strip() != challenge:
+        print("Cancelled.", file=sys.stderr)
+        return 1
+    active = grant_allow(target, pace)
+    ttl = max(0.0, active.expires - time.monotonic())
+    pace_note = f", paced every {pace:g} s" if pace > 0 else ", without pacing"
+    print(
+        f"Allowed {active.remaining} interactive terminal start{'s' if active.remaining != 1 else ''}"
+        f"{pace_note} (expires in {ttl:.0f} s). Non-interactive starts stay held."
+    )
+    return 0
+
+
 def cmd_admit(_: argparse.Namespace) -> int:
     if ROOT != Path("/"):
         print("Cannot admit a start with simulated measurements.", file=sys.stderr)
         return os.EX_TEMPFAIL
     try:
-        terminal = sys.stdin.isatty() and sys.stderr.isatty() and os.tcgetpgrp(0) == os.getpgrp()
-        return admit(terminal)
+        return admit(foreground_terminal())
     except (OSError, ValueError):
         print("Start held. Cannot measure capacity or reserve space.", file=sys.stderr)
+        return os.EX_TEMPFAIL
+
+
+def cmd_allow(args: argparse.Namespace) -> int:
+    if args.status and (args.clear or args.count is not None):
+        sys.exit("rg-sessions: --status cannot be combined with --clear or a count")
+    if args.clear and args.count is not None:
+        sys.exit("rg-sessions: --clear cannot be combined with a count")
+    if args.status:
+        waiting = waiting_admits()
+        try:
+            active = allow_status()
+        except (OSError, ValueError):
+            print("Cannot read the allow record.", file=sys.stderr)
+            return 1
+        if active is None:
+            print(f"No active allow pass ({waiting} waiting now).")
+        else:
+            left = max(0.0, active.expires - time.monotonic())
+            pace_note = f", pace {active.pace:g} s" if active.pace > 0 else ", unpaced"
+            print(
+                f"Active allow pass: {active.remaining} interactive start"
+                f"{'s' if active.remaining != 1 else ''} remaining, expires in {left:.0f} s"
+                f"{pace_note} ({waiting} waiting now)."
+            )
+        return 0
+    if args.clear:
+        try:
+            had = clear_allow()
+        except (OSError, ValueError):
+            print("Cannot clear the allow record.", file=sys.stderr)
+            return 1
+        print("Cleared active allow pass." if had else "No active allow pass.")
+        return 0
+    if ROOT != Path("/"):
+        print("Cannot allow starts with simulated measurements.", file=sys.stderr)
+        return os.EX_TEMPFAIL
+    try:
+        return allow_starts(foreground_terminal(), args.count, args.pace)
+    except (OSError, ValueError):
+        print("Cannot read capacity or write the allow record.", file=sys.stderr)
         return os.EX_TEMPFAIL
 
 
@@ -441,7 +703,7 @@ def measure(found: list[Window], pause: float = 1.0) -> None:
             window.key_age = now - (ROOT / f"proc/{window.pid}/fd/0").stat().st_atime
         except (OSError, IndexError):
             continue
-        if window.program == "grok":
+        if window.program == "grok" and window.group:
             running = hosts(window)
             window.read = sum(map(has_read, running))
             opened_with_it = any(CACHE.name in line for line in running.values())
@@ -995,6 +1257,17 @@ def main() -> int:
     ask.set_defaults(run=cmd_room)
     gate = commands.add_parser("admit", help="reserve room for this start, or wait in the foreground")
     gate.set_defaults(run=cmd_admit)
+    pass_ = commands.add_parser("allow", help="let waiting terminal starts proceed, paced from one terminal")
+    pass_.add_argument("count", nargs="?", type=int, help="number of interactive starts to allow (default: waiting)")
+    pass_.add_argument(
+        "--pace",
+        type=float,
+        default=ALLOW_PACE_DEFAULT,
+        help=f"seconds between released starts (default {ALLOW_PACE_DEFAULT:g}, 0 to {ALLOW_PACE_MAX:g})",
+    )
+    pass_.add_argument("--status", action="store_true", help="show any active allow pass and waiting starts")
+    pass_.add_argument("--clear", action="store_true", help="revoke any active allow pass")
+    pass_.set_defaults(run=cmd_allow)
     view = commands.add_parser("layers", help="where work goes and what protects this machine, as it is now")
     view.set_defaults(run=cmd_layers)
     keep = commands.add_parser("cache", help="keep what a session has read of its history")

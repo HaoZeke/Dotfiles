@@ -269,6 +269,105 @@ else:
     sys.exit("FAIL: wrote via a linked start record")
 same(target.read_text(), "unchanged", "a linked target is untouched")
 record.unlink()
+
+# Owner-only bulk allow: interactive terminal waiters only, paced, and hardened.
+memory(8, 10)
+write("proc/801/cmdline", "python3\0/home/me/.local/bin/rg-sessions\0admit\0")
+write("proc/802/cmdline", "rg-sessions\0admit\0")
+write("proc/803/cmdline", "rg\0rg-sessions\0admit\0")
+write("proc/804/cmdline", "python3\0/home/me/.local/bin/rg-sessions\0list\0")
+same(tool.waiting_admits(), 2, "waiting_admits counts only real admit processes")
+
+
+def at_allow(tty, reply, count=None, pace=2.0):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        with patch.object(sys, "stdin", io.StringIO(reply)) as input_file, patch.object(
+            tool.secrets, "token_hex", return_value="abcdef"
+        ):
+            code = tool.allow_starts(tty, count=count, pace=pace)
+        return code, input_file.tell(), out.getvalue()
+
+
+same(at_allow(False, "allow abcdef\n", count=2)[:2], (75, 0), "no script can grant an allow pass or read stdin")
+same(tool.allow_status(), None, "rejected non-tty allow writes nothing")
+same(at_allow(True, "allow abcdef\n", count=0)[0], 2, "zero count is rejected")
+same(at_allow(True, "allow abcdef\n", count=tool.ALLOW_MAX + 1)[0], 2, "excessive count is rejected")
+same(at_allow(True, "allow abcdef\n", count=2, pace=-1.0)[0], 2, "negative pace is rejected")
+same(at_allow(True, "allow abcdef\n", count=2, pace=tool.ALLOW_PACE_MAX + 1)[0], 2, "excessive pace is rejected")
+same(at_allow(True, "yes\n", count=2)[0], 1, "wrong challenge cancels allow")
+same(at_allow(True, "", count=2)[0], 1, "EOF cancels allow")
+same(tool.allow_status(), None, "cancelled allow writes nothing")
+same(at_allow(True, "allow abcdef\n")[0], 0, "default allow targets currently waiting admits")
+same(tool.allow_status().remaining, 2, "waiting count is written to the allow pass")
+for pid in (801, 802, 803, 804):
+    (root / f"proc/{pid}/cmdline").unlink()
+    (root / f"proc/{pid}").rmdir()
+same(tool.waiting_admits(), 0, "waiting_admits returns 0 once waiters finish")
+same(tool.clear_allow(), True, "clear_allow reports clearing an active pass")
+same(tool.allow_status(), None, "cleared pass is inactive")
+same(tool.clear_allow(), False, "clearing again is a no-op")
+same(at_allow(True, "allow abcdef\n")[0], 0, "default allow with zero waiters is a clean no-op")
+same(tool.allow_status(), None, "and writes no pass when nobody is waiting")
+
+# Grant 3 paced interactive starts while host is pressured.
+same(at_allow(True, "allow abcdef\n", count=3, pace=2.0)[0], 0, "explicit allow grants paced slots")
+same(tool.room()[0], False, "an active allow pass does not fake room")
+same(at_gate(False, "once abcdef\n"), (75, 0), "non-interactive starts stay held even with an allow pass")
+same(tool.allow_status().remaining, 3, "a held script never burns an allow token")
+same(at_gate(True, "")[0], 0, "the first interactive waiter starts immediately under allow")
+same(tool.allow_status().remaining, 2, "consuming a slot decrements the pass")
+same(tool.pending_memory(), 4 << 30, "an allowed start is still charged to recent starts")
+seen_timeouts = []
+with contextlib.redirect_stderr(io.StringIO()), patch.object(tool.select, "select") as poll:
+    def advance(_r, _w, _x, timeout):
+        seen_timeouts.append(timeout)
+        sleep(timeout)
+        return [], [], []
+
+    poll.side_effect = advance
+    same(tool.admit(True), 0, "the next interactive waiter starts after the pacing interval")
+same(len(seen_timeouts), 1, "one pacing wait before the second slot opens")
+same(1.9 <= seen_timeouts[0] <= 2.0, True, "the pacing timeout matches the configured interval")
+same(tool.allow_status().remaining, 1, "one slot remains after the second waiter")
+
+# Natural room takes precedence over burning the remaining allow token.
+sleep(tool.START_WINDOW)
+memory(0, 12)
+fits, _, source, _ = tool._reserve_start(once=False, use_allow=True)
+same((fits, source, tool.allow_status().remaining), (True, "room", 1), "natural room does not burn an allow token")
+
+# Expiry and concurrent unpaced bursts.
+sleep(tool.ALLOW_TTL + 10)
+same(tool.allow_status(), None, "unused allow pass expires automatically")
+memory(8, 10)
+tool.grant_allow(3, pace=0.0)
+with ThreadPoolExecutor(max_workers=8) as pool:
+    outcomes = list(pool.map(lambda _: tool._reserve_start(once=False, use_allow=True)[0], range(8)))
+same(sum(outcomes), 3, "concurrent unpaced allow admits exactly the granted count")
+same(tool.allow_status(), None, "allow pass clears once exhausted")
+
+# Symlink refusal on the allow record.
+allow_record = tool.allow_file()
+allow_record.unlink(missing_ok=True)
+allow_target = tmp / "allow_untouched"
+allow_target.write_text("unchanged")
+allow_record.symlink_to(allow_target)
+for label, action in (
+    ("status", lambda: tool.allow_status()),
+    ("grant", lambda: tool.grant_allow(2)),
+    ("clear", lambda: tool.clear_allow()),
+    ("claim", lambda: tool._reserve_start(once=False, use_allow=True)),
+):
+    try:
+        action()
+    except OSError:
+        pass
+    else:
+        sys.exit(f"FAIL: {label} accepted a linked allow record")
+same(allow_target.read_text(), "unchanged", "a linked allow target is untouched")
+allow_record.unlink()
+record.unlink(missing_ok=True)
 for entry in group.iterdir():
     entry.unlink()
 group.rmdir()
@@ -455,6 +554,59 @@ listed = {window["pane"]: window for window in json.loads(text)}
 same((listed["a:1"]["age"], listed["a:4"]["age"]), (900.0, 100.0), "the age counts from the start of the process")
 same((listed["a:1"]["outdated"], listed["a:4"]["outdated"]), (True, False), "only the older one is outdated")
 same((listed["a:1"]["read"], listed["a:5"]["read"]), (3 << 40, 0), "only a known program tells what it has read")
+
+# A pane waiting at admission has no agent cgroup: never read root cpu.stat or flag outdated.
+write("sys/fs/cgroup/cpu.stat", "usage_usec 9000000\n")
+wait_panes = everyone()
+wait_panes.panes["w:1"] = {
+    "state": "idle",
+    "screen": screen(),
+    "program": "grok",
+    "focused": False,
+    "shell": 199,
+    "pid": 6990,
+    "front": 6990,
+    "session": "waiting-session",
+    "group": "",
+}
+write("proc/6990/comm", "python3\n")
+write("proc/6990/cgroup", "0::/user.slice/user-1001.slice/session-1.scope\n")
+write("proc/6990/stat", "6990 (python3) S " + " ".join(["0"] * 18) + " 95000 0\n")
+write("proc/6990/fd/0", "")
+switch.parent.mkdir(parents=True, exist_ok=True)
+switch.touch()
+try:
+    real_sleep = tool.time.sleep
+
+    def bump_root_cpu(seconds):
+        write("sys/fs/cgroup/cpu.stat", "usage_usec 19000000\n")
+        real_sleep(seconds)
+
+    with patch.object(tool.time, "sleep", bump_root_cpu):
+        code, text = run(wait_panes, "list", "--json")
+    same(code, 0, "list succeeds with a waiting ungrouped pane")
+    wait_listed = {window["pane"]: window for window in json.loads(text)}
+    w_row = wait_listed["w:1"]
+    same((w_row["group"], w_row["ram"], w_row["swap"], w_row["cpu"]), ("", 0, 0, 0.0), "waiting pane reports zero cgroup usage")
+    same((w_row["read"], w_row["cached"], w_row["outdated"]), (0, False, False), "waiting pane is not flagged outdated")
+    same("w:1" in run(wait_panes, "refresh", "--all", "--dry-run")[1], False, "waiting pane is skipped by refresh --all")
+finally:
+    switch.unlink(missing_ok=True)
+    (root / "sys/fs/cgroup/cpu.stat").unlink(missing_ok=True)
+
+# CLI checks for allow --status, --clear, and refusal under simulated ROOT.
+code, text = run(everyone(), "allow", "--status")
+same((code, "No active allow pass" in text), (0, True), "allow --status works cleanly when empty")
+tool.grant_allow(2, pace=1.5)
+code, text = run(everyone(), "allow", "--status")
+same((code, "2 interactive starts remaining" in text and "pace 1.5 s" in text), (0, True), "allow --status shows active pass")
+code, text = run(everyone(), "allow", "--clear")
+same((code, "Cleared active allow pass" in text), (0, True), "allow --clear revokes the active pass")
+same(tool.allow_status(), None, "allow --clear leaves no active pass")
+with contextlib.redirect_stderr(io.StringIO()):
+    code, _ = run(everyone(), "allow", "2")
+same(code, 75, "allow CLI refuses granting under simulated RG_SESSIONS_ROOT")
+tool.allow_file().unlink(missing_ok=True)
 
 panes = everyone()
 code, text = run(panes, "refresh", "--all", "--dry-run")
