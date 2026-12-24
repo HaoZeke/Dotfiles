@@ -13,6 +13,16 @@ vt_stamp_matches() {
         && [[ "$(cat "$VT_INSTALL_STAMP")" == "$VT_SOURCE_HASH" ]]
 }
 
+vt_in_allocation() {
+    # A login can inherit scheduler variables. Only a batch or numbered
+    # job step may compile a missing or stale binary.
+    [[ ${SLURM_JOB_ID:-} =~ ^[0-9]+$ &&
+       ${SLURM_CPUS_PER_TASK:-} =~ ^[1-9][0-9]*$ &&
+       ${SLURM_MEM_PER_NODE:-${SLURM_MEM_PER_CPU:-}} =~ ^[1-9][0-9]*$ &&
+       -r /proc/self/cgroup ]] &&
+        grep -Eq '/slurmstepd\.scope/[^/]+/step_(batch|[0-9]+)(/|$)' /proc/self/cgroup
+}
+
 vt_local_build_allowed() {
     case "${VAULT_TOOLS_ALLOW_LOCAL_BUILD:-}" in
         1) return 0 ;;
@@ -33,7 +43,7 @@ vt_install_from_source() {
         return 0
     fi
     export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/vault-tools-target}"
-    cargo install --path "$VT_SOURCE_DIR" --root "$VT_INSTALL_ROOT" --locked --force 9>&-
+    CARGO_BUILD_JOBS="$SLURM_CPUS_PER_TASK" cargo install --path "$VT_SOURCE_DIR" --root "$VT_INSTALL_ROOT" --locked --force 9>&-
     if [[ ! -x "$VT_INSTALL_BIN" ]]; then
         printf 'vault-tools install did not create executable: %s\n' "$VT_INSTALL_BIN" >&2
         return 127
@@ -74,6 +84,16 @@ if [[ -r "$VT_MANIFEST" ]]; then
         exec "$VT_INSTALL_BIN" --root "$VAULT_ROOT" "$@"
     fi
 
+    if ! vt_in_allocation; then
+        if [[ -x "$VT_INSTALL_BIN" ]]; then
+            printf 'vault-tools: source changed or stamp missing. Using %s. Rebuild in a Slurm job on the build host.\n' \
+                "$VT_INSTALL_BIN" >&2
+            exec "$VT_INSTALL_BIN" --root "$VAULT_ROOT" "$@"
+        fi
+        printf 'vault-tools: missing %s. Build in a Slurm job on the build host or set VAULT_TOOLS_BIN.\n' \
+            "$VT_INSTALL_BIN" >&2
+        exit 127
+    fi
     vt_host="${VAULT_TOOLS_HOST:-$(hostname -s 2>/dev/null || uname -n)}"
     if ! vt_local_build_allowed; then
         if [[ -x "$VT_INSTALL_BIN" ]]; then

@@ -21,7 +21,7 @@ fail() {
 test -r "$SCRIPT" || fail "missing $SCRIPT"
 
 tmp_home=$(mktemp -d)
-trap 'rm -rf "$tmp_home"' EXIT
+trap 'rtrash put -r -- "$tmp_home" >/dev/null' EXIT
 
 fake_bin="$tmp_home/bin"
 fake_vault="$tmp_home/Git/Gitlab/obsidian-notes"
@@ -138,6 +138,21 @@ actual_exec=$(cat "$exec_log")
 # 5. Non-builder hosts (rgx1gen11, rglat5340, rgSURFLat) with stale binary:
 #    zero extra cargo calls, one-line warning naming host + rg.terra/Slurm, still execs existing binary.
 printf '# stale source edit\n' >> "$fake_manifest"
+# A login with no allocation uses an existing executable or fails closed.
+# A host hint and an install preference cannot supply a missing job.
+for flag in '' 1; do
+    : > "$exec_log"
+    SLURM_JOB_ID='' VAULT_TOOLS_HOST=builder VAULT_TOOLS_ALLOW_LOCAL_BUILD="$flag" \
+        run_wrapper issue list 2>"$stderr_log"
+    [ "$(cat "$exec_log")" = "--root $fake_vault issue list" ] || fail "lost fallback arguments"
+    grep -q 'Slurm' "$stderr_log" || fail "missing allocation guidance"
+    rc=0
+    SLURM_JOB_ID='' VAULT_TOOLS_HOST=builder VAULT_TOOLS_ALLOW_LOCAL_BUILD="$flag" \
+        install_root="$tmp_home/empty" run_wrapper issue list 2>"$stderr_log" || rc=$?
+    [ "$rc" = "127" ] || fail "an unscheduled install with no fallback returned $rc"
+    [ "$(cargo_call_count)" = "2" ] || fail "a login ran the installer"
+done
+
 for blocked_host in rgx1gen11 rglat5340 rgSURFLat; do
     : > "$exec_log"
     LC_ALL=C VAULT_TOOLS_HOST="$blocked_host" VAULT_TOOLS_ALLOW_LOCAL_BUILD='' \
