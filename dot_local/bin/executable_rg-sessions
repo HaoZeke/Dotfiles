@@ -66,6 +66,8 @@ MEMORY_SCRIPT = "RG_SKIP_VAULT_UNSEAL=1 chezmoi apply ~/.chezmoiscripts/linux_me
 # usual session, helpers included, still finds free memory.
 STALLED_MAX = 5.0
 FREE_MIN = 4 * GIB
+# Sustained queueing in four out of five seconds leaves little room for a new window.
+CPU_WAIT_MAX = 80.0
 
 RESTING = ("idle", "done")
 # A heading such as "Subagents 4" above the input box; its rows follow. The last
@@ -182,24 +184,69 @@ def keeps_history(host: str) -> bool:
 # --- room ---------------------------------------------------------------------
 
 
-def stalled() -> float:
-    """Percent of the last minute in which at least one program waited for memory."""
-    text = (ROOT / "proc/pressure/memory").read_text()
-    return float(re.search(r"^some .*avg60=([\d.]+)", text, re.M)[1])
+def wait_share(path: Path) -> float:
+    """Time spent with work stalled over the last complete minute."""
+    value = re.search(r"^some .*avg60=(\d+(?:\.\d+)?)(?:\s|$)", path.read_text(), re.M)
+    if not value or float(value[1]) > 100:
+        raise ValueError("invalid pressure measurement")
+    return float(value[1])
 
 
 def free_memory() -> int:
     text = (ROOT / "proc/meminfo").read_text()
-    return int(re.search(r"^MemAvailable:\s+(\d+) kB", text, re.M)[1]) * 1024
+    free = re.search(r"^MemAvailable:\s+(\d+) kB", text, re.M)
+    if not free:
+        raise ValueError("available memory missing")
+    return int(free[1]) * 1024
 
 
-def room() -> tuple[bool, str]:
-    waited, free = stalled(), free_memory()
-    fits = waited < STALLED_MAX and free >= FREE_MIN
-    return fits, (
-        f"programs waited for memory in {waited:.1f} % of the last minute (limit {STALLED_MAX:.0f}), "
-        f"{size(free)} free (one session needs up to {size(FREE_MIN)})"
-    )
+def group_dir() -> Path:
+    user = f"user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service"
+    return ROOT / "sys/fs/cgroup" / user / "agent.slice"
+
+
+def measure_room(reserved: int) -> tuple[bool, str]:
+    waited = wait_share(ROOT / "proc/pressure/memory")
+    free = free_memory()
+    budget = FREE_MIN + reserved
+    fits = waited < STALLED_MAX and free >= budget
+    figures = [
+        f"memory wait {waited:.1f}% (limit {STALLED_MAX:.0f}%)",
+        f"{size(free)} available",
+        f"{size(FREE_MIN)} per start",
+    ]
+    if reserved:
+        figures.append(f"{size(reserved)} reserved for recent starts")
+
+    group = group_dir()
+    if group.exists():
+        # Host memory can look plentiful while the group is reclaiming pages.
+        # Keep a desktop reserve in addition to the next window's budget.
+        fits = fits and free >= budget + FREE_MIN
+        figures.append(f"{size(FREE_MIN)} kept for the desktop")
+        high = (group / "memory.high").read_text().strip()
+        if high != "max":
+            used = int((group / "memory.current").read_text())
+            limit = int(high)
+            if used < 0 or limit <= 0:
+                raise ValueError("invalid group usage")
+            fits = fits and used + budget <= limit
+            figures.append(f"resident {size(used)} of {size(limit)}")
+        swap = group / "memory.swap.current"
+        if swap.exists():
+            figures.append(f"{size(int(swap.read_text()))} in swap")
+        for resource, maximum in (("memory", STALLED_MAX), ("cpu", CPU_WAIT_MAX)):
+            pressure = wait_share(group / f"{resource}.pressure")
+            fits = fits and pressure < maximum
+            figures.append(f"group {resource} wait {pressure:.1f}% (limit {maximum:.0f}%)")
+    return fits, ", ".join(figures)
+
+
+def room(reserved: int = 0) -> tuple[bool, str]:
+    try:
+        return measure_room(reserved)
+    except (OSError, ValueError):
+        return False, "cannot read the current memory and processor limits"
 
 
 def notify(topic: str, title: str, text: str) -> None:

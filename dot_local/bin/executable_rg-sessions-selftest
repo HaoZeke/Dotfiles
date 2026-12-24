@@ -168,6 +168,49 @@ for some, free, fits in ((0.0, 12, True), (4.9, 4, True), (5.0, 12, False), (0.0
     same(tool.room()[0], fits, f"room at {some} % waiting and {free} G free")
 
 
+# A whole-machine reading alone misses stalls in a constrained group.
+group = tool.group_dir()
+memory(1, 12)
+group.mkdir(parents=True, exist_ok=True)
+
+
+def capacity(ram=10, high="18", waiting="1.00", cpu="3.00"):
+    values = {
+        "memory.high": str(int(high) << 30) if high.isdigit() else high,
+        "memory.current": str(ram << 30),
+        "memory.swap.current": str(14 << 30),
+        "memory.pressure": f"some avg10=0 avg60={waiting} avg300=0 total=5",
+        "cpu.pressure": f"some avg10=0 avg60={cpu} avg300=0 total=6",
+    }
+    for name, value in values.items():
+        (group / name).write_text(value + "\n")
+
+
+capacity()
+same(tool.room()[0], True, "old pages in swap alone do not block a start")
+same(tool.room(4 << 30)[0], True, "one pending start and one new window fit exactly")
+same(tool.room(8 << 30)[0], False, "recent arrivals have first claim on memory")
+capacity(ram=15)
+same(tool.room()[0], False, "the group would exceed its resident budget")
+same("in swap" in tool.room()[1], True, "the explanation includes current swap use")
+capacity(waiting="5.00")
+same(tool.room()[0], False, "the group waits even with a quiet desktop")
+capacity(cpu="80.00")
+same(tool.room()[0], False, "the processor queue stays full")
+capacity(high="max")
+memory(0, 7.9)
+same(tool.room()[0], False, "an unlimited group cannot use the desktop reserve")
+memory(0, 8)
+same(tool.room()[0], True, "the window and the reserve both fit")
+capacity(waiting="missing")
+same(tool.room()[0], False, "missing measurements are never idle")
+capacity(high="broken")
+same(tool.room()[0], False, "an invalid throttle cannot grant a start")
+for entry in group.iterdir():
+    entry.unlink()
+group.rmdir()
+
+
 # A made-up window manager.
 class Panes:
     def __init__(self):
