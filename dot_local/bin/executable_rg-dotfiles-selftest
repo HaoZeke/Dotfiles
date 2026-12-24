@@ -28,6 +28,7 @@ fail() {
 #   RG_SELFTEST_ONLY="NAME.."    leaves out every command that is not executable_NAME-selftest.
 #   RG_SELFTEST_EXCEPT="NAME.."  leaves out these.
 ran=0
+met=" "
 failed=()
 red() {
     local code=$1
@@ -36,11 +37,14 @@ red() {
     printf 'RED: %s\n' "$*" >&2
     failed+=("$*")
 }
-# one_of "NAME.." COMMAND...: whether that command is one of these tests
+# one_of "NAME.." COMMAND...: whether that command is one of these tests, noted in `met`
 one_of() {
     local name
     for name in $1; do
-        [[ " ${*:2} " != *"/executable_$name-selftest "* ]] || return 0
+        [[ " ${*:2} " != *"/executable_$name-selftest "* ]] || {
+            met+="$name "
+            return 0
+        }
     done
     return 1
 }
@@ -630,6 +634,12 @@ if command -v shellcheck >/dev/null 2>&1; then
         shellcheck -x -S warning "${extra[@]}" || red "$?" shellcheck of the public bin scripts
     fi
 fi
+
+# Some tests run as a part of another one, which can end before it reaches them. One that is
+# asked for by name runs by itself.
+for name in ${RG_SELFTEST_ONLY:-}; do
+    [[ $met == *" $name "* ]] || run_sh "$REPO/dot_local/bin/executable_$name-selftest" "$REPO"
+done
 
 [ "$ran" -gt 0 ] || fail "no selftest is called ${RG_SELFTEST_ONLY:-}"
 if [ "${#failed[@]}" -gt 0 ]; then
