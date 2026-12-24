@@ -260,7 +260,14 @@ test "$rc" -eq 143 || fail "a stopped tunnel ends with $rc: $(cat "$tmp/ready.er
 gone "$tmp/ssh.pid" || fail "a stopped tunnel leaves ssh behind"
 gone "$tmp/pause.pid" || fail "a stopped tunnel leaves its pause behind"
 
-for unit in caldav iceland mail netdata; do
+: >"$ssh_log"
+out=$(RG_FAKE_LAN_RC=1 RG_FAKE_TS_RC=0 RG_FAKE_RELAY_RC=0 run_helper infer)
+printf '%s\n' "$out" | rg -q '^target=rg\.terra\.ts$' \
+    || fail "infer tunnel did not select personal Tailscale when LAN failed"
+printf '%s\n' "$out" | rg -F -q -- '-L 127.0.0.1:8089:127.0.0.1:8089' \
+    || fail "infer loopback forward is incorrect"
+
+for unit in caldav iceland infer mail netdata; do
     service="$repo/dot_config/systemd/user/terra-${unit}-tunnel.service.tmpl"
     test -r "$service" || fail "missing $unit tunnel unit"
     rg -q '^Type=notify$' "$service" \
