@@ -500,6 +500,17 @@ if [ "$seat_home" = 0 ] && [ "${RG_AGENT_SANDBOX_GROK_AUTH:-0}" = 1 ]; then
     done
 fi
 
+# The desktop checks a named interactive command before hiding host pressure
+# readings and the runtime directory. Resolve the real launcher only once.
+if [[ -f "$home/.config/systemd/user/agent.slice.d/50-efficiency-cores.conf" && $seat_home == 1 ]]; then
+    session_program=""
+    # shellcheck disable=SC1091
+    source "$home/.local/libexec/rg-session-start"
+    if [[ -n "$session_program" ]]; then
+        set -- "$session_program" "${@:2}"
+    fi
+fi
+
 # Bind whatever the command actually resolves to. Launchers are commonly
 # symlinks on PATH pointing into a checkout elsewhere, and binding the link
 # without its target produces "No such file or directory" naming the command
@@ -818,14 +829,19 @@ PY
     fi
     args+=(--bind "$bridge" /run/rg-sandbox-door)
     status=0
-    (start_bwrap /bin/sh -c 'door_p="$1"; gw_p="$2"; shift 2
-            python3 -I /run/rg-sandbox-door/pump.py inner /run/rg-sandbox-door/door.sock "$door_p" /tmp/.rg-door-ready &
-            i=0; while [ ! -e /tmp/.rg-door-ready ] && [ "$i" -lt 100 ]; do sleep 0.02; i=$((i + 1)); done
-            if [ -n "$gw_p" ] && [ -S /run/rg-sandbox-door/gw.sock ]; then
-                python3 -I /run/rg-sandbox-door/pump.py inner /run/rg-sandbox-door/gw.sock "$gw_p" /tmp/.rg-gw-ready &
-                i=0; while [ ! -e /tmp/.rg-gw-ready ] && [ "$i" -lt 100 ]; do sleep 0.02; i=$((i + 1)); done
-            fi
-            exec "$@"' rg-agent-sandbox "$door_port" "${gw_bridge_port:-}" "$@") || status=$?
+    # Only the shell inside the namespace may expand these arguments.
+    door_script=$(cat <<'DOOR_SCRIPT'
+door_p="$1"; gw_p="$2"; shift 2
+python3 -I /run/rg-sandbox-door/pump.py inner /run/rg-sandbox-door/door.sock "$door_p" /tmp/.rg-door-ready &
+i=0; while [ ! -e /tmp/.rg-door-ready ] && [ "$i" -lt 100 ]; do sleep 0.02; i=$((i + 1)); done
+if [ -n "$gw_p" ] && [ -S /run/rg-sandbox-door/gw.sock ]; then
+    python3 -I /run/rg-sandbox-door/pump.py inner /run/rg-sandbox-door/gw.sock "$gw_p" /tmp/.rg-gw-ready &
+    i=0; while [ ! -e /tmp/.rg-gw-ready ] && [ "$i" -lt 100 ]; do sleep 0.02; i=$((i + 1)); done
+fi
+exec "$@"
+DOOR_SCRIPT
+    )
+    (start_bwrap /bin/sh -c "$door_script" rg-agent-sandbox "$door_port" "${gw_bridge_port:-}" "$@") || status=$?
     exit "$status"
 fi
 
@@ -833,7 +849,7 @@ if [ "$net_mode" = "isolated" ]; then
     # pasta closes descriptor 3, so what it is made from passes in the environment.
     RG_SANDBOX_START="$(declare -f start_bwrap && declare -p args workdir)"
     export RG_SANDBOX_START
-    inner=(bash -c 'eval "$RG_SANDBOX_START"; start_bwrap "$@"' rg-agent-sandbox "$@")
+    inner=(bash -c "eval \"\$RG_SANDBOX_START\"; start_bwrap \"\$@\"" rg-agent-sandbox "$@")
     if [ -n "$gw_bridge_dir" ] && [ -n "$gw_bridge_port" ]; then
         trap 'rm -rf -- "$gw_bridge_dir"' EXIT
         status=0
