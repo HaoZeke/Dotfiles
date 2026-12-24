@@ -341,7 +341,7 @@ in_checkout() {
     local d=$1
     while [ "$d" != "$home" ] && [ "$d" != "/" ] && [ -n "$d" ]; do
         [ -e "$d/.git" ] && return 0
-        d="$(dirname -- "$d")"
+        d="${d%/*}"
     done
     return 1
 }
@@ -372,7 +372,6 @@ ro_if_present /etc/grok
 # exists. The target's directory is bound when it is an installation; when it
 # sits in a git checkout only the target file is, so a launcher symlinked out
 # of a repository does not carry the repository in.
-seen=""
 # --no-seat-home only follows install prefixes. It must not follow
 # ~/.local/bin/grok into ~/.grok/worktrees or grok-inside into ~/Git.
 tool_bind_ok() {
@@ -392,12 +391,16 @@ tool_bind_ok() {
     return 1
 }
 
-seen=""
+# There are hundreds of links, so one readlink answers for all of them, and no
+# other program runs per link.
+links=()
 for link in "$home/.local/bin"/* "$home/.bun/bin"/*; do
-    [ -L "$link" ] || continue
-    resolved="$(readlink -f -- "$link" 2>/dev/null)" || continue
+    if [ -L "$link" ]; then links+=("$link"); fi
+done
+seen=""
+while IFS= read -r -d '' resolved; do
     case "$resolved" in "$home"/*) ;; *) continue ;; esac
-    bind_dir="$(dirname -- "$resolved")"
+    bind_dir="${resolved%/*}"
     if [ -e "$bind_dir/../pyvenv.cfg" ]; then
         # A Python virtualenv (uv tool, pipx): the script's shebang names the
         # venv's python, which needs the venv's lib and the interpreter
@@ -410,8 +413,8 @@ for link in "$home/.local/bin"/* "$home/.bun/bin"/*; do
                 # uv links a venv to a minor-version alias in its store
                 # (cpython-3.13-...) that points at the patch-level build, so
                 # the store directory, which holds only interpreters, is bound.
-                case "$(basename -- "$(dirname -- "$interp_root")")" in
-                    python) interp_root="$(dirname -- "$interp_root")" ;;
+                case "${interp_root%/*}" in
+                    */python) interp_root="${interp_root%/*}" ;;
                 esac
                 case ":$seen:" in *":$interp_root:"*) ;; *)
                     seen="$seen:$interp_root"
@@ -429,7 +432,7 @@ for link in "$home/.local/bin"/* "$home/.bun/bin"/*; do
     case ":$seen:" in *":$bind_path:"*) continue ;; esac
     seen="$seen:$bind_path"
     ro_if_present "$bind_path"
-done
+done < <([ "${#links[@]}" -eq 0 ] || readlink -zf -- "${links[@]}" 2>/dev/null)
 
 # The git gates, read-only: the shims that drop harness trailers and refuse
 # hook bypasses, the global config with its shared hooks path, the hooks, and
