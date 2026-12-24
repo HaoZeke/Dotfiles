@@ -19,7 +19,8 @@ A window reads its settings when it starts. A reopened one redraws less often,
 starts fewer helper processes and begins with a small heap. Only a window at
 rest is closed: no turn, no helper and no command of its own is running, and
 nothing is typed. With --all the window you are in stays open while you are at
-the keyboard. The command asks once in the terminal before it begins.
+the keyboard. On a managed desktop a held start leaves the window open.
+The command asks once in the terminal before it begins.
 
 With the cache on, a window opened from then on keeps in memory what it has
 read of its history, instead of reading all of it again at every step. To try
@@ -803,9 +804,18 @@ def close(window: Window) -> str:
     return "left open: it did not react to the quit key"
 
 
+def refresh_hold() -> str:
+    """A managed shell may hold a replacement even when the current window is idle."""
+    if not DESKTOP_LIMITS.is_file():
+        return ""
+    fits, reason = room()
+    return "" if fits else f"no room to reopen ({reason})"
+
+
 def reopen(window: Window) -> tuple[bool, str]:
     """Close one window and open the conversation again in the same place."""
-    why = close(window)
+    # Capacity can change while a turn stops. Check again before quitting.
+    why = refresh_hold() or close(window)
     if why:
         return False, why
 
@@ -896,7 +906,7 @@ def verdict(window: Window, args: argparse.Namespace) -> str:
         return "you are in this window"
     if window.state == "working" and window.onward and time.monotonic() - window.stopped < 180:
         return "its turn was told to stop"
-    return busy(window, args.between_steps)
+    return busy(window, args.between_steps) or refresh_hold()
 
 
 def cmd_refresh(args: argparse.Namespace) -> int:
