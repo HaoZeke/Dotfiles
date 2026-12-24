@@ -5,6 +5,7 @@ Managed by dotfiles (dot_local/bin/executable_rg-sessions).
 
   rg-sessions [list] [--json]   every window: memory, swap, processor, what it has read
   rg-sessions room [--notify]   may one more session start here? exit 0 yes, 1 no
+  rg-sessions admit             reserve space before starting a window, waiting in a terminal
   rg-sessions layers            where work goes and what protects this machine, as it is now
   rg-sessions cache [on|off]    keep what a session has read of its history
   rg-sessions refresh PANE...   reopen these windows in place, same conversation
@@ -28,11 +29,15 @@ it in one window: RG_SESSIONS_CACHE=on grok
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import re
+import secrets
+import select
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -242,11 +247,111 @@ def measure_room(reserved: int) -> tuple[bool, str]:
     return fits, ", ".join(figures)
 
 
-def room(reserved: int = 0) -> tuple[bool, str]:
+def room(reserved: int | None = None) -> tuple[bool, str]:
     try:
-        return measure_room(reserved)
+        return measure_room(pending_memory() if reserved is None else reserved)
     except (OSError, ValueError):
         return False, "cannot read the current memory and processor limits"
+
+
+# A burst of restored windows can all observe the same free pages. Hold each
+# estimate for one pressure window while the new processes acquire their heap.
+START_WINDOW = 60
+
+
+def starts_file() -> Path:
+    return ROOT / f"run/user/{os.getuid()}/rg-sessions-starts"
+
+
+def recent_starts(file, now: float) -> list[float]:
+    stamps = file.read(4097)
+    if len(stamps) > 4096:
+        raise ValueError("invalid start record")
+    return [t for t in map(float, stamps.split()) if now - START_WINDOW < t <= now]
+
+
+def start_record(*, create: bool):
+    path = starts_file()
+    directory = path.parent.stat()
+    if directory.st_uid != os.getuid() or directory.st_mode & 0o022:
+        raise ValueError("untrusted runtime directory")
+    access = os.O_CREAT | os.O_RDWR if create else os.O_RDONLY
+    fd = os.open(path, access | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    file = os.fdopen(fd, "r+" if create else "r", encoding="ascii")
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_mode & 0o077:
+        file.close()
+        raise ValueError("untrusted start record")
+    return file
+
+
+def pending_memory() -> int:
+    try:
+        with start_record(create=False) as file:
+            fcntl.flock(file, fcntl.LOCK_SH)
+            return len(recent_starts(file, time.monotonic())) * FREE_MIN
+    except FileNotFoundError:
+        return 0
+
+
+def reserve_start(once: bool = False) -> tuple[bool, str]:
+    """Check capacity and account for one start under a single lock."""
+    with start_record(create=True) as file:
+        fcntl.flock(file, fcntl.LOCK_EX)
+        now = time.monotonic()
+        recent = recent_starts(file, now)
+        fits, reason = measure_room(len(recent) * FREE_MIN)
+        if fits or once:
+            recent.append(now)
+            file.seek(0)
+            file.write("".join(f"{stamp!r}\n" for stamp in recent))
+            file.truncate()
+            file.flush()
+            return True, reason
+        return False, reason
+
+
+def admit(interactive: bool) -> int:
+    """Wait in the foreground. A script never reads a prompt or grants an exception."""
+    answer = ""
+    challenge = ""
+    while True:
+        once = bool(challenge) and answer == challenge
+        fits, reason = reserve_start(once)
+        if fits:
+            if challenge:
+                print("Starting this window once." if once else "There is room now.", file=sys.stderr)
+            return 0
+        if not challenge:
+            print(f"Start held. {reason}.", file=sys.stderr)
+            if not interactive:
+                return os.EX_TEMPFAIL
+            challenge = "once " + secrets.token_hex(3)
+            print(
+                f"Waiting for room. Ctrl+C cancels. Only the owner may type {challenge} for this start.",
+                file=sys.stderr,
+                flush=True,
+            )
+        readable, _, _ = select.select([sys.stdin], [], [], 5)
+        if readable:
+            line = sys.stdin.readline()
+            if not line:
+                return os.EX_TEMPFAIL
+            answer = line.strip()
+            if answer != challenge:
+                print("Still waiting. Ctrl+C cancels.", file=sys.stderr)
+
+
+def cmd_admit(_: argparse.Namespace) -> int:
+    if ROOT != Path("/"):
+        print("Cannot admit a start with simulated measurements.", file=sys.stderr)
+        return os.EX_TEMPFAIL
+    try:
+        terminal = sys.stdin.isatty() and sys.stderr.isatty() and os.tcgetpgrp(0) == os.getpgrp()
+        return admit(terminal)
+    except (OSError, ValueError):
+        print("Start held. Cannot measure capacity or reserve space.", file=sys.stderr)
+        return os.EX_TEMPFAIL
 
 
 def notify(topic: str, title: str, text: str) -> None:
@@ -875,6 +980,8 @@ def main() -> int:
     ask = commands.add_parser("room", help="may one more session start here?")
     ask.add_argument("--notify", action="store_true", help="also show it on the desktop when there is none")
     ask.set_defaults(run=cmd_room)
+    gate = commands.add_parser("admit", help="reserve room for this start, or wait in the foreground")
+    gate.set_defaults(run=cmd_admit)
     view = commands.add_parser("layers", help="where work goes and what protects this machine, as it is now")
     view.set_defaults(run=cmd_layers)
     keep = commands.add_parser("cache", help="keep what a session has read of its history")

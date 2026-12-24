@@ -206,6 +206,61 @@ capacity(waiting="missing")
 same(tool.room()[0], False, "missing measurements are never idle")
 capacity(high="broken")
 same(tool.room()[0], False, "an invalid throttle cannot grant a start")
+
+
+# Opening a burst of windows must not spend the same memory twice.
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
+
+capacity()
+memory(1, 12)
+record = tool.starts_file()
+record.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+with ThreadPoolExecutor(max_workers=8) as pool:
+    outcomes = list(pool.map(lambda _: tool.reserve_start()[0], range(8)))
+same(sum(outcomes), 2, "exactly two of eight concurrent arrivals fit")
+same(tool.room()[0], False, "a read sees unexpired reservations")
+same(tool.pending_memory(), 8 << 30, "rejected starts never reserve")
+sleep(tool.START_WINDOW)
+same(tool.room()[0], True, "startup estimates expire after a pressure window")
+memory(8, 10)
+
+
+def at_gate(tty, reply):
+    with contextlib.redirect_stderr(io.StringIO()), patch.object(sys, "stdin", io.StringIO(reply)) as input_file:
+        with patch.object(tool.secrets, "token_hex", return_value="abcdef"), patch.object(
+            tool.select, "select", return_value=([input_file], [], [])
+        ):
+            code = tool.admit(tty)
+        return code, input_file.tell()
+
+
+same(at_gate(False, "once abcdef\n"), (75, 0), "no script can feed an answer or lose its input")
+same(at_gate(True, "yes\n")[0], 75, "a default answer or EOF cannot override a hold")
+same(at_gate(True, "once abcdef\n")[0], 0, "one deliberate terminal reply starts this window")
+same(at_gate(False, "")[0], 75, "no approval remains for the next start")
+same(tool.pending_memory(), 4 << 30, "a one-off start is still charged")
+with contextlib.redirect_stderr(io.StringIO()), patch.object(tool.select, "select") as poll:
+    def recover(*_):
+        memory(0, 12)
+        return [], [], []
+
+    poll.side_effect = recover
+    same(tool.admit(True), 0, "a waiting window rechecks and starts when it fits")
+    same(poll.call_count, 1, "no interaction required when capacity returns")
+record.unlink()
+target = tmp / "untouched"
+target.write_text("unchanged")
+record.symlink_to(target)
+same(tool.room()[0], False, "reject a linked reservation file")
+try:
+    tool.reserve_start(True)
+except OSError:
+    pass
+else:
+    sys.exit("FAIL: wrote via a linked start record")
+same(target.read_text(), "unchanged", "a linked target is untouched")
+record.unlink()
 for entry in group.iterdir():
     entry.unlink()
 group.rmdir()
