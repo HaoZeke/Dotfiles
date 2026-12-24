@@ -52,11 +52,13 @@ while IFS= read -r script; do
     test -z "$offending" || fail "${script##*/} defines a unit that runs a file from home as root: $offending"
 done < <(find_in_scripts -l '/etc/systemd/system/')
 
-last=$(rg -N '^  "\.chezmoiscripts/' "$repo/dot_config/rg-net/private_config.toml" 2>/dev/null | tail -1 || true)
-case "$last" in
-    "" | *run_after_linux_root_files.sh.tmpl*) ;;
-    *) fail "rg-net provision does not end with the root-file check" ;;
-esac
+# What root does ends with the root-file check. The build of the binaries comes
+# after it: that can wait longer than sudo remembers the password.
+mapfile -t steps < <(rg -N -o '^ *"\.chezmoiscripts/([^"]+)"' -r '$1' "$repo/dot_config/rg-net/private_config.toml" 2>/dev/null)
+if [ "${#steps[@]}" -gt 0 ]; then
+    test "${steps[*]: -2}" = "run_after_linux_root_files.sh.tmpl run_after_rg-net-install.sh.tmpl" \
+        || fail "rg-net provision does not end with the root-file check and the build after it"
+fi
 
 # --- A home, a root and stand-ins. -------------------------------------------
 work=$(mktemp -d)
