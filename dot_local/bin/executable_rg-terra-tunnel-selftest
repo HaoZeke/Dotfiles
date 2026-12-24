@@ -38,15 +38,16 @@ if [ "$probe" -eq 1 ] && [ "${RG_FAKE_HANG:-}" = "$target" ]; then
     exit 1
 fi
 if [ "$probe" -eq 0 ]; then
+    [ -z "${RG_FAKE_SSH_PID:-}" ] || printf '%s\n' "$$" >"$RG_FAKE_SSH_PID"
     i=0
-    while [ "$i" -lt 50 ]; do
-        if [ -n "${RG_FAKE_NOTIFY_LOG:-}" ] && [ -s "$RG_FAKE_NOTIFY_LOG" ]; then
-            exit 0
+    while [ "$i" -lt "${RG_FAKE_SSH_LASTS:-50}" ]; do
+        if [ -n "${RG_FAKE_NOTIFY_LOG:-}" ] && grep -q -e "${RG_FAKE_SSH_UNTIL:-.}" "$RG_FAKE_NOTIFY_LOG"; then
+            break
         fi
         i=$((i + 1))
         sleep 0.05
     done
-    exit 0
+    exit "${RG_FAKE_SSH_RC:-0}"
 fi
 case "$target" in
     rgoswami@192.168.68.65) exit "${RG_FAKE_LAN_RC:-1}" ;;
@@ -65,7 +66,13 @@ cat >"$tmp/bin/notify" <<'SH'
 #!/bin/sh
 printf '%s\n' "$*" >>"$RG_FAKE_NOTIFY_LOG"
 SH
-printf '#!/bin/sh\nexit 0\n' >"$tmp/bin/sleep"
+# Only the pause after which a tunnel counts as settled can last.
+cat >"$tmp/bin/sleep" <<'SH'
+#!/usr/bin/env bash
+[ "$1" = 120 ] && [ -n "${RG_FAKE_PAUSE_PID:-}" ] || exit 0
+printf '%s\n' "$$" >"$RG_FAKE_PAUSE_PID"
+exec sleep 60
+SH
 chmod +x "$tmp/bin/ss" "$tmp/bin/notify" "$tmp/bin/sleep"
 
 run_helper() {
@@ -208,6 +215,50 @@ RG_FAKE_SS=$'LISTEN 0 128 127.0.0.1:1143 0.0.0.0:*\nLISTEN 0 128 [::1]:1143 [::]
     || fail "mail readiness failed when both loopback listeners exist: $(cat "$tmp/ready.err")"
 rg -q -- '--ready' "$notify_log" \
     || fail "mail readiness did not notify when both listeners exist"
+
+# systemd hears from a tunnel that has held for a while, so that the restarts
+# before it do not lengthen the next pause. The end of ssh comes through.
+both=$'LISTEN 0 128 127.0.0.1:1143 0.0.0.0:*\nLISTEN 0 128 [::1]:1143 [::]:*'
+rc=0
+RG_FAKE_SS="$both" RG_FAKE_SSH_LASTS=400 RG_FAKE_SSH_UNTIL=RESTART_RESET=1 RG_FAKE_SSH_RC=255 \
+    run_live mail >/dev/null 2>"$tmp/ready.err" || rc=$?
+test "$rc" -eq 255 || fail "the end of ssh was lost: $rc, $(cat "$tmp/ready.err")"
+test "$(cut -d' ' -f1 "$notify_log" | paste -sd' ')" = '--ready RESTART_RESET=1' \
+    || fail "systemd heard something else of a tunnel that holds: $(cat "$notify_log")"
+
+# One that drops within the pause says nothing, and leaves nothing behind.
+gone() { # FILE: has the process with the number in it ended?
+    test -s "$1" || fail "${1##*/} was never written"
+    for _ in {1..100}; do
+        kill -0 "$(cat "$1")" 2>/dev/null || return 0
+        sleep 0.1
+    done
+    return 1
+}
+rc=0
+RG_FAKE_SS="$both" RG_FAKE_PAUSE_PID="$tmp/pause.pid" RG_FAKE_SSH_UNTIL=never RG_FAKE_SSH_RC=255 \
+    run_live mail >/dev/null 2>"$tmp/ready.err" || rc=$?
+test "$rc" -eq 255 || fail "the end of ssh within the pause was lost: $rc, $(cat "$tmp/ready.err")"
+test "$(cut -d' ' -f1 "$notify_log" | paste -sd' ')" = '--ready' \
+    || fail "a tunnel that dropped at once counts as settled: $(cat "$notify_log")"
+gone "$tmp/pause.pid" || fail "the pause outlives the tunnel"
+
+# A stop ends all of it. ssh is a child of the program that gets the signal.
+: >"$tmp/pause.pid"
+RG_FAKE_SS="$both" RG_FAKE_PAUSE_PID="$tmp/pause.pid" RG_FAKE_SSH_PID="$tmp/ssh.pid" \
+    RG_FAKE_SSH_UNTIL=never RG_FAKE_SSH_LASTS=1200 \
+    run_live mail >/dev/null 2>"$tmp/ready.err" &
+live=$!
+for _ in {1..100}; do
+    test -s "$tmp/pause.pid" && break
+    sleep 0.1
+done
+kill "$(ps -o ppid= -p "$(cat "$tmp/ssh.pid")" | tr -d ' ')"
+rc=0
+wait "$live" || rc=$?
+test "$rc" -eq 143 || fail "a stopped tunnel ends with $rc: $(cat "$tmp/ready.err")"
+gone "$tmp/ssh.pid" || fail "a stopped tunnel leaves ssh behind"
+gone "$tmp/pause.pid" || fail "a stopped tunnel leaves its pause behind"
 
 for unit in caldav iceland mail netdata; do
     service="$repo/dot_config/systemd/user/terra-${unit}-tunnel.service.tmpl"

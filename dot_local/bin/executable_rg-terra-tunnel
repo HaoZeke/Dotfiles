@@ -15,6 +15,7 @@ ICELAND_PORT="${RG_TERRA_ICELAND_PORT:-10851}"
 ICELAND_REMOTE_PORT="${RG_TERRA_ICELAND_REMOTE_PORT:-10850}"
 ICELAND_IDENTITY_FILE="${RG_TERRA_ICELAND_IDENTITY_FILE:-$HOME/.local/share/rg-keys/terra-iceland/id_ed25519}"
 READY_ATTEMPTS="${RG_TERRA_READY_ATTEMPTS:-40}"
+SETTLED_AFTER="${RG_TERRA_SETTLED_AFTER:-120}"
 
 die() {
     printf 'rg-terra-tunnel: %s\n' "$*" >&2
@@ -24,16 +25,12 @@ die() {
 # Probes and the tunnel itself must not inherit a connect(2) hook.
 # LD_PRELOAD / LD_AUDIT / PROXYCHAINS_* (proxychains) can make a dead LAN
 # path look up, or stall the probe so Tailscale and the relay are never tried.
-run_clean() {
-    local -a cmd=(env -u LD_PRELOAD -u LD_AUDIT -u PROXYCHAINS_CONF_FILE -u PROXYCHAINS_QUIET_MODE)
-    local name
-    while IFS= read -r name; do
-        case "$name" in
-            PROXYCHAINS_*) cmd+=(-u "$name") ;;
-        esac
-    done < <(compgen -e || true)
-    "${cmd[@]}" "$@"
-}
+clean=(env -u LD_PRELOAD -u LD_AUDIT -u PROXYCHAINS_CONF_FILE -u PROXYCHAINS_QUIET_MODE)
+while IFS= read -r name; do
+    case "$name" in
+        PROXYCHAINS_*) clean+=(-u "$name") ;;
+    esac
+done < <(compgen -e || true)
 
 identity_args_for() {
     local kind="$1" candidate="${2:-}" ts_ip="" cfg_file
@@ -78,7 +75,7 @@ probe_target() {
     # ConnectTimeout does not cover a stall after TCP accept, and a stale
     # ControlMaster ignores it. Bound the whole probe and refuse mux reuse
     # so a hung LAN candidate falls through to Tailscale, then the relay.
-    run_clean "$TIMEOUT" --kill-after="$PROBE_KILL_AFTER" "$PROBE_TIMEOUT" \
+    "${clean[@]}" "$TIMEOUT" --kill-after="$PROBE_KILL_AFTER" "$PROBE_TIMEOUT" \
         "$SSH" \
         -o BatchMode=yes \
         -o ConnectTimeout=6 \
@@ -167,7 +164,7 @@ print_command() {
 }
 
 run_tunnel() {
-    local kind="$1" target ssh_pid attempt rc
+    local kind="$1" target ssh_pid pause_pid="" ended="" attempt rc
     local -a forward_args identity_args ssh_args
     append_forwards "$kind"
     target="$(select_target "$kind")" || die "no candidate completed authenticated SSH"
@@ -199,9 +196,11 @@ run_tunnel() {
         return 0
     fi
 
-    run_clean "$SSH" "${ssh_args[@]}" &
+    # Not through a function: that would put a shell in between, and the signal
+    # below would end the shell and leave ssh.
+    "${clean[@]}" "$SSH" "${ssh_args[@]}" &
     ssh_pid=$!
-    trap 'kill "$ssh_pid" 2>/dev/null || true; wait "$ssh_pid" 2>/dev/null || true; exit 143' TERM HUP INT
+    trap 'kill "$ssh_pid" $pause_pid 2>/dev/null || true; wait "$ssh_pid" 2>/dev/null || true; exit 143' TERM HUP INT
 
     for ((attempt = 1; attempt <= READY_ATTEMPTS; attempt++)); do
         if ! kill -0 "$ssh_pid" 2>/dev/null; then
@@ -213,10 +212,21 @@ run_tunnel() {
         fi
         if listener_ready "$kind"; then
             "$NOTIFY" --ready --status="Terra $kind tunnel via $target"
-            set +e
-            wait "$ssh_pid"
-            rc=$?
-            set -e
+            # systemd counts every restart of a boot and waits longer before
+            # each. Untold, it brings a tunnel that stood for hours back after
+            # minutes. ssh gives up when the far end misses three questions,
+            # 30 s apart: one that outlives this pause holds a tunnel that works.
+            "$SLEEP" "$SETTLED_AFTER" &
+            pause_pid=$!
+            rc=0
+            wait -n -p ended "$ssh_pid" "$pause_pid" || rc=$?
+            if [ "${ended:-}" = "$pause_pid" ]; then
+                pause_pid=""
+                [ "$rc" -ne 0 ] || "$NOTIFY" RESTART_RESET=1 || true
+            fi
+            rc=0
+            wait "$ssh_pid" || rc=$?
+            [ -z "$pause_pid" ] || kill "$pause_pid" 2>/dev/null || true
             return "$rc"
         fi
         "$SLEEP" 0.25
