@@ -23,9 +23,10 @@ fail() {
     exit 1
 }
 
-# Two switches for a run that is watched from elsewhere:
-#   RG_SELFTEST_KEEP_GOING=1  goes on after a red test and lists the red ones at the end.
-#   RG_SELFTEST_ONLY="NAME.."  leaves out every command that is not executable_NAME-selftest.
+# Switches for a run that is watched from elsewhere:
+#   RG_SELFTEST_KEEP_GOING=1     goes on after a red test and lists the red ones at the end.
+#   RG_SELFTEST_ONLY="NAME.."    leaves out every command that is not executable_NAME-selftest.
+#   RG_SELFTEST_EXCEPT="NAME.."  leaves out these.
 ran=0
 failed=()
 red() {
@@ -35,15 +36,17 @@ red() {
     printf 'RED: %s\n' "$*" >&2
     failed+=("$*")
 }
+# one_of "NAME.." COMMAND...: whether that command is one of these tests
+one_of() {
+    local name
+    for name in $1; do
+        [[ " ${*:2} " != *"/executable_$name-selftest "* ]] || return 0
+    done
+    return 1
+}
 run() {
-    local name wanted=1
-    if [ -n "${RG_SELFTEST_ONLY:-}" ]; then
-        wanted=0
-        for name in $RG_SELFTEST_ONLY; do
-            [[ " $* " != *"/executable_$name-selftest "* ]] || wanted=1
-        done
-    fi
-    [ "$wanted" = 1 ] || return 0
+    [ -z "${RG_SELFTEST_ONLY:-}" ] || one_of "$RG_SELFTEST_ONLY" "$@" || return 0
+    ! one_of "${RG_SELFTEST_EXCEPT:-}" "$@" || return 0
     ran=$((ran + 1))
     printf '==> %s\n' "$*"
     "$@" || red "$?" "$@"
