@@ -42,6 +42,17 @@ if [[ $- != *i* ]]; then
 	return
 fi
 
+# Interactive shells launched under foot-server or tmux-server inherit their
+# negative OOMScoreAdjust (-500), which makes OOM killers reap desktop services
+# before a runaway shell. Raising the score back to 0 needs no privilege.
+if [[ -r /proc/self/oom_score_adj && -w /proc/self/oom_score_adj ]]; then
+	read -r _rg_oom_adj < /proc/self/oom_score_adj 2>/dev/null || _rg_oom_adj=0
+	if (( _rg_oom_adj < 0 )); then
+		printf '0\n' > /proc/self/oom_score_adj 2>/dev/null || true
+	fi
+	unset _rg_oom_adj
+fi
+
 if [[ $TERM = dumb ]]; then
 	[ -r "$HOME/.config/shellrc/posix.d/05_paths.sh" ] && source "$HOME/.config/shellrc/posix.d/05_paths.sh"
 	export PATH="$HOME/.local/libexec/rg-git-shim:$PATH"

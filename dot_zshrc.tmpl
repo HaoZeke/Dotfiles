@@ -3,6 +3,18 @@ if [[ ! -o interactive ]]; then
   return
 fi
 
+# Interactive shells launched under foot-server or tmux-server inherit their
+# negative OOMScoreAdjust (-500), which makes OOM killers reap desktop services
+# before a runaway shell. Raising the score back to 0 needs no privilege.
+if [[ -r /proc/self/oom_score_adj && -w /proc/self/oom_score_adj ]]; then
+  _rg_oom_adj=0
+  read -r _rg_oom_adj < /proc/self/oom_score_adj 2>/dev/null || _rg_oom_adj=0
+  if (( _rg_oom_adj < 0 )); then
+    printf '0\n' > /proc/self/oom_score_adj 2>/dev/null || true
+  fi
+  unset _rg_oom_adj
+fi
+
 export shellHome=$HOME/.config/shellrc
 
 # Non-PTY / Emacs TRAMP / dumb terminals: configure PATH + shims cleanly and
