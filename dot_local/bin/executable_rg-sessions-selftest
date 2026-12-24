@@ -578,6 +578,39 @@ def until(panes, seconds, *arguments):
     return panes
 
 
+# A managed desktop checks capacity before sending even the first key.
+tool.DESKTOP_LIMITS.touch()
+panes = everyone()
+code, text = run(panes, "refresh", "a:1")
+same((code, panes.opened(), panes.presses), (1, [], {}), "a held replacement leaves its original open")
+same("no room to reopen" in text, True, "a skipped window gives its capacity reason")
+code, text = run(everyone(), "refresh", "a:1", "--dry-run")
+same((code, "no room to reopen" in text), (0, True), "a preview reports a held replacement")
+for pane, option in (("c:6", "--when-idle"), ("c:1", "--between-steps")):
+    panes = until(long_turns(), 20, "refresh", pane, option)
+    same((panes.presses, panes.opened(), panes.onward), ({}, [], []), f"{option} waits without a quit key")
+    same(panes.panes["c:1"].get("asked", 0), 0, f"{option} does not pause a turn while full")
+
+# After pressure drops there is still a separate check at the launcher.
+later.append((clock[0] + 8, lambda: memory(0.0, 12)))
+panes = until(everyone(), 90, "refresh", "a:1", "--when-idle")
+same(panes.opened(), ["a:1"], "a patient refresh proceeds when capacity returns")
+reopen = tool.reopen
+
+
+def pressure_before_quit(window):
+    memory(9.0, 12)
+    return reopen(window)
+
+
+panes = long_turns()
+with patch.object(tool, "reopen", pressure_before_quit):
+    code, text = run(panes, "refresh", "c:1", "--between-steps")
+same((code, panes.presses, panes.opened()), (1, {}, []), "last check catches pressure after a turn stops")
+same(panes.onward, ["c:1"], "a turn paused by the refresh continues in its original window")
+tool.DESKTOP_LIMITS.unlink()
+
+
 panes = until(long_turns(), 900, "refresh", "--all", "--between-steps")
 same(sorted(panes.opened()), ["c:1", "c:3", "c:6"], "turns between two steps and windows at rest")
 same(sorted(panes.onward), ["c:1", "c:3"], "each stopped turn goes on, a window at rest gets no message")
