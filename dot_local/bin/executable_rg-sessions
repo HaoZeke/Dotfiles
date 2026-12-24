@@ -45,6 +45,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 ROOT = Path(os.environ.get("RG_SESSIONS_ROOT", "/"))
+DESKTOP_LIMITS = Path.home() / ".config/systemd/user/agent.slice.d/50-efficiency-cores.conf"
 SETTINGS = Path.home() / ".grok/pager.toml"
 RUNTIMES = Path.home() / ".grok/runtime"
 TRANSCRIPTS = Path.home() / ".grok/agent-host/projects"
@@ -224,11 +225,13 @@ def measure_room(reserved: int) -> tuple[bool, str]:
         figures.append(f"{size(reserved)} reserved for recent starts")
 
     group = group_dir()
-    if group.exists():
-        # Host memory can look plentiful while the group is reclaiming pages.
-        # Keep a desktop reserve in addition to the next window's budget.
+    active = group.is_dir()
+    if active or DESKTOP_LIMITS.is_file():
+        # The first window can precede creation of its service group.
         fits = fits and free >= budget + FREE_MIN
         figures.append(f"{size(FREE_MIN)} kept for the desktop")
+    if active:
+        # Host memory can look plentiful while the group is reclaiming pages.
         high = (group / "memory.high").read_text().strip()
         if high != "max":
             used = int((group / "memory.current").read_text())
