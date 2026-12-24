@@ -23,16 +23,36 @@ fail() {
     exit 1
 }
 
+# Two switches for a run that is watched from elsewhere:
+#   RG_SELFTEST_KEEP_GOING=1  goes on after a red test and lists the red ones at the end.
+#   RG_SELFTEST_ONLY="NAME.."  leaves out every command that is not executable_NAME-selftest.
+ran=0
+failed=()
+red() {
+    local code=$1
+    shift
+    [ "${RG_SELFTEST_KEEP_GOING:-0}" = 1 ] || exit "$code"
+    printf 'RED: %s\n' "$*" >&2
+    failed+=("$*")
+}
 run() {
+    local name wanted=1
+    if [ -n "${RG_SELFTEST_ONLY:-}" ]; then
+        wanted=0
+        for name in $RG_SELFTEST_ONLY; do
+            [[ " $* " != *"/executable_$name-selftest "* ]] || wanted=1
+        done
+    fi
+    [ "$wanted" = 1 ] || return 0
+    ran=$((ran + 1))
     printf '==> %s\n' "$*"
-    "$@"
+    "$@" || red "$?" "$@"
 }
 
 # Source files use the `executable_` prefix and may be mode 0644 in
 # git checkouts; run bash selftests explicitly via `bash`.
 run_sh() {
-    printf '==> bash %s\n' "$*"
-    bash "$@"
+    run bash "$@"
 }
 
 # Run a selftest only when all required files exist (e.g. private overlay
@@ -589,10 +609,16 @@ if command -v shellcheck >/dev/null 2>&1; then
             extra+=("$f")
         fi
     done
-    if [ "${#extra[@]}" -gt 0 ]; then
+    if [ "${#extra[@]}" -gt 0 ] && [ -z "${RG_SELFTEST_ONLY:-}" ]; then
         printf '==> shellcheck -x -S warning (%s public bin scripts)\n' "${#extra[@]}"
-        shellcheck -x -S warning "${extra[@]}"
+        shellcheck -x -S warning "${extra[@]}" || red "$?" shellcheck of the public bin scripts
     fi
 fi
 
+[ "$ran" -gt 0 ] || fail "no selftest is called ${RG_SELFTEST_ONLY:-}"
+if [ "${#failed[@]}" -gt 0 ]; then
+    printf 'FAIL: %s red\n' "${#failed[@]}" >&2
+    printf '  %s\n' "${failed[@]}" >&2
+    exit 1
+fi
 printf 'ok\n'
