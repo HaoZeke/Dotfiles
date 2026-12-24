@@ -756,7 +756,7 @@ if [ "$net_mode" = "door" ]; then
     # side is stopped and removed when it exits.
     bridge="$(mktemp -d "${TMPDIR:-/tmp}/rg-agent-sandbox-door.XXXXXX")"
     cat >"$bridge/pump.py" <<'PY'
-import resource, socket, sys, threading, time
+import os, resource, socket, sys, threading, time
 
 
 def pump(a, b):
@@ -797,8 +797,10 @@ def serve(listener, connect, ready=None):
 
 mode, sock_path, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
 if mode == "host":
+    # The address of a socket has room for 107 bytes, and TMPDIR can be longer.
+    os.chdir(os.path.dirname(sock_path))
     l = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    l.bind(sock_path)
+    l.bind(os.path.basename(sock_path))
 
     def to_door():
         u = socket.create_connection(("127.0.0.1", port), timeout=15)
