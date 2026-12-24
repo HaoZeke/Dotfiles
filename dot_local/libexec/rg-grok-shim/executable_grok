@@ -4,16 +4,6 @@
 # Without rg-grok the launch is refused rather than run unwrapped.
 set -euo pipefail
 
-# A new window that the memory cannot hold slows every other one down. Say so
-# on the desktop and go on; reopened windows, subcommands and scripts are quiet.
-case "${1-}" in
-'' | -m | --model | *' '*)
-    if [ -t 0 ] && [ -t 1 ] && [ -x "$HOME/.local/bin/rg-sessions" ]; then
-        ("$HOME/.local/bin/rg-sessions" room --notify >/dev/null 2>&1 &)
-    fi
-    ;;
-esac
-
 # `rg-sessions cache on`: a session keeps what it has read of its history.
 # In one window only: RG_SESSIONS_CACHE=on grok
 cache="$HOME/.local/libexec/rg-grok-shim/history-cache.cjs"
@@ -23,6 +13,12 @@ if [ "${RG_SESSIONS_CACHE:-$state}" = on ] && [ -r "$cache" ] && [ -z "${GROK_AG
     export GROK_AGENT_HOST_NODE_ARGS="--max-semi-space-size=8 --heap-growing-percent=50 --require $cache"
 fi
 
+# Check a start in the foreground on the managed desktop. An unattended
+# caller must see a refusal before starting another process.
+if [[ -f "$HOME/.config/systemd/user/agent.slice.d/50-efficiency-cores.conf" ]]; then
+    # shellcheck disable=SC1091
+    source "$HOME/.local/libexec/rg-session-start"
+fi
 if [ -x "$HOME/.local/bin/rg-grok" ]; then
     exec "$HOME/.local/bin/rg-grok" "$@"
 fi
