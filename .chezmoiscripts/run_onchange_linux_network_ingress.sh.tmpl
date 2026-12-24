@@ -1,25 +1,77 @@
 #!/usr/bin/env bash
 {{- if and (eq .chezmoi.os "linux") (has .chezmoi.hostname (list "rgx1gen11" "rglat5340")) }}
 {{- $helper := joinPath .chezmoi.sourceDir "dot_local/bin/executable_rg-network-ingress-status" }}
-{{- if not (stat $helper) }}
-# The helper is sealed; this renders again with its hash once it is unsealed.
-echo "chezmoi: rg-network-ingress-status is not unsealed yet; skipping ingress setup" >&2
-exit 0
-{{- else }}
-# ingress-helper-sha256: {{ include $helper | sha256sum }}
+# What a laptop lets in: the host firewall, and the report on it that the
+# network doctor reads.
 set -euo pipefail
 
 {{ template "sudo-or-skip.sh" "run_onchange_linux_network_ingress.sh.tmpl" }}
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+
+# --- the report ---------------------------------------------------------------
+{{- if stat $helper }}
+# ingress-helper-sha256: {{ include $helper | sha256sum }}
 sudo install -D -m 0755 -o root -g root "$HOME/.local/bin/rg-network-ingress-status" /usr/local/sbin/rg-network-ingress-status
 
 {{ template "sudo-secure-path.sh" . }}
-sudoers_tmp=$(mktemp)
-trap 'rtrash -f "$sudoers_tmp"' EXIT
-cat >"$sudoers_tmp" <<'EOF'
+cat >"$scratch/sudoers" <<'EOF'
 # Read-only fixed-schema firewall and listener verdicts for the network doctor.
 rgoswami ALL=(root) NOPASSWD: /usr/local/sbin/rg-network-ingress-status
 EOF
-sudo visudo -cf "$sudoers_tmp" >/dev/null
-sudo install -D -m 0440 -o root -g root "$sudoers_tmp" /etc/sudoers.d/rg-network-ingress-status
+sudo visudo -cf "$scratch/sudoers" >/dev/null
+sudo install -D -m 0440 -o root -g root "$scratch/sudoers" /etc/sudoers.d/rg-network-ingress-status
+{{- else }}
+# The helper is sealed; this renders again with its hash once it is unsealed.
+echo "chezmoi: rg-network-ingress-status is not unsealed yet; installing the firewall only" >&2
 {{- end }}
+
+# --- the host firewall: default-deny inbound ----------------------------------
+# The next boot loads whatever /etc/nftables.conf holds. So a new ruleset is
+# laid beside it, takes its place only when nft accepts it, and gives it back
+# when the service cannot load it.
+#
+# A tailnet in userspace needs no rule of its own: its daemon hands inbound
+# connections to the local listeners over loopback.
+firewall=/etc/nftables.conf
+cat >"$scratch/firewall" <<'EOF'
+{{ template "nftables-host.conf" . -}}
+EOF
+
+load_firewall() {
+    sudo systemctl enable nftables.service && sudo systemctl restart nftables.service
+}
+
+install_firewall() {
+    if cmp -s "$scratch/firewall" "$firewall"; then
+        if ! systemctl is-enabled --quiet nftables.service \
+            || ! sudo nft list chain inet filter input >/dev/null 2>&1; then
+            echo "chezmoi: loading the host firewall"
+            load_firewall
+        fi
+        return
+    fi
+    echo "chezmoi: updating $firewall"
+    sudo install -m 0644 -o root -g root "$scratch/firewall" "$firewall.new"
+    if ! sudo nft --check --file "$firewall.new"; then
+        sudo unlink "$firewall.new"
+        echo "chezmoi: nft refuses the new $firewall; the firewall stays as it is" >&2
+        return 1
+    fi
+    [ ! -e "$firewall" ] || sudo cp -p "$firewall" "$firewall.old"
+    sudo mv "$firewall.new" "$firewall"
+    if load_firewall; then
+        [ ! -e "$firewall.old" ] || sudo unlink "$firewall.old"
+        return
+    fi
+    if [ -e "$firewall.old" ]; then
+        sudo mv "$firewall.old" "$firewall"
+        sudo systemctl restart nftables.service || true
+        echo "chezmoi: nftables.service cannot load the new $firewall; the old one is back" >&2
+    fi
+    return 1
+}
+
+command -v nft >/dev/null 2>&1 || sudo pacman -S --needed --noconfirm nftables
+install_firewall
 {{- end }}

@@ -154,14 +154,16 @@ def shared_ruleset():
 
 
 def installers():
-    """No script writes a ruleset of its own."""
-    for script in sorted(REPOSITORY.glob(".*scripts/*.tmpl")):
-        text = script.read_text()
-        if str(INSTALLED) in text:
-            check(
-                f'{{{{ template "{SHARED}" . }}}}' in text and "table inet filter {" not in text,
-                f"{script.name} installs the shared ruleset",
-            )
+    """One script installs the firewall, and it writes no ruleset of its own."""
+    scripts = {path.name: path.read_text() for path in REPOSITORY.glob(".*scripts/*.tmpl")}
+    found = sorted(name for name, text in scripts.items() if str(INSTALLED) in text)
+    check(len(found) == 1, "one script installs the firewall", found)
+    for name in found:
+        check(
+            f'{{{{ template "{SHARED}" .' in scripts[name]
+            and "table inet filter {" not in scripts[name],
+            f"{name} installs the shared ruleset",
+        )
 
 
 def main():
