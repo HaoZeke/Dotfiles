@@ -1,0 +1,66 @@
+#!/bin/bash
+# ljos:begin git-hook
+if command -v ljos >/dev/null 2>&1; then
+	ljos git-hook pre-commit "$@" >&2 || exit 1
+elif [ -x "$HOME/.local/bin/ljos" ]; then
+	"$HOME/.local/bin/ljos" git-hook pre-commit "$@" >&2 || exit 1
+fi
+# ljos:end git-hook
+# Global pre-commit gate: run leakguard on staged content. Block the
+# commit on any hit so private/agent references never land in any repo.
+#
+# Per-repo opt-out: drop a `.leakguard-disable` sentinel file in the
+# repo root. Useful only when the repo is fully internal AND every file
+# is allowed -- prefer `.leakguard.toml` allowlists over a blanket
+# disable.
+
+set -u
+
+# Find the leakguard binary. Honour LEAKGUARD_BIN, else look on PATH.
+# Resolve the binary. A non-interactive shell (ssh, a detached pane, a hook
+# run by another tool) does not source the profile, so ~/.local/bin may be
+# missing from PATH; fall back to it rather than skipping the scan.
+bin="${LEAKGUARD_BIN:-}"
+if [ -z "$bin" ]; then
+    if command -v leakguard >/dev/null 2>&1; then
+        bin="leakguard"
+    elif [ -x "$HOME/.local/bin/leakguard" ]; then
+        bin="$HOME/.local/bin/leakguard"
+    fi
+fi
+if [ -z "$bin" ] || ! command -v "$bin" >/dev/null 2>&1; then
+    # Not installed; do not block the commit, but warn loudly once per
+    # day so the user sees the gap.
+    stamp="${XDG_RUNTIME_DIR:-/tmp}/.leakguard-missing-$(date +%Y%m%d)"
+    if [ ! -f "$stamp" ]; then
+        echo "leakguard: not on PATH, skipping pre-commit scan" >&2
+        echo "leakguard: build with: ~/Git/Github/Tools/leakguard/install.sh" >&2
+        : > "$stamp" 2>/dev/null || true
+    fi
+    exit 0
+fi
+
+if [ -d .git ] || [ -f .git ]; then
+    repo_root="$PWD"
+else
+    repo_root="$(git rev-parse --show-toplevel 2>/dev/null)"
+fi
+if [ -z "$repo_root" ]; then
+    exit 0
+fi
+if [ -f "$repo_root/.leakguard-disable" ]; then
+    exit 0
+fi
+
+# Run the staged scan from the repo root so `.leakguard.toml` is found.
+cd "$repo_root" || exit 0
+"$bin" staged
+exit_code=$?
+
+if [ "$exit_code" -ne 0 ]; then
+    echo >&2
+    echo "leakguard: commit blocked. Resolve or allowlist via .leakguard.toml," >&2
+    echo "leakguard: or set LEAKGUARD_BIN to skip / drop .leakguard-disable for" >&2
+    echo "leakguard: this repo only when the entire tree is internal." >&2
+fi
+exit "$exit_code"

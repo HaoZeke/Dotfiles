@@ -1,12 +1,6 @@
 #!/bin/bash
-# What follows keeps the push list in a file. Without one the push is refused, and this says so.
-mktemp() {
-    command mktemp "$@" && return
-    echo "pre-push: no temporary file can be made; nothing was pushed." >&2
-    return 1
-}
 # ljos:begin git-hook
-_ljos_in=$(mktemp) || exit 1
+_ljos_in=$(mktemp) || { echo "pre-push: no temporary file can be made; nothing was pushed." >&2; exit 1; }
 trap 'rm -f -- "$_ljos_in"' 0
 trap 'exit 1' HUP INT TERM
 cat > "$_ljos_in" || exit 1
@@ -115,7 +109,10 @@ fi
 
 # Hooks wait here, not inside tt. The one that holds the lock rechecks and
 # publishes once. The rest find the manifests already published and leave.
-lock="$root/.git/tt-pre-push.lock"
+# Resolve the common git directory so linked worktrees (where `.git` is a
+# file) share one lock file with the primary checkout.
+common_dir=$(git rev-parse --git-common-dir 2>/dev/null) || common_dir="$root/.git"
+lock="$common_dir/tt-pre-push.lock"
 exec 9>>"$lock"
 if ! flock -w 1800 9; then
     echo "pre-push: waited 1800s for the publish lock in $root" >&2

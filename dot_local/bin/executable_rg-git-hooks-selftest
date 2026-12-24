@@ -17,11 +17,11 @@ from="${1:-}"
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/rg-git-hooks-selftest.XXXXXX")"
 trap 'rm -rf -- "$work"' EXIT
-export HOME="$work/home" PATH=/usr/bin:/bin LC_ALL=C.UTF-8
+export HOME="$work/home" PATH=/usr/bin:/bin LC_ALL=C.UTF-8 XDG_RUNTIME_DIR="$work/run"
 unset GIT_CONFIG_GLOBAL GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_DIR GIT_EDITOR LEAKGUARD_BIN XDG_CONFIG_HOME
 shared="$HOME/.config/git/hooks"
 chain="$HOME/.config/git/hooks-chain"
-mkdir -p "$shared" "$chain"
+mkdir -p "$shared" "$chain" "$XDG_RUNTIME_DIR"
 for f in "$from"/hooks/*; do
     n="${f##*/}"
     install -m 755 "$f" "$shared/${n#private_executable_}"
@@ -68,11 +68,20 @@ The value is overwritten by an AI agent.'
 # an agent, within a person's name or address it is not.
 # shellcheck source=/dev/null disable=SC2154
 first="$(. "$shared/commit-msg" && printf %s "$agent_first")"
+# shellcheck source=/dev/null disable=SC2154
+second="$(. "$shared/commit-msg" && rest="${agent_names#*|}" && printf %s "${rest%%|*}")"
 gone="$gone
 Co-authored-by: ${first^} <any@example.org>
 Co-authored-by:${first^} <any@example.org>
 Assisted-by: ${first^}
-Written by ${first^}."
+Written by ${first^}.
+${first^}-Session: 8f3a1c2d
+X-${first^}-Session: abc123
+${second^}-Agent-Id: bc-1234
+Grok-Session-Id: 8f3a1c2d
+Amp-Thread-ID: T-1234
+Opencode-Session: ses_abcdefgh
+Agent-Session-ID: 8f3a1c2d"
 stay="$stay
 Written by Jean-${first^} Martin.
 Co-authored-by: Jean ${first^} Martin <jm@example.org>
@@ -203,6 +212,12 @@ $line" 2>/dev/null
     raw reset -q --hard HEAD~1
     raw -c user.name=B -c user.email=b@example.org commit -q --allow-empty -m eleven -m "$line"
     passes "push of another person's commit" "${git[@]}" push -q origin main
+    raw -c user.name=B -c user.email=b@example.org commit -q --allow-empty -m "eleven-b" -m "$line" --author "A Person <person@example.org>"
+    refused "push of own-authored commit with another committer" "${git[@]}" push origin main
+    raw reset -q --hard HEAD~1
+    raw -c user.name=ruhirg -c user.email=ruhiresearcher209@gmail.com commit -q --allow-empty -m "eleven-c" -m "$line"
+    refused "push of secondary identity commit with the line" "${git[@]}" push origin main
+    raw reset -q --hard HEAD~1
     raw commit -q --allow-empty -m "twelve" --author "${line#*: }"
     refused "push of a commit with an agent as author" "${git[@]}" push origin main
     raw reset -q --hard HEAD~1
@@ -285,6 +300,70 @@ unpublished "push of a manifest to a branch that is there" git push origin data-
 raw checkout -q topic
 raw merge -q --no-ff -m merge data-topic
 unpublished "push of a merge that brings one" git push origin topic:merged
+wt="$work/data-wt"
+raw worktree add -q -b wt-branch "$wt" topic
+cd "$wt"
+echo c >.ttech-sync/manifests/c
+raw add . && raw commit -q -m "wt manifest"
+unpublished "push of a manifest from a linked worktree" git push origin wt-branch
+cd "$repo"
+raw worktree remove --force "$wt"
+
+# drop_attribution must fail closed when mktemp cannot create a temp file.
+mkdir -p "$work/no-mktemp"
+printf '#!/bin/sh\nexit 1\n' >"$work/no-mktemp/mktemp"
+chmod 755 "$work/no-mktemp/mktemp"
+printf 'fail closed\n\n%s\n' "$line" >"$work/fail-msg"
+if PATH="$work/no-mktemp:/usr/bin:/bin" bash "$shared/commit-msg" "$work/fail-msg" 2>"$work/fail-err"; then
+    bad "shared: drop_attribution let attribution through when mktemp failed"
+elif grep -q 'commit refused' "$work/fail-err"; then
+    ok "shared: drop_attribution fails closed when mktemp fails"
+else
+    bad "shared: drop_attribution failed unexpectedly when mktemp failed: $(cat "$work/fail-err")"
+fi
+
+# hooks-chain invokes ljos on pre-commit, post-commit, post-rewrite, and
+# pre-push, replays post-rewrite stdin to both ljos and the repo hook, and
+# cleans up its temporary file.
+kind='chain-ljos'
+repo="$work/$kind"
+raw init -q "$repo"
+raw init -q --bare "$repo.git"
+cd "$repo"
+raw remote add origin "host.invalid:$repo.git"
+mkdir -p "$repo/.githooks" "$work/ljos-bin" "$work/ljos-tmp"
+cat >"$work/ljos-bin/ljos" <<EOF
+#!/bin/sh
+if [ "\$1" = "git-hook" ]; then
+    if [ "\$2" = "post-rewrite" ] || [ "\$2" = "pre-push" ]; then
+        body="\$(cat)"
+        printf '%s|%s\n' "\$2" "\$body" >>"$work/ljos.ran"
+    else
+        printf '%s\n' "\$2" >>"$work/ljos.ran"
+    fi
+fi
+exit 0
+EOF
+chmod 755 "$work/ljos-bin/ljos"
+printf '#!/bin/sh\ncat >>"%s"\nexit 0\n' "$work/chain-rewrite.ran" >"$repo/.githooks/post-rewrite"
+chmod 755 "$repo/.githooks/post-rewrite"
+raw config core.hooksPath .githooks
+PATH="$work/ljos-bin:/usr/bin:/bin" TMPDIR="$work/ljos-tmp" git -c "core.hooksPath=$chain" commit -q --allow-empty -m first 2>/dev/null
+PATH="$work/ljos-bin:/usr/bin:/bin" TMPDIR="$work/ljos-tmp" git -c "core.hooksPath=$chain" commit -q --amend -m first-amended --allow-empty 2>/dev/null
+PATH="$work/ljos-bin:/usr/bin:/bin" TMPDIR="$work/ljos-tmp" git -c "core.hooksPath=$chain" push -q origin main 2>/dev/null
+for h in pre-commit post-commit post-rewrite pre-push; do
+    if grep -q "^$h" "$work/ljos.ran"; then ok "$kind: ljos got $h"; else bad "$kind: ljos missed $h"; fi
+done
+if [ -s "$work/chain-rewrite.ran" ] && grep -q '^post-rewrite|[0-9a-f]\{40\} [0-9a-f]\{40\}' "$work/ljos.ran"; then
+    ok "$kind: post-rewrite replayed stdin to ljos and repo hook"
+else
+    bad "$kind: post-rewrite stdin replay failed"
+fi
+if [ -z "$(ls -A "$work/ljos-tmp")" ]; then
+    ok "$kind: post-rewrite left no temporary file"
+else
+    bad "$kind: post-rewrite leaked temp files: $(ls -A "$work/ljos-tmp")"
+fi
 
 [ "$fail" -eq 0 ] && echo ok
 exit "$fail"

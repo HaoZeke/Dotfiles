@@ -33,6 +33,16 @@ if [ "$dir" -ef "$shared" ]; then
     exit 0
 fi
 
+run_ljos_hook() {
+    local h="$1"
+    shift
+    if command -v ljos >/dev/null 2>&1; then
+        ljos git-hook "$h" "$@" >&2
+    elif [ -x "$HOME/.local/bin/ljos" ]; then
+        "$HOME/.local/bin/ljos" git-hook "$h" "$@" >&2
+    fi
+}
+
 case "$name" in
 applypatch-msg | prepare-commit-msg | commit-msg | pre-push)
     if [ ! -r "$shared/commit-msg" ]; then
@@ -41,6 +51,8 @@ applypatch-msg | prepare-commit-msg | commit-msg | pre-push)
     fi
     # shellcheck source=/dev/null
     . "$shared/commit-msg"
+    ;;
+pre-commit | post-commit | post-rewrite)
     ;;
 *)
     [ -z "$hook" ] || exec "$hook" "$@"
@@ -51,18 +63,48 @@ esac
 own_hook() { [ -z "$hook" ] || "$hook" "$@"; }
 
 case "$name" in
+pre-commit)
+    own_hook "$@" || exit
+    if [ -x "$shared/pre-commit" ]; then
+        exec "$shared/pre-commit" "$@"
+    fi
+    run_ljos_hook pre-commit "$@" || exit 1
+    ;;
 commit-msg)
     own_hook "$@" || exit
     exec "$shared/commit-msg" "$@"
     ;;
 pre-push)
     list="$(cat)"
+    run_ljos_hook pre-push "$@" < <([ -z "$list" ] || printf '%s\n' "$list" 2>/dev/null) || exit 1
     refuse_attribution_in_push "${1-}" "${2-}" "$name" <<<"$list" || exit 1
     # A hook need not read its input; git ignores the broken pipe as well.
     own_hook "$@" < <([ -z "$list" ] || printf '%s\n' "$list" 2>/dev/null)
     ;;
+post-commit)
+    own_hook "$@"
+    rc=$?
+    run_ljos_hook post-commit "$@" || true
+    exit "$rc"
+    ;;
+post-rewrite)
+    tmp="$(mktemp 2>/dev/null || true)"
+    if [ -n "$tmp" ]; then
+        trap 'rm -f -- "$tmp"' EXIT
+        cat >"$tmp" || true
+        run_ljos_hook post-rewrite "$@" <"$tmp" || true
+        own_hook "$@" <"$tmp"
+        rc=$?
+        rm -f -- "$tmp"
+        trap - EXIT
+        exit "$rc"
+    fi
+    list="$(cat)"
+    run_ljos_hook post-rewrite "$@" < <([ -z "$list" ] || printf '%s\n' "$list" 2>/dev/null) || true
+    own_hook "$@" < <([ -z "$list" ] || printf '%s\n' "$list" 2>/dev/null)
+    ;;
 *)
     own_hook "$@" || exit
-    drop_attribution "$1" "$name"
+    drop_attribution "$1" "$name" || exit 1
     ;;
 esac

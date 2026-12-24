@@ -18,16 +18,29 @@ unset _bin
 export PATH
 
 {{ end -}}
+# Pin git and agent shims ahead of ~/.local/bin and /usr/bin in both
+# non-interactive (ssh, scripts with BASH_ENV) and interactive shells without
+# growing PATH on re-entry.
+for _shim in "$HOME/.local/libexec/rg-git-shim"{{- if has .machine_name (list "rgx1gen11" "rglat5340") }} "$HOME/.local/libexec/rg-grok-shim"{{- end }}; do
+	[ -d "$_shim" ] || continue
+	case ":$PATH:" in
+		*":$_shim:"*)
+			_before="${PATH%%"$_shim"*}"
+			case ":$_before" in
+				*":$HOME/.local/bin:"* | *":/usr/bin:"* | *":/bin:"*) PATH="$_shim:$PATH" ;;
+			esac
+			unset _before
+			;;
+		*) PATH="$_shim:$PATH" ;;
+	esac
+done
+unset _shim
+export PATH
+
 if [[ $- != *i* ]]; then
 	# shell is non-interactive. Do nothing and return
 	return
 fi
-
-# Ensure git/agent shims sit ahead of ~/.local/bin even in dumb/TRAMP interactive shells.
-export PATH="$HOME/.local/libexec/rg-git-shim:$PATH"
-{{- if has .machine_name (list "rgx1gen11" "rglat5340") }}
-export PATH="$HOME/.local/libexec/rg-grok-shim:$PATH"
-{{- end }}
 
 if [[ $TERM = dumb ]]; then
 	[ -r "$HOME/.config/shellrc/posix.d/05_paths.sh" ] && source "$HOME/.config/shellrc/posix.d/05_paths.sh"

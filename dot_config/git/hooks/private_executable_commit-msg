@@ -32,7 +32,7 @@ agent_first="${agent_names%%|*}"
 
 # The person these hooks speak for, beside the configured address.
 # shellcheck disable=SC2034
-own_ident='rohit goswami|haozeke|rgoswami'
+own_ident='rohit goswami|haozeke|rgoswami|ruhirg|ruhiresearcher209@gmail\.com'
 
 # What counts as attribution: a trailer whose value credits an agent, a trailer
 # whose key speaks of one, the address or the number of its session, and a free
@@ -41,7 +41,7 @@ own_ident='rohit goswami|haozeke|rgoswami'
 # trailer before it.
 ws='[[:space:]]'
 trailer_keys='co-?authored-by|co-?author|author|committer|authored-by|generated-(by|with)|assisted-by|helped-by|signed-off-by|reviewed-by|suggested-by|reported-by|tested-by|acked-by|committed-by|written-by|created-by|made-(by|with)|built-with|powered-by'
-agent_keys='(ai|llm)-(assisted|generated|authored|written|model|tool|assistant)(-(by|with))?|agent-(session|model|name|id)'
+agent_keys="(ai|l[l]m)-(assisted|generated|authored|written|model|tool|assistant|session)(-(by|with|id))?|agent-(session|thread|conversation|transcript|model|name|id)(-(id|url|link))?|(x-)?(${agent_names}|c[o]dex|copilot|gemini|grok|aider|devin|windsurf|opencode|jules|openhands|hermes)(-(agent|code|cli|cloud|bot))?-(session|thread|conversation|transcript|chat|run|task|agent|model|id|url|link)(-(id|url|link))?"
 # After a shared name: no second word of a person's name and no address.
 alone="(${ws}+[^a-z.@[:space:]-]|[^a-z0-9.@[:space:]-]|[.[:space:]]*\$)"
 credit=":(.*(${agent_ident})|[^a-z]*(${agent_names})${alone})"
@@ -82,20 +82,34 @@ lines_with() {
 }
 
 # Take every agent credit out of the message file $1 and name what went as $2.
-# It never stops the commit. A line of attribution goes as a whole. The subject,
-# and a line with a trailer in its middle, keep what stands before the credit.
+# It stops the commit only if the message cannot be rewritten. A line of
+# attribution goes as a whole. The subject, and a line with a trailer in its
+# middle, keep what stands before the credit.
 drop_attribution() {
     local hits tmp n
     hits="$(lines_with "$1" "$credit_re")" || return 0
-    tmp="$(mktemp "$1.XXXXXX")" || return 0
-    {
+    if ! tmp="$(mktemp "$1.XXXXXX")"; then
+        echo "$2: cannot create temporary file to strip agent attribution; commit refused." >&2
+        return 1
+    fi
+    if ! {
         lines_with "$1" "$attribution_re" | LC_ALL=C sed -n '/^1:/!s/:.*/d/p'
         while IFS=: read -r n _; do
             printf '%ss%%(\\\\n|[[:space:]])*(%s).*%%%%I\n' "$n" "$credit_re"
         done <<<"$hits"
-    } | LC_ALL=C sed -E -f - "$1" >"$tmp" && cat "$tmp" >"$1"
+    } | LC_ALL=C sed -E -f - "$1" >"$tmp" || ! cat "$tmp" >"$1"; then
+        rm -f "$tmp"
+        echo "$2: cannot rewrite message to strip agent attribution; commit refused." >&2
+        return 1
+    fi
     # An invisible character inside a name hides a credit from that.
-    lines_with "$1" "$credit_re" | LC_ALL=C sed 's/:.*/d/' | sed -f - "$1" >"$tmp" && cat "$tmp" >"$1"
+    if lines_with "$1" "$credit_re" >/dev/null; then
+        if ! { lines_with "$1" "$credit_re" | LC_ALL=C sed 's/:.*/d/' | sed -f - "$1" >"$tmp"; } || ! cat "$tmp" >"$1"; then
+            rm -f "$tmp"
+            echo "$2: cannot rewrite message to strip agent attribution; commit refused." >&2
+            return 1
+        fi
+    fi
     rm -f "$tmp"
     echo "$2: agent attribution removed from the message:" >&2
     printf '%s\n' "$hits" | sed "s/^[0-9]*:/$2:   /" >&2
@@ -135,7 +149,7 @@ refuse_attribution_in_push() {
         hits="$({
             # Prints nothing for a branch or a lightweight tag: no tagger.
             git for-each-ref --format="%01%(taggername) %(taggeremail)%01tag %(refname:short)%0a%(contents)" "$lref"
-            git log --format="%x01%cn <%ce>%x01%h %s%n%B" "${range[@]}" || echo "${mark}failed"
+            git log --format="%x01%an <%ae> %cn <%ce>%x01%h %s%n%B" "${range[@]}" || echo "${mark}failed"
             git log --format="%x01new%x01%h %s%nAuthored-by: %an <%ae>%nCommitted-by: %cn <%ce>" \
                 "$lsha" --not "${cloud[@]}" --remotes | sed 's/\[bot\]@users\.noreply[^>]*//'
         } | comparable | LC_ALL=C grep -a -i -E "^${mark}|${credit_re}" |
@@ -170,15 +184,7 @@ if [ -z "$msg" ] || [ ! -f "$msg" ]; then
     exit 0
 fi
 
-drop_attribution "$msg" commit-msg
-
-# ljos:begin git-hook
-if command -v ljos >/dev/null 2>&1; then
-	ljos git-hook commit-msg "$@" >&2 || true
-elif [ -x "$HOME/.local/bin/ljos" ]; then
-	"$HOME/.local/bin/ljos" git-hook commit-msg "$@" >&2 || true
-fi
-# ljos:end git-hook
+drop_attribution "$msg" commit-msg || exit 1
 
 # Resolve the binary. A non-interactive shell (ssh, a detached pane, a hook
 # run by another tool) does not source the profile, so ~/.local/bin may be
