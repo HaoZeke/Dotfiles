@@ -7,6 +7,14 @@ set -euo pipefail
 {{ if eq .chezmoi.hostname "rgSURFLat" -}}
 exec "$HOME/.local/bin/vault-remote-serve" "$@"
 {{ else -}}
+_sock="${XDG_RUNTIME_DIR:-}/vault"$'-'"tools-mcp.sock"
+_pid="${_sock%.sock}.pid"
+if [[ $# -eq 0 && -S "$_sock" && -r "$_pid" ]] && command -v socat >/dev/null 2>&1; then
+    _daemon_pid="$(cat "$_pid" 2>/dev/null || true)"
+    if [[ "$_daemon_pid" =~ ^[0-9]+$ ]] && kill -0 "$_daemon_pid" 2>/dev/null; then
+        exec socat -t 0.5 STDIO "UNIX-CONNECT:$_sock"
+    fi
+fi
 _bin="${HOME}/.local/bin/vault"$'-'"tools"
 exec "$_bin" serve "$@"
 {{ end -}}
