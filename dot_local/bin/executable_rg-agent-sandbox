@@ -23,8 +23,9 @@
 # name server when the resolver file names one at a loopback address. Nothing
 # that listens inside can be reached from outside.
 # pasta needs the table of neighbours, and cannot start where ordinary users
-# may not read it (rg-wifi-fence). Without --net the sandbox then has the mode
-# below, and a line on stderr says so.
+# may not read it (rg-wifi-fence). Behind pasta bwrap cannot start where nothing
+# may gain rights (no_new_privs: a hardened unit, another sandbox). Without
+# --net the sandbox then has the mode below, and a line on stderr says so.
 # --net door leaves the sandbox with no network at all except the egress door:
 # its namespace has only loopback, and 127.0.0.1:11081 inside is forwarded over
 # a unix socket to the host's door. A tool that ignores proxy settings (ssh,
@@ -201,14 +202,16 @@ if grep -qE '^nameserver[[:space:]]+(127\.|::1)' /etc/resolv.conf 2>/dev/null; t
 fi
 pasta_net=(pasta --config-net --quiet --no-map-gw -D none -t none -u none -T "$door_ports" -U "$dns_port")
 
-# Why pasta cannot make a network here; nothing when it can.
+# Why there is no network from pasta here; nothing when there is. bwrap is part
+# of the question, because it has to map the user once more behind pasta.
 pasta_trouble() {
     local said
     command -v pasta >/dev/null 2>&1 || {
         printf 'pasta (passt) is not installed'
         return
     }
-    said="$("${pasta_net[@]}" -- true 2>&1)" || printf 'pasta cannot start here (%s)' "${said##*$'\n'}"
+    said="$("${pasta_net[@]}" -- bwrap --unshare-user --disable-userns --ro-bind / / true 2>&1)" \
+        || printf 'pasta cannot make a network here (%s)' "${said##*$'\n'}"
 }
 
 if [ -z "$net_mode" ] || [ "$net_mode" = "isolated" ]; then

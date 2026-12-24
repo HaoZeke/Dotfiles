@@ -290,7 +290,8 @@ def x11():
 print("x11", x11()); print("ssh", tcp(22))
 '
 modes=(none door share)
-if pasta --config-net --quiet --no-map-gw -t none -u none -T none -U none -- true >/dev/null 2>&1; then
+if pasta --config-net --quiet --no-map-gw -t none -u none -T none -U none -- \
+    bwrap --unshare-user --ro-bind / / true >/dev/null 2>&1; then
     modes+=(isolated)
     out="$(sbx_run -- python3 -I -c "$netprobe" 2>&1)"
     said "isolated: host X socket unreachable" "$out" "x11 closed"
@@ -337,7 +338,7 @@ if pasta --config-net --quiet --no-map-gw -t none -u none -T none -U none -- tru
             "by name 192.0.2.7" "by udp 192.0.2.7" "by tcp 192.0.2.7"
     fi
 else
-    echo "skip isolated: pasta cannot start here"
+    echo "skip isolated: pasta and bwrap cannot run one behind the other here"
 fi
 
 # Where pasta cannot start, the default is the door and says so, and asking for
@@ -350,6 +351,17 @@ out="$(PATH="$work/nopasta:$PATH" RG_AGENT_SANDBOX_DOOR_PORT="$door_test" sbx_ru
 said "without pasta the door is the only way out" "$out" \
     "Operation not permitted" "egress door is the only way out" $'\nlo\n' "tcp $door_test open" "udp $host_udp closed"
 PATH="$work/nopasta:$PATH" refused "--net isolated without pasta" --net isolated
+
+# The same where nothing may gain rights any more, as in a hardened unit or in
+# another sandbox: pasta starts there, but bwrap cannot map the user behind it.
+no_gain=(setpriv --no-new-privs bash "$sbx")
+out="$(RG_AGENT_SANDBOX_DOOR_PORT="$door_test" "${no_gain[@]}" -- sh -c '
+    python3 -I "$1/net.py" interfaces; python3 -I "$1/net.py" ask 1 "tcp,127.0.0.1,$2"' sh "$work" "$door_test" 2>&1 || true)"
+said "without the right to gain rights the door is the only way out" "$out" \
+    "egress door is the only way out" $'\nlo\n' "tcp $door_test open"
+status=0
+out="$("${no_gain[@]}" --net isolated -- true 2>&1)" || status=$?
+case "$status $out" in "2 rg-agent-sandbox:"*) pass "--net isolated is refused there" ;; *) bad "--net isolated there: $status $out" ;; esac
 
 out="$(sbx_run --net none -- python3 -I -c "$netprobe" 2>/dev/null)"
 case "$out" in *"x11 closed"*"ssh closed"*) pass "none: X socket and loopback unreachable" ;; *) bad "none: $out" ;; esac
