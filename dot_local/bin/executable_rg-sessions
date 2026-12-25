@@ -47,6 +47,10 @@ import stat
 import subprocess
 import sys
 import time
+try:
+    import tomllib
+except ImportError:  # pragma: no cover
+    tomllib = None
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -54,6 +58,17 @@ ROOT = Path(os.environ.get("RG_SESSIONS_ROOT", "/"))
 DESKTOP_LIMITS = Path.home() / ".config/systemd/user/agent.slice.d/50-efficiency-cores.conf"
 SETTINGS = Path.home() / ".grok/pager.toml"
 MCP_SETTINGS = (Path.home() / ".grok/config.toml", Path.home() / ".grok/mcp.json")
+CONFIG_HOME = Path.home()
+# Direct per-session stdio MCP commands retired once shared daemons or mcp-dispatch take over.
+RETIRED_DIRECT_MCPS = (
+    "ookcite-mcp",
+    "advisor-mcp",
+    "cloud-vm-mcp",
+    "cf-ci-mcp",
+    "code-index-mcp",
+    "project-ctx-mcp",
+    "ttech-ops-mcp",
+)
 RUNTIMES = Path.home() / ".grok/runtime"
 TRANSCRIPTS = Path.home() / ".grok/agent-host/projects"
 CACHE = Path.home() / ".local/libexec/rg-grok-shim/history-cache.cjs"
@@ -175,6 +190,130 @@ def hosts(window: Window) -> dict[str, str]:
     """The processes that run the session itself, with their command lines."""
     lines = {pid: proc(pid, "cmdline") for pid in group_file(window, "cgroup.procs").split()}
     return {pid: line for pid, line in lines.items() if re.match(r"[^\0]*node\0.*agent-host", line, re.S)}
+
+
+def binary_outdated(pid: int, started: float) -> bool:
+    """The running executable was replaced on disk after the window opened."""
+    if pid <= 0:
+        return False
+    try:
+        target = os.readlink(ROOT / f"proc/{pid}/exe")
+    except OSError:
+        return False
+    if target.endswith(" (deleted)"):
+        return True
+    try:
+        return Path(target).stat().st_mtime > started + 1.0
+    except OSError:
+        return False
+
+
+def configured_mcps(program: str) -> dict[str, dict]:
+    """Configured top-level MCP servers for a session program, or empty when absent."""
+    if program == "grok":
+        paths: tuple[Path, ...] = MCP_SETTINGS
+    elif re.fullmatch(r"[A-Za-z0-9._-]+", program):
+        paths = (
+            CONFIG_HOME / f".{program}.json",
+            CONFIG_HOME / f".{program}" / "settings.json",
+        )
+    else:
+        return {}
+    merged: dict[str, dict] = {}
+    for path in paths:
+        if not path.is_file():
+            continue
+        try:
+            if path.suffix == ".toml":
+                if tomllib is None:
+                    continue
+                data = tomllib.loads(path.read_text(encoding="utf-8"))
+                servers = data.get("mcp_servers") if isinstance(data, dict) else None
+            else:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                servers = data.get("mcpServers") if isinstance(data, dict) else None
+        except (OSError, ValueError):
+            continue
+        if isinstance(servers, dict):
+            merged.update(servers)
+    return merged
+
+
+def stale_mcp_children(
+    window: Window, configured: dict[str, dict], running_hosts: dict[str, str] | None = None
+) -> bool:
+    """True when the window still holds direct per-session MCPs superseded by current config."""
+    if not window.group or not configured:
+        return False
+    pids = group_file(window, "cgroup.procs").split()
+    if not pids:
+        return False
+    procs: dict[str, tuple[str, str, list[str]]] = {}
+    for pid in pids:
+        comm = proc(pid, "comm").strip()
+        parts = [part for part in proc(pid, "cmdline").split("\0") if part]
+        parent = re.search(r"^PPid:\s+(\d+)", proc(pid, "status"), re.M)
+        procs[pid] = (parent[1] if parent else "", comm, parts)
+
+    dispatch_pids = {
+        pid
+        for pid, (_, comm, parts) in procs.items()
+        if comm == "mcp-dispatch" or (parts and Path(parts[0]).name == "mcp-dispatch")
+    }
+    root_parents = {str(window.pid)}
+    if running_hosts:
+        root_parents.update(running_hosts.keys())
+    npm_exec_parents = {
+        pid
+        for pid, (ppid, comm, parts) in procs.items()
+        if ppid in root_parents
+        and (
+            comm.startswith("npm exec")
+            or (len(parts) >= 2 and Path(parts[0]).name in ("npm", "node") and "exec" in parts[:3])
+        )
+    }
+    session_parents = root_parents | npm_exec_parents
+
+    uid = os.getuid()
+    http_migrated: set[str] = set()
+    uds_migrated: set[str] = set()
+    configured_bins: set[str] = set()
+    for name, entry in configured.items():
+        if not isinstance(entry, dict):
+            continue
+        url = str(entry.get("url") or entry.get("httpUrl") or "")
+        if url.startswith(("http://", "https://")):
+            http_migrated.add(f"{name}-mcp")
+        cmd = entry.get("command")
+        if isinstance(cmd, str) and cmd:
+            cmd_name = Path(cmd).name
+            configured_bins.add(cmd_name)
+            if cmd_name == f"{name}-mcp" and (ROOT / f"run/user/{uid}/{name}-mcp.sock").exists():
+                uds_migrated.add(name)
+        for arg in entry.get("args") or ():
+            if isinstance(arg, str) and arg:
+                configured_bins.add(Path(arg).name)
+    has_dispatch = "mcp-dispatch" in configured
+
+    for pid, (ppid, comm, parts) in procs.items():
+        if pid == str(window.pid) or ppid in dispatch_pids:
+            continue
+        exe_name = Path(parts[0]).name if parts else comm
+        arg_names = {Path(part).name for part in parts if part}
+        for name in (comm, exe_name):
+            if name in http_migrated and name not in configured_bins:
+                return True
+            if name in uds_migrated and name not in configured_bins:
+                return True
+        if has_dispatch and ppid in session_parents:
+            if pid in npm_exec_parents and "npm" not in configured_bins:
+                return True
+            for retired in RETIRED_DIRECT_MCPS:
+                if retired not in configured_bins and (
+                    comm == retired or exe_name == retired or retired in arg_names
+                ):
+                    return True
+    return False
 
 
 def has_read(host: str) -> int:
@@ -697,6 +836,7 @@ def measure(found: list[Window], pause: float = 1.0) -> None:
         (path.stat().st_mtime for path in (SETTINGS, *MCP_SETTINGS) if path.exists()),
         default=0.0,
     )
+    mcps_by_program: dict[str, dict[str, dict]] = {}
     for window in found:
         locate(window)
         window.ram = int(group_file(window, "memory.current") or 0)
@@ -707,13 +847,24 @@ def measure(found: list[Window], pause: float = 1.0) -> None:
             window.key_age = now - (ROOT / f"proc/{window.pid}/fd/0").stat().st_atime
         except (OSError, IndexError):
             continue
+        started = now - window.age
+        mcps = mcps_by_program.setdefault(window.program, configured_mcps(window.program))
         if window.program == "grok" and window.group:
             running = hosts(window)
             window.read = sum(map(has_read, running))
             opened_with_it = any(CACHE.name in line for line in running.values())
             window.cached = opened_with_it and any(map(keeps_history, running))
             window.unknown = opened_with_it and not window.cached and window.age > 60
-            window.outdated = now - window.age < settings or opened_with_it != SWITCH.exists()
+            host_old = any(binary_outdated(int(pid), started) for pid in running if pid.isdigit())
+            window.outdated = (
+                started < settings
+                or opened_with_it != SWITCH.exists()
+                or binary_outdated(window.pid, started)
+                or host_old
+                or stale_mcp_children(window, mcps, running)
+            )
+        elif window.group:
+            window.outdated = binary_outdated(window.pid, started) or stale_mcp_children(window, mcps)
     before = [spent(window) for window in found]
     start = time.monotonic()
     time.sleep(pause)
@@ -745,9 +896,17 @@ def cmd_list(args: argparse.Namespace) -> int:
     )
     fits, figures = room()
     print(f"Room for another session: {'yes' if fits else 'no'}, {figures}")
-    old = sum(w.outdated for w in found)
-    if old:
-        print(f"* {old} older than the settings. To reopen them: rg-sessions refresh --all --when-idle")
+    old_grok = sum(w.outdated and w.program == "grok" for w in found)
+    old_other = sum(w.outdated and w.program != "grok" for w in found)
+    if old_grok and old_other:
+        print(
+            f"* {old_grok + old_other} older than settings or binary ({old_grok} grok, {old_other} other)."
+            " Reopen grok: rg-sessions refresh --all --when-idle"
+        )
+    elif old_grok:
+        print(f"* {old_grok} older than the settings. To reopen them: rg-sessions refresh --all --when-idle")
+    elif old_other:
+        print(f"* {old_other} older than settings or binary (reopen manually).")
     unknown = sum(w.unknown for w in found)
     if unknown:
         print(f"{unknown} read their whole history at every step: {UNKNOWN}")
@@ -884,6 +1043,7 @@ def show_elsewhere(queue: subprocess.Popen | None, cloud: subprocess.Popen | Non
 
 def show_sessions(found: list[Window]) -> None:
     ours = [window for window in found if window.program == "grok"]
+    others = [window for window in found if window.program != "grok" and window.group]
     grouped, new = sum(bool(w.group) for w in found), sum(not w.outdated for w in ours)
     fits, figures = room()
     print("What may run here")
@@ -897,8 +1057,15 @@ def show_sessions(found: list[Window]) -> None:
     figures = f"{cached} of {len(ours)} windows use it, {size(sum(w.read for w in ours))} read"
     known = SWITCH.exists() and not unknown
     layer(known, "history cache", figures, UNKNOWN if unknown else "rg-sessions cache on")
+    others_old = sum(w.outdated for w in others)
     again = "rg-sessions refresh --all --when-idle"
-    layer(new == len(ours), "current settings", f"{new} of {len(ours)} windows have them", again)
+    if others_old:
+        others_new = len(others) - others_old
+        figures = f"{new} of {len(ours)} grok, {others_new} of {len(others)} other windows have them"
+        hint = again if new < len(ours) else "reopen stale non-grok windows"
+        layer(new == len(ours) and others_old == 0, "current settings", figures, hint)
+    else:
+        layer(new == len(ours), "current settings", f"{new} of {len(ours)} windows have them", again)
 
 
 def show_desktop() -> None:
@@ -1149,7 +1316,9 @@ def choose(found: list[Window], args: argparse.Namespace) -> list[Window]:
         if known[pane].program != "grok" or not known[pane].session:
             sys.exit(f"rg-sessions: only Grok Build windows can be reopened, {pane} is {known[pane].program}")
     here = os.environ.get("HERDR_PANE_ID")
-    chosen = [known[pane] for pane in args.panes] or [w for w in found if w.outdated and w.session]
+    chosen = [known[pane] for pane in args.panes] or [
+        w for w in found if w.program == "grok" and w.outdated and w.session
+    ]
     return [window for window in chosen if window.pane != here]
 
 

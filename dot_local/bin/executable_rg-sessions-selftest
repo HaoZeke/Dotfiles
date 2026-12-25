@@ -54,6 +54,8 @@ settings = tool.SETTINGS = tmp / "pager.toml"
 settings.write_text("")
 mcp_settings = tmp / "config.toml"
 tool.MCP_SETTINGS = (mcp_settings, tmp / "mcp.json")
+tool.CONFIG_HOME = tmp
+alt_config = tmp / ".alt.json"
 switch = tool.SWITCH = tmp / "config/cache-on"
 tool.CACHE, tool.RUNTIMES = tmp / "history-cache.cjs", tmp / "runtime"
 tool.TRANSCRIPTS = tmp / "projects"
@@ -569,6 +571,108 @@ same(
 )
 mcp_settings.unlink()
 
+# Upgraded or replaced executables mark a window outdated even with unchanged settings.
+bin_panes = everyone()
+a4_pid = bin_panes.panes["a:4"]["pid"]
+(root / f"proc/{a4_pid}/exe").symlink_to("/opt/grok-build/grok.real (deleted)")
+code, text = run(bin_panes, "list", "--json")
+same(
+    {w["pane"]: w["outdated"] for w in json.loads(text)}["a:4"],
+    True,
+    "a window running a deleted executable is outdated",
+)
+fresh_bin = tmp / "grok.real"
+fresh_bin.write_text("")
+os.utime(fresh_bin, (now - 200, now - 200))
+(root / f"proc/{a4_pid}/exe").unlink()
+(root / f"proc/{a4_pid}/exe").symlink_to(fresh_bin)
+code, text = run(bin_panes, "list", "--json")
+same(
+    {w["pane"]: w["outdated"] for w in json.loads(text)}["a:4"],
+    False,
+    "an executable older than the window is not outdated",
+)
+os.utime(fresh_bin, (now - 50, now - 50))
+code, text = run(bin_panes, "list", "--json")
+same(
+    {w["pane"]: w["outdated"] for w in json.loads(text)}["a:4"],
+    True,
+    "an executable overwritten after the window opened is outdated",
+)
+(root / f"proc/{a4_pid}/exe").unlink()
+fresh_bin.unlink()
+
+# Live MCP drift in non-grok scopes: flag direct retired MCPs without relying on JSON mtime,
+# never flag on-demand children spawned by mcp-dispatch, and never send refresh keys to them.
+alt_config.write_text(
+    json.dumps(
+        {
+            "mcpServers": {
+                "mem": {"url": "http://127.0.0.1:8762/mcp"},
+                "notes": {"command": "/home/me/.local/bin/notes-mcp", "args": []},
+                "mcp-dispatch": {"command": "/home/me/.local/bin/mcp-dispatch", "args": []},
+            }
+        }
+    )
+)
+os.utime(alt_config, (now, now))  # runtime churn in JSON config must not mark fresh scopes outdated
+notes_sock = root / f"run/user/{os.getuid()}/notes-mcp.sock"
+notes_sock.parent.mkdir(parents=True, exist_ok=True)
+notes_sock.write_text("")
+
+
+def add_child(panes, pane, offset, ppid, comm, cmdline):
+    entry = panes.panes[pane]
+    cpid = entry["pid"] + offset
+    write(f"proc/{cpid}/comm", f"{comm}\n")
+    write(f"proc/{cpid}/cmdline", cmdline)
+    write(f"proc/{cpid}/status", f"Name:\t{comm}\nPPid:\t{ppid}\n")
+    with (root / f"sys/fs/cgroup/{entry['group']}/cgroup.procs").open("a") as members:
+        members.write(f"{cpid}\n")
+    return cpid
+
+
+alt_panes = everyone()
+alt_panes.add("alt:clean", "c1", program="alt", opened=900)
+disp = add_child(alt_panes, "alt:clean", 3, alt_panes.panes["alt:clean"]["pid"], "mcp-dispatch", "/home/me/.local/bin/mcp-dispatch\0")
+add_child(alt_panes, "alt:clean", 4, alt_panes.panes["alt:clean"]["pid"], "socat", "socat\0STDIO\0UNIX-CONNECT:/run/user/1/notes-mcp.sock\0")
+add_child(alt_panes, "alt:clean", 5, disp, "cloud-vm-mcp", "/home/me/.local/bin/cloud-vm-mcp\0")
+
+alt_panes.add("alt:http", "c2", program="alt", opened=900)
+add_child(alt_panes, "alt:http", 3, alt_panes.panes["alt:http"]["pid"], "mem-mcp", "/home/me/.local/bin/mem-mcp\0")
+
+alt_panes.add("alt:legacy", "c3", program="alt", opened=900)
+npm_pid = add_child(alt_panes, "alt:legacy", 3, alt_panes.panes["alt:legacy"]["pid"], "npm exec /home/", "npm exec /home/me/.cargo/bin/ookcite-mcp\0")
+add_child(alt_panes, "alt:legacy", 4, npm_pid, "ookcite-mcp", "/home/me/.cargo/bin/ookcite-mcp\0")
+
+alt_panes.add("alt:uds", "c4", program="alt", opened=900)
+add_child(alt_panes, "alt:uds", 3, alt_panes.panes["alt:uds"]["pid"], "notes", "/home/me/.local/bin/notes\0serve\0")
+
+code, text = run(alt_panes, "list", "--json")
+alt_map = {w["pane"]: w["outdated"] for w in json.loads(text)}
+same(alt_map["alt:clean"], False, "fresh non-grok scope with mcp-dispatch lazy child is not outdated")
+same(alt_map["alt:http"], True, "scope holding stdio MCP while HTTP is configured is outdated")
+same(alt_map["alt:legacy"], True, "scope holding direct npm exec retired MCP is outdated")
+same(alt_map["alt:uds"], True, "scope holding direct server while UDS socket exists is outdated")
+
+notes_sock.unlink()
+code, text = run(alt_panes, "list", "--json")
+same(
+    {w["pane"]: w["outdated"] for w in json.loads(text)}["alt:uds"],
+    False,
+    "direct server fallback is not flagged when UDS socket is absent",
+)
+notes_sock.write_text("")
+
+code, text = run(alt_panes, "list")
+same("5 grok, 3 other" in text, True, "list reports both grok and non-grok outdated windows")
+code, text = run(alt_panes, "refresh", "--all", "--dry-run")
+same("alt:" in text, False, "refresh --all skips outdated non-grok windows")
+code, text = run(alt_panes, "refresh", "--all")
+same(alt_panes.opened(), ["a:1"], "refresh --all never sends quit keys to non-grok windows")
+alt_config.unlink()
+notes_sock.unlink()
+
 # A pane waiting at admission has no agent cgroup: never read root cpu.stat or flag outdated.
 write("sys/fs/cgroup/cpu.stat", "usage_usec 9000000\n")
 wait_panes = everyone()
@@ -993,6 +1097,18 @@ same((seen["history cache"][0], tool.UNKNOWN in text), ("off", True), "an unknow
 write(f"sys/fs/cgroup/{parents[1]}/memory.low", "0\n")
 same(layers({})[0]["memory of its own"], ("off", "nothing set aside"), "one parent without it takes it from all")
 switch.unlink()
+
+# Layers also flags stale non-grok windows under current settings.
+alt_config.write_text(
+    json.dumps({"mcpServers": {"mem": {"url": "http://127.0.0.1:8762/mcp"}}})
+)
+layer_alt = everyone()
+layer_alt.add("alt:stale", "cs1", program="alt", opened=900)
+add_child(layer_alt, "alt:stale", 3, layer_alt.panes["alt:stale"]["pid"], "mem-mcp", "/home/me/.local/bin/mem-mcp\0")
+seen_alt, text_alt = layers({}, panes=layer_alt)
+same(seen_alt["current settings"][0], "off", "layers marks current settings off when non-grok window is stale")
+same("1 of 6 grok, 1 of 2 other" in seen_alt["current settings"][1], True, "layers counts both grok and other windows")
+alt_config.unlink()
 
 
 # A window changes its state while the tool looks on.
