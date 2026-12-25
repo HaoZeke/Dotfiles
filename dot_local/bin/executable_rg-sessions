@@ -52,7 +52,7 @@ try:
     import tomllib
 except ImportError:  # pragma: no cover
     tomllib = None
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 ROOT = Path(os.environ.get("RG_SESSIONS_ROOT", "/"))
@@ -145,9 +145,30 @@ class Window:
     cached: bool = False
     # Opened with the cache, but its program is a version the cache does not know.
     unknown: bool = False
+    # Attached to a shared leader daemon outside this window's own cgroup.
+    shared: bool = False
     # When its turn was told to stop, and what to type once the window is open again.
     stopped: float = 0.0
     onward: str = ""
+
+
+@dataclass
+class SharedDaemon:
+    active: bool = False
+    configured: bool = False
+    unit: str = ""
+    group: str = ""
+    leader_pid: int = 0
+    host_pids: list[int] = field(default_factory=list)
+    ram: int = 0
+    swap: int = 0
+    cpu: float = 0.0
+    read: int = 0
+    age: float = 0.0
+    cached: bool = False
+    unknown: bool = False
+    outdated: bool = False
+    trapped_in_window: str = ""
 
 
 def herdr(*args: str) -> str:
@@ -832,17 +853,141 @@ def windows() -> list[Window]:
     return found
 
 
+def spent_group(group: str) -> int:
+    """Processor time of a control group so far, in microseconds."""
+    if not group:
+        return 0
+    return int((re.search(r"usage_usec (\d+)", group_value(f"{group}/cpu.stat")) or (0, 0))[1])
+
+
 def spent(window: Window) -> int:
     """Processor time of the whole session so far, in microseconds."""
-    return int((re.search(r"usage_usec (\d+)", group_file(window, "cpu.stat")) or (0, 0))[1])
+    return spent_group(window.group)
 
 
-def measure(found: list[Window], pause: float = 1.0) -> None:
+def shared_daemon_configured() -> bool:
+    """True when config.toml requests shared leader daemon mode without disabling leader use."""
+    if tomllib is None:
+        return False
+    enabled = False
+    use_leader: bool | None = None
+    for path in MCP_SETTINGS:
+        if path.suffix != ".toml" or not path.is_file():
+            continue
+        try:
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        features = data.get("features")
+        if isinstance(features, dict) and "shared_daemon" in features:
+            enabled = bool(features["shared_daemon"])
+        cli = data.get("cli")
+        if isinstance(cli, dict) and "use_leader" in cli:
+            use_leader = bool(cli["use_leader"])
+    return enabled and use_leader is not False
+
+
+def detect_shared_daemon(settings_mtime: float, now: float) -> SharedDaemon:
+    """Locate a running Grok Build shared leader and its agent-host daemon."""
+    daemon = SharedDaemon(configured=shared_daemon_configured())
+    leader_candidates: list[tuple[int, int, str]] = []
+    host_candidates: list[tuple[int, str, str, str]] = []
+
+    for cmd_path in (ROOT / "proc").glob("[0-9]*/cmdline"):
+        pid_str = cmd_path.parent.name
+        if not pid_str.isdigit():
+            continue
+        pid = int(pid_str)
+        try:
+            raw = cmd_path.read_text(errors="replace")
+        except OSError:
+            continue
+        if not raw:
+            continue
+        parts = [part for part in raw.split("\0") if part]
+        if not parts:
+            continue
+        prog = Path(parts[0]).name
+        cg = proc(pid, "cgroup").strip().rpartition("::/")[2]
+        unit = Path(cg).name if cg else ""
+
+        if prog in ("grok", "grok.real", "rg-grok"):
+            args = parts[1:]
+            if "agent" in args and "leader" in args[args.index("agent") + 1 :]:
+                score = (2 if unit == "grok-leader.service" else 0) + (1 if prog == "grok.real" else 0)
+                leader_candidates.append((score, pid, cg))
+        elif re.match(r"[^\0]*node\0.*agent-host", raw, re.S):
+            ppid_match = re.search(r"^PPid:\s+(\d+)", proc(pid, "status"), re.M)
+            ppid = ppid_match[1] if ppid_match else ""
+            host_candidates.append((pid, raw, cg, ppid))
+
+    leader_pids = {pid for _, pid, _ in leader_candidates}
+    if leader_candidates:
+        leader_candidates.sort(key=lambda item: (item[0], -item[1]), reverse=True)
+        daemon.leader_pid = leader_candidates[0][1]
+        daemon.group = leader_candidates[0][2]
+
+    shared_hosts: dict[int, tuple[str, str]] = {}
+    for pid, raw, cg, ppid in host_candidates:
+        unit = Path(cg).name if cg else ""
+        has_leader_sock = bool(re.search(r"(?:leader(?:-[^/\0]*)?\.sock\.daemon|/daemon\.sock(?:\0|$))", raw))
+        under_leader = bool(ppid and ppid.isdigit() and int(ppid) in leader_pids)
+        same_leader_group = bool(daemon.group and cg == daemon.group)
+        if has_leader_sock or under_leader or same_leader_group or unit == "grok-leader.service":
+            shared_hosts[pid] = (raw, cg)
+
+    if not daemon.leader_pid and not shared_hosts:
+        return daemon
+
+    daemon.active = True
+    daemon.host_pids = sorted(shared_hosts.keys())
+    if not daemon.group and daemon.host_pids:
+        daemon.group = shared_hosts[daemon.host_pids[0]][1]
+    daemon.unit = Path(daemon.group).name if daemon.group else ""
+    if daemon.unit.startswith("agent-") and daemon.unit.endswith(".scope"):
+        daemon.trapped_in_window = daemon.unit
+
+    if daemon.group:
+        daemon.ram = int(group_value(f"{daemon.group}/memory.current") or 0)
+        daemon.swap = int(group_value(f"{daemon.group}/memory.swap.current") or 0)
+
+    primary_pid = daemon.leader_pid or daemon.host_pids[0]
+    try:
+        daemon.age = running_for(primary_pid)
+    except (OSError, IndexError, ValueError):
+        daemon.age = 0.0
+    started = now - daemon.age if daemon.age > 0 else now
+
+    if daemon.host_pids:
+        daemon.read = sum(has_read(str(pid)) for pid in daemon.host_pids)
+        opened_with_it = any(CACHE.name in shared_hosts[pid][0] for pid in daemon.host_pids)
+        daemon.cached = opened_with_it and any(keeps_history(str(pid)) for pid in daemon.host_pids)
+        daemon.unknown = opened_with_it and not daemon.cached and daemon.age > 60
+        host_old = any(binary_outdated(pid, started) for pid in daemon.host_pids)
+        cache_mismatch = opened_with_it != SWITCH.exists()
+    else:
+        host_old = False
+        cache_mismatch = False
+
+    leader_old = binary_outdated(daemon.leader_pid, started) if daemon.leader_pid else False
+    daemon.outdated = (
+        (daemon.age > 0 and started < settings_mtime)
+        or cache_mismatch
+        or leader_old
+        or host_old
+    )
+    return daemon
+
+
+def measure(found: list[Window], pause: float = 1.0) -> SharedDaemon:
     now = time.time()
     settings = max(
         (path.stat().st_mtime for path in (SETTINGS, *MCP_SETTINGS) if path.exists()),
         default=0.0,
     )
+    daemon = detect_shared_daemon(settings, now)
     mcps_by_program: dict[str, dict[str, dict]] = {}
     for window in found:
         locate(window)
@@ -858,31 +1003,46 @@ def measure(found: list[Window], pause: float = 1.0) -> None:
         mcps = mcps_by_program.setdefault(window.program, configured_mcps(window.program))
         if window.program == "grok" and window.group:
             running = hosts(window)
-            window.read = sum(map(has_read, running))
-            opened_with_it = any(CACHE.name in line for line in running.values())
-            window.cached = opened_with_it and any(map(keeps_history, running))
-            window.unknown = opened_with_it and not window.cached and window.age > 60
-            host_old = any(binary_outdated(int(pid), started) for pid in running if pid.isdigit())
-            window.outdated = (
-                started < settings
-                or opened_with_it != SWITCH.exists()
-                or binary_outdated(window.pid, started)
-                or host_old
-                or stale_mcp_children(window, mcps, running)
-            )
+            if daemon.active and not running:
+                window.shared = True
+                window.read = 0
+                window.cached = daemon.cached
+                window.unknown = daemon.unknown
+                window.outdated = (
+                    started < settings
+                    or binary_outdated(window.pid, started)
+                    or stale_mcp_children(window, mcps, {})
+                )
+            else:
+                window.read = sum(map(has_read, running))
+                opened_with_it = any(CACHE.name in line for line in running.values())
+                window.cached = opened_with_it and any(map(keeps_history, running))
+                window.unknown = opened_with_it and not window.cached and window.age > 60
+                host_old = any(binary_outdated(int(pid), started) for pid in running if pid.isdigit())
+                window.outdated = (
+                    started < settings
+                    or opened_with_it != SWITCH.exists()
+                    or binary_outdated(window.pid, started)
+                    or host_old
+                    or stale_mcp_children(window, mcps, running)
+                )
         elif window.group:
             window.outdated = binary_outdated(window.pid, started) or stale_mcp_children(window, mcps)
     before = [spent(window) for window in found]
+    daemon_before = spent_group(daemon.group) if daemon.active and daemon.group else 0
     start = time.monotonic()
     time.sleep(pause)
     passed = max(1.0, (time.monotonic() - start) * 1e6)
     for window, earlier in zip(found, before):
         window.cpu = max(0.0, (spent(window) - earlier) / passed * 100)
+    if daemon.active and daemon.group:
+        daemon.cpu = max(0.0, (spent_group(daemon.group) - daemon_before) / passed * 100)
+    return daemon
 
 
 def cmd_list(args: argparse.Namespace) -> int:
     found = windows()
-    measure(found)
+    daemon = measure(found)
     found.sort(key=lambda window: window.ram + window.swap, reverse=True)
     if args.json:
         print(json.dumps([asdict(window) for window in found], indent=1))
@@ -901,6 +1061,21 @@ def cmd_list(args: argparse.Namespace) -> int:
         f"\n{len(found)} windows: {size(ram)} in RAM, {size(swap)} in swap,"
         f" {cpu:.0f} % of {whole} % processor, {size(read)} read since they were opened"
     )
+    if daemon.active:
+        label = daemon.unit or f"pid {daemon.leader_pid or daemon.host_pids[0]}"
+        mark = "*" if daemon.outdated else ""
+        read_s = f"{size(daemon.read)} read" if daemon.read else "0.0 G read"
+        print(
+            f"Shared daemon ({label}){mark}: {size(daemon.ram)} in RAM, {size(daemon.swap)} in swap,"
+            f" {daemon.cpu:.0f} % processor, {read_s}, age {span(daemon.age)}"
+        )
+        if daemon.trapped_in_window:
+            print(
+                f"Warning: shared daemon is trapped inside per-window scope {daemon.trapped_in_window};"
+                " move it to grok-leader.service."
+            )
+        if daemon.outdated:
+            print("* Shared daemon is older than settings or binary. Restart: systemctl --user restart grok-leader.service")
     fits, figures = room()
     print(f"Room for another session: {'yes' if fits else 'no'}, {figures}")
     old_grok = sum(w.outdated and w.program == "grok" for w in found)
@@ -978,10 +1153,12 @@ def cmd_cache(args: argparse.Namespace) -> int:
         print("On. For the open windows: rg-sessions refresh --all --when-idle")
         return 0
     found = [window for window in windows() if window.program == "grok"]
-    measure(found, 0)
+    daemon = measure(found, 0)
     print(f"History cache: {'on' if SWITCH.exists() else 'off'}")
     print(f"Installed version: {'fits: ' + ', '.join(places) if places else 'does not fit, runs as shipped'}")
     print(f"Open windows: {sum(window.cached for window in found)} of {len(found)} use it")
+    if daemon.active:
+        print(f"Shared daemon: {'uses it' if daemon.cached else 'does not use it'} ({daemon.unit or 'running'})")
     return 0
 
 
@@ -1048,7 +1225,7 @@ def show_elsewhere(queue: subprocess.Popen | None, cloud: subprocess.Popen | Non
     layer(bool(listed), "cloud agents", figures if listed else "no answer")
 
 
-def show_sessions(found: list[Window]) -> None:
+def show_sessions(found: list[Window], daemon: SharedDaemon | None = None) -> None:
     ours = [window for window in found if window.program == "grok"]
     others = [window for window in found if window.program != "grok" and window.group]
     grouped, new = sum(bool(w.group) for w in found), sum(not w.outdated for w in ours)
@@ -1060,8 +1237,30 @@ def show_sessions(found: list[Window]) -> None:
     if limits and all(limit.isdigit() for limit in limits):
         figures += f", each up to {size(max(map(int, limits)))} in RAM"
     layer(grouped == len(found), "a group per session", figures)
+    if daemon and (daemon.configured or daemon.active):
+        shared_count = sum(w.shared for w in ours)
+        if daemon.active and not daemon.trapped_in_window:
+            unit_label = daemon.unit or "leader"
+            sfig = (
+                f"{unit_label}, {size(daemon.ram)} in RAM, {size(daemon.swap)} in swap,"
+                f" {shared_count} of {len(ours)} grok windows share it"
+            )
+            layer(True, "shared daemon", sfig)
+        elif daemon.active and daemon.trapped_in_window:
+            sfig = f"trapped in per-window scope {daemon.trapped_in_window} ({size(daemon.ram)} in RAM)"
+            layer(False, "shared daemon", sfig, "systemctl --user enable --now grok-leader.service")
+        else:
+            layer(
+                False,
+                "shared daemon",
+                "configured in config.toml, but no leader is running",
+                "systemctl --user start grok-leader.service",
+            )
     cached, unknown = sum(w.cached for w in ours), any(w.unknown for w in ours)
-    figures = f"{cached} of {len(ours)} windows use it, {size(sum(w.read for w in ours))} read"
+    total_read = sum(w.read for w in ours) + (
+        daemon.read if daemon and daemon.active and not daemon.trapped_in_window else 0
+    )
+    figures = f"{cached} of {len(ours)} windows use it, {size(total_read)} read"
     known = SWITCH.exists() and not unknown
     layer(known, "history cache", figures, UNKNOWN if unknown else "rg-sessions cache on")
     others_old = sum(w.outdated for w in others)
@@ -1119,8 +1318,8 @@ def cmd_layers(_: argparse.Namespace) -> int:
     cloud = begin("grok", "cloud", "list", "--format", "json", "--limit", "40")
     show_elsewhere(queue, cloud)
     found = windows()
-    measure(found, 0)
-    show_sessions(found)
+    daemon = measure(found, 0)
+    show_sessions(found, daemon)
     show_desktop()
     return 0
 
@@ -1187,7 +1386,7 @@ def own_command(window: Window) -> str:
     """A command that the session started and that still runs, or nothing."""
     if not window.group:
         return "it has no control group of its own yet"
-    parents = hosts(window)
+    parents = set(hosts(window)) or {str(window.pid)}
     for pid in group_file(window, "cgroup.procs").split():
         parent = re.search(r"^PPid:\s+(\d+)", proc(pid, "status"), re.M)
         if parent and parent[1] in parents and proc(pid, "comm").strip() in ("bash", "zsh"):
