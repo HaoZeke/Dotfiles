@@ -320,17 +320,23 @@ def read_storage(prev_state: dict[str, Any], now: float) -> dict[str, Any]:
     )
     drop_10m_gib = round(max_recent_free - free_gib, 2)
 
-    if (now - cached_at >= HEAVY_DU_CACHE_S) or (drop_10m_gib >= 1.5) or not cached:
-        targets = {
-            "grok_agent_host": Path.home() / ".grok/agent-host",
-            "grok_sessions": Path.home() / ".grok/sessions",
-            "grok_worktrees": Path.home() / ".grok/worktrees",
-            "ljos_state": Path.home() / ".local/share/ljos",
-            "var_migrations": Path.home() / "var/migrations",
-            "var_scratch": Path.home() / "var/scratch",
-            "worktrees_wt": Path.home() / "wt",
-            "coredumps": Path("/var/lib/systemd/coredump"),
-        }
+    targets = {
+        "grok_agent_host": Path.home() / ".grok/agent-host",
+        "grok_sessions": Path.home() / ".grok/sessions",
+        "grok_worktrees": Path.home() / ".grok/worktrees",
+        "ljos_state": Path.home() / ".local/share/ljos",
+        "var_migrations": Path.home() / "var/migrations",
+        "var_scratch": Path.home() / "var/scratch",
+        "worktrees_wt": Path.home() / "wt",
+        "coredumps": Path("/var/lib/systemd/coredump"),
+    }
+
+    if (
+        (now - cached_at >= HEAVY_DU_CACHE_S)
+        or (drop_10m_gib >= 1.5)
+        or not cached
+        or any(label not in cached for label in targets)
+    ):
         fresh: dict[str, float] = {}
         for label, path in targets.items():
             if not path.exists():
