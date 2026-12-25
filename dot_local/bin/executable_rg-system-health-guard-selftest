@@ -16,9 +16,16 @@ fi
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/rg-health-guard-selftest.XXXXXX")"
 trap 'rtrash put -rf -- "$tmp"' EXIT
-py=(uv run --offline --no-project python)
+run=(uv run --offline --no-project)
 
-human_out="$(XDG_RUNTIME_DIR="$tmp" "${py[@]}" "$guard" status)"
+# status measures directories below the home. A real home can hold a million files there, and the
+# kernel counts every entry it caches on the way as memory of this test, so the guard gets a small
+# one. uv keeps the real home, where its own files are.
+mkdir -p "$tmp/home/.grok/sessions"
+fallocate -l 16M "$tmp/home/.grok/sessions/log"
+status=("${run[@]}" env HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp" python "$guard" status)
+
+human_out="$("${status[@]}")"
 case "$human_out" in
     *"NoneC"*|*"None MiB"*|*"NoneMHz"*)
         printf 'FAIL: unformatted None in human output:\n%s\n' "$human_out" >&2
@@ -28,8 +35,8 @@ esac
 printf '%s\n' "$human_out" | rg -q '^thermal : CPU ' || { printf 'FAIL: missing thermal row\n' >&2; exit 1; }
 printf '%s\n' "$human_out" | rg -q '^storage : / ' || { printf 'FAIL: missing storage row\n' >&2; exit 1; }
 
-json_out="$(XDG_RUNTIME_DIR="$tmp" "${py[@]}" "$guard" status --json)"
-"${py[@]}" - "$json_out" "$guard" <<'PY'
+json_out="$("${status[@]}" --json)"
+"${run[@]}" python - "$json_out" "$guard" <<'PY'
 import json, sys
 import runpy
 import subprocess
@@ -48,6 +55,9 @@ assert data["load"]["mem_total_gib"] > 0, "mem_total_gib must be positive"
 assert "btrfs" in data["storage"]
 assert "grok_agent_host" in data["storage"]["hotspots_gib"], "missing grok_agent_host hotspot"
 assert "ljos_state" in data["storage"]["hotspots_gib"], "missing ljos_state hotspot"
+sizes = {name: size for name, size in data["storage"]["hotspots_gib"].items() if name != "coredumps"}
+assert sizes.pop("grok_sessions") == 0.02 and not any(sizes.values()), (
+    f"not the sizes of the home that the test made: {data['storage']['hotspots_gib']}")
 
 guard = runpy.run_path(sys.argv[2])
 probe = guard["read_btrfs_root"]
