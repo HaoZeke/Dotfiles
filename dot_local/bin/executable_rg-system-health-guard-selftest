@@ -194,6 +194,15 @@ with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
     warnings, _, _ = evaluate(data, {}, True)
     assert any("CRITICAL low /boot free: 20.0 MiB" in w for w in warnings), warnings
     assert any("boot-crit" in str(c) for c in run.call_args_list)
+
+# Partial cached hotspots (e.g. after adding a new target) must trigger immediate refresh.
+now_ts = data["ts"]
+partial_prev = {"dir_sizes_gib": {"grok_sessions": 1.0}, "dir_sizes_at": now_ts, "free_samples": []}
+with patch.dict(guard["read_storage"].__globals__, read_btrfs_root=lambda: None), \
+     patch("subprocess.run", return_value=subprocess.CompletedProcess(["du"], 0, "1073741824\t/x\n")):
+    refreshed = guard["read_storage"](partial_prev, now_ts + 1.0)
+assert "grok_agent_host" in refreshed["hotspots_gib"], refreshed["hotspots_gib"]
+assert "ljos_state" in refreshed["hotspots_gib"], refreshed["hotspots_gib"]
 PY
 
 printf 'ok\n'

@@ -458,6 +458,8 @@ class Panes:
         if args[1] == "process-info":
             entry = self.panes[args[3]]
             info = {"shell_pid": entry["shell"], "foreground_processes": [{"pid": entry["front"]}]}
+            if "fg_override" in entry:
+                info["foreground_process_group_id"], info["foreground_processes"] = entry["fg_override"]
             return json.dumps({"result": {"process_info": info}})
         entry = self.panes[args[2]]
         if args[1] == "read" and entry.get("loading", 0) > 0:
@@ -670,6 +672,25 @@ code, text = run(alt_panes, "refresh", "--all", "--dry-run")
 same("alt:" in text, False, "refresh --all skips outdated non-grok windows")
 code, text = run(alt_panes, "refresh", "--all")
 same(alt_panes.opened(), ["a:1"], "refresh --all never sends quit keys to non-grok windows")
+
+# Wrapped PIDs: a younger child with a lower PID ahead of the PGID leader must not shadow leader age or MCP drift.
+wrap_panes = everyone()
+wrap_panes.add("alt:wrap", "w1", program="alt", opened=100)
+leader = wrap_panes.panes["alt:wrap"]["pid"]
+wrap_child = 3000
+write(f"proc/{wrap_child}/comm", "sleep\n")
+write(f"proc/{wrap_child}/cgroup", f"0::/{wrap_panes.panes['alt:wrap']['group']}\n")
+write(f"proc/{wrap_child}/stat", f"{wrap_child} (sleep) S " + " ".join(["0"] * 18) + " 99900 0\n")
+write(f"proc/{wrap_child}/fd/0", "")
+write(f"proc/{wrap_child}/status", f"Name:\tsleep\nPPid:\t{leader}\n")
+with (root / f"sys/fs/cgroup/{wrap_panes.panes['alt:wrap']['group']}/cgroup.procs").open("a") as members:
+    members.write(f"{wrap_child}\n")
+add_child(wrap_panes, "alt:wrap", 3, leader, "cf-ci-mcp", "/home/me/.local/bin/cf-ci-mcp\0")
+wrap_panes.panes["alt:wrap"]["fg_override"] = (leader, [{"pid": wrap_child}, {"pid": leader}])
+code, text = run(wrap_panes, "list", "--json")
+wrap_row = {w["pane"]: w for w in json.loads(text)}["alt:wrap"]
+same((wrap_row["pid"], wrap_row["age"], wrap_row["outdated"]), (leader, 900.0, True), "locate picks PGID leader over wrapped lower-PID child")
+
 alt_config.unlink()
 notes_sock.unlink()
 

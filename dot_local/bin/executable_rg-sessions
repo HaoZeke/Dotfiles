@@ -260,7 +260,9 @@ def stale_mcp_children(
         for pid, (_, comm, parts) in procs.items()
         if comm == "mcp-dispatch" or (parts and Path(parts[0]).name == "mcp-dispatch")
     }
-    root_parents = {str(window.pid)}
+    root_parents = {str(window.pid)} | {
+        pid for pid, (ppid, _, _) in procs.items() if ppid and ppid not in procs
+    }
     if running_hosts:
         root_parents.update(running_hosts.keys())
     npm_exec_parents = {
@@ -802,7 +804,11 @@ def locate(window: Window) -> None:
     info = api("pane", "process-info", "--pane", window.pane)["process_info"]
     window.shell = info["shell_pid"]
     front = info["foreground_processes"]
-    window.pid = front[0]["pid"] if front else 0
+    pgid = info.get("foreground_process_group_id")
+    if pgid and any(process.get("pid") == pgid for process in front):
+        window.pid = pgid
+    else:
+        window.pid = front[0]["pid"] if front else 0
     group = proc(window.pid, "cgroup").strip().rpartition("::/")[2]
     window.group = group if Path(group).name.startswith("agent-") else ""
 
