@@ -7,6 +7,16 @@ if [ "$#" -eq 0 ]; then
     exit 2
 fi
 
+# Reset negative oom_score_adj inherited from a protected seat/launcher so
+# GUI apps remain normal OOM candidates.
+oom_score_adj_path=${RG_APP_RUN_OOM_SCORE_ADJ:-/proc/self/oom_score_adj}
+if [ -r "$oom_score_adj_path" ]; then
+    IFS= read -r _oom_adj <"$oom_score_adj_path" 2>/dev/null || _oom_adj=0
+    if [[ $_oom_adj =~ ^-[0-9]+$ ]]; then
+        printf '0\n' >"$oom_score_adj_path" 2>/dev/null || true
+    fi
+fi
+
 # systemctl and systemd-run are overridable so the offline selftest can
 # simulate a missing user manager and a slice the cgroup hierarchy rejects.
 systemctl_bin=${RG_APP_RUN_SYSTEMCTL:-systemctl}

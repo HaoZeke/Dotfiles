@@ -707,6 +707,15 @@ if [ "${RG_AGENT_SANDBOX_DRY_RUN:-0}" = "1" ]; then
     exit 0
 fi
 
+# Reset negative oom_score_adj before entering a managed slice so sandboxed
+# processes do not inherit OOM immunity from a seat or terminal launcher.
+if [ -r /proc/self/oom_score_adj ]; then
+    IFS= read -r _sbx_oom_adj </proc/self/oom_score_adj 2>/dev/null || _sbx_oom_adj=0
+    if [[ $_sbx_oom_adj =~ ^-[0-9]+$ ]]; then
+        printf '0\n' >/proc/self/oom_score_adj 2>/dev/null || true
+    fi
+fi
+
 # Campaign jails are disposable. Move this process into campaign.slice
 # before bwrap so the jail inherits the cap. Daily sandbox runs move into
 # agent.slice (throttle, never kill) before bwrap, because bwrap hides D-Bus

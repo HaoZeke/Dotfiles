@@ -33,6 +33,8 @@ NVME_WARN_C = 72.0
 FAN_HIGH_RPM = 4500
 FAN_CRIT_RPM = 5100
 LOAD_ELEVATED = 8.0
+PL1_CLAMP_WARN_W = 15.0
+ZSWPIN_WARN_PER_S = 1000.0
 MEM_AVAIL_WARN_GIB = 3.0
 STORAGE_SWEEP_FREE_GIB = 40.0
 STORAGE_WARN_FREE_GIB = 22.0
@@ -149,6 +151,26 @@ def read_rapl_uj() -> int | None:
     return None
 
 
+def read_pl1_watts() -> float | None:
+    for p in (
+        "/sys/class/powercap/intel-rapl-mmio:0/constraint_0_power_limit_uw",
+        "/sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw",
+    ):
+        raw = read_text(p)
+        if raw and raw.isdigit():
+            return round(int(raw) / 1_000_000.0, 2)
+    return None
+
+
+def read_zswpin() -> int | None:
+    for line in (read_text("/proc/vmstat") or "").splitlines():
+        if line.startswith("zswpin "):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                return int(parts[1])
+    return None
+
+
 def read_power_policy() -> dict[str, Any]:
     platform = (
         read_text("/sys/firmware/acpi/platform_profile")
@@ -191,6 +213,7 @@ def read_power_policy() -> dict[str, Any]:
         "hwp_dynamic_boost": int(hwp_boost) if hwp_boost and hwp_boost.isdigit() else None,
         "turbo_enabled": turbo_enabled,
         "scaling_max_mhz": round(int(max_khz) / 1000) if max_khz and max_khz.isdigit() else None,
+        "pl1_watts": read_pl1_watts(),
         "ac_online": (ac_online == "1") if ac_online in ("0", "1") else None,
         "battery_pct": int(bat_cap) if bat_cap and bat_cap.isdigit() else None,
     }
@@ -526,6 +549,19 @@ def collect_snapshot(prev: dict[str, Any], now: float) -> dict[str, Any]:
 
     power = read_power_policy()
     load_psi = read_load_and_psi()
+    zswpin = read_zswpin()
+    zswpin_per_s: float | None = None
+    prev_zswpin = prev.get("zswpin")
+    if (
+        zswpin is not None
+        and isinstance(prev_zswpin, int)
+        and isinstance(prev_ts, (int, float))
+        and 0.5 < (now - float(prev_ts)) <= 600.0
+        and zswpin >= prev_zswpin
+    ):
+        zswpin_per_s = round((zswpin - prev_zswpin) / (now - float(prev_ts)), 1)
+    load_psi["zswpin_per_s"] = zswpin_per_s
+    load_psi["_zswpin"] = zswpin
     storage = read_storage(prev, now)
     services = {
         "oomd": unit_active("oomd.service"),
@@ -642,6 +678,37 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
                 "critical",
                 f"Low memory: {mem_avail} GiB free",
                 f"Load {load1}, SwapFree {snap['load']['swap_free_gib']} GiB",
+                alerts_sent,
+                now,
+            )
+
+    pl1_watts = snap["power"].get("pl1_watts")
+    if (
+        pl1_watts is not None
+        and pl1_watts <= PL1_CLAMP_WARN_W
+        and snap["power"].get("ac_online") is True
+        and load1 >= LOAD_ELEVATED
+    ):
+        warnings.append(f"PL1 power clamp {pl1_watts}W on AC under load {load1}")
+        if mutate:
+            log_and_notify(
+                "pl1-clamp",
+                "normal",
+                f"CPU PL1 clamped at {pl1_watts}W",
+                f"Load {load1}, CPU {cpu_c}C, fan {max_fan} RPM",
+                alerts_sent,
+                now,
+            )
+
+    zswpin_rate = snap["load"].get("zswpin_per_s")
+    if zswpin_rate is not None and zswpin_rate >= ZSWPIN_WARN_PER_S:
+        warnings.append(f"heavy zswap thrash: zswpin {zswpin_rate}/s")
+        if mutate:
+            log_and_notify(
+                "zswap-thrash",
+                "normal",
+                f"Heavy zswap thrashing ({zswpin_rate}/s)",
+                f"Load {load1}, MemAvail {mem_avail} GiB",
                 alerts_sent,
                 now,
             )
@@ -774,6 +841,7 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
     next_state = {
         "ts": snap["ts"],
         "rapl_uj": snap["thermal"]["_rapl_uj"],
+        "zswpin": snap["load"].get("_zswpin"),
         "hot_streak": hot_streak,
         "last_sweep_at": last_sweep,
         "alerts_sent": alerts_sent,
@@ -797,6 +865,8 @@ def format_human(snap: dict[str, Any], warnings: list[str], actions: list[str]) 
     watts_s = f"{t['pkg_watts']}W" if t["pkg_watts"] is not None else "n/a"
     fans_s = "/".join(str(r) for r in t["fans_rpm"]) + " RPM" if t["fans_rpm"] else "0 RPM"
     max_mhz_s = f"{p['scaling_max_mhz']}MHz" if p["scaling_max_mhz"] is not None else "n/a"
+    pl1_s = f"{p['pl1_watts']}W" if p.get("pl1_watts") is not None else "n/a"
+    zswpin_s = f"{l['zswpin_per_s']}/s" if l.get("zswpin_per_s") is not None else "n/a"
     boot_s = f"{s['boot_free_mib']} MiB free" if s["boot_free_mib"] is not None else "n/a"
     hotspots = ", ".join(
         f"{k}={v}G"
@@ -805,8 +875,8 @@ def format_human(snap: dict[str, Any], warnings: list[str], actions: list[str]) 
     )
     lines = [
         f"thermal : CPU {cpu_s} | NVMe {nvme_s} | fans {fans_s} | pkg {watts_s}",
-        f"power   : rg_profile={p['rg_profile']} | acpi={p['platform_profile']} | epp={p['epp']} | hwp_boost={p['hwp_dynamic_boost']} | max={max_mhz_s}",
-        f"load    : {l['load1']} / {l['load5']} / {l['load15']} | MemAvail {l['mem_avail_gib']}/{l['mem_total_gib']} GiB | SwapFree {l['swap_free_gib']}/{l['swap_total_gib']} GiB | PSI cpu={l['psi']['cpu'].get('some_avg10', 0)}% mem={l['psi']['memory'].get('some_avg10', 0)}% io={l['psi']['io'].get('some_avg10', 0)}%",
+        f"power   : rg_profile={p['rg_profile']} | acpi={p['platform_profile']} | epp={p['epp']} | hwp_boost={p['hwp_dynamic_boost']} | max={max_mhz_s} | pl1={pl1_s}",
+        f"load    : {l['load1']} / {l['load5']} / {l['load15']} | MemAvail {l['mem_avail_gib']}/{l['mem_total_gib']} GiB | SwapFree {l['swap_free_gib']}/{l['swap_total_gib']} GiB | zswpin={zswpin_s} | PSI cpu={l['psi']['cpu'].get('some_avg10', 0)}% mem={l['psi']['memory'].get('some_avg10', 0)}% io={l['psi']['io'].get('some_avg10', 0)}%",
         f"storage : / {s['root_free_gib']} GiB free of {s['root_total_gib']} GiB ({s['root_used_pct']}% used, 10m delta -{s['drop_10m_gib']} GiB) | /boot {boot_s}",
         f"hotspots: {hotspots or 'none'}",
         f"daemons : oomd={svc['oomd']} systemd-oomd={svc['systemd_oomd']} tlp={svc['tlp']} mesh={svc['mesh']}",
@@ -840,6 +910,7 @@ def main() -> int:
 
     clean_snap = json.loads(json.dumps(snap))
     clean_snap["thermal"].pop("_rapl_uj", None)
+    clean_snap["load"].pop("_zswpin", None)
     clean_snap["storage"].pop("_dir_sizes_at", None)
     clean_snap["warnings"] = warnings
     clean_snap["actions"] = actions

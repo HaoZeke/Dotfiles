@@ -156,7 +156,28 @@ rg -q 'AllowedCPUs=2-11' "$eff_cores" \
 rg -q 'hostname "rgx1gen11"' "$eff_cores" \
     || fail "AllowedCPUs drop-in must stay gated to rgx1gen11"
 rg -q '^CPUQuota=1000%$' "$eff_cores" \
-    || fail "agent CPUQuota on rgx1gen11 must cover its ten allowed CPUs"
+    || fail "agent CPUQuota on rgx1gen11 must cover all 10 allowed threads (1000%)"
+swap_share="$REPO/dot_config/systemd/user/agent.slice.d/60-swap-share.conf.tmpl"
+rg -q '^MemoryHigh=22G$' "$swap_share" \
+    || fail "agent.slice rgx1gen11 drop-in must set MemoryHigh=22G"
+rg -q '^MemorySwapMax=24G$' "$swap_share" \
+    || fail "agent.slice rgx1gen11 drop-in must keep MemorySwapMax=24G"
+session_scope="$REPO/dot_config/systemd/user/agent-.scope.d/50-session.conf"
+rg -q '^MemoryHigh=6G$' "$session_scope" \
+    || fail "agent-.scope drop-in must keep MemoryHigh=6G"
+! rg -q '^CPUQuota=' "$session_scope" \
+    || fail "agent-.scope drop-in must not throttle per-session CPUQuota"
+rg -q '^IOWeight=500$' "$REPO/dot_config/systemd/user/session.slice.d/50-rg-memory-low.conf" \
+    || fail "session.slice IOWeight must be 500"
+rg -q '^IOWeight=300$' "$REPO/dot_config/systemd/user/app.slice.d/50-rg-memory-low.conf" \
+    || fail "app.slice IOWeight must be 300"
+rg -q '^IOWeight=200$' "$browser_slice" \
+    || fail "browser.slice IOWeight must be 200"
+rg -q '^IOWeight=150$' "$REPO/dot_config/systemd/user/desktop-app.slice" \
+    || fail "desktop-app.slice IOWeight must be 150"
+rg -q '^IOWeight=20$' "$agent_slice" \
+    || fail "agent.slice IOWeight must stay 20"
+unset swap_share session_scope
 rg -q '^Delegate=cpu cpuset io memory pids$' "$memory_tmpl" \
     || fail "the user manager needs cpuset, or AllowedCPUs in agent.slice is ignored"
 rg -q '^swap-priority = 0$' "$memory_tmpl" \
@@ -228,8 +249,31 @@ rg -q "set-property --runtime .*service\" MemoryLow=${claims}M" "$memory_tmpl" \
     || fail "the live MemoryLow budget of user@.service differs from its drop-in"
 rg -q 'session-\.scope\.d/50-rg-memory-low\.conf' "$memory_tmpl" \
     || fail "login session MemoryLow drop-in missing"
-unset -f low_mib low_of
+min_of() { sed -n "/^$1='/,/^'\$/p" "$memory_tmpl" | awk -F= '/^MemoryMin=[0-9]+[GM]$/ { print $2 }'; }
+[ "$(min_of ANCESTOR_SLICE_LOW_CONTENT)" = "256M" ] \
+    || fail "user.slice/user-.slice must pass down MemoryMin=256M for the login session"
+[ "$(min_of LOGIN_SCOPE_LOW_CONTENT)" = "256M" ] \
+    || fail "login session scope must pin MemoryMin=256M for compositor/bar"
+[ -z "$(min_of ANCESTOR_SERVICE_LOW_CONTENT)" ] \
+    || fail "user@.service must not set MemoryMin so agent.slice stays at memory.min=0"
+unset -f low_mib low_of min_of
 unset claims session_low
+rg -q '99-rg-zswap-mglru\.conf' "$memory_tmpl" \
+    || fail "memory tuning must manage 99-rg-zswap-mglru.conf"
+rg -q 'w /sys/module/zswap/parameters/compressor - - - - lz4' "$memory_tmpl" \
+    || fail "zswap tmpfiles drop-in must select lz4"
+rg -q 'w /sys/module/zswap/parameters/max_pool_percent - - - - 25' "$memory_tmpl" \
+    || fail "zswap tmpfiles drop-in must set max_pool_percent=25"
+rg -q 'w /sys/kernel/mm/lru_gen/min_ttl_ms - - - - 1000' "$memory_tmpl" \
+    || fail "MGLRU tmpfiles drop-in must set min_ttl_ms=1000"
+laptop_power_tmpl="$REPO/.chezmoiscripts/run_onchange_linux_laptop_power.sh.tmpl"
+if [ -r "$laptop_power_tmpl" ]; then
+    rg -q 'rg-nvme-iocost-enable' "$laptop_power_tmpl" \
+        || fail "laptop power must install rg-nvme-iocost-enable"
+    rg -q 'rg-nvme-iocost\.service' "$laptop_power_tmpl" \
+        || fail "laptop power must install rg-nvme-iocost.service"
+fi
+unset laptop_power_tmpl
 rg -q 'user\.slice\.d/50-rg-memory-low\.conf' "$memory_tmpl" \
     || fail "user.slice MemoryLow drop-in missing"
 rg -q 'user-\.slice\.d/50-rg-memory-low\.conf' "$memory_tmpl" \

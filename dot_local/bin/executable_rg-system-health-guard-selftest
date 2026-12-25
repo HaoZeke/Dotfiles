@@ -39,7 +39,10 @@ data = json.loads(sys.argv[1])
 for key in ("ts", "thermal", "power", "load", "storage", "services", "warnings", "actions"):
     assert key in data, f"missing top-level key {key}"
 assert "_rapl_uj" not in data["thermal"], "internal _rapl_uj leaked into JSON output"
+assert "_zswpin" not in data["load"], "internal _zswpin leaked into JSON output"
 assert "_dir_sizes_at" not in data["storage"], "internal _dir_sizes_at leaked into JSON output"
+assert "pl1_watts" in data["power"], "missing pl1_watts in power telemetry"
+assert "zswpin_per_s" in data["load"], "missing zswpin_per_s in load telemetry"
 assert data["storage"]["root_total_gib"] > 0, "root_total_gib must be positive"
 assert data["load"]["mem_total_gib"] > 0, "mem_total_gib must be positive"
 assert "btrfs" in data["storage"]
@@ -94,8 +97,8 @@ assert "error" in sample()
 # No real mitigation or desktop notifications are allowed in a synthetic run.
 data["storage"].update(btrfs=pressure, root_free_gib=521, boot_free_mib=128.0, drop_10m_gib=0, _dir_sizes_at=0)
 data["thermal"].update(cpu_c=51, nvme_c=35, max_fan_rpm=1500, _rapl_uj=0)
-data["load"].update(load1=1, mem_avail_gib=12)
-data["power"].update(rg_profile="default", hwp_dynamic_boost=0)
+data["load"].update(load1=1, mem_avail_gib=12, zswpin_per_s=None, _zswpin=0)
+data["power"].update(rg_profile="default", hwp_dynamic_boost=0, pl1_watts=None)
 data["services"].update(failed_system=[], failed_user=[])
 evaluate = guard["evaluate_and_act"]
 with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
@@ -203,6 +206,18 @@ with patch.dict(guard["read_storage"].__globals__, read_btrfs_root=lambda: None)
     refreshed = guard["read_storage"](partial_prev, now_ts + 1.0)
 assert "grok_agent_host" in refreshed["hotspots_gib"], refreshed["hotspots_gib"]
 assert "ljos_state" in refreshed["hotspots_gib"], refreshed["hotspots_gib"]
+
+# PL1 power clamp and zswap thrash warnings.
+data["storage"]["boot_free_mib"] = 128.0
+data["load"].update(load1=12.0, mem_avail_gib=12.0, zswpin_per_s=2500.0, _zswpin=10000)
+data["power"].update(rg_profile="docked-office", hwp_dynamic_boost=0, ac_online=True, pl1_watts=12.0)
+with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+     patch("subprocess.run") as run, patch("shutil.which", return_value=None):
+    warnings, actions, next_state = evaluate(data, {}, False)
+    assert any("PL1 power clamp 12.0W" in w for w in warnings), warnings
+    assert any("heavy zswap thrash: zswpin 2500.0/s" in w for w in warnings), warnings
+    assert next_state["zswpin"] == 10000
+    assert not actions and run.call_count == 0
 PY
 
 printf 'ok\n'

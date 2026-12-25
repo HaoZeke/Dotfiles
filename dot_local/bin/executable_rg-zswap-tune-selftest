@@ -23,8 +23,8 @@ mkdir -p "$zswap" "$zram" "$proc"
 
 write_zswap() {
     printf '%s\n' Y >"$zswap/enabled"
-    printf '%s\n' zstd >"$zswap/compressor"
-    printf '%s\n' 20 >"$zswap/max_pool_percent"
+    printf '%s\n' lz4 >"$zswap/compressor"
+    printf '%s\n' 25 >"$zswap/max_pool_percent"
     printf '%s\n' 90 >"$zswap/accept_threshold_percent"
     printf '%s\n' Y >"$zswap/shrinker_enabled"
 }
@@ -59,8 +59,8 @@ RG_ZSWAP_SYSFS_ROOT="$sys" RG_ZSWAP_PROC_ROOT="$proc" "$script" check >"$tmpdir/
 }
 rg -q 'ok: zswap enabled' "$tmpdir/ok.out" \
     || fail "checker must verify zswap is enabled"
-rg -q 'ok: zswap compressor zstd' "$tmpdir/ok.out" \
-    || fail "checker must verify zswap zstd"
+rg -q 'ok: zswap compressor lz4' "$tmpdir/ok.out" \
+    || fail "checker must verify zswap lz4"
 rg -q 'ok: zram0 selected compressor zstd' "$tmpdir/ok.out" \
     || fail "checker must verify zram zstd"
 rg -q 'ok: zram0 swap priority 100' "$tmpdir/ok.out" \
@@ -95,13 +95,13 @@ rg -q 'fail: zram0 swap priority=0 expected=100, or below every swap file' "$tmp
     || fail "wrong swap order report should be explicit"
 write_zram
 
-printf '%s\n' lz4 >"$zswap/compressor"
+printf '%s\n' zstd >"$zswap/compressor"
 if RG_ZSWAP_SYSFS_ROOT="$sys" RG_ZSWAP_PROC_ROOT="$proc" "$script" check >"$tmpdir/bad-zswap.out" 2>&1; then
     fail "wrong zswap compressor should fail"
 fi
-rg -q 'fail: zswap compressor=lz4 expected=zstd' "$tmpdir/bad-zswap.out" \
+rg -q 'fail: zswap compressor=zstd expected=lz4' "$tmpdir/bad-zswap.out" \
     || fail "wrong zswap compressor report should be explicit"
-printf '%s\n' zstd >"$zswap/compressor"
+printf '%s\n' lz4 >"$zswap/compressor"
 
 cat >"$zram/comp_algorithm" <<'EOF'
 [lzo] lz4 lz4hc zstd deflate 842
@@ -133,9 +133,9 @@ RG_ZSWAP_SYSFS_ROOT="$sys" RG_ZSWAP_PROC_ROOT="$proc" "$script" root-script lapt
 bash -n "$tmpdir/root.sh"
 rg -q "write_param enabled Y" "$tmpdir/root.sh" \
     || fail "root script must enable zswap"
-rg -q "write_param compressor zstd" "$tmpdir/root.sh" \
-    || fail "root script must select zstd compressor"
-rg -q "write_param max_pool_percent 20" "$tmpdir/root.sh" \
+rg -q "write_param compressor lz4" "$tmpdir/root.sh" \
+    || fail "root script must select lz4 compressor"
+rg -q "write_param max_pool_percent 25" "$tmpdir/root.sh" \
     || fail "root script must set laptop max pool"
 rg -q "write_param accept_threshold_percent 90" "$tmpdir/root.sh" \
     || fail "root script must set laptop accept threshold"

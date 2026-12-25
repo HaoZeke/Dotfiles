@@ -144,12 +144,16 @@ After=btrfs-\x40swap-swapfile.swap
 # as the browser. Each budget is therefore the sum of the claims below it:
 # 6656M for the user manager, and 7168M above it, with the 512M of the login
 # session. The compositor and the bar run there, outside the user manager.
-# MemoryLow is best-effort. MemoryMin would pin pages until the OOM killer.
+# MemoryLow is best-effort. MemoryMin hard-pins 256M strictly on the login
+# session scope (compositor and bar) and its slice ancestors (user.slice and
+# user-.slice), never on user@.service, so agent.slice stays at memory.min=0.
 ANCESTOR_SLICE_LOW_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linux_memory_tuning.sh.tmpl)
-# Budget: 6656M for the user manager and 512M for the login session.
+# Budget: 6656M for the user manager and 512M for the login session, plus a
+# 256M MemoryMin floor strictly for the login session scope (compositor/bar).
 [Slice]
 MemoryAccounting=yes
 MemoryLow=7168M
+MemoryMin=256M
 '
 ANCESTOR_SERVICE_LOW_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linux_memory_tuning.sh.tmpl)
 # Budget: browser.slice 4G, app.slice 2G and session.slice 512M. The vendor
@@ -160,10 +164,12 @@ MemoryLow=6656M
 '
 LOGIN_SCOPE_LOW_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linux_memory_tuning.sh.tmpl)
 # The login session holds the compositor and the bar. A paged-out compositor
-# freezes everything on the screen.
+# freezes everything on the screen; 256M MemoryMin pins its core working set
+# even under severe reclaim, while 512M MemoryLow gives soft headroom above it.
 [Scope]
 MemoryAccounting=yes
 MemoryLow=512M
+MemoryMin=256M
 '
 # Overrides 50-oomd.conf. Same policy on rglat5340, where 50-oomd.conf is
 # already auto: a session scope that also holds herdr is not a kill target.
@@ -194,6 +200,18 @@ EARLYOOM_ARGS="-r 60 -m 30,20 -s 15,8 --avoid ^(init|systemd|Xorg|sway|sshd|dbus
 THP_TMPFILES_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linux_memory_tuning.sh.tmpl)
 w /sys/kernel/mm/transparent_hugepage/enabled - - - - madvise
 '
+{{- if eq .chezmoi.hostname "rgx1gen11" }}
+
+# Fast zswap compression (lz4, 25% pool) avoids zstd CPU starvation under heavy
+# swap thrashing on a thermally-bounded laptop; MGLRU min_ttl_ms=1000 shields
+# active working-set pages (compositor/interactive UI) for 1 s from premature
+# eviction under bursty reclaim.
+ZSWAP_MGLRU_TMPFILES_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linux_memory_tuning.sh.tmpl)
+w /sys/module/zswap/parameters/compressor - - - - lz4
+w /sys/module/zswap/parameters/max_pool_percent - - - - 25
+w /sys/kernel/mm/lru_gen/min_ttl_ms - - - - 1000
+'
+{{- end }}
 
 # Ensure zram-generator + playerctl on Arch hosts. playerctl is used by
 # browser-media-watchdog.service to detect active MPRIS playback and
@@ -240,6 +258,16 @@ write_if_diff /etc/tmpfiles.d/99-rg-thp.conf                   "$THP_TMPFILES_CO
 if [ "$THP_CHANGED" = "1" ] || ! grep -q '\[madvise\]' /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null; then
     sudo systemd-tmpfiles --create /etc/tmpfiles.d/99-rg-thp.conf >/dev/null 2>&1 || true
 fi
+{{- if eq .chezmoi.hostname "rgx1gen11" }}
+ZSWAP_MGLRU_CHANGED=0
+write_if_diff /etc/tmpfiles.d/99-rg-zswap-mglru.conf           "$ZSWAP_MGLRU_TMPFILES_CONTENT" && ZSWAP_MGLRU_CHANGED=1 || true
+if [ "$ZSWAP_MGLRU_CHANGED" = "1" ] \
+   || [ "$(tr -d '[:space:]' </sys/module/zswap/parameters/compressor 2>/dev/null || true)" != "lz4" ] \
+   || [ "$(tr -d '[:space:]' </sys/module/zswap/parameters/max_pool_percent 2>/dev/null || true)" != "25" ] \
+   || [ "$(tr -d '[:space:]' </sys/kernel/mm/lru_gen/min_ttl_ms 2>/dev/null || true)" != "1000" ]; then
+    sudo systemd-tmpfiles --create /etc/tmpfiles.d/99-rg-zswap-mglru.conf >/dev/null 2>&1 || true
+fi
+{{- end }}
 {{- if eq .chezmoi.hostname "rglat5340" }}
 write_if_diff /etc/systemd/zram-generator.conf.d/20-rglat5340.conf "$RGLAT_ZRAM_CONTENT" && ZRAM_CHANGED=1 || true
 # Overflow swap behind zram so swap never fills: a nested subvolume keeps
@@ -297,6 +325,14 @@ if [ "$OOMD_CHANGED" = "1" ]; then
     sudo systemctl set-property --runtime user.slice MemoryLow=7168M || true
     sudo systemctl set-property --runtime "user-${rg_uid}.slice" MemoryLow=7168M || true
     sudo systemctl set-property --runtime "user@${rg_uid}.service" MemoryLow=6656M || true
+    sudo systemctl set-property --runtime user.slice MemoryMin=256M || true
+    sudo systemctl set-property --runtime "user-${rg_uid}.slice" MemoryMin=256M || true
+    if command -v loginctl >/dev/null 2>&1; then
+        while IFS= read -r _sid; do
+            [ -n "$_sid" ] || continue
+            sudo systemctl set-property --runtime "session-${_sid}.scope" MemoryLow=512M MemoryMin=256M || true
+        done < <(loginctl list-sessions --no-legend 2>/dev/null | awk -v uid="$rg_uid" '$2 == uid { print $1 }')
+    fi
 elif ! systemctl is-active systemd-oomd >/dev/null 2>&1; then
     sudo systemctl start systemd-oomd
 fi

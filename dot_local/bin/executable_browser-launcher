@@ -67,6 +67,15 @@ if [ -z "$REAL" ] || [ ! -x "$REAL" ]; then
     exit 127
 fi
 
+# Reset negative oom_score_adj inherited from a protected seat/launcher so
+# browsers remain normal OOM candidates.
+if [ -r /proc/self/oom_score_adj ]; then
+    IFS= read -r _oom_adj </proc/self/oom_score_adj 2>/dev/null || _oom_adj=0
+    if [[ $_oom_adj =~ ^-[0-9]+$ ]]; then
+        printf '0\n' >/proc/self/oom_score_adj 2>/dev/null || true
+    fi
+fi
+
 # Degraded-session fallback: run unwrapped if the user manager is
 # unreachable (containers, broken sessions).
 if ! systemctl --user is-system-running >/dev/null 2>&1 \
