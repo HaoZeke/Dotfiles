@@ -25,9 +25,15 @@ if command -v ananicy-cpp >/dev/null 2>&1; then
     # agent.slice, browser.slice, and campaign.slice and drops their memory
     # policy. Rule files are loaded with an unsorted directory walk, so a
     # 99- name does not reliably beat 00-default. apply_cgroup=false is the
-    # guarantee; the rules below keep nice policy when they win the race and
-    # never name a cgroup. The comm "rust" is the Steam game rule and is left
-    # alone; the toolchain comms are rustc, cargo, and rust-analyzer.
+    # guarantee; apply_sched=false and apply_ioclass=false likewise guarantee
+    # that no 00-default BG_CPUIO rule (node, cat, curl, ...) can stamp
+    # SCHED_IDLE or IOPRIO_CLASS_IDLE, which otherwise lets SCHED_OTHER NI 0
+    # frontends starve their own backends inside agent.slice while cross-slice
+    # isolation is already owned by systemd cgroup v2 AllowedCPUs, CPUWeight,
+    # and IOWeight. The rules below keep modest nice policy when they win the
+    # race and never name a cgroup, sched, or ioclass. The comm "rust" is the
+    # Steam game rule and is left alone; the toolchain comms are rustc, cargo,
+    # and rust-analyzer.
     #
     # apply_cgroup does not cover cgroup_realtime_workaround, which is on by
     # default and moves every realtime process to the root cgroup. That is
@@ -38,8 +44,8 @@ if command -v ananicy-cpp >/dev/null 2>&1; then
     tmp_conf=$(mktemp --suffix=.conf)
     trap 'rm -f -- "$tmp_types" "$tmp_rules" "$tmp_conf" "${tmp_conf}.new"' EXIT
     cat >"$tmp_types" <<'TYPES'
-# Preserve systemd slice cgroup placement while retaining background nice/ionice.
-{ "type": "RG_BG_NO_CGROUP", "nice": 19, "ioclass": "idle", "sched": "idle" }
+# Preserve systemd slice cgroup placement and fair scheduling (no SCHED_IDLE / IOPRIO_CLASS_IDLE).
+{ "type": "RG_BG_NO_CGROUP", "nice": 5 }
 { "type": "RG_FG_NO_CGROUP", "nice": -4 }
 TYPES
     cat >"$tmp_rules" <<'RULES'
@@ -71,10 +77,10 @@ RULES
         # belongs to somebody else.
         sudo cat /etc/ananicy.d/ananicy.conf >"$tmp_conf"
     fi
-    grep -v -E '^[[:space:]]*(apply_cgroup|cgroup_realtime_workaround)[[:space:]]*=' \
+    grep -v -E '^[[:space:]]*(apply_cgroup|cgroup_realtime_workaround|apply_sched|apply_ioclass)[[:space:]]*=' \
         "$tmp_conf" >"${tmp_conf}.new" || true
     mv "${tmp_conf}.new" "$tmp_conf"
-    printf '%s\n' 'apply_cgroup=false' 'cgroup_realtime_workaround=false' >>"$tmp_conf"
+    printf '%s\n' 'apply_cgroup=false' 'cgroup_realtime_workaround=false' 'apply_sched=false' 'apply_ioclass=false' >>"$tmp_conf"
     rules_changed=0
     if ! sudo cmp -s "$tmp_types" /etc/ananicy.d/99-rg-slice-preserve.types 2>/dev/null; then
         sudo install -D -m 0644 -o root -g root \
@@ -94,6 +100,26 @@ RULES
     sudo systemctl enable --now ananicy-cpp.service >/dev/null 2>&1 || true
     if [ "$rules_changed" -eq 1 ]; then
         sudo systemctl restart ananicy-cpp.service >/dev/null 2>&1 || true
+    fi
+
+    # Clear SCHED_IDLE and IOPRIO_CLASS_IDLE left on running threads by earlier
+    # rules so live sessions recover immediately without a reboot.
+    while read -r pid; do
+        [ -n "$pid" ] || continue
+        sudo chrt -a -o -p 0 "$pid" >/dev/null 2>&1 || true
+    done < <(ps -u "$UID" -L -o pid=,cls= 2>/dev/null | awk '$2 == "IDL" { print $1 }' | sort -u)
+    idle_tids=()
+    while read -r pid; do
+        [ -n "$pid" ] || continue
+        if [ "$(ionice -p "$pid" 2>/dev/null || true)" = "idle" ]; then
+            for task in "/proc/$pid/task"/*; do
+                [ -d "$task" ] || continue
+                idle_tids+=("${task##*/}")
+            done
+        fi
+    done < <(ps -u "$UID" -o pid= 2>/dev/null)
+    if [ "${#idle_tids[@]}" -gt 0 ]; then
+        sudo ionice -t -c 2 -n 4 -p "${idle_tids[@]}" >/dev/null 2>&1 || true
     fi
 
     # Put the compositor and what it started back into the login session, where

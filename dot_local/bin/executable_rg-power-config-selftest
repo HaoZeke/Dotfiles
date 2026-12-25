@@ -35,6 +35,16 @@ PY
 
 rg -q '99-persistent-storage.conf' "$laptop_script" \
     || fail "managed journald persistent drop-in is missing"
+rg -q 'template "sudo-or-skip\.sh" "run_onchange_linux_laptop_power\.sh\.tmpl"' "$laptop_script" \
+    || fail "laptop power script must skip cleanly without cached sudo"
+rg -q 'KERNEL=="nvme\[0-9\]n\[0-9\]",[[:space:]]*ATTR\{queue/scheduler\}="none"' "$laptop_script" \
+    || fail "NVMe I/O scheduler must be none on rgx1gen11"
+! rg -q 'KERNEL=="nvme\[0-9\]n\[0-9\]",[[:space:]]*ATTR\{queue/scheduler\}="bfq"' "$laptop_script" \
+    || fail "NVMe I/O scheduler must not force bfq on rgx1gen11"
+rg -q 'KERNEL=="sd\[a-z\]",[[:space:]]*ATTR\{queue/scheduler\}="bfq"' "$laptop_script" \
+    || fail "SATA I/O scheduler must keep bfq"
+rg -q 'KERNEL=="mmcblk\[0-9\]",[[:space:]]*ATTR\{queue/scheduler\}="bfq"' "$laptop_script" \
+    || fail "MMC I/O scheduler must keep bfq"
 rg -q 'Storage=persistent' "$laptop_script" \
     || fail "journald persistent storage is not managed"
 rg -Fq 'Storage[[:space:]]*=[[:space:]]*volatile' "$laptop_script" \
