@@ -162,21 +162,34 @@ done
 if rg -q '"cgroup":[[:space:]]*"[^"]+"' "$ananicy_tmpl"; then
     fail "ananicy preserve rules must not assign a cgroup"
 fi
+if rg -q '"(sched|ioclass)":[[:space:]]*"idle"' "$ananicy_tmpl"; then
+    fail "ananicy preserve rules must not stamp SCHED_IDLE or IOPRIO_CLASS_IDLE"
+fi
 # Root may not open a file of this user in /tmp (fs.protected_regular=1).
 if rg -q 'sudo (dd|tee) .*tmp_' "$ananicy_tmpl"; then
     fail "the ananicy installer lets root write to a temporary file of the user"
 fi
-# Run the installer's own rewrite of ananicy.conf twice: it must replace both
-# settings and stay stable.
+# Run the installer's own rewrite of ananicy.conf twice: it must replace all
+# four settings and stay stable.
 conf_rewrite=$(sed -n '/^    grep -v -E .*apply_cgroup/,/^    printf .*>>"\$tmp_conf"$/p' "$ananicy_tmpl")
 [ -n "$conf_rewrite" ] || fail "the ananicy installer no longer rewrites ananicy.conf"
 tmp_conf=$(mktemp)
-printf '%s\n' 'apply_nice = true' 'apply_cgroup = true' ' cgroup_realtime_workaround=true' >"$tmp_conf"
+printf '%s\n' \
+    'apply_nice = true' \
+    'apply_cgroup = true' \
+    ' cgroup_realtime_workaround=true' \
+    'apply_sched = true' \
+    'apply_ioclass=true' >"$tmp_conf"
 eval "$conf_rewrite"
 eval "$conf_rewrite"
-printf '%s\n' 'apply_nice = true' 'apply_cgroup=false' 'cgroup_realtime_workaround=false' \
+printf '%s\n' \
+    'apply_nice = true' \
+    'apply_cgroup=false' \
+    'cgroup_realtime_workaround=false' \
+    'apply_sched=false' \
+    'apply_ioclass=false' \
     | cmp -s - "$tmp_conf" \
-    || fail "ananicy-cpp must neither move processes to its own cgroups nor to the root cgroup"
+    || fail "ananicy-cpp must disable cgroup moves, realtime workaround, sched, and ioclass rewrites"
 rm -f "$tmp_conf"
 unset conf_rewrite tmp_conf
 # cgroup2 hands an unclaimed budget to every child by size, agent.slice included,
