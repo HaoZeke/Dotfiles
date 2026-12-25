@@ -108,6 +108,18 @@ if rg -q '^MemoryMax=' "$agent_slice"; then
 fi
 rg -q '^CPUWeight=200$' "$REPO/dot_config/systemd/user/agent-grok-.scope.d/50-share.conf" \
     || fail "a chat window needs twice the processor share of the other sessions"
+grok_leader_unit="$REPO/dot_config/systemd/user/grok-leader.service"
+rg -q '^Slice=agent\.slice$' "$grok_leader_unit" \
+    || fail "grok-leader.service must run inside agent.slice"
+rg -q '^MemoryHigh=14G$' "$grok_leader_unit" \
+    || fail "grok-leader.service must set MemoryHigh=14G"
+rg -q '^MemoryMax=18G$' "$grok_leader_unit" \
+    || fail "grok-leader.service must set MemoryMax=18G"
+rg -q '^CPUWeight=400$' "$grok_leader_unit" \
+    || fail "grok-leader.service must set CPUWeight=400"
+rg -q '^Nice=5$' "$grok_leader_unit" \
+    || fail "grok-leader.service must set Nice=5"
+unset grok_leader_unit
 # Run both names of the launcher with a stand-in for the program: the screen of
 # a window has to start behind its helper, which ananicy puts at 5.
 shim_home=$(mktemp -d)
@@ -315,6 +327,8 @@ run_sh "$REPO/dot_local/bin/executable_${vt_name}-selftest" "$REPO/dot_local/bin
 run_sh "$REPO/dot_local/bin/executable_rg-vale-project-vocab-selftest" "$REPO"
 run_sh "$REPO/dot_local/bin/executable_rg-system-health-guard-selftest" "$REPO/dot_local/bin/executable_rg-system-health-guard"
 run_sh "$REPO/dot_local/bin/executable_rg-sessions-selftest" "$REPO/dot_local/bin/executable_rg-sessions"
+run_sh "$REPO/dot_local/bin/executable_rg-auth-inject-proxy-selftest" "$REPO/dot_local/bin/executable_rg-auth-inject-proxy"
+run_sh "$REPO/dot_local/bin/executable_rg-remote-session-selftest" "$REPO/dot_local/bin/executable_rg-remote-session"
 # The shims live in libexec, which is not in a clean public checkout.
 # The selftests still fail if invoked directly with neither copy present.
 if [ -f "$HOME/.local/libexec/rg-git-shim/git" ] \
@@ -674,6 +688,9 @@ if command -v shellcheck >/dev/null 2>&1; then
         "$REPO/dot_local/bin/executable_rg-oomd-policy-check" \
         "$REPO/dot_local/bin/executable_rg-power-menu" \
         "$REPO/dot_local/bin/executable_rg-sessions-selftest" \
+        "$REPO/dot_local/bin/executable_rg-auth-inject-proxy-selftest" \
+        "$REPO/dot_local/bin/executable_rg-remote-session-selftest" \
+        "$REPO/dot_local/libexec/rg-grok-shim/executable_grok-leader" \
         "$REPO/dot_local/bin/executable_rg-storage-trim-check" \
         "$REPO/dot_local/bin/executable_rg-system-health-guard-selftest" \
         "$REPO/dot_local/bin/executable_rg-thermal-stack-check" \
