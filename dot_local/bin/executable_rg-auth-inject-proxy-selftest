@@ -1,0 +1,610 @@
+#!/usr/bin/env bash
+# Offline loopback selftest for dot_local/bin/executable_rg-auth-inject-proxy.
+
+set -euo pipefail
+
+here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+arg="${1:-}"
+if [ -n "$arg" ]; then
+    if [ -d "$arg" ]; then
+        tool="$arg/dot_local/bin/executable_rg-auth-inject-proxy"
+    else
+        tool="$arg"
+    fi
+else
+    tool="$here/rg-auth-inject-proxy"
+    [ -f "$tool" ] || tool="$here/executable_rg-auth-inject-proxy"
+fi
+[ -f "$tool" ] || { printf 'FAIL: missing %s\n' "$tool" >&2; exit 1; }
+
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/rg-auth-inject-proxy-selftest.XXXXXX")"
+cleanup() {
+    if command -v rtrash >/dev/null 2>&1; then
+        rtrash put -rf -- "$tmp" >/dev/null 2>&1 || true
+    else
+        rm -rf -- "$tmp"
+    fi
+}
+trap cleanup EXIT
+
+node - "$tool" "$tmp" <<'NODE'
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const http = require('node:http');
+const http2 = require('node:http2');
+const https = require('node:https');
+const net = require('node:net');
+const path = require('node:path');
+const tls = require('node:tls');
+const { spawn, spawnSync } = require('node:child_process');
+
+const [toolPath, tmpDir] = process.argv.slice(2);
+let checks = 0;
+function ok(cond, msg) {
+  checks++;
+  assert.ok(cond, msg);
+}
+function eq(got, want, msg) {
+  checks++;
+  assert.deepEqual(got, want, msg);
+}
+
+function runOpenssl(args) {
+  const r = spawnSync('openssl', args, { encoding: 'utf8' });
+  if (r.status !== 0) {
+    throw new Error(`openssl failed: ${r.stderr}`);
+  }
+}
+
+function makeTestCert(dir, name, cn, san) {
+  const key = path.join(dir, `${name}.key.pem`);
+  const cert = path.join(dir, `${name}.cert.pem`);
+  runOpenssl([
+    'req',
+    '-x509',
+    '-newkey',
+    'ec',
+    '-pkeyopt',
+    'ec_paramgen_curve:prime256v1',
+    '-nodes',
+    '-keyout',
+    key,
+    '-out',
+    cert,
+    '-days',
+    '2',
+    '-subj',
+    `/CN=${cn}`,
+    '-addext',
+    `subjectAltName=${san}`,
+  ]);
+  return { keyPath: key, certPath: cert, key: fs.readFileSync(key), cert: fs.readFileSync(cert) };
+}
+
+async function waitFile(filePath, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(filePath)) {
+      const txt = fs.readFileSync(filePath, 'utf8').trim();
+      if (txt) return txt;
+    }
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  throw new Error(`timed out waiting for ${filePath}`);
+}
+
+function connectTunnel(proxyPort, authority) {
+  return new Promise((resolve, reject) => {
+    const sock = net.connect({ host: '127.0.0.1', port: proxyPort });
+    let buf = Buffer.alloc(0);
+    sock.once('connect', () => {
+      sock.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n\r\n`);
+    });
+    const onData = (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      const idx = buf.indexOf('\r\n\r\n');
+      if (idx >= 0) {
+        sock.off('data', onData);
+        const status = buf.subarray(0, idx).toString('latin1').split('\r\n')[0];
+        const rest = buf.subarray(idx + 4);
+        if (rest.length > 0) sock.unshift(rest);
+        resolve({ sock, status });
+      }
+    };
+    sock.on('data', onData);
+    sock.once('error', reject);
+  });
+}
+
+function startSocks5Server(hostMap, seenTargets) {
+  return new Promise((resolve) => {
+    const srv = net.createServer((client) => {
+      let state = 0;
+      let buf = Buffer.alloc(0);
+      const onData = (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        if (state === 0) {
+          if (buf.length < 3) return;
+          const nmethods = buf[1];
+          if (buf.length < 2 + nmethods) return;
+          buf = buf.subarray(2 + nmethods);
+          state = 1;
+          client.write(Buffer.from([0x05, 0x00]));
+        }
+        if (state === 1) {
+          if (buf.length < 5) return;
+          const atyp = buf[3];
+          let host = '';
+          let port = 0;
+          let need = 0;
+          if (atyp === 0x03) {
+            const len = buf[4];
+            need = 5 + len + 2;
+            if (buf.length < need) return;
+            host = buf.subarray(5, 5 + len).toString('utf8');
+            port = buf.readUInt16BE(5 + len);
+          } else if (atyp === 0x01) {
+            need = 10;
+            if (buf.length < need) return;
+            host = `${buf[4]}.${buf[5]}.${buf[6]}.${buf[7]}`;
+            port = buf.readUInt16BE(8);
+          } else {
+            client.destroy();
+            return;
+          }
+          seenTargets.push({ atyp, host, port });
+          const rest = buf.subarray(need);
+          client.off('data', onData);
+          const mappedPort = hostMap.get(`${host}:${port}`) || port;
+          const up = net.connect({ host: '127.0.0.1', port: mappedPort }, () => {
+            client.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]));
+            if (rest.length > 0) up.write(rest);
+            client.pipe(up);
+            up.pipe(client);
+          });
+          up.on('error', () => client.destroy());
+          client.on('error', () => up.destroy());
+        }
+      };
+      client.on('data', onData);
+    });
+    srv.listen(0, '127.0.0.1', () => resolve({ srv, port: srv.address().port }));
+  });
+}
+
+async function h1OverConnect(proxyPort, authority, servername, caPem, reqPath, headers) {
+  const { sock, status } = await connectTunnel(proxyPort, authority);
+  ok(status.includes('200'), `CONNECT 200 for ${authority}`);
+  const tlsSock = await new Promise((resolve, reject) => {
+    const s = tls.connect({
+      socket: sock,
+      servername,
+      ca: caPem,
+      ALPNProtocols: ['http/1.1'],
+    });
+    s.once('secureConnect', () => resolve(s));
+    s.once('error', reject);
+  });
+  const peer = tlsSock.getPeerCertificate();
+  return new Promise((resolve, reject) => {
+    const singleAgent = new http.Agent({ keepAlive: false });
+    singleAgent.createConnection = () => tlsSock;
+    const req = http.request(
+      {
+        path: reqPath,
+        method: 'GET',
+        headers: { host: servername, ...headers },
+        agent: singleAgent,
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () =>
+          resolve({
+            status: res.statusCode,
+            body: Buffer.concat(chunks).toString('utf8'),
+            peerCN: peer.subject && peer.subject.CN,
+          })
+        );
+      }
+    );
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+async function h2OverConnect(proxyPort, authority, servername, caPem, reqPath, headers, bodyChunks) {
+  const { sock, status } = await connectTunnel(proxyPort, authority);
+  ok(status.includes('200'), `CONNECT 200 for h2 ${authority}`);
+  const tlsSock = await new Promise((resolve, reject) => {
+    const s = tls.connect({
+      socket: sock,
+      servername,
+      ca: caPem,
+      ALPNProtocols: ['h2'],
+    });
+    s.once('secureConnect', () => resolve(s));
+    s.once('error', reject);
+  });
+  eq(tlsSock.alpnProtocol, 'h2', 'client negotiated ALPN h2 with proxy');
+  const session = http2.connect(`https://${servername}`, { createConnection: () => tlsSock });
+  try {
+    return await new Promise((resolve, reject) => {
+      const st = session.request({ ':method': 'POST', ':path': reqPath, ...headers });
+      let resStatus = 0;
+      let resTrailers = {};
+      const chunks = [];
+      st.on('response', (hdrs) => {
+        resStatus = Number(hdrs[':status']);
+      });
+      st.on('trailers', (tr) => {
+        resTrailers = tr;
+      });
+      st.on('data', (c) => chunks.push(c));
+      st.on('end', () =>
+        resolve({
+          status: resStatus,
+          body: Buffer.concat(chunks).toString('utf8'),
+          trailers: resTrailers,
+        })
+      );
+      st.on('error', reject);
+      for (const chunk of bodyChunks) {
+        st.write(chunk);
+      }
+      st.end();
+    });
+  } finally {
+    session.close();
+  }
+}
+
+async function main() {
+  const stateDir = path.join(tmpDir, 'state');
+
+  // 1. init-ca idempotency and permissions.
+  const init1 = spawnSync(process.execPath, [toolPath, 'init-ca', '--state-dir', stateDir], {
+    encoding: 'utf8',
+  });
+  eq(init1.status, 0, `init-ca succeeds: ${init1.stderr}`);
+  const caCertPath = init1.stdout.trim();
+  ok(fs.existsSync(caCertPath), 'ca.cert.pem exists');
+  const caKeyPath = path.join(stateDir, 'ca.key.pem');
+  eq(fs.statSync(caKeyPath).mode & 0o777, 0o600, 'ca.key.pem has mode 0600');
+  const certBefore = fs.readFileSync(caCertPath, 'utf8');
+  const init2 = spawnSync(process.execPath, [toolPath, 'init-ca', '--state-dir', stateDir], {
+    encoding: 'utf8',
+  });
+  eq(init2.status, 0, 'second init-ca succeeds');
+  eq(fs.readFileSync(caCertPath, 'utf8'), certBefore, 'init-ca is idempotent');
+  const proxyCaPem = fs.readFileSync(caCertPath);
+
+  // 9. Loopback-only guard refuses non-loopback bind.
+  const badBind = spawnSync(
+    process.execPath,
+    [toolPath, 'serve', '--state-dir', stateDir, '--listen', '0.0.0.0:0'],
+    { encoding: 'utf8' }
+  );
+  ok(badBind.status !== 0, 'refuses 0.0.0.0 without --allow-non-loopback');
+
+  // Create upstream test certs and servers.
+  const upDir = path.join(tmpDir, 'upstream');
+  fs.mkdirSync(upDir, { recursive: true });
+  const apiCert = makeTestCert(upDir, 'api', 'api.inject.test', 'DNS:api.inject.test,DNS:sub.wild.test');
+  const passCert = makeTestCert(upDir, 'pass', 'plain.pass.test', 'DNS:plain.pass.test');
+  const upstreamCaBundle = path.join(upDir, 'upstream-ca.pem');
+  fs.writeFileSync(upstreamCaBundle, Buffer.concat([apiCert.cert, Buffer.from('\n'), passCert.cert]));
+
+  // Upstream HTTPS server supporting both HTTP/2 (with trailers) and HTTP/1.1.
+  const apiServer = http2.createSecureServer({
+    key: apiCert.key,
+    cert: apiCert.cert,
+    allowHTTP1: true,
+  });
+  apiServer.on('request', (req, res) => {
+    const auth = req.headers.authorization || '';
+    if (req.url === '/force-401') {
+      res.writeHead(401, { 'content-type': 'text/plain' });
+      res.end('unauthorized\n');
+      return;
+    }
+    if (req.httpVersionMajor >= 2) {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const reqBody = Buffer.concat(chunks).toString('utf8');
+        res.writeHead(200, { 'content-type': 'application/json' });
+        if (req.url === '/h2-no-trailers') {
+          res.end(JSON.stringify({ proto: 'h2-plain', auth, body: reqBody }));
+          return;
+        }
+        res.write(JSON.stringify({ proto: 'h2', auth, body: reqBody.slice(0, 5) }));
+        res.addTrailers({ 'grpc-status': '0', 'grpc-message': 'ok-trailer' });
+        res.end(reqBody.slice(5));
+      });
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        proto: 'h1',
+        path: req.url,
+        auth,
+      })
+    );
+  });
+  await new Promise((r) => apiServer.listen(0, '127.0.0.1', r));
+  const apiPort = apiServer.address().port;
+
+  // Unmatched upstream HTTPS server for blind passthrough check.
+  const passServer = https.createServer({ key: passCert.key, cert: passCert.cert }, (req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ passthrough: true, auth: req.headers.authorization || '' }));
+  });
+  await new Promise((r) => passServer.listen(0, '127.0.0.1', r));
+  const passPort = passServer.address().port;
+
+  // Local loopback SOCKS5 server routing test hostnames to local ports.
+  const hostMap = new Map([
+    [`api.inject.test:${apiPort}`, apiPort],
+    [`sub.wild.test:${apiPort}`, apiPort],
+    [`plain.pass.test:${passPort}`, passPort],
+  ]);
+  const seenSocks = [];
+  const socks = await startSocks5Server(hostMap, seenSocks);
+
+  // Auth token file with colons/dots keys AND prefix key.
+  const authFile = path.join(tmpDir, 'auth.json');
+  const SECRET_A = 'secret-live-token-alpha-999';
+  const SECRET_A2 = 'secret-live-token-rotated-777';
+  const SECRET_B = 'secret-prefix-token-beta-888';
+  const SENTINEL = 'sentinel-dummy-xyz-123';
+  fs.writeFileSync(
+    authFile,
+    JSON.stringify({
+      'session::primary': { key: SECRET_A },
+      'https://auth.example.test::account-1': { key: SECRET_B },
+    })
+  );
+
+  const marker401 = path.join(tmpDir, '401.marker');
+  const cfgPath = path.join(tmpDir, 'proxy.json');
+  fs.writeFileSync(
+    cfgPath,
+    JSON.stringify({
+      upstream: `socks5h://127.0.0.1:${socks.port}`,
+      upstream_ca: upstreamCaBundle,
+      rules: [
+        {
+          hosts: ['api.inject.test'],
+          header: 'authorization',
+          prefix: 'Bearer ',
+          require_sentinel: SENTINEL,
+          inject_if_missing: false,
+          on_401_cmd: `printf ok > ${JSON.stringify(marker401)}`,
+          on_401_cooldown_sec: 1,
+          token_source: { type: 'json', path: authFile, keys: ['session::primary', 'key'] },
+        },
+        {
+          hosts: ['*.wild.test'],
+          header: 'authorization',
+          prefix: 'Bearer ',
+          require_sentinel: SENTINEL,
+          inject_if_missing: false,
+          token_source: {
+            type: 'json',
+            path: authFile,
+            key_prefix: 'https://auth.example.test::',
+            subkeys: ['key'],
+          },
+        },
+      ],
+      reverse_maps: [{ prefix: '/v1', target: `https://api.inject.test:${apiPort}` }],
+    })
+  );
+
+  const readyFile = path.join(tmpDir, 'ready.txt');
+  const proxyLogs = [];
+  const proxy = spawn(
+    process.execPath,
+    [
+      toolPath,
+      'serve',
+      '--state-dir',
+      stateDir,
+      '--config',
+      cfgPath,
+      '--listen',
+      '127.0.0.1:0',
+      '--ready-file',
+      readyFile,
+    ],
+    { stdio: ['ignore', 'pipe', 'pipe'] }
+  );
+  proxy.stdout.on('data', (d) => proxyLogs.push(d.toString('utf8')));
+  proxy.stderr.on('data', (d) => proxyLogs.push(d.toString('utf8')));
+
+  try {
+    const bound = await waitFile(readyFile);
+    const proxyPort = Number(bound.split(':').pop());
+    ok(proxyPort > 0, `proxy listening on ephemeral port ${proxyPort}`);
+
+    // 2. Blind passthrough: unmatched host presents upstream server's own cert.
+    const passRes = await h1OverConnect(
+      proxyPort,
+      `plain.pass.test:${passPort}`,
+      'plain.pass.test',
+      passCert.cert,
+      '/ping',
+      { authorization: 'Bearer client-owned' }
+    );
+    eq(passRes.status, 200, 'blind passthrough returns 200');
+    eq(passRes.peerCN, 'plain.pass.test', 'blind passthrough uses upstream server own cert');
+    eq(JSON.parse(passRes.body), { passthrough: true, auth: 'Bearer client-owned' }, 'passthrough leaves headers untouched');
+
+    // 3. HTTP/1.1 selective MITM + sentinel checks + wildcard key_prefix rule.
+    const h1Ok = await h1OverConnect(
+      proxyPort,
+      `api.inject.test:${apiPort}`,
+      'api.inject.test',
+      proxyCaPem,
+      '/check',
+      { authorization: `Bearer ${SENTINEL}` }
+    );
+    eq(h1Ok.status, 200, 'MITM HTTP/1.1 with valid sentinel succeeds');
+    eq(JSON.parse(h1Ok.body).auth, `Bearer ${SECRET_A}`, 'HTTP/1.1 sentinel swapped for live JSON token');
+
+    const h1Bad = await h1OverConnect(
+      proxyPort,
+      `api.inject.test:${apiPort}`,
+      'api.inject.test',
+      proxyCaPem,
+      '/check',
+      { authorization: 'Bearer wrong-token' }
+    );
+    eq(h1Bad.status, 403, 'wrong sentinel rejected with 403');
+
+    const h1Missing = await h1OverConnect(
+      proxyPort,
+      `api.inject.test:${apiPort}`,
+      'api.inject.test',
+      proxyCaPem,
+      '/public',
+      {}
+    );
+    eq(h1Missing.status, 200, 'missing auth header passes through when inject_if_missing is false');
+    eq(JSON.parse(h1Missing.body).auth, '', 'no auth header injected when omitted');
+
+    const h1Wild = await h1OverConnect(
+      proxyPort,
+      `sub.wild.test:${apiPort}`,
+      'sub.wild.test',
+      proxyCaPem,
+      '/wild',
+      { authorization: `Bearer ${SENTINEL}` }
+    );
+    eq(h1Wild.status, 200, 'wildcard host matched');
+    eq(JSON.parse(h1Wild.body).auth, `Bearer ${SECRET_B}`, 'key_prefix JSON lookup injected live token');
+
+    // 4. Hot reload on file update without restart.
+    await new Promise((r) => setTimeout(r, 25));
+    fs.writeFileSync(
+      authFile,
+      JSON.stringify({
+        'session::primary': { key: SECRET_A2 },
+        'https://auth.example.test::account-1': { key: SECRET_B },
+      })
+    );
+    const h1Reload = await h1OverConnect(
+      proxyPort,
+      `api.inject.test:${apiPort}`,
+      'api.inject.test',
+      proxyCaPem,
+      '/reloaded',
+      { authorization: `Bearer ${SENTINEL}` }
+    );
+    eq(JSON.parse(h1Reload.body).auth, `Bearer ${SECRET_A2}`, 'hot reload picks up rotated token immediately');
+
+    // 5. HTTP/2 (h2) over CONNECT with streaming body and preserved trailing headers.
+    const h2Res = await h2OverConnect(
+      proxyPort,
+      `api.inject.test:${apiPort}`,
+      'api.inject.test',
+      proxyCaPem,
+      '/rpc.Stream/Call',
+      { authorization: `Bearer ${SENTINEL}` },
+      ['hello-', 'stream-', 'world']
+    );
+    eq(h2Res.status, 200, 'HTTP/2 request succeeds');
+    eq(h2Res.trailers['grpc-status'], '0', 'HTTP/2 grpc-status trailer preserved');
+    eq(h2Res.trailers['grpc-message'], 'ok-trailer', 'HTTP/2 grpc-message trailer preserved');
+    ok(h2Res.body.includes(SECRET_A2), 'HTTP/2 upstream received swapped live token');
+    ok(h2Res.body.includes('hello') && h2Res.body.includes('-stream-world'), 'HTTP/2 streaming chunks preserved');
+
+    // 5b. HTTP/2 (h2) without trailers also completes cleanly.
+    const h2Plain = await h2OverConnect(
+      proxyPort,
+      `api.inject.test:${apiPort}`,
+      'api.inject.test',
+      proxyCaPem,
+      '/h2-no-trailers',
+      { authorization: `Bearer ${SENTINEL}` },
+      ['plain-h2']
+    );
+    eq(h2Plain.status, 200, 'HTTP/2 response without trailers succeeds');
+    eq(JSON.parse(h2Plain.body), { proto: 'h2-plain', auth: `Bearer ${SECRET_A2}`, body: 'plain-h2' }, 'HTTP/2 no-trailer payload preserved');
+
+    // 5c. 401 response triggers on_401_cmd refresh hook.
+    const res401 = await h1OverConnect(
+      proxyPort,
+      `api.inject.test:${apiPort}`,
+      'api.inject.test',
+      proxyCaPem,
+      '/force-401',
+      { authorization: `Bearer ${SENTINEL}` }
+    );
+    eq(res401.status, 401, '401 status forwarded to client');
+    eq(await waitFile(marker401, 4000), 'ok', 'on_401_cmd ran on 401 response');
+
+    // 6. Verify SOCKS5 upstream always received ATYP 0x03 domain names.
+    ok(seenSocks.length >= 4, 'SOCKS5 upstream handled tunnel and MITM requests');
+    ok(
+      seenSocks.every((entry) => entry.atyp === 0x03),
+      `all SOCKS5 requests used domain ATYP 0x03 (got ${JSON.stringify(seenSocks)})`
+    );
+    ok(
+      seenSocks.some((e) => e.host === 'plain.pass.test') && seenSocks.some((e) => e.host === 'api.inject.test'),
+      'SOCKS5 received both passthrough and MITM hostnames'
+    );
+
+    // 7. Plain HTTP reverse-map mode injects auth and proxies response.
+    const revRes = await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: proxyPort,
+          path: '/v1/models',
+          method: 'GET',
+          headers: { authorization: `Bearer ${SENTINEL}` },
+        },
+        (res) => {
+          const chunks = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }));
+        }
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    eq(revRes.status, 200, 'reverse-map returns 200');
+    const revJson = JSON.parse(revRes.body);
+    eq(revJson.path, '/models', 'reverse-map strips matched prefix');
+    eq(revJson.auth, `Bearer ${SECRET_A2}`, 'reverse-map injects live token');
+
+    // 8. Log redaction: no secret or sentinel anywhere in proxy stdout/stderr.
+    const allLogs = proxyLogs.join('');
+    ok(!allLogs.includes(SECRET_A), 'logs do not contain SECRET_A');
+    ok(!allLogs.includes(SECRET_A2), 'logs do not contain SECRET_A2');
+    ok(!allLogs.includes(SECRET_B), 'logs do not contain SECRET_B');
+    ok(!allLogs.includes(SENTINEL), 'logs do not contain SENTINEL');
+  } finally {
+    proxy.kill('SIGTERM');
+    await new Promise((r) => proxy.once('exit', r));
+    if (typeof apiServer.closeAllConnections === 'function') apiServer.closeAllConnections();
+    if (typeof passServer.closeAllConnections === 'function') passServer.closeAllConnections();
+    apiServer.close();
+    passServer.close();
+    socks.srv.close();
+  }
+
+  process.stdout.write(`rg-auth-inject-proxy selftest OK (${checks} checks)\n`);
+  process.exit(0);
+}
+
+main().catch((err) => {
+  process.stderr.write(`FAIL: ${err.stack || err.message}\n`);
+  process.exit(1);
+});
+NODE

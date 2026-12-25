@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Launches the shared Grok Build leader inside grok-leader.service with a large
+# Node heap ceiling and optional history cache when enabled via rg-sessions.
+set -euo pipefail
+
+cache="$HOME/.local/libexec/rg-grok-shim/history-cache.cjs"
+state=off
+[ ! -e "${XDG_CONFIG_HOME:-$HOME/.config}/rg-sessions/cache-on" ] || state=on
+
+if [ -z "${GROK_AGENT_HOST_NODE_ARGS+set}" ]; then
+    node_args="--max-old-space-size=10240 --max-semi-space-size=8"
+    if [ "${RG_SESSIONS_CACHE:-$state}" = on ] && [ -r "$cache" ]; then
+        node_args="$node_args --heap-growing-percent=50 --require $cache"
+    fi
+    export GROK_AGENT_HOST_NODE_ARGS="$node_args"
+fi
+
+if [ -x "$HOME/.local/bin/rg-grok" ]; then
+    exec "$HOME/.local/bin/rg-grok" agent leader \
+        --no-exit-on-disconnect \
+        --relay-on-demand \
+        --no-auto-update \
+        "$@"
+fi
+
+echo "grok-leader: rg-grok is missing; refusing to start outside the egress wrapper" >&2
+exit 2

@@ -1155,6 +1155,111 @@ same("1 of 6 grok, 1 of 2 other" in seen_alt["current settings"][1], True, "laye
 alt_config.unlink()
 
 
+# Shared leader daemon awareness: dedicated grok-leader.service, configured-but-stopped,
+# trapped-in-window warning, history-cache inheritance without false outdated flags, and binary drift.
+def make_thin_window(panes, pane, session, opened=900):
+    panes.add(pane, session, opened=opened)
+    entry = panes.panes[pane]
+    pid = entry["pid"]
+    # Remove per-window node agent-host to represent a thin TUI attached to the shared daemon.
+    for p in (pid + 1, pid + 2):
+        for child in (root / f"proc/{p}").glob("**/*"):
+            if child.is_file() or child.is_symlink():
+                child.unlink()
+    write(f"sys/fs/cgroup/{entry['group']}/cgroup.procs", f"{pid}\n")
+    write(f"sys/fs/cgroup/{entry['group']}/memory.current", str(128 << 20))
+    write(f"sys/fs/cgroup/{entry['group']}/memory.swap.current", "0")
+
+
+def add_shared_leader(group_path, leader_pid=9100, host_pid=9101, opened=900, cached=True, ram_gib=3):
+    write(f"proc/{leader_pid}/comm", "grok.real\n")
+    write(
+        f"proc/{leader_pid}/cmdline",
+        "/opt/grok-build/grok.real\0agent\0leader\0--no-exit-on-disconnect\0",
+    )
+    write(f"proc/{leader_pid}/cgroup", f"0::/{group_path}\n")
+    write(f"proc/{leader_pid}/stat", f"{leader_pid} (grok.real) S " + " ".join(["0"] * 18) + f" {opened * 100} 0\n")
+    write(f"proc/{host_pid}/comm", "node\n")
+    cache_arg = f"--require\0{tool.CACHE}\0" if cached else ""
+    write(
+        f"proc/{host_pid}/cmdline",
+        f"node\0{cache_arg}/x/xai-grok-agent-host.cjs\0--socket\0/home/me/.grok/leader.sock.daemon\0",
+    )
+    write(f"proc/{host_pid}/cgroup", f"0::/{group_path}\n")
+    write(f"proc/{host_pid}/status", f"Name:\tnode\nPPid:\t{leader_pid}\n")
+    write(f"proc/{host_pid}/stat", f"{host_pid} (node) S " + " ".join(["0"] * 18) + f" {opened * 100} 0\n")
+    write(f"proc/{host_pid}/task/{host_pid}/io", f"rchar: {5 << 30}\nwchar: 5\n")
+    if cached:
+        (root / f"proc/{host_pid}/fd").mkdir(parents=True, exist_ok=True)
+        (root / f"proc/{host_pid}/fd/2").write_text(TAKEN)
+    for name, text in (
+        ("memory.current", str(ram_gib << 30)),
+        ("memory.swap.current", str(1 << 30)),
+        ("cpu.stat", "usage_usec 2000\n"),
+        ("cgroup.procs", f"{leader_pid}\n{host_pid}\n"),
+    ):
+        write(f"sys/fs/cgroup/{group_path}/{name}", text)
+
+
+def clear_proc(pid):
+    pdir = root / f"proc/{pid}"
+    if pdir.exists():
+        for child in sorted(pdir.rglob("*"), reverse=True):
+            if child.is_file() or child.is_symlink():
+                child.unlink()
+            elif child.is_dir():
+                child.rmdir()
+        pdir.rmdir()
+
+
+# Configured shared_daemon = true, but no leader running yet.
+mcp_settings.write_text("[features]\nshared_daemon = true\n")
+os.utime(mcp_settings, (now - 500, now - 500))
+seen_cfg, text_cfg = layers({})
+same(seen_cfg["shared daemon"][0], "off", "configured shared_daemon with no running leader reports off")
+same("no leader is running" in seen_cfg["shared daemon"][1], True, "missing leader reason is shown")
+
+# Dedicated grok-leader.service with thin windows and history cache enabled.
+leader_group = f"{user}/agent.slice/grok-leader.service"
+switch.parent.mkdir(parents=True, exist_ok=True)
+switch.touch()
+add_shared_leader(leader_group, cached=True)
+shared_panes = Panes()
+make_thin_window(shared_panes, "s:1", "sh1", opened=900)
+make_thin_window(shared_panes, "s:2", "sh2", opened=900)
+code, text = run(shared_panes, "list", "--json")
+shared_listed = {w["pane"]: w for w in json.loads(text)}
+same((shared_listed["s:1"]["shared"], shared_listed["s:1"]["cached"], shared_listed["s:1"]["outdated"]), (True, True, False), "thin shared window inherits cache and is not falsely outdated")
+code, text = run(shared_panes, "list")
+same("Shared daemon (grok-leader.service): 3.0 G in RAM, 1.0 G in swap" in text, True, "list summarizes shared daemon resource usage")
+code, text = run(shared_panes, "cache")
+same(("2 of 2 use it" in text, "Shared daemon: uses it (grok-leader.service)" in text), (True, True), "cache counts shared-daemon windows accurately")
+seen_on, text_on = layers({}, panes=shared_panes)
+same(seen_on["shared daemon"][0], "on", "layers marks dedicated shared daemon on")
+same("2 of 2 grok windows share it" in seen_on["shared daemon"][1], True, "layers reports shared window count")
+
+# Outdated shared daemon when leader executable is deleted.
+(root / "proc/9100/exe").symlink_to("/opt/grok-build/grok.real (deleted)")
+code, text = run(shared_panes, "list")
+same("Shared daemon (grok-leader.service)*:" in text and "Shared daemon is older than settings or binary" in text, True, "outdated shared daemon is flagged in list")
+(root / "proc/9100/exe").unlink()
+
+# Shared daemon trapped inside a per-window scope triggers warning and off layer.
+clear_proc(9100)
+clear_proc(9101)
+trapped_scope = f"{user}/agent.slice/agent-grok-5000.scope"
+add_shared_leader(trapped_scope, leader_pid=9200, host_pid=9201, cached=True, ram_gib=6)
+code, text = run(shared_panes, "list")
+same("trapped inside per-window scope agent-grok-5000.scope" in text, True, "trapped shared daemon warns in list")
+seen_trap, text_trap = layers({}, panes=shared_panes)
+same(seen_trap["shared daemon"][0], "off", "trapped shared daemon reports off in layers")
+same("trapped in per-window scope" in seen_trap["shared daemon"][1], True, "trapped scope named in layers")
+clear_proc(9200)
+clear_proc(9201)
+switch.unlink(missing_ok=True)
+mcp_settings.unlink(missing_ok=True)
+
+
 # A window changes its state while the tool looks on.
 class Changing(Panes):
     def __init__(self, look, state):

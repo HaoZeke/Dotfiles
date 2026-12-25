@@ -1,0 +1,384 @@
+#!/usr/bin/env bash
+# Offline selftest for dot_local/bin/executable_rg-remote-session using a fake ssh shim.
+
+set -euo pipefail
+
+here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+arg="${1:-}"
+if [ -n "$arg" ]; then
+    if [ -d "$arg" ]; then
+        tool="$arg/dot_local/bin/executable_rg-remote-session"
+    else
+        tool="$arg"
+    fi
+else
+    tool="$here/rg-remote-session"
+    [ -f "$tool" ] || tool="$here/executable_rg-remote-session"
+fi
+[ -f "$tool" ] || { printf 'FAIL: missing %s\n' "$tool" >&2; exit 1; }
+
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/rg-remote-session-selftest.XXXXXX")"
+cleanup() {
+    if command -v rtrash >/dev/null 2>&1; then
+        rtrash put -rf -- "$tmp" >/dev/null 2>&1 || true
+    else
+        rm -rf -- "$tmp"
+    fi
+}
+trap cleanup EXIT
+
+python3 - "$tool" "$tmp" <<'PY'
+import json
+import os
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+tool = Path(sys.argv[1]).resolve()
+tmp = Path(sys.argv[2]).resolve()
+
+checks = 0
+
+
+def ok(cond, msg):
+    global checks
+    checks += 1
+    if not cond:
+        sys.exit(f"FAIL: {msg}")
+
+
+def eq(got, want, msg):
+    global checks
+    checks += 1
+    if got != want:
+        sys.exit(f"FAIL: {msg}\n  got:  {got!r}\n  want: {want!r}")
+
+
+fake_bin = tmp / "bin"
+fake_bin.mkdir()
+fake_remote_run = tmp / "fake-remote-run"
+fake_remote_run.mkdir(mode=0o700)
+ssh_log = tmp / "ssh-calls.jsonl"
+attach_log = tmp / "attach-call.json"
+
+# Dummy local TCP listener script acting as a managed local proxy.
+dummy_proxy = fake_bin / "dummy-proxy"
+dummy_proxy.write_text(
+    """#!/usr/bin/env python3
+import signal, socket, sys, time
+from pathlib import Path
+
+ready_file = Path(sys.argv[1])
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 0))
+port = srv.getsockname()[1]
+srv.listen(5)
+ready_file.write_text(f"127.0.0.1:{port}\\n", encoding="utf-8")
+running = True
+def stop(*_):
+    global running
+    running = False
+signal.signal(signal.SIGTERM, stop)
+srv.settimeout(0.1)
+while running:
+    try:
+        conn, _ = srv.accept()
+        conn.close()
+    except TimeoutError:
+        pass
+srv.close()
+""",
+    encoding="utf-8",
+)
+dummy_proxy.chmod(0o755)
+
+# Custom attach transport recording its expanded argv.
+fake_attach = fake_bin / "fake-attach"
+fake_attach.write_text(
+    f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+Path({str(attach_log)!r}).write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
+""",
+    encoding="utf-8",
+)
+fake_attach.chmod(0o755)
+
+# Fake ssh shim emulating ControlMaster, remote probe, sh -s staging, exec, and -O check/exit.
+fake_ssh = fake_bin / "ssh"
+fake_ssh.write_text(
+    f"""#!/usr/bin/env python3
+import json, os, subprocess, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+log_path = Path({str(ssh_log)!r})
+remote_base = Path({str(fake_remote_run)!r})
+with log_path.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+
+ctrl = None
+op = None
+is_master = False
+for i, a in enumerate(args):
+    if a == "-S" and i + 1 < len(args):
+        ctrl = Path(args[i + 1])
+    elif a == "-O" and i + 1 < len(args):
+        op = args[i + 1]
+    elif a == "ControlMaster=yes":
+        is_master = True
+
+if op == "check":
+    sys.exit(0 if (ctrl and ctrl.exists()) else 255)
+if op == "exit":
+    if ctrl:
+        ctrl.unlink(missing_ok=True)
+    sys.exit(0)
+if is_master:
+    if ctrl:
+        ctrl.parent.mkdir(parents=True, exist_ok=True)
+        ctrl.write_text("alive\\n", encoding="utf-8")
+    sys.exit(0)
+
+# Extract remote command after host argument (skip ssh flags).
+skip_next = False
+pos = []
+for a in args:
+    if skip_next:
+        skip_next = False
+        continue
+    if a in ("-o", "-S", "-O", "-R", "-L", "-i", "-p"):
+        skip_next = True
+        continue
+    if a.startswith("-"):
+        continue
+    pos.append(a)
+
+cmd_parts = pos[1:]
+if not cmd_parts:
+    sys.exit(0)
+
+# Remote runtime probe: return our local fake_remote_run path.
+if "id -u" in cmd_parts[0]:
+    rdir = remote_base / "rg-remote-session-work"
+    rdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    print(f"1042\\t{{rdir}}\\t1")
+    sys.exit(0)
+
+# Staging via `sh -s`.
+if cmd_parts == ["sh", "-s"]:
+    script = sys.stdin.read()
+    res = subprocess.run(["sh", "-s"], input=script, text=True, check=False)
+    sys.exit(res.returncode)
+
+# Arbitrary remote shell execution (exec / rm -rf).
+res = subprocess.run(["sh", "-c", " ".join(cmd_parts)], check=False)
+sys.exit(res.returncode)
+""",
+    encoding="utf-8",
+)
+fake_ssh.chmod(0o755)
+
+env = os.environ.copy()
+env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+env["XDG_CONFIG_HOME"] = str(tmp / "cfg")
+env["XDG_RUNTIME_DIR"] = str(tmp / "run")
+(tmp / "run").mkdir(mode=0o700)
+
+# Valid public CA cert and invalid private key file.
+good_ca = tmp / "ca.cert.pem"
+good_ca.write_text("-----BEGIN CERTIFICATE-----\nMIIBFAKE\n-----END CERTIFICATE-----\n", encoding="utf-8")
+bad_ca = tmp / "bad.key.pem"
+bad_ca.write_text(
+    "-----BEGIN CERTIFICATE-----\nMIIBFAKE\n-----END CERTIFICATE-----\n"
+    "-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----\n",
+    encoding="utf-8",
+)
+
+# Existing local Unix socket placeholder and a missing one.
+existing_sock = tmp / "present.sock"
+existing_sock.write_text("", encoding="utf-8")
+missing_sock = tmp / "missing.sock"
+
+cfg_dir = tmp / "cfg/rg-remote-session"
+cfg_dir.mkdir(parents=True)
+
+
+def run_cli(*cli_args):
+    return subprocess.run(
+        [sys.executable, str(tool), *cli_args],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+# 1. Invalid slug refused.
+bad_slug_cfg = tmp / "bad-slug.toml"
+bad_slug_cfg.write_text('[remote]\nssh_target = "h"\nslug = "../oops"\n', encoding="utf-8")
+r = run_cli("render-env", "x", "--config", str(bad_slug_cfg))
+ok(r.returncode != 0, "invalid slug is rejected")
+
+# 2. CA private-key safety gate refuses private key material.
+bad_ca_cfg = tmp / "bad-ca.toml"
+bad_ca_cfg.write_text(
+    f'[remote]\nssh_target = "buildhost"\nslug = "badca"\n'
+    f'[proxy]\nenabled = false\nca_cert = "{bad_ca}"\n',
+    encoding="utf-8",
+)
+r = run_cli("up", "badca", "--config", str(bad_ca_cfg))
+ok(r.returncode != 0 and "private key" in r.stderr.lower(), f"refuses private key as ca_cert: {r.stderr}")
+
+# 2b. Path traversal in remote_files refused.
+bad_file_cfg = tmp / "bad-file.toml"
+bad_file_cfg.write_text(
+    '[remote]\nssh_target = "buildhost"\nslug = "work"\n'
+    '[[remote_files.files]]\npath = "../escape.txt"\ncontent = "x"\n',
+    encoding="utf-8",
+)
+r = run_cli("up", "work", "--config", str(bad_file_cfg))
+ok(r.returncode != 0 and "unsafe" in r.stderr.lower(), f"refuses path traversal in remote_files: {r.stderr}")
+run_cli("down", "work", "--config", str(bad_file_cfg))
+
+# 2c. Missing required Unix socket refused.
+req_sock_cfg = tmp / "req-sock.toml"
+req_sock_cfg.write_text(
+    '[remote]\nssh_target = "buildhost"\nslug = "work"\n'
+    f'[[forwards.unix]]\nremote_name = "req.sock"\nlocal_path = "{missing_sock}"\noptional = false\n',
+    encoding="utf-8",
+)
+r = run_cli("up", "work", "--config", str(req_sock_cfg))
+ok(r.returncode != 0 and "required local unix socket" in r.stderr.lower(), f"fails on missing required unix socket: {r.stderr}")
+
+# 3. Full valid profile with managed proxy, TCP + Unix forwards, remote_files, custom attach_cmd.
+profile_path = cfg_dir / "work.toml"
+profile_path.write_text(
+    f"""[remote]
+ssh_target = "buildhost"
+slug = "work"
+remote_cwd = "{tmp}"
+attach_cmd = ["{fake_attach}", "--ctrl", "{{control_path}}", "--enter", "{{remote_enter}}", "--cmd", "{{remote_cmd}}"]
+
+[proxy]
+enabled = true
+command = ["{dummy_proxy}", "{{ready_file}}"]
+local_port = 0
+remote_port = 18181
+ca_cert = "{good_ca}"
+
+[[forwards.tcp]]
+remote_port = 11081
+local = "127.0.0.1:11081"
+
+[[forwards.unix]]
+remote_name = "present.sock"
+local_path = "{existing_sock}"
+optional = false
+
+[[forwards.unix]]
+remote_name = "absent.sock"
+local_path = "{missing_sock}"
+optional = true
+
+[remote_env]
+HTTPS_PROXY = "{{proxy_url}}"
+NODE_EXTRA_CA_CERTS = "{{remote_ca_cert}}"
+CUSTOM_LABEL = "slug={{slug}}"
+
+[[remote_files.files]]
+path = "sub/sentinel.json"
+content = '{{"proxy":"{{proxy_url}}"}}'
+mode = "0600"
+
+[[remote_files.files]]
+path = "bin/session-tool"
+content = "#!/bin/sh\\nprintf 'from-bin:%s' \\"$RG_REMOTE_SESSION_SLUG\\"\\n"
+mode = "0700"
+""",
+    encoding="utf-8",
+)
+
+# 1b. render-env expands placeholders cleanly without SSH.
+ssh_log.unlink(missing_ok=True)
+r = run_cli("render-env", "work", "--remote-uid", "1042")
+eq(r.returncode, 0, f"render-env succeeds: {r.stderr}")
+ok("export HTTPS_PROXY=http://127.0.0.1:18181" in r.stdout, "render-env exports HTTPS_PROXY")
+ok("/run/user/1042/rg-remote-session-work/ca.cert.pem" in r.stdout, "render-env exports remote CA path")
+ok(not ssh_log.exists(), "render-env makes zero SSH calls")
+
+# 3. up starts proxy, invokes ssh ControlMaster with expected flags, stages files.
+r = run_cli("up", "work", "--json")
+eq(r.returncode, 0, f"up succeeds: {r.stderr}")
+up_state = json.loads(r.stdout)
+ok(up_state["proxy_pid"] > 0 and up_state["proxy_local_port"] > 0, "up started managed proxy on ephemeral port")
+eq(len(up_state["forwards_active"]), 3, "proxy + tcp + present unix forwards active")
+eq(len(up_state["forwards_skipped"]), 1, "missing optional unix forward skipped")
+
+calls = [json.loads(line) for line in ssh_log.read_text(encoding="utf-8").splitlines()]
+master_calls = [c for c in calls if "ControlMaster=yes" in c]
+eq(len(master_calls), 1, "exactly one ControlMaster tunnel launch")
+mc = master_calls[0]
+for flag in ("-N", "-f", "ControlPersist=yes", "ExitOnForwardFailure=yes", "StreamLocalBindUnlink=yes"):
+    ok(flag in mc, f"ControlMaster ssh invocation includes {flag}")
+ok(f"127.0.0.1:18181:127.0.0.1:{up_state['proxy_local_port']}" in mc, "proxy -R forward uses bound ephemeral port")
+ok("127.0.0.1:11081:127.0.0.1:11081" in mc, "extra TCP -R forward passed")
+rdir = Path(up_state["remote_runtime_dir"])
+ok(f"{rdir}/present.sock:{existing_sock}" in mc, "present unix -R forward passed")
+ok((rdir / "ca.cert.pem").is_file(), "public CA cert staged into remote runtime dir")
+ok((rdir / "env.sh").is_file(), "env.sh staged into remote runtime dir")
+ok((rdir / "enter.sh").is_file(), "enter.sh staged into remote runtime dir")
+eq(stat.S_IMODE((rdir / "enter.sh").stat().st_mode), 0o700, "enter.sh is mode 0700")
+ok(json.loads((rdir / "sub/sentinel.json").read_text(encoding="utf-8"))["proxy"] == "http://127.0.0.1:18181", "remote_files rendered")
+
+# 4. status --json healthy while running.
+r = run_cli("status", "work", "--json")
+eq(r.returncode, 0, f"status exits 0 while healthy: {r.stderr}")
+st = json.loads(r.stdout)
+eq((st["healthy"], st["control_alive"], st["proxy_ok"]), (True, True, True), "status reports healthy")
+
+# 5. exec sources env.sh and preserves quoting & exit code.
+r = run_cli("exec", "work", "--", "sh", "-c", 'printf "%s|%s" "$HTTPS_PROXY" "$CUSTOM_LABEL"')
+eq(r.returncode, 0, f"exec exits 0: {r.stderr}")
+eq(r.stdout, "http://127.0.0.1:18181|slug=work", "exec ran with sourced remote env")
+r_bin = run_cli("exec", "work", "--", "session-tool")
+eq(r_bin.returncode, 0, f"staged bin wrapper runs from PATH: {r_bin.stderr}")
+eq(r_bin.stdout, "from-bin:work", "staged bin wrapper sees session env")
+sub_cwd = tmp / "subcwd"
+sub_cwd.mkdir()
+r_cwd = run_cli("exec", "work", "--cwd", str(sub_cwd), "--", "pwd")
+eq(r_cwd.returncode, 0, f"exec --cwd after profile works: {r_cwd.stderr}")
+eq(r_cwd.stdout.strip(), str(sub_cwd), "exec --cwd changed remote working directory")
+r_fail = run_cli("exec", "work", "--", "sh", "-c", "exit 7")
+eq(r_fail.returncode, 7, "exec preserves non-zero remote exit code")
+
+# 6. attach expands custom attach_cmd placeholders.
+r = run_cli("attach", "work", "--", "echo", "hello world")
+eq(r.returncode, 0, f"attach succeeds: {r.stderr}")
+attach_argv = json.loads(attach_log.read_text(encoding="utf-8"))
+ok("--enter" in attach_argv and f"{rdir}/enter.sh" in attach_argv, "attach expanded {remote_enter}")
+ok(any("'hello world'" in tok for tok in attach_argv), "attach preserved shell quoting in {remote_cmd}")
+
+# 7. down removes remote dir, sends -O exit, stops managed proxy, and is idempotent.
+proxy_pid = up_state["proxy_pid"]
+r = run_cli("down", "work", "--json")
+eq(r.returncode, 0, f"down succeeds: {r.stderr}")
+dn = json.loads(r.stdout)
+eq((dn["remote_cleaned"], dn["ssh_closed"], dn["proxy_stopped"]), (True, True, True), "down cleaned remote, ssh, and proxy")
+ok(not rdir.exists(), "remote runtime dir deleted on down")
+try:
+    os.kill(proxy_pid, 0)
+    alive_after = True
+except OSError:
+    alive_after = False
+ok(not alive_after, "managed proxy process terminated")
+
+r_st_after = run_cli("status", "work", "--json")
+eq(r_st_after.returncode, 1, "status exits 1 after down")
+r_dn2 = run_cli("down", "work", "--json")
+eq(r_dn2.returncode, 0, "second down is idempotent")
+
+print(f"rg-remote-session selftest OK ({checks} checks)")
+PY

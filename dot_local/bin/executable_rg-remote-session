@@ -1,0 +1,887 @@
+#!/usr/bin/env python3
+"""Generic profile-driven zero-secret remote session bridge.
+
+Keeps credentials on the local host while starting an optional local
+auth-injecting proxy, opening an SSH ControlMaster reverse tunnel (TCP and Unix
+sockets), staging a validated public CA cert and non-secret runtime files into a
+remote tmpfs directory, and attaching or running commands on the remote host.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import re
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import time
+import tomllib
+from pathlib import Path
+
+SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+REMOTE_PREFIX = "rg-remote-session-"
+
+
+class BridgeError(Exception):
+    """Expected operational or configuration failure."""
+
+
+def config_dir() -> Path:
+    base = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    return base / "rg-remote-session"
+
+
+def local_runtime_root() -> Path:
+    base = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
+    return base / "rg-remote-session"
+
+
+def expand_path(raw: str) -> Path:
+    return Path(os.path.expandvars(os.path.expanduser(raw)))
+
+
+def load_profile(profile_name: str, config_override: str | None = None) -> dict:
+    if config_override:
+        path = expand_path(config_override)
+    else:
+        path = config_dir() / f"{profile_name}.toml"
+    if not path.is_file():
+        raise BridgeError(f"profile not found: {path}")
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as err:
+        raise BridgeError(f"cannot parse profile {path}: {err}") from err
+    if not isinstance(data, dict):
+        raise BridgeError(f"invalid profile format: {path}")
+
+    remote = data.get("remote")
+    if not isinstance(remote, dict) or not str(remote.get("ssh_target") or "").strip():
+        raise BridgeError("profile [remote].ssh_target is required")
+    slug = str(remote.get("slug") or profile_name).strip()
+    if not SLUG_RE.fullmatch(slug):
+        raise BridgeError(f"invalid slug {slug!r}: must match {SLUG_RE.pattern}")
+    data["_profile_path"] = str(path)
+    data["_slug"] = slug
+    return data
+
+
+def local_state_dir(slug: str) -> Path:
+    d = local_runtime_root() / slug
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(d, 0o700)
+    return d
+
+
+def state_file(slug: str) -> Path:
+    return local_state_dir(slug) / "state.json"
+
+
+def read_state(slug: str) -> dict:
+    p = state_file(slug)
+    if not p.is_file():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_state(slug: str, data: dict) -> None:
+    p = state_file(slug)
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(p)
+
+
+def validate_public_ca(path: Path) -> bytes:
+    if not path.is_file():
+        raise BridgeError(f"CA certificate not found: {path}")
+    raw = path.read_bytes()
+    text = raw.decode("utf-8", errors="replace")
+    if "PRIVATE KEY" in text.upper():
+        raise BridgeError(f"refusing to transfer private key material from {path}")
+    if "-----BEGIN CERTIFICATE-----" not in text:
+        raise BridgeError(f"file is not a PEM certificate: {path}")
+    return raw
+
+
+def validate_relative_path(rel: str) -> str:
+    if not rel or rel.startswith("/"):
+        raise BridgeError(f"remote_files path must be relative: {rel!r}")
+    parts = Path(rel).parts
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise BridgeError(f"unsafe remote_files path: {rel!r}")
+    return "/".join(parts)
+
+
+def tcp_listening(port: int, host: str = "127.0.0.1") -> bool:
+    if port <= 0:
+        return False
+    try:
+        with socket.create_connection((host, port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def format_template(value: str, mapping: dict[str, str]) -> str:
+    out = value
+    for key, val in mapping.items():
+        out = out.replace("{" + key + "}", val)
+    return out
+
+
+def ensure_proxy(profile: dict, slug: str) -> dict:
+    proxy_cfg = profile.get("proxy")
+    if not isinstance(proxy_cfg, dict) or not proxy_cfg.get("enabled"):
+        return {"enabled": False, "pid": 0, "local_port": 0, "remote_port": 0, "managed": False}
+
+    state = read_state(slug)
+    local_port = int(proxy_cfg.get("local_port", 18181))
+    remote_port = int(proxy_cfg.get("remote_port", local_port or 18181))
+    timeout_sec = float(proxy_cfg.get("ready_timeout_sec", 15.0))
+    sdir = local_state_dir(slug)
+
+    # Reuse existing managed proxy if alive and listening.
+    prev_pid = int(state.get("proxy_pid") or 0)
+    prev_port = int(state.get("proxy_local_port") or local_port)
+    if prev_pid > 0 and pid_alive(prev_pid) and tcp_listening(prev_port):
+        return {
+            "enabled": True,
+            "pid": prev_pid,
+            "local_port": prev_port,
+            "remote_port": remote_port,
+            "managed": True,
+        }
+
+    # If a fixed port is already served externally and no command is given, reuse it.
+    cmd_template = proxy_cfg.get("command")
+    if local_port > 0 and tcp_listening(local_port) and not cmd_template:
+        return {
+            "enabled": True,
+            "pid": 0,
+            "local_port": local_port,
+            "remote_port": remote_port,
+            "managed": False,
+        }
+
+    if not isinstance(cmd_template, list) or not cmd_template:
+        raise BridgeError("proxy.enabled is true but proxy.command is empty and local_port is not listening")
+
+    ready_file = sdir / "proxy.ready"
+    ready_file.unlink(missing_ok=True)
+    log_file = sdir / "proxy.log"
+    mapping = {
+        "local_port": str(local_port),
+        "remote_port": str(remote_port),
+        "ready_file": str(ready_file),
+        "state_dir": str(sdir),
+        "slug": slug,
+        "uid": str(os.getuid()),
+    }
+    argv = [format_template(str(expand_path(arg) if str(arg).startswith("~") else arg), mapping) for arg in cmd_template]
+
+    with log_file.open("ab") as log_fh:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=log_fh,
+            start_new_session=True,
+        )
+
+    deadline = time.monotonic() + timeout_sec
+    bound_port = local_port
+    uses_ready = any("{ready_file}" in str(part) for part in cmd_template)
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise BridgeError(f"local proxy exited early with status {proc.returncode}; see {log_file}")
+        if uses_ready and ready_file.is_file():
+            txt = ready_file.read_text(encoding="utf-8").strip()
+            if txt:
+                try:
+                    bound_port = int(txt.rsplit(":", 1)[-1])
+                except ValueError as err:
+                    raise BridgeError(f"invalid ready_file content {txt!r}") from err
+                if tcp_listening(bound_port):
+                    return {
+                        "enabled": True,
+                        "pid": proc.pid,
+                        "local_port": bound_port,
+                        "remote_port": remote_port,
+                        "managed": True,
+                    }
+        elif not uses_ready and bound_port > 0 and tcp_listening(bound_port):
+            return {
+                "enabled": True,
+                "pid": proc.pid,
+                "local_port": bound_port,
+                "remote_port": remote_port,
+                "managed": True,
+            }
+        time.sleep(0.05)
+
+    try:
+        proc.terminate()
+        proc.wait(timeout=3)
+    except OSError:
+        pass
+    raise BridgeError(f"timed out waiting for local proxy to listen; see {log_file}")
+
+
+def stop_managed_proxy(state: dict) -> bool:
+    pid = int(state.get("proxy_pid") or 0)
+    if pid <= 0 or not pid_alive(pid):
+        return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return False
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if not pid_alive(pid):
+            return True
+        time.sleep(0.05)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+    return True
+
+
+def ssh_base_options(profile: dict) -> list[str]:
+    remote = profile["remote"]
+    raw = remote.get("ssh_options")
+    if isinstance(raw, list):
+        return [str(x) for x in raw]
+    return ["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"]
+
+
+def control_socket(slug: str) -> Path:
+    return local_state_dir(slug) / "control.sock"
+
+
+def control_alive(profile: dict, slug: str) -> bool:
+    ctrl = control_socket(slug)
+    if not ctrl.exists():
+        return False
+    res = subprocess.run(
+        ["ssh", "-S", str(ctrl), "-O", "check", profile["remote"]["ssh_target"]],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    return res.returncode == 0
+
+
+def probe_remote_runtime(profile: dict, slug: str) -> tuple[str, str, bool]:
+    """Query remote UID and create/select remote runtime dir via ssh."""
+    ssh_target = profile["remote"]["ssh_target"]
+    opts = ssh_base_options(profile)
+    ctrl = control_socket(slug)
+    ctrl_args = ["-S", str(ctrl)] if ctrl.exists() else []
+    probe_script = (
+        f"uid=$(id -u); "
+        f"if [ -d \"/run/user/$uid\" ] && [ -w \"/run/user/$uid\" ]; then "
+        f"  dir=\"/run/user/$uid/{REMOTE_PREFIX}{slug}\"; tmpfs=1; "
+        f"else "
+        f"  dir=\"/tmp/{REMOTE_PREFIX}$uid-{slug}\"; tmpfs=0; "
+        f"fi; "
+        f"mkdir -p -m 700 -- \"$dir\"; chmod 700 -- \"$dir\"; "
+        f"printf '%s\\t%s\\t%s\\n' \"$uid\" \"$dir\" \"$tmpfs\""
+    )
+    res = subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", *opts, *ctrl_args, ssh_target, probe_script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise BridgeError(f"failed to prepare remote runtime directory: {(res.stderr or res.stdout).strip()}")
+    line = res.stdout.strip().splitlines()[-1] if res.stdout.strip() else ""
+    parts = line.split("\t")
+    if len(parts) != 3:
+        raise BridgeError(f"unexpected remote probe output: {res.stdout!r}")
+    return parts[0], parts[1], parts[2] == "1"
+
+
+def resolve_forwards(
+    profile: dict, proxy_info: dict, remote_runtime_dir: str
+) -> tuple[list[str], list[dict], list[dict]]:
+    forwards_cfg = profile.get("forwards") if isinstance(profile.get("forwards"), dict) else {}
+    uid_str = str(os.getuid())
+    args: list[str] = []
+    active: list[dict] = []
+    skipped: list[dict] = []
+
+    if proxy_info["enabled"]:
+        rport = int(proxy_info["remote_port"])
+        lport = int(proxy_info["local_port"])
+        spec = f"127.0.0.1:{rport}:127.0.0.1:{lport}"
+        args.extend(["-R", spec])
+        active.append({"type": "tcp", "role": "proxy", "spec": spec})
+
+    for entry in forwards_cfg.get("tcp") or []:
+        if not isinstance(entry, dict):
+            continue
+        rport = int(entry["remote_port"])
+        local = str(entry["local"])
+        bind_addr = str(entry.get("remote_bind") or "127.0.0.1")
+        spec = f"{bind_addr}:{rport}:{local}"
+        args.extend(["-R", spec])
+        active.append({"type": "tcp", "spec": spec})
+
+    for entry in forwards_cfg.get("unix") or []:
+        if not isinstance(entry, dict):
+            continue
+        remote_name = validate_relative_path(str(entry["remote_name"]))
+        local_raw = format_template(str(entry["local_path"]), {"uid": uid_str})
+        local_path = expand_path(local_raw)
+        optional = bool(entry.get("optional", False))
+        remote_sock = f"{remote_runtime_dir}/{remote_name}"
+        if not local_path.exists():
+            if optional:
+                skipped.append({"type": "unix", "remote": remote_sock, "local": str(local_path), "reason": "missing"})
+                continue
+            raise BridgeError(f"required local unix socket is missing: {local_path}")
+        spec = f"{remote_sock}:{local_path}"
+        args.extend(["-R", spec])
+        active.append({"type": "unix", "remote": remote_sock, "local": str(local_path)})
+
+    return args, active, skipped
+
+
+def build_placeholders(
+    profile: dict, slug: str, remote_uid: str, remote_runtime_dir: str, proxy_info: dict
+) -> dict[str, str]:
+    proxy_url = (
+        f"http://127.0.0.1:{proxy_info['remote_port']}" if proxy_info.get("enabled") else ""
+    )
+    proxy_cfg = profile.get("proxy") if isinstance(profile.get("proxy"), dict) else {}
+    has_ca = bool(proxy_cfg.get("ca_cert"))
+    remote_ca = f"{remote_runtime_dir}/ca.cert.pem" if has_ca else ""
+    return {
+        "remote_runtime_dir": remote_runtime_dir,
+        "remote_ca_cert": remote_ca,
+        "remote_enter": f"{remote_runtime_dir}/enter.sh",
+        "proxy_url": proxy_url,
+        "remote_uid": remote_uid,
+        "slug": slug,
+        "ssh_target": str(profile["remote"]["ssh_target"]),
+        "control_path": str(control_socket(slug)),
+    }
+
+
+def render_env_script(profile: dict, placeholders: dict[str, str]) -> str:
+    env_cfg = profile.get("remote_env") if isinstance(profile.get("remote_env"), dict) else {}
+    lines = [
+        "# Generated by rg-remote-session; non-secret session environment.",
+        f"export RG_REMOTE_SESSION_DIR={shlex.quote(placeholders['remote_runtime_dir'])}",
+        f"export RG_REMOTE_SESSION_SLUG={shlex.quote(placeholders['slug'])}",
+    ]
+    if placeholders["remote_ca_cert"]:
+        lines.append(f"export RG_REMOTE_CA_CERT={shlex.quote(placeholders['remote_ca_cert'])}")
+    if placeholders["proxy_url"]:
+        lines.append(f"export RG_REMOTE_PROXY_URL={shlex.quote(placeholders['proxy_url'])}")
+    for key, raw_val in env_cfg.items():
+        if not ENV_KEY_RE.fullmatch(str(key)):
+            raise BridgeError(f"invalid remote_env variable name: {key!r}")
+        val = format_template(str(raw_val), placeholders)
+        lines.append(f"export {key}={shlex.quote(val)}")
+    bin_dir = f"{placeholders['remote_runtime_dir']}/bin"
+    lines.extend(
+        [
+            f"if [ -d {shlex.quote(bin_dir)} ]; then",
+            f'    case ":$PATH:" in *:{bin_dir}:*) ;; *) export PATH={shlex.quote(bin_dir)}:"$PATH" ;; esac',
+            "fi",
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+def render_enter_script(remote_runtime_dir: str, default_cwd: str) -> str:
+    cwd_line = f'default_cwd={shlex.quote(default_cwd)}' if default_cwd else 'default_cwd=""'
+    return "\n".join(
+        [
+            "#!/bin/sh",
+            "set -eu",
+            f'. {shlex.quote(remote_runtime_dir + "/env.sh")}',
+            cwd_line,
+            'target_cwd="${RG_REMOTE_CWD:-$default_cwd}"',
+            'if [ -n "$target_cwd" ]; then',
+            '    case "$target_cwd" in',
+            '        "~") target_cwd="$HOME" ;;',
+            '        "~/"*) target_cwd="$HOME/${target_cwd#~/}" ;;',
+            "    esac",
+            '    [ -d "$target_cwd" ] && cd "$target_cwd"',
+            "fi",
+            'if [ "$#" -gt 0 ]; then',
+            '    exec "$@"',
+            "fi",
+            'exec "${SHELL:-/bin/sh}" -l',
+            "",
+        ]
+    )
+
+
+def stage_remote_files(
+    profile: dict,
+    slug: str,
+    remote_runtime_dir: str,
+    placeholders: dict[str, str],
+    ca_bytes: bytes | None,
+) -> list[str]:
+    files_to_stage: list[tuple[str, bytes, str]] = []
+    if ca_bytes is not None:
+        files_to_stage.append(("ca.cert.pem", ca_bytes, "0644"))
+
+    env_text = render_env_script(profile, placeholders).encode("utf-8")
+    files_to_stage.append(("env.sh", env_text, "0600"))
+
+    default_cwd = str(profile["remote"].get("remote_cwd") or "")
+    enter_text = render_enter_script(remote_runtime_dir, default_cwd).encode("utf-8")
+    files_to_stage.append(("enter.sh", enter_text, "0700"))
+
+    rf_cfg = profile.get("remote_files") if isinstance(profile.get("remote_files"), dict) else {}
+    for item in rf_cfg.get("files") or []:
+        if not isinstance(item, dict):
+            continue
+        rel = validate_relative_path(str(item["path"]))
+        mode = str(item.get("mode") or "0600")
+        if not re.fullmatch(r"0?[0-7]{3}", mode):
+            raise BridgeError(f"invalid file mode {mode!r} for {rel}")
+        rendered = format_template(str(item.get("content") or ""), placeholders)
+        files_to_stage.append((rel, rendered.encode("utf-8"), mode))
+
+    # Transfer all files atomically over one SSH invocation via base64.
+    script_lines = [
+        "set -eu",
+        f"base={shlex.quote(remote_runtime_dir)}",
+        'mkdir -p -m 700 -- "$base"',
+        'chmod 700 -- "$base"',
+    ]
+    staged_paths: list[str] = []
+    for rel, payload, mode in files_to_stage:
+        full_rel = f"{remote_runtime_dir}/{rel}"
+        parent = str(Path(rel).parent)
+        if parent and parent != ".":
+            script_lines.append(f'mkdir -p -m 700 -- "$base/{parent}"')
+        b64 = base64.b64encode(payload).decode("ascii")
+        script_lines.extend(
+            [
+                f"base64 -d > {shlex.quote(full_rel)} <<'__RG_EOF__'",
+                b64,
+                "__RG_EOF__",
+                f"chmod {mode} -- {shlex.quote(full_rel)}",
+            ]
+        )
+        staged_paths.append(full_rel)
+
+    ctrl = control_socket(slug)
+    ssh_target = profile["remote"]["ssh_target"]
+    opts = ssh_base_options(profile)
+    res = subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", *opts, "-S", str(ctrl), ssh_target, "sh", "-s"],
+        input="\n".join(script_lines) + "\n",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise BridgeError(f"failed to stage remote runtime files: {(res.stderr or res.stdout).strip()}")
+    return staged_paths
+
+
+def do_up(profile: dict) -> dict:
+    slug = profile["_slug"]
+    ssh_target = profile["remote"]["ssh_target"]
+    opts = ssh_base_options(profile)
+
+    # Validate CA certificate before starting tunnel so bad configs fail fast.
+    proxy_cfg = profile.get("proxy") if isinstance(profile.get("proxy"), dict) else {}
+    ca_raw_path = str(proxy_cfg.get("ca_cert") or "").strip()
+    ca_bytes: bytes | None = None
+    if ca_raw_path:
+        ca_bytes = validate_public_ca(expand_path(ca_raw_path))
+
+    proxy_info = ensure_proxy(profile, slug)
+    try:
+        remote_uid, remote_runtime_dir, is_tmpfs = probe_remote_runtime(profile, slug)
+        fwd_args, active_fwds, skipped_fwds = resolve_forwards(profile, proxy_info, remote_runtime_dir)
+
+        ctrl = control_socket(slug)
+        if not control_alive(profile, slug):
+            ctrl.unlink(missing_ok=True)
+            # Clear stale Unix sockets from a prior unclean disconnect because
+            # StreamLocalBindUnlink is enforced by the remote sshd_config.
+            stale_socks = [f["remote"] for f in active_fwds if f.get("type") == "unix"]
+            if stale_socks:
+                rm_cmd = "rm -f -- " + " ".join(shlex.quote(p) for p in stale_socks)
+                subprocess.run(
+                    ["ssh", "-o", "BatchMode=yes", *opts, ssh_target, rm_cmd],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+            ssh_log_file = local_state_dir(slug) / "ssh.log"
+            ssh_cmd = [
+                "ssh",
+                "-N",
+                "-f",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ControlMaster=yes",
+                "-o",
+                "ControlPersist=yes",
+                "-o",
+                "ExitOnForwardFailure=yes",
+                "-o",
+                "StreamLocalBindUnlink=yes",
+                *opts,
+                "-S",
+                str(ctrl),
+                *fwd_args,
+                ssh_target,
+            ]
+            with ssh_log_file.open("wb") as log_fh:
+                res = subprocess.run(
+                    ssh_cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_fh,
+                    stderr=log_fh,
+                    start_new_session=True,
+                    check=False,
+                )
+            if res.returncode != 0:
+                err_txt = ssh_log_file.read_text(encoding="utf-8", errors="replace").strip()
+                raise BridgeError(f"SSH tunnel failed: {err_txt}")
+
+        placeholders = build_placeholders(profile, slug, remote_uid, remote_runtime_dir, proxy_info)
+        staged = stage_remote_files(profile, slug, remote_runtime_dir, placeholders, ca_bytes)
+
+        state = {
+            "slug": slug,
+            "ssh_target": ssh_target,
+            "control_path": str(ctrl),
+            "remote_uid": remote_uid,
+            "remote_runtime_dir": remote_runtime_dir,
+            "remote_tmpfs": is_tmpfs,
+            "proxy_enabled": proxy_info["enabled"],
+            "proxy_managed": proxy_info["managed"],
+            "proxy_pid": proxy_info["pid"],
+            "proxy_local_port": proxy_info["local_port"],
+            "proxy_remote_port": proxy_info["remote_port"],
+            "forwards_active": active_fwds,
+            "forwards_skipped": skipped_fwds,
+            "staged_files": staged,
+        }
+        write_state(slug, state)
+        return state
+    except Exception:
+        if proxy_info.get("managed") and proxy_info.get("pid"):
+            stop_managed_proxy({"proxy_pid": proxy_info["pid"]})
+        raise
+
+
+def do_status(profile: dict) -> tuple[bool, dict]:
+    slug = profile["_slug"]
+    state = read_state(slug)
+    proxy_cfg = profile.get("proxy") if isinstance(profile.get("proxy"), dict) else {}
+    proxy_enabled = bool(proxy_cfg.get("enabled"))
+    proxy_pid = int(state.get("proxy_pid") or 0)
+    proxy_port = int(state.get("proxy_local_port") or proxy_cfg.get("local_port") or 0)
+
+    if proxy_enabled:
+        if proxy_pid > 0:
+            proxy_ok = pid_alive(proxy_pid) and tcp_listening(proxy_port)
+        else:
+            proxy_ok = tcp_listening(proxy_port)
+    else:
+        proxy_ok = True
+
+    ssh_ok = control_alive(profile, slug)
+    healthy = proxy_ok and ssh_ok and bool(state.get("remote_runtime_dir"))
+    report = {
+        "healthy": healthy,
+        "slug": slug,
+        "ssh_target": profile["remote"]["ssh_target"],
+        "control_alive": ssh_ok,
+        "control_path": str(control_socket(slug)),
+        "proxy_enabled": proxy_enabled,
+        "proxy_ok": proxy_ok,
+        "proxy_pid": proxy_pid,
+        "proxy_local_port": proxy_port,
+        "remote_runtime_dir": state.get("remote_runtime_dir") or "",
+        "remote_tmpfs": bool(state.get("remote_tmpfs")),
+        "forwards_active": state.get("forwards_active") or [],
+        "forwards_skipped": state.get("forwards_skipped") or [],
+    }
+    return healthy, report
+
+
+def do_down(profile: dict) -> dict:
+    slug = profile["_slug"]
+    state = read_state(slug)
+    ctrl = control_socket(slug)
+    ssh_target = profile["remote"]["ssh_target"]
+    opts = ssh_base_options(profile)
+
+    remote_cleaned = False
+    ssh_closed = False
+    remote_dir = str(state.get("remote_runtime_dir") or "")
+    alive = control_alive(profile, slug)
+    if remote_dir and Path(remote_dir).name.startswith(REMOTE_PREFIX):
+        ctrl_args = ["-S", str(ctrl)] if alive else []
+        res = subprocess.run(
+            [
+                "ssh",
+                "-o",
+                "BatchMode=yes",
+                *opts,
+                *ctrl_args,
+                ssh_target,
+                f"rm -rf -- {shlex.quote(remote_dir)}",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        remote_cleaned = res.returncode == 0
+    if alive:
+        res_exit = subprocess.run(
+            ["ssh", "-S", str(ctrl), "-O", "exit", ssh_target],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        ssh_closed = res_exit.returncode == 0
+
+    ctrl.unlink(missing_ok=True)
+    proxy_stopped = stop_managed_proxy(state) if state.get("proxy_managed", True) else False
+    state_file(slug).unlink(missing_ok=True)
+    (local_state_dir(slug) / "proxy.ready").unlink(missing_ok=True)
+    return {
+        "slug": slug,
+        "remote_cleaned": remote_cleaned,
+        "ssh_closed": ssh_closed,
+        "proxy_stopped": proxy_stopped,
+    }
+
+
+def build_remote_command(remote_runtime_dir: str, cwd: str, command: list[str]) -> str:
+    parts = [f". {shlex.quote(remote_runtime_dir + '/env.sh')}"]
+    if cwd:
+        if cwd == "~":
+            parts.append('cd "$HOME"')
+        elif cwd.startswith("~/"):
+            parts.append(f'cd "$HOME/"{shlex.quote(cwd[2:])}')
+        else:
+            parts.append(f"cd {shlex.quote(cwd)}")
+    if command:
+        parts.append("exec " + " ".join(shlex.quote(arg) for arg in command))
+    else:
+        parts.append('exec "${SHELL:-/bin/sh}" -l')
+    return " && ".join(parts)
+
+
+def cmd_up(args: argparse.Namespace) -> int:
+    profile = load_profile(args.profile, args.config)
+    state = do_up(profile)
+    if args.json:
+        print(json.dumps(state, indent=2))
+    else:
+        tmpfs_note = "tmpfs" if state["remote_tmpfs"] else "non-tmpfs fallback"
+        print(
+            f"up: {state['slug']} -> {state['ssh_target']} "
+            f"(runtime {state['remote_runtime_dir']} [{tmpfs_note}], "
+            f"{len(state['forwards_active'])} forwards active, "
+            f"{len(state['forwards_skipped'])} skipped)"
+        )
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    profile = load_profile(args.profile, args.config)
+    healthy, report = do_status(profile)
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        word = "healthy" if healthy else "down"
+        print(
+            f"{report['slug']}: {word} "
+            f"(ssh={'up' if report['control_alive'] else 'down'}, "
+            f"proxy={'up' if report['proxy_ok'] else 'down'}, "
+            f"runtime={report['remote_runtime_dir'] or '-'})"
+        )
+    return 0 if healthy else 1
+
+
+def cmd_exec(args: argparse.Namespace) -> int:
+    command = list(args.command)
+    if command and command[0] == "--":
+        command = command[1:]
+    if not command:
+        raise BridgeError("exec requires a remote command after --")
+    profile = load_profile(args.profile, args.config)
+    healthy, report = do_status(profile)
+    if not healthy:
+        raise BridgeError(f"session {profile['_slug']} is not up; run `rg-remote-session up {args.profile}` first")
+    cwd = args.cwd if args.cwd is not None else str(profile["remote"].get("remote_cwd") or "")
+    remote_cmd = build_remote_command(report["remote_runtime_dir"], cwd, command)
+    opts = ssh_base_options(profile)
+    res = subprocess.run(
+        [
+            "ssh",
+            "-o",
+            "BatchMode=yes",
+            *opts,
+            "-S",
+            report["control_path"],
+            profile["remote"]["ssh_target"],
+            remote_cmd,
+        ],
+        check=False,
+    )
+    return res.returncode
+
+
+def cmd_attach(args: argparse.Namespace) -> int:
+    command = list(args.command)
+    if command and command[0] == "--":
+        command = command[1:]
+    profile = load_profile(args.profile, args.config)
+    healthy, report = do_status(profile)
+    if not healthy:
+        state = do_up(profile)
+        remote_dir = state["remote_runtime_dir"]
+        ctrl_path = state["control_path"]
+    else:
+        remote_dir = report["remote_runtime_dir"]
+        ctrl_path = report["control_path"]
+
+    cwd = args.cwd if args.cwd is not None else str(profile["remote"].get("remote_cwd") or "")
+    remote_cmd = build_remote_command(remote_dir, cwd, command)
+    mapping = {
+        "control_path": ctrl_path,
+        "ssh_target": str(profile["remote"]["ssh_target"]),
+        "remote_cmd": remote_cmd,
+        "remote_runtime_dir": remote_dir,
+        "remote_enter": f"{remote_dir}/enter.sh",
+        "slug": profile["_slug"],
+        "cwd": cwd,
+    }
+    raw_attach = profile["remote"].get("attach_cmd")
+    if isinstance(raw_attach, list) and raw_attach:
+        argv = [format_template(str(tok), mapping) for tok in raw_attach]
+    else:
+        opts = ssh_base_options(profile)
+        argv = ["ssh", "-t", *opts, "-S", ctrl_path, profile["remote"]["ssh_target"], "--", remote_cmd]
+    res = subprocess.run(argv, check=False)
+    return res.returncode
+
+
+def cmd_down(args: argparse.Namespace) -> int:
+    profile = load_profile(args.profile, args.config)
+    report = do_down(profile)
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(
+            f"down: {report['slug']} "
+            f"(remote_cleaned={'yes' if report['remote_cleaned'] else 'no'}, "
+            f"ssh_closed={'yes' if report['ssh_closed'] else 'no'}, "
+            f"proxy_stopped={'yes' if report['proxy_stopped'] else 'no'})"
+        )
+    return 0
+
+
+def cmd_render_env(args: argparse.Namespace) -> int:
+    profile = load_profile(args.profile, args.config)
+    slug = profile["_slug"]
+    proxy_cfg = profile.get("proxy") if isinstance(profile.get("proxy"), dict) else {}
+    proxy_info = {
+        "enabled": bool(proxy_cfg.get("enabled")),
+        "remote_port": int(proxy_cfg.get("remote_port", proxy_cfg.get("local_port", 18181))),
+    }
+    remote_uid = str(args.remote_uid)
+    remote_dir = f"/run/user/{remote_uid}/{REMOTE_PREFIX}{slug}"
+    placeholders = build_placeholders(profile, slug, remote_uid, remote_dir, proxy_info)
+    sys.stdout.write(render_env_script(profile, placeholders))
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="rg-remote-session",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    p_up = sub.add_parser("up", help="start local proxy, open SSH reverse tunnel, stage remote runtime")
+    p_up.add_argument("profile")
+    p_up.add_argument("--config", help="explicit path to profile TOML")
+    p_up.add_argument("--json", action="store_true")
+    p_up.set_defaults(run=cmd_up)
+
+    p_st = sub.add_parser("status", help="check tunnel and proxy health")
+    p_st.add_argument("profile")
+    p_st.add_argument("--config", help="explicit path to profile TOML")
+    p_st.add_argument("--json", action="store_true")
+    p_st.set_defaults(run=cmd_status)
+
+    p_ex = sub.add_parser("exec", help="run a command inside the remote session environment")
+    p_ex.add_argument("profile")
+    p_ex.add_argument("--config", help="explicit path to profile TOML")
+    p_ex.add_argument("--cwd", help="override remote working directory")
+    p_ex.add_argument("command", nargs="*")
+    p_ex.set_defaults(run=cmd_exec)
+
+    p_at = sub.add_parser("attach", help="attach interactively to the remote session")
+    p_at.add_argument("profile")
+    p_at.add_argument("--config", help="explicit path to profile TOML")
+    p_at.add_argument("--cwd", help="override remote working directory")
+    p_at.add_argument("command", nargs="*")
+    p_at.set_defaults(run=cmd_attach)
+
+    p_dn = sub.add_parser("down", help="tear down remote runtime dir, SSH tunnel, and local proxy")
+    p_dn.add_argument("profile")
+    p_dn.add_argument("--config", help="explicit path to profile TOML")
+    p_dn.add_argument("--json", action="store_true")
+    p_dn.set_defaults(run=cmd_down)
+
+    p_re = sub.add_parser("render-env", help="print rendered remote env.sh without connecting")
+    p_re.add_argument("profile")
+    p_re.add_argument("--config", help="explicit path to profile TOML")
+    p_re.add_argument("--remote-uid", default="1000")
+    p_re.set_defaults(run=cmd_render_env)
+
+    args = parser.parse_args()
+    try:
+        return args.run(args)
+    except BridgeError as err:
+        print(f"rg-remote-session: {err}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
