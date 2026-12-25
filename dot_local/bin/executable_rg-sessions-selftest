@@ -52,6 +52,8 @@ tool.time.sleep = sleep
 root = tmp / "root"
 settings = tool.SETTINGS = tmp / "pager.toml"
 settings.write_text("")
+mcp_settings = tmp / "config.toml"
+tool.MCP_SETTINGS = (mcp_settings, tmp / "mcp.json")
 switch = tool.SWITCH = tmp / "config/cache-on"
 tool.CACHE, tool.RUNTIMES = tmp / "history-cache.cjs", tmp / "runtime"
 tool.TRANSCRIPTS = tmp / "projects"
@@ -555,6 +557,18 @@ same((listed["a:1"]["age"], listed["a:4"]["age"]), (900.0, 100.0), "the age coun
 same((listed["a:1"]["outdated"], listed["a:4"]["outdated"]), (True, False), "only the older one is outdated")
 same((listed["a:1"]["read"], listed["a:5"]["read"]), (3 << 40, 0), "only a known program tells what it has read")
 
+# A newer MCP config file marks windows started before that change outdated.
+mcp_settings.write_text("[mcp_servers.example]\n")
+os.utime(mcp_settings, (now - 50, now - 50))
+code, text = run(everyone(), "list", "--json")
+mcp_listed = {window["pane"]: window for window in json.loads(text)}
+same(
+    (mcp_listed["a:1"]["outdated"], mcp_listed["a:4"]["outdated"]),
+    (True, True),
+    "windows older than an updated MCP config are outdated",
+)
+mcp_settings.unlink()
+
 # A pane waiting at admission has no agent cgroup: never read root cpu.stat or flag outdated.
 write("sys/fs/cgroup/cpu.stat", "usage_usec 9000000\n")
 wait_panes = everyone()
@@ -953,7 +967,7 @@ for path in parents:
 text = layers({})[1]
 got = (text.count("after the next restart"), "linux_memory_tuning" in text, "the same script" in text)
 same(got, (2, False, False), "once the script has run only the restart is left")
-for name, value in (("cpu.max", "800000 100000\n"), ("memory.high", str(18 << 30)), ("cpuset.cpus", "4-11\n")):
+for name, value in (("cpu.max", "1000000 100000\n"), ("memory.high", str(18 << 30)), ("cpuset.cpus", "2-11\n")):
     write(f"sys/fs/cgroup/{user}/agent.slice/{name}", value)
 write("proc/swaps", "Filename Type Size Used Priority\n/dev/zram0 partition 9 9 0\n/swap/file file 9 9 20\n")
 switch.touch()
@@ -970,7 +984,7 @@ seen, text = layers({"ssh": queue, "grok": cloud, "systemctl": "active\n"})
 same(seen["cloud agents"][1].startswith("1 of the newest 2 run"), True, "cloud agents that still run are counted")
 same(seen["a group per session"][1], "7 of 7 windows, each up to 6.0 G in RAM", "the limit of each session")
 same(seen["history cache"][1], "0 of 6 windows use it, 18.0 T read", "what the history has cost so far")
-same(seen["limit for all sessions"][1].startswith("8 of "), True, "the common limit")
+same(seen["limit for all sessions"][1].startswith("10 of "), True, "the common limit")
 same(seen["memory of its own"][1], "6.0 G set aside", "the protection that reaches the desktop")
 same(seen["power level"][1], "quiet", "the power level")
 same("linux_memory_tuning" in text, False, "no command for what is in force")

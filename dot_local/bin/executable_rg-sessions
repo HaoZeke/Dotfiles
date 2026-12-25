@@ -53,6 +53,7 @@ from pathlib import Path
 ROOT = Path(os.environ.get("RG_SESSIONS_ROOT", "/"))
 DESKTOP_LIMITS = Path.home() / ".config/systemd/user/agent.slice.d/50-efficiency-cores.conf"
 SETTINGS = Path.home() / ".grok/pager.toml"
+MCP_SETTINGS = (Path.home() / ".grok/config.toml", Path.home() / ".grok/mcp.json")
 RUNTIMES = Path.home() / ".grok/runtime"
 TRANSCRIPTS = Path.home() / ".grok/agent-host/projects"
 CACHE = Path.home() / ".local/libexec/rg-grok-shim/history-cache.cjs"
@@ -692,7 +693,10 @@ def spent(window: Window) -> int:
 
 def measure(found: list[Window], pause: float = 1.0) -> None:
     now = time.time()
-    settings = SETTINGS.stat().st_mtime if SETTINGS.exists() else 0.0
+    settings = max(
+        (path.stat().st_mtime for path in (SETTINGS, *MCP_SETTINGS) if path.exists()),
+        default=0.0,
+    )
     for window in found:
         locate(window)
         window.ram = int(group_file(window, "memory.current") or 0)
