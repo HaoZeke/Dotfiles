@@ -103,6 +103,24 @@ rg -q '^ManagedOOMPreference=omit$' "$agent_slice" \
 if rg -q '^MemoryMax=' "$agent_slice"; then
     fail "agent.slice must not set MemoryMax"
 fi
+rg -q '^CPUWeight=200$' "$REPO/dot_config/systemd/user/agent-grok-.scope.d/50-share.conf" \
+    || fail "a chat window needs twice the processor share of the other sessions"
+# Run both names of the launcher with a stand-in for the program: the screen of
+# a window has to start behind its helper, which ananicy puts at 5.
+shim_home=$(mktemp -d)
+mkdir -p "$shim_home/.local/bin"
+printf '#!/bin/sh\nnice\n' >"$shim_home/.local/bin/rg-grok"
+chmod 755 "$shim_home/.local/bin/rg-grok"
+want=$(($(nice) + 10))
+((want <= 19)) || want=19
+for name in grok agent; do
+    got=$(HOME="$shim_home" bash "$REPO/dot_local/libexec/rg-grok-shim/executable_$name") \
+        || fail "$name does not start the program"
+    [ "$got" = "$want" ] \
+        || fail "$name starts the screen at nice $got, not behind its helper"
+done
+rm -rf -- "$shim_home"
+unset shim_home want got
 rg -q '^MemoryAccounting=yes$' "$browser_slice" \
     || fail "browser.slice must account memory for MemoryLow"
 rg -q '^MemoryLow=4G$' "$browser_slice" \
