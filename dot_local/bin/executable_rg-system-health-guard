@@ -37,6 +37,8 @@ MEM_AVAIL_WARN_GIB = 3.0
 STORAGE_SWEEP_FREE_GIB = 40.0
 STORAGE_WARN_FREE_GIB = 22.0
 STORAGE_CRIT_FREE_GIB = 12.0
+BOOT_WARN_FREE_MIB = 64.0
+BOOT_CRIT_FREE_MIB = 32.0
 STORAGE_DROP_WINDOW_S = 600.0
 STORAGE_DROP_ALERT_GIB = 3.0
 ALERT_COOLDOWN_S = 900.0
@@ -320,8 +322,10 @@ def read_storage(prev_state: dict[str, Any], now: float) -> dict[str, Any]:
 
     if (now - cached_at >= HEAVY_DU_CACHE_S) or (drop_10m_gib >= 1.5) or not cached:
         targets = {
+            "grok_agent_host": Path.home() / ".grok/agent-host",
             "grok_sessions": Path.home() / ".grok/sessions",
             "grok_worktrees": Path.home() / ".grok/worktrees",
+            "ljos_state": Path.home() / ".local/share/ljos",
             "var_migrations": Path.home() / "var/migrations",
             "var_scratch": Path.home() / "var/scratch",
             "worktrees_wt": Path.home() / "wt",
@@ -714,6 +718,31 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
                 alerts_sent,
                 now,
             )
+
+    boot_free_mib = snap["storage"].get("boot_free_mib")
+    if boot_free_mib is not None:
+        if boot_free_mib < BOOT_CRIT_FREE_MIB:
+            warnings.append(f"CRITICAL low /boot free: {boot_free_mib} MiB")
+            if mutate:
+                log_and_notify(
+                    "boot-crit",
+                    "critical",
+                    f"/boot critically full: {boot_free_mib} MiB free",
+                    "Free space in /boot before the next kernel/initramfs upgrade",
+                    alerts_sent,
+                    now,
+                )
+        elif boot_free_mib < BOOT_WARN_FREE_MIB:
+            warnings.append(f"low /boot free: {boot_free_mib} MiB")
+            if mutate:
+                log_and_notify(
+                    "boot-warn",
+                    "normal",
+                    f"/boot space low: {boot_free_mib} MiB free",
+                    "Check old kernels or initramfs images in /boot before upgrading",
+                    alerts_sent,
+                    now,
+                )
 
     if mutate and free_gib < STORAGE_SWEEP_FREE_GIB and (now - last_sweep >= SWEEP_COOLDOWN_S):
         try:

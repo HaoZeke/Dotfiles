@@ -43,6 +43,8 @@ assert "_dir_sizes_at" not in data["storage"], "internal _dir_sizes_at leaked in
 assert data["storage"]["root_total_gib"] > 0, "root_total_gib must be positive"
 assert data["load"]["mem_total_gib"] > 0, "mem_total_gib must be positive"
 assert "btrfs" in data["storage"]
+assert "grok_agent_host" in data["storage"]["hotspots_gib"], "missing grok_agent_host hotspot"
+assert "ljos_state" in data["storage"]["hotspots_gib"], "missing ljos_state hotspot"
 
 guard = runpy.run_path(sys.argv[2])
 probe = guard["read_btrfs_root"]
@@ -90,7 +92,7 @@ del values["bytes_reserved"]
 assert "error" in sample()
 
 # No real mitigation or desktop notifications are allowed in a synthetic run.
-data["storage"].update(btrfs=pressure, root_free_gib=521, drop_10m_gib=0, _dir_sizes_at=0)
+data["storage"].update(btrfs=pressure, root_free_gib=521, boot_free_mib=128.0, drop_10m_gib=0, _dir_sizes_at=0)
 data["thermal"].update(cpu_c=51, nvme_c=35, max_fan_rpm=1500, _rapl_uj=0)
 data["load"].update(load1=1, mem_avail_gib=12)
 data["power"].update(rg_profile="default", hwp_dynamic_boost=0)
@@ -171,6 +173,27 @@ warnings, actions = placed(1, "one.scope: 3 processes (a)\n", "placer: first\npl
 assert warnings == ["agent sessions not all in their groups: placer: two.scope: refused"] and len(actions) == 1
 assert placed(1)[0] == ["agent sessions not all in their groups: exit status 1"]
 assert "timed out" in placed(late=True)[0][0]
+
+# /boot free-space alerts (warn < 64 MiB, crit < 32 MiB) with notification cooldown.
+data["load"].update(load1=1, mem_avail_gib=12)
+data["storage"]["boot_free_mib"] = 40.0
+with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+     patch("subprocess.run") as run, patch("shutil.which", return_value="/usr/bin/notify-send"):
+    warnings, actions, _ = evaluate(data, {}, False)
+    assert any("low /boot free: 40.0 MiB" in w for w in warnings), warnings
+    assert not actions and run.call_count == 0
+    warnings, _, state = evaluate(data, {}, True)
+    assert any("low /boot free: 40.0 MiB" in w for w in warnings)
+    assert run.call_count == 2  # systemd-cat + notify-send
+    evaluate(data, state, True)
+    assert run.call_count == 3  # systemd-cat only; notify-send under cooldown
+
+data["storage"]["boot_free_mib"] = 20.0
+with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+     patch("subprocess.run") as run, patch("shutil.which", return_value="/usr/bin/notify-send"):
+    warnings, _, _ = evaluate(data, {}, True)
+    assert any("CRITICAL low /boot free: 20.0 MiB" in w for w in warnings), warnings
+    assert any("boot-crit" in str(c) for c in run.call_args_list)
 PY
 
 printf 'ok\n'
