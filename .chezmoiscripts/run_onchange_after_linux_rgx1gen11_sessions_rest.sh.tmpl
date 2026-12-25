@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+{{- if and (eq .chezmoi.os "linux") (eq .chezmoi.hostname "rgx1gen11") }}
+# Load the limits of the session groups and arm the timer that pages out
+# resting windows, when any of them changes.
+# script: {{ include "dot_local/bin/executable_rg-sessions-rest" | sha256sum }}
+# service: {{ include "dot_config/systemd/user/rg-sessions-rest.service" | sha256sum }}
+# timer: {{ include "dot_config/systemd/user/rg-sessions-rest.timer" | sha256sum }}
+# ceiling: {{ include "dot_config/systemd/user/agent-.scope.d/60-ceiling.conf.tmpl" | sha256sum }}
+# swap share: {{ include "dot_config/systemd/user/agent.slice.d/60-swap-share.conf.tmpl" | sha256sum }}
+
+set -euo pipefail
+
+if ! systemctl --user show-environment >/dev/null 2>&1; then
+    echo "chezmoi: no user systemd manager; skipping rg-sessions-rest.timer." >&2
+    exit 0
+fi
+
+systemctl --user daemon-reload
+if [ ! -x "$HOME/.local/bin/rg-sessions-rest" ] || ! command -v jq >/dev/null 2>&1; then
+    echo "chezmoi: rg-sessions-rest or jq is missing; timer not armed." >&2
+    exit 0
+fi
+systemctl --user enable --now rg-sessions-rest.timer
+{{- end }}

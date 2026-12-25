@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Managed by dotfiles (dot_local/bin/executable_rg-sessions-rest).
+#
+# Page out the session windows that are at rest while the group of all
+# sessions is close to its limit. Nothing is stopped or killed: the kernel
+# moves the pages of a resting window to swap, and they come back when the
+# window is used. A window counts as resting when it reports idle or done, is
+# not the one in focus, and no key reached it for ten minutes.
+#
+#   rg-sessions-rest            page out, one line per window
+#   rg-sessions-rest --dry-run  only say what would be asked
+set -euo pipefail
+
+# Below this share of the group's memory.high there is no pressure to relieve.
+FULL_PERCENT=80
+# What a resting window keeps resident, and the least worth asking for.
+KEEP=$((192 << 20))
+LEAST=$((32 << 20))
+AWAY=600
+
+dry=0
+case "${1-}" in
+    "") ;;
+    --dry-run) dry=1 ;;
+    *) echo "usage: rg-sessions-rest [--dry-run]" >&2; exit 2 ;;
+esac
+
+uid=$(id -u)
+group=/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service/agent.slice
+[[ -r $group/memory.current ]] || exit 0
+high=$(<"$group/memory.high")
+used=$(<"$group/memory.current")
+if [[ $high == max ]] || ((used * 100 < high * FULL_PERCENT)); then
+    exit 0
+fi
+
+mib() { echo $(($1 >> 20)); }
+
+"$HOME/.local/bin/rg-sessions" list --json |
+    jq -r --argjson away "$AWAY" '
+        .[] | select((.state == "idle" or .state == "done")
+                     and (.focused | not) and .key_age >= $away and .group != "")
+        | [.pane, .group] | @tsv' |
+    while IFS=$'\t' read -r pane name; do
+        dir=$group/${name##*/}
+        [[ -w $dir/memory.reclaim ]] || continue
+        now=$(<"$dir/memory.current")
+        ask=$((now - KEEP))
+        ((ask >= LEAST)) || continue
+        if ((dry)); then
+            echo "$pane: would page out $(mib "$ask") MiB of $(mib "$now") MiB"
+            continue
+        fi
+        # The kernel answers EAGAIN when it frees less than asked. What it did
+        # free stays freed, so that is no failure here.
+        echo "$ask" 2>/dev/null >"$dir/memory.reclaim" || true
+        echo "$pane: $(mib "$now") MiB -> $(mib "$(<"$dir/memory.current")") MiB"
+    done
