@@ -31,26 +31,17 @@ echo "chezmoi: rg-network-ingress-status is not unsealed yet; installing the fir
 # laptop has one gateway per link and roams over Wi-Fi it does not run, so a
 # redirect is never needed and is refused. With forwarding off the kernel takes
 # the looser of `all` and the interface for IPv4, and reads only the interface
-# for IPv6, so `all`, `default` and every interface that exists are set.
+# for IPv6, where one that exists gets nothing from `all` or `default`. A star
+# is `all`, `default` and every interface that exists, and systemd reads the
+# file again for each one that shows up later.
 cat >"$scratch/sysctl" <<'EOF'
 # Managed by chezmoi (.chezmoiscripts/run_onchange_linux_network_ingress.sh.tmpl)
-net.ipv4.conf.all.accept_redirects = 0
-net.ipv4.conf.default.accept_redirects = 0
-net.ipv4.conf.all.secure_redirects = 0
-net.ipv4.conf.default.secure_redirects = 0
-net.ipv6.conf.all.accept_redirects = 0
-net.ipv6.conf.default.accept_redirects = 0
+net.ipv4.conf.*.accept_redirects = 0
+net.ipv4.conf.*.secure_redirects = 0
+net.ipv6.conf.*.accept_redirects = 0
 EOF
-if ! sudo cmp -s "$scratch/sysctl" /etc/sysctl.d/90-rg-no-redirects.conf; then
-    echo "chezmoi: updating /etc/sysctl.d/90-rg-no-redirects.conf"
-    sudo install -D -m 0644 -o root -g root "$scratch/sysctl" /etc/sysctl.d/90-rg-no-redirects.conf
-fi
-for knob in /proc/sys/net/ipv4/conf/*/accept_redirects \
-    /proc/sys/net/ipv4/conf/*/secure_redirects \
-    /proc/sys/net/ipv6/conf/*/accept_redirects; do
-    [ -e "$knob" ] || continue
-    [ "$(cat "$knob")" = 0 ] || echo 0 | sudo tee "$knob" >/dev/null
-done
+sudo install -D -m 0644 -o root -g root "$scratch/sysctl" /etc/sysctl.d/90-rg-no-redirects.conf
+sudo /usr/lib/systemd/systemd-sysctl /etc/sysctl.d/90-rg-no-redirects.conf
 
 # --- the host firewall: default-deny inbound ----------------------------------
 # The next boot loads whatever /etc/nftables.conf holds. So a new ruleset is
