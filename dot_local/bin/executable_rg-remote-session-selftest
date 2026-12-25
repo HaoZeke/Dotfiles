@@ -292,6 +292,11 @@ CUSTOM_LABEL = "slug={{slug}}"
 path = "sub/sentinel.json"
 content = '{{"proxy":"{{proxy_url}}"}}'
 mode = "0600"
+
+[[remote_files.files]]
+path = "bin/session-tool"
+content = "#!/bin/sh\\nprintf 'from-bin:%s' \\"$RG_REMOTE_SESSION_SLUG\\"\\n"
+mode = "0700"
 """,
     encoding="utf-8",
 )
@@ -338,6 +343,14 @@ eq((st["healthy"], st["control_alive"], st["proxy_ok"]), (True, True, True), "st
 r = run_cli("exec", "work", "--", "sh", "-c", 'printf "%s|%s" "$HTTPS_PROXY" "$CUSTOM_LABEL"')
 eq(r.returncode, 0, f"exec exits 0: {r.stderr}")
 eq(r.stdout, "http://127.0.0.1:18181|slug=work", "exec ran with sourced remote env")
+r_bin = run_cli("exec", "work", "--", "session-tool")
+eq(r_bin.returncode, 0, f"staged bin wrapper runs from PATH: {r_bin.stderr}")
+eq(r_bin.stdout, "from-bin:work", "staged bin wrapper sees session env")
+sub_cwd = tmp / "subcwd"
+sub_cwd.mkdir()
+r_cwd = run_cli("exec", "work", "--cwd", str(sub_cwd), "--", "pwd")
+eq(r_cwd.returncode, 0, f"exec --cwd after profile works: {r_cwd.stderr}")
+eq(r_cwd.stdout.strip(), str(sub_cwd), "exec --cwd changed remote working directory")
 r_fail = run_cli("exec", "work", "--", "sh", "-c", "exit 7")
 eq(r_fail.returncode, 7, "exec preserves non-zero remote exit code")
 

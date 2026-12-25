@@ -406,6 +406,14 @@ def render_env_script(profile: dict, placeholders: dict[str, str]) -> str:
             raise BridgeError(f"invalid remote_env variable name: {key!r}")
         val = format_template(str(raw_val), placeholders)
         lines.append(f"export {key}={shlex.quote(val)}")
+    bin_dir = f"{placeholders['remote_runtime_dir']}/bin"
+    lines.extend(
+        [
+            f"if [ -d {shlex.quote(bin_dir)} ]; then",
+            f'    case ":$PATH:" in *:{bin_dir}:*) ;; *) export PATH={shlex.quote(bin_dir)}:"$PATH" ;; esac',
+            "fi",
+        ]
+    )
     return "\n".join(lines) + "\n"
 
 
@@ -522,6 +530,18 @@ def do_up(profile: dict) -> dict:
         ctrl = control_socket(slug)
         if not control_alive(profile, slug):
             ctrl.unlink(missing_ok=True)
+            # Clear stale Unix sockets from a prior unclean disconnect because
+            # StreamLocalBindUnlink is enforced by the remote sshd_config.
+            stale_socks = [f["remote"] for f in active_fwds if f.get("type") == "unix"]
+            if stale_socks:
+                rm_cmd = "rm -f -- " + " ".join(shlex.quote(p) for p in stale_socks)
+                subprocess.run(
+                    ["ssh", "-o", "BatchMode=yes", *opts, ssh_target, rm_cmd],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+            ssh_log_file = local_state_dir(slug) / "ssh.log"
             ssh_cmd = [
                 "ssh",
                 "-N",
@@ -542,9 +562,18 @@ def do_up(profile: dict) -> dict:
                 *fwd_args,
                 ssh_target,
             ]
-            res = subprocess.run(ssh_cmd, capture_output=True, text=True, check=False)
+            with ssh_log_file.open("wb") as log_fh:
+                res = subprocess.run(
+                    ssh_cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_fh,
+                    stderr=log_fh,
+                    start_new_session=True,
+                    check=False,
+                )
             if res.returncode != 0:
-                raise BridgeError(f"SSH tunnel failed: {(res.stderr or res.stdout).strip()}")
+                err_txt = ssh_log_file.read_text(encoding="utf-8", errors="replace").strip()
+                raise BridgeError(f"SSH tunnel failed: {err_txt}")
 
         placeholders = build_placeholders(profile, slug, remote_uid, remote_runtime_dir, proxy_info)
         staged = stage_remote_files(profile, slug, remote_runtime_dir, placeholders, ca_bytes)
@@ -619,24 +648,25 @@ def do_down(profile: dict) -> dict:
     remote_cleaned = False
     ssh_closed = False
     remote_dir = str(state.get("remote_runtime_dir") or "")
-    if control_alive(profile, slug):
-        if remote_dir and Path(remote_dir).name.startswith(REMOTE_PREFIX):
-            res = subprocess.run(
-                [
-                    "ssh",
-                    "-o",
-                    "BatchMode=yes",
-                    *opts,
-                    "-S",
-                    str(ctrl),
-                    ssh_target,
-                    f"rm -rf -- {shlex.quote(remote_dir)}",
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
-            remote_cleaned = res.returncode == 0
+    alive = control_alive(profile, slug)
+    if remote_dir and Path(remote_dir).name.startswith(REMOTE_PREFIX):
+        ctrl_args = ["-S", str(ctrl)] if alive else []
+        res = subprocess.run(
+            [
+                "ssh",
+                "-o",
+                "BatchMode=yes",
+                *opts,
+                *ctrl_args,
+                ssh_target,
+                f"rm -rf -- {shlex.quote(remote_dir)}",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        remote_cleaned = res.returncode == 0
+    if alive:
         res_exit = subprocess.run(
             ["ssh", "-S", str(ctrl), "-O", "exit", ssh_target],
             stdout=subprocess.DEVNULL,
@@ -823,14 +853,14 @@ def main() -> int:
     p_ex.add_argument("profile")
     p_ex.add_argument("--config", help="explicit path to profile TOML")
     p_ex.add_argument("--cwd", help="override remote working directory")
-    p_ex.add_argument("command", nargs=argparse.REMAINDER)
+    p_ex.add_argument("command", nargs="*")
     p_ex.set_defaults(run=cmd_exec)
 
     p_at = sub.add_parser("attach", help="attach interactively to the remote session")
     p_at.add_argument("profile")
     p_at.add_argument("--config", help="explicit path to profile TOML")
     p_at.add_argument("--cwd", help="override remote working directory")
-    p_at.add_argument("command", nargs=argparse.REMAINDER)
+    p_at.add_argument("command", nargs="*")
     p_at.set_defaults(run=cmd_attach)
 
     p_dn = sub.add_parser("down", help="tear down remote runtime dir, SSH tunnel, and local proxy")
