@@ -869,8 +869,26 @@ def until(panes, seconds, *arguments):
     return panes
 
 
-# A managed desktop checks capacity before sending even the first key.
+# A managed desktop checks capacity before sending even the first key. A
+# replacement adds no session: waiting for memory does not hold it, and the
+# launcher finds one slot for its start.
 tool.DESKTOP_LIMITS.touch()
+same(tool.room()[0], False, "one more session does not fit")
+panes = everyone()
+code, text = run(panes, "refresh", "a:1")
+same((code, panes.opened()), (0, ["a:1"]), "a replacement is reopened while a new session would wait")
+same(tool.allow_status().remaining, 1, "and its start finds one slot at the launcher")
+tool.clear_allow()
+tool.grant_allow(3, pace=0.0)
+panes = everyone()
+code, text = run(panes, "refresh", "a:1")
+same((code, panes.opened()), (0, ["a:1"]), "a replacement is reopened under an active pass")
+same(tool.allow_status().remaining, 3, "and a pass of the owner is not replaced")
+tool.clear_allow()
+code, text = run(everyone(), "refresh", "a:1", "--dry-run")
+same((code, " now\n" in text), (0, True), "a preview says that the replacement goes ahead")
+# A window holds 2 G. With 1.9 G free, closing it leaves less than the 4 G of the desktop.
+memory(9.0, 1.9)
 panes = everyone()
 code, text = run(panes, "refresh", "a:1")
 same((code, panes.opened(), panes.presses), (1, [], {}), "a held replacement leaves its original open")
@@ -890,16 +908,18 @@ reopen = tool.reopen
 
 
 def pressure_before_quit(window):
-    memory(9.0, 12)
+    memory(9.0, 1.9)
     return reopen(window)
 
 
 panes = long_turns()
 with patch.object(tool, "reopen", pressure_before_quit):
     code, text = run(panes, "refresh", "c:1", "--between-steps")
-same((code, panes.presses, panes.opened()), (1, {}, []), "last check catches pressure after a turn stops")
+same((code, panes.presses, panes.opened()), (1, {}, []), "last check catches a full machine after a turn stops")
 same(panes.onward, ["c:1"], "a turn paused by the refresh continues in its original window")
+same(tool.allow_status(), None, "a held replacement leaves no slot behind")
 tool.DESKTOP_LIMITS.unlink()
+memory(9.0, 12)
 
 
 panes = until(long_turns(), 900, "refresh", "--all", "--between-steps")

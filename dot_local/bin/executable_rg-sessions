@@ -23,7 +23,8 @@ A window reads its settings when it starts. A reopened one redraws less often,
 starts fewer helper processes and begins with a small heap. Only a window at
 rest is closed: no turn, no helper and no command of its own is running, and
 nothing is typed. With --all the window you are in stays open while you are at
-the keyboard. On a managed desktop a held start leaves the window open.
+the keyboard. A reopened window adds no session, so on a managed desktop it is
+held only when closing it would still leave less than the desktop reserve.
 The command asks once in the terminal before it begins.
 
 With the cache on, a window opened from then on keeps in memory what it has
@@ -1243,20 +1244,49 @@ def close(window: Window) -> str:
     return "left open: it did not react to the quit key"
 
 
-def refresh_hold() -> str:
-    """A managed shell may hold a replacement even when the current window is idle."""
-    if not DESKTOP_LIMITS.is_file():
+def replacement_room(window: Window) -> tuple[bool, str]:
+    """May this window be closed and opened again while one more session does not fit?
+
+    A replacement adds no session. Closing gives the memory of the window back
+    before its successor asks for any, so the waiting shares and the room of
+    the group do not count against it. What stays is the desktop reserve.
+    """
+    held = int(group_file(window, "memory.current") or 0)
+    free = free_memory() + held
+    figures = f"{size(free)} available once it is closed, {size(FREE_MIN)} kept for the desktop"
+    return free >= FREE_MIN, figures
+
+
+def refresh_hold(window: Window) -> str:
+    """Why a managed desktop keeps this window as it is, or nothing."""
+    if not DESKTOP_LIMITS.is_file() or room()[0]:
         return ""
-    fits, reason = room()
+    try:
+        fits, reason = replacement_room(window)
+    except (OSError, ValueError):
+        fits, reason = False, "cannot read the current memory limits"
     return "" if fits else f"no room to reopen ({reason})"
+
+
+def replacement_pass() -> None:
+    """Let the launcher start the successor of a window that was just closed.
+
+    The launcher asks for room as for a new session and would hold the start
+    in a closed window. The owner agreed to this reopening in the terminal, so
+    it gets one slot. A pass that is already active is left as it is, and the
+    start takes a slot of that one.
+    """
+    if DESKTOP_LIMITS.is_file() and not room()[0] and allow_status() is None:
+        grant_allow(1, 0.0)
 
 
 def reopen(window: Window) -> tuple[bool, str]:
     """Close one window and open the conversation again in the same place."""
     # Capacity can change while a turn stops. Check again before quitting.
-    why = refresh_hold() or close(window)
+    why = refresh_hold(window) or close(window)
     if why:
         return False, why
+    replacement_pass()
 
     def shell_is_back() -> bool:
         info = api("pane", "process-info", "--pane", window.pane)["process_info"]
@@ -1347,7 +1377,7 @@ def verdict(window: Window, args: argparse.Namespace) -> str:
         return "you are in this window"
     if window.state == "working" and window.onward and time.monotonic() - window.stopped < 180:
         return "its turn was told to stop"
-    return busy(window, args.between_steps) or refresh_hold()
+    return busy(window, args.between_steps) or refresh_hold(window)
 
 
 def cmd_refresh(args: argparse.Namespace) -> int:
