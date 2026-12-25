@@ -52,6 +52,9 @@ run() {
     [ -z "${RG_SELFTEST_ONLY:-}" ] || one_of "$RG_SELFTEST_ONLY" "$@" || return 0
     ! one_of "${RG_SELFTEST_EXCEPT:-}" "$@" || return 0
     ran=$((ran + 1))
+    if [[ ${2:-} =~ /executable_([^/]+)-selftest$ ]]; then
+        met+="${BASH_REMATCH[1]} "
+    fi
     printf '==> %s\n' "$*"
     "$@" || red "$?" "$@"
 }
@@ -442,6 +445,21 @@ for selftest in rg-dns-failover-selftest rg-host-firewall-selftest rg-jobs-selft
     if [ -r "$REPO/dot_local/bin/executable_$selftest" ] && command -v python3 >/dev/null 2>&1; then
         run python3 "$REPO/dot_local/bin/executable_$selftest"
     fi
+done
+# A test that has not run by now and that no other test names, this file included, runs here, so a
+# new one cannot be left out. The exception says itself why only a person may start it.
+selftests=("$REPO"/dot_local/bin/executable_*-selftest)
+for path in "${selftests[@]}"; do
+    selftest=${path##*/executable_}
+    [[ $met != *" ${selftest%-selftest} "* && $selftest != rg-dotfiles-selftest ]] || continue
+    named=$(grep -lE "(^|[^a-z0-9-])(executable_)?$selftest([^a-z0-9.-]|\$)" "${selftests[@]}" \
+        | grep -vxF "$path" || true)
+    [ -z "$named" ] || continue
+    ! grep -q '^# By hand only: ' "$path" || continue
+    case $(head -n 1 "$path") in
+        *python*) run python3 "$path" "$REPO" ;;
+        *) run_sh "$path" "$REPO" ;;
+    esac
 done
 
 (
