@@ -869,8 +869,8 @@ def add_run_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--mem", help="memory in MiB or with M/G suffix (default 2G terminal, 1G command)")
     parser.add_argument("-t", "--time", help="minutes or HH:MM:SS (default 120 terminal, 15 command)")
     parser.add_argument("--peak", action="store_true", help="measure the job with rg-job-peak")
-    parser.add_argument("--wait", type=int, default=0, metavar="SECONDS",
-                        help="wait up to this long for shared memory before submitting")
+    parser.add_argument("--wait", type=int, metavar="SECONDS",
+                        help="bound Slurm's wait for resources (default: stay queued)")
     parser.add_argument("--dry-run", action="store_true", help="print a plan without connecting")
     parser.set_defaults(run=cmd_run, command=[])
 
@@ -937,7 +937,7 @@ def checked_name(name: str) -> str:
     return name
 
 
-def job_options(args: argparse.Namespace, interactive: bool) -> tuple[list[str], int]:
+def job_options(args: argparse.Namespace, interactive: bool) -> list[str]:
     cpus = args.cpus if args.cpus is not None else 1
     if not 1 <= cpus <= 32:
         raise BridgeError("request 1 to 32 CPUs")
@@ -947,13 +947,18 @@ def job_options(args: argparse.Namespace, interactive: bool) -> tuple[list[str],
         raise BridgeError("use a positive memory request such as 512M or 2G")
     mib = int(match[1]) * (1024 if match[2] == "G" else 1)
     if mib > 26 * 1024:
-        raise BridgeError("memory request exceeds the shared 26 GiB budget")
+        raise BridgeError("memory request exceeds the 26 GiB per-job limit")
     limit = args.time if args.time is not None else ("120" if interactive else "15")
     if not re.fullmatch(r"[0-9]{1,5}(?::[0-5][0-9]:[0-5][0-9])?", limit) or not limit.strip("0:"):
         raise BridgeError("use a positive time in minutes or HH:MM:SS")
     kind = "remote-shell" if interactive else "remote-run"
     name = checked_name(args.job_name if args.job_name is not None else kind)
-    return ["srun", "-J", name, "-n", "1", "-c", str(cpus), f"--mem={mib}M", "-t", limit], mib
+    job = ["srun", "-J", name, "-n", "1", "-c", str(cpus), f"--mem={mib}M", "-t", limit]
+    if args.wait is not None:
+        job.append(f"--immediate={args.wait}")
+    if interactive:
+        job.append("--pty")
+    return job
 
 
 def probe(argv: list[str]) -> str:
@@ -999,9 +1004,9 @@ def local_head() -> str:
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
-def workspace_probe(ssh: list[str], directory: str, env_file: str, read_head: bool) -> tuple[str, str, int, str]:
-    # Read the build host's allocation counters. It can advertise more memory
-    # to the controller than the budget shared by the jobs on the machine.
+def workspace_probe(ssh: list[str], directory: str, env_file: str, read_head: bool) -> tuple[str, str, int, int, str]:
+    # These counters describe the node at inspection time. The controller
+    # decides when it can grant the requested memory and CPUs.
     revision = f'$(git -C {directory} rev-parse --verify HEAD 2>/dev/null || :)' if read_head else ""
     script = (
         'set -eu; host=$(hostname); '
@@ -1017,9 +1022,10 @@ def workspace_probe(ssh: list[str], directory: str, env_file: str, read_head: bo
     if len(fields) not in (3, 4) or not fields[1].isdigit() or not SLUG_RE.fullmatch(fields[0]):
         raise BridgeError("unexpected host information")
     allocated = re.search(r"\bAllocMem=([0-9]+)\b", fields[2])
-    if not allocated:
-        raise BridgeError("cannot read Slurm allocated memory")
-    return fields[0], fields[1], int(allocated[1]), fields[3] if len(fields) == 4 else ""
+    total = re.search(r"\bRealMemory=([0-9]+)\b", fields[2])
+    if not allocated or not total:
+        raise BridgeError("cannot read Slurm memory counters")
+    return fields[0], fields[1], int(allocated[1]), int(total[1]), fields[3] if len(fields) == 4 else ""
 
 
 def submission(job: list[str], directory: str, env_file: str, args: argparse.Namespace, head: str) -> str:
@@ -1035,7 +1041,7 @@ def submission(job: list[str], directory: str, env_file: str, args: argparse.Nam
     setup.append("exec " + ("rg-job-peak " if args.peak else "") + program)
     # The login shell submits only. Source the optional bridge and execute the
     # command inside the allocation, including when the terminal starts a shell.
-    return 'export PATH="$HOME/.local/bin:$PATH"; exec ' + shlex.join(
+    return 'export PATH="$HOME/.local/bin:$PATH" SLURM_EXIT_IMMEDIATE=75; exec ' + shlex.join(
         [*job, "--", "/bin/sh", "-c", "; ".join(setup), "remote", *args.command]
     )
 
@@ -1082,8 +1088,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     if admin and (args.cwd or args.bridge or args.require_head or args.peak or args.job_name or args.wait
                   or args.cpus is not None or args.mem or args.time):
         raise BridgeError("an existing terminal keeps its directory, bridge and allocation")
-    if args.wait < 0 or args.wait > 86400 or (args.check and args.wait):
-        raise BridgeError("use --wait with a launch and a limit of 0 to 86400 seconds")
+    if args.wait is not None and (not 1 <= args.wait <= 86400 or args.check):
+        raise BridgeError("use --wait with a launch and a limit of 1 to 86400 seconds")
     if args.ssh and args.name is not None:
         raise BridgeError("SSH terminals cannot be named or resumed")
     if args.command and (not args.command[0] or args.command[0].startswith("-")):
@@ -1100,9 +1106,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         name = checked_name(args.name if args.name is not None else "shell-" + secrets.token_hex(4))
     prefix = f"rg-{args.profile}-"
     cwd = workspace_dir(args, workspace) if not admin else "~"
-    job, mib = job_options(args, interactive)
-    if interactive:
-        job.append("--pty")
+    job = job_options(args, interactive)
     if args.dry_run:
         print(json.dumps({
             "host": profile["remote"]["ssh_target"], "cwd": None if admin else cwd,
@@ -1117,20 +1121,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         # Reconnect through the terminal transport even when SSH is offline.
         host = workspace.get("hostname") or workspace.get("target") or probe([*ssh, "hostname"])
     else:
-        deadline = time.monotonic() + args.wait
-        while True:
-            host, uid, allocated, remote = workspace_probe(ssh, directory, env_file, args.check or args.require_head)
-            if workspace.get("hostname", host) != host:
-                raise BridgeError("SSH host does not match the profile")
-            if args.check or allocated + mib <= 26 * 1024:
-                break
-            left = deadline - time.monotonic()
-            if left <= 0:
-                print(f"shared memory budget busy ({allocated} + {mib} MiB exceeds {26 * 1024}); no job submitted",
-                      file=sys.stderr)
-                return 75
-            print(f"waiting for memory ({allocated} MiB allocated, {mib} MiB requested)", file=sys.stderr)
-            time.sleep(min(15, left))
+        host, uid, allocated, total, remote = workspace_probe(ssh, directory, env_file, args.check or args.require_head)
+        if workspace.get("hostname", host) != host:
+            raise BridgeError("SSH host does not match the profile")
     target = workspace.get("target", host)
     if not isinstance(target, str) or not SLUG_RE.fullmatch(target) or target.startswith("-"):
         raise BridgeError("invalid terminal target")
@@ -1152,7 +1145,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     head = local_head() if args.check or args.require_head else ""
     if args.check:
         print(f"host {host}   directory {cwd}   terminal target {target} ({len(live)} live)")
-        print(f"Slurm allocated {allocated} MiB   shared budget {26 * 1024} MiB")
+        print(f"Slurm allocated {allocated} of {total} MiB")
         print(f"local HEAD {head or '-'}   remote HEAD {remote or '-'}")
         print("bridge active" if args.bridge else "bridge off")
     if args.require_head and (not head or head != remote):

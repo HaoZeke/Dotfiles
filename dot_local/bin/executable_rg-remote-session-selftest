@@ -434,7 +434,7 @@ def executable(path, script):
 
 executable(remote_bin / "hostname", '#!/bin/sh\necho "$FAKE_HOST"\n')
 executable(remote_bin / "id", '#!/bin/sh\necho 1042\n')
-executable(remote_bin / "scontrol", '#!/bin/sh\necho "NodeName=compute AllocMem=$FAKE_ALLOC"\n')
+executable(remote_bin / "scontrol", '#!/bin/sh\necho "NodeName=compute RealMemory=43008 AllocMem=$FAKE_ALLOC"\n')
 executable(remote_bin / "git", '#!/bin/sh\necho "$FAKE_HEAD"\n')
 executable(fake_bin / "git", '#!/bin/sh\necho aabbcc\n')
 executable(remote_bin / "rtrash", '#!/bin/sh\nmv -- "$4" "$HOME/empty-entry"\n')
@@ -442,6 +442,10 @@ executable(remote_bin / "srun", f"""#!/usr/bin/env python3
 import os, sys, json
 from pathlib import Path
 args = sys.argv[1:]
+if os.getenv("WAIT_EXPIRED"):
+    assert "--immediate=" + os.environ["WAIT_EXPIRED"] in args
+    print("waiting for memory timed out", file=sys.stderr)
+    sys.exit(int(os.environ["SLURM_EXIT_IMMEDIATE"]))
 with Path({str(jobs_log)!r}).open("a") as log:
     print(json.dumps(args), file=log)
 assert not os.environ.get("RG_REMOTE_SESSION_DIR")
@@ -501,7 +505,8 @@ eq((plan["cwd"], plan["transport"], plan["bridge"]), ("~/" + rel, "ssh", False),
 ok("sensitive-argument" not in r.stdout and not rows(calls_log), "dry run neither discloses argv nor connects")
 r = workspace("--check", "--require-head")
 eq(r.returncode, 0, f"checks matching HEAD: {r.stderr}")
-ok("compute" in r.stdout and "aabbcc" in r.stdout and not rows(jobs_log), "probe has no jobs")
+ok("compute" in r.stdout and "aabbcc" in r.stdout and "1024 of 43008 MiB" in r.stdout
+   and not rows(jobs_log), "probe reads live node capacity without a job")
 before_reconnect = rows(calls_log)
 r = workspace("--list")
 eq((r.returncode, r.stdout), (0, "existing\n"), f"list live names: {r.stderr}")
@@ -515,7 +520,7 @@ for opts in [
     ["--name", "../outside"], ["--mem", "0"], ["--mem", "42G"], ["-c", "33"],
     ["-t", "0"], ["-t", "1:99:20"], ["-J", "-bad"], ["--cwd", "/wrong/dir", "--", "true"],
     ["--bridge", "--", "true"], ["--ssh", "--name", "editor"], ["..", "--", "true"],
-    ["--wait", "-1"], ["--"], ["--", "-i"], ["--wait", "5", "--resume", "existing"],
+    ["--wait", "-1"], ["--wait", "0"], ["--"], ["--", "-i"], ["--wait", "5", "--resume", "existing"],
 ]:
     r = workspace(*opts)
     ok(r.returncode != 0 and "Traceback" not in r.stderr, f"refuse {opts}: {r.stderr}")
@@ -523,14 +528,17 @@ r = workspace("--", "true", FAKE_HOST="unexpected")
 ok(r.returncode and "host" in r.stderr, "destination mismatch refused")
 r = workspace("--require-head", "--", "true", FAKE_HEAD="different")
 ok(r.returncode and "Git commits" in r.stderr, "reject a different checkout")
-r = workspace("--", "true", FAKE_ALLOC="26400")
+r = workspace("--wait", "1", "--", "true", FAKE_ALLOC="43008", WAIT_EXPIRED="1")
 eq(r.returncode, 75, "pressure returns a temporary failure")
-r = workspace("--wait", "1", "--", "true", FAKE_ALLOC="26400")
+r = workspace("--wait", "60", "--", "true", FAKE_ALLOC="43008", WAIT_EXPIRED="60")
 ok(r.returncode == 75 and "waiting for memory" in r.stderr, "bounded wait expires with no job")
 r = workspace("-n", "unreachable", "--", "true", FAIL_ATTACH="yes")
 eq(r.returncode, 23, f"report transport failure: {r.stderr}")
 ok(not list(fake_remote_run.glob("rg-remote-*")), "refused attach cleans up the entry")
 ok(not rows(jobs_log), "no submission during failure paths")
+r = workspace("--", "true", FAKE_ALLOC="43008")
+eq(r.returncode, 0, f"controller may grant the job after a full allocation snapshot: {r.stderr}")
+ok(not any(arg.startswith("--immediate") for arg in rows(jobs_log)[-1]), "default waits in Slurm")
 
 values = ["", "-n", "--", "line 1\nline 2", "$(false); 'quoted'", "name with spaces", "{cwd}"]
 payload = 'import json,sys,os; print(json.dumps([os.getcwd(),os.getenv("SLURM_JOB_ID"),sys.argv[1:]]))'
