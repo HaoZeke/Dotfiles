@@ -262,6 +262,33 @@ async function h2OverConnect(proxyPort, authority, servername, caPem, reqPath, h
   }
 }
 
+async function upgradeProbe(socketPath, ca, marker) {
+  const { sock, status } = await connectTunnel(socketPath, 'api.inject.test:443');
+  ok(status.includes('200'), 'WebSocket CONNECT accepted');
+  const stream = tls.connect({ socket: sock, ca, servername: 'api.inject.test', ALPNProtocols: ['http/1.1'] });
+  const request = [
+    'GET /stream HTTP/1.1', 'Host: other.test', 'Connection: Upgrade', 'Upgrade: websocket',
+    'Sec-WebSocket-Version: 13', 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+    'Authorization: Bearer ' + marker, '', '',
+  ];
+  // A masked text frame follows the request in the same write.
+  stream.write(Buffer.concat([Buffer.from(request.join('\r\n')), Buffer.from([129, 130, 1, 2, 3, 4, 105, 107])]));
+  return new Promise((resolve, reject) => {
+    let data = Buffer.alloc(0);
+    stream.setTimeout(5000, () => stream.destroy(new Error('upgrade timed out')));
+    stream.once('error', reject);
+    stream.on('data', chunk => {
+      data = Buffer.concat([data, chunk]);
+      const end = data.indexOf('\r\n\r\n');
+      if (end < 0) return;
+      const headers = data.subarray(0, end).toString();
+      if (headers.includes(' 101 ') && data.length < end + 8) return;
+      stream.destroy();
+      resolve({ headers, frame: data.subarray(end + 4) });
+    });
+  });
+}
+
 async function main() {
   const stateDir = path.join(tmpDir, 'state');
 
@@ -653,6 +680,38 @@ async function main() {
       down.sock.destroy();
       ok(down.status.includes(' 502 '), 'stopped route is an error');
       eq(seenSocks.length, count, 'no retry to another route');
+      const ws = https.createServer({ key: apiCert.key, cert: apiCert.cert });
+      let upgraded = 0;
+      let authorized = false;
+      ws.on('upgrade', (req, socket, head) => {
+        upgraded++;
+        authorized = req.headers.authorization === 'Bearer ' + SECRET_A2
+          && req.headers.host === 'api.inject.test' && req.url === '/stream';
+        let request = head;
+        const answer = () => {
+          if (request.length < 8) return;
+          const response = Buffer.from('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n'
+            + 'Connection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n');
+          socket.end(Buffer.concat([response, Buffer.from([129, 2, request[6] ^ request[2], request[7] ^ request[3]])]));
+        };
+        socket.on('data', chunk => {
+          request = Buffer.concat([request, chunk]);
+          answer();
+        });
+        answer();
+      });
+      await new Promise(r => ws.listen(0, '127.0.0.1', r));
+      try {
+        hostMap.set('api.inject.test:443', ws.address().port);
+        const denied = await upgradeProbe(socketPath, proxyCaPem, 'wrong');
+        ok(denied.headers.includes(' 403 ') && upgraded === 0, 'unapproved upgrade stopped locally');
+        const accepted = await upgradeProbe(socketPath, proxyCaPem, SENTINEL);
+        ok(accepted.headers.includes(' 101 ') && authorized, 'upgrade uses the approved host and credential');
+        ok(accepted.frame.equals(Buffer.from([129, 2, 104, 105])), 'first WebSocket frames survive both ways');
+        eq(upgraded, 1, 'one authorized upstream upgrade');
+      } finally {
+        ws.close();
+      }
     } finally {
       if (other.srv.listening) other.srv.close();
       if (scoped.exitCode === null) {

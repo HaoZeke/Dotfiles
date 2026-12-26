@@ -173,6 +173,11 @@ def sandbox(settings, mount, command):
     if app:
         # Bind the selected installation and policy files. The empty home
         # contains no remote login state, keys, user bus or other project.
+        roots = Path("/etc/ssl/certs/ca-certificates.crt").read_bytes()
+        public_ca = (BASE / "net/ca.pem").read_bytes()
+        (BASE / "net/roots.pem").write_bytes(roots + b"\n" + public_ca)
+        env["SSL_CERT_FILE"] = str(NETWORK / "roots.pem")
+        env["CURL_CA_BUNDLE"] = env["SSL_CERT_FILE"]
         for name in app["bind"]:
             path = expand(name)
             args += ["--ro-bind", path, path]
