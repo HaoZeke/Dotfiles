@@ -11,8 +11,10 @@ Slurm without accounting forgets a job when it ends, so the record is taken from
 the control groups of the running jobs every three seconds. "held" is what the
 programs had in memory without the file cache, which gives way when memory is
 short. Nix builds in its daemon, outside the job that calls it: what the daemon
-holds and computes for a job counts as the job's own. Long numbers in a name are
-left out, so that `pages-1234567` and `pages-1234568` count as one kind of job.
+holds and computes for a job counts as the job's own. "need" is the smallest number
+of processors with which the run would have taken at most a tenth longer. Long
+numbers in a name are left out, so that `pages-1234567` and `pages-1234568` count as
+one kind of job.
 """
 
 import os
@@ -41,7 +43,8 @@ CPU_MIB = 1024  # DefMemPerCPU, what a job gets that does not ask
 GENERIC = {"bash", "sh", "env", "cargo", "python", "python3", "uv", "make", "ninja", "cmake", "wrap", "timeout",
            "time", "nice", "podman", "node", "npm", "just", "pixi", "rg-job-peak"}  # fmt: skip
 
-FIELDS = ("kind", "name", "id", "end", "wall", "cpus", "cpu", "asked", "held", "peak", "kills")
+FIELDS = ("kind", "name", "id", "end", "wall", "cpus", "cpu", "asked", "held", "peak", "kills", "need", "late")
+OLDER = 2  # rows without the last two fields are read as well
 LONG_NAME = {"J": "job-name", "c": "cpus-per-task", "n": "ntasks", "W": "wait"}
 WITH_VALUE = set("ABCDFGJLMNSTabcdeimnopqrtwx")
 LONG_FLAGS = {
@@ -69,6 +72,14 @@ def table(path):
         return {k: int(v) for k, v in (line.split() for line in path.read_text().splitlines())}
     except (OSError, ValueError):
         return {}
+
+
+def waited(group):
+    """Microseconds in which a program of a control group was ready to run and had to wait for a processor."""
+    try:
+        return int((group / "cpu.pressure").read_text().split("total=")[1].split()[0])
+    except (OSError, ValueError, IndexError):
+        return 0
 
 
 def in_memory(group):
@@ -134,6 +145,9 @@ class Job:
         self.group, self.name, self.id = group, None, "?"
         self.asked = self.now = self.held = self.peak = self.kills = self.cpu = self.own = 0
         self.outside = {}  # microseconds of processor of each nix worker
+        self.levels = {}  # seconds with so many tenths of a processor in use
+        self.late = 0  # microseconds in which a program was ready and got no processor
+        self.whole = True  # seen from its start
         self.cpus = "?"
         self.begin = self.seen = time.time()
 
@@ -176,8 +190,23 @@ class Job:
         self.own = table(self.group / "cpu.stat").get("usage_usec", self.own)
         for worker, (_, cpu) in outside.items():
             self.outside[worker] = max(cpu, self.outside.get(worker, 0))
-        self.cpu = self.own + sum(self.outside.values())
-        self.seen = time.time()
+        before, self.cpu = self.cpu, self.own + sum(self.outside.values())
+        now, since = time.time(), self.seen if self.levels else self.begin
+        if not self.levels and now - since > 3 * EVERY + 5:
+            self.whole = False
+        level = round((self.cpu - before) / max(now - since, 0.001) / 100_000)
+        self.levels[level] = self.levels.get(level, 0) + now - since
+        self.late = waited(self.group) or self.late
+        self.seen = now
+
+    def need(self):
+        """The fewest processors with which the run would have taken at most a tenth longer; 0 when unknown."""
+        few, spare = 0, sum(self.levels.values()) / 10
+        while self.whole:
+            few += 1
+            if sum(t * (level / 10 / few - 1) for level, t in self.levels.items() if level > 10 * few) <= spare:
+                break
+        return few
 
     def row(self):
         wall = max(0, self.seen - self.begin)
@@ -186,6 +215,7 @@ class Job:
             for v in (
                 kind_of(self.name), self.name.replace("\t", " "), self.id, int(self.seen), int(wall), self.cpus,
                 self.cpu // 1_000_000, self.asked // MIB, self.held // MIB, self.peak // MIB, self.kills,
+                self.need(), int(self.late / 10_000 / max(wall, 1)),
             )
         )  # fmt: skip
 
@@ -236,11 +266,13 @@ def rows(kind=None):
         if start and not line.startswith(start):
             continue
         values = line.split("\t")
+        if len(values) == len(FIELDS) - OLDER:
+            values += ["0"] * OLDER
         if len(values) != len(FIELDS):
             continue
         run = dict(zip(FIELDS, values, strict=True))
         try:
-            for key in ("end", "wall", "cpu", "asked", "held", "peak", "kills"):
+            for key in ("end", "wall", "cpu", "asked", "held", "peak", "kills", "need", "late"):
                 run[key] = int(run[key])
         except ValueError:
             continue
@@ -419,11 +451,13 @@ def show_one(name):
     if not runs:
         print(f"no runs of {kind_of(name)} in the record")
         return 1
-    print(f"{'ENDED':16} {'JOB':>8} {'WALL s':>7} {'CPUS':>5} {'BUSY':>5} {'ASKED':>7} {'HELD':>7} {'WITH CACHE':>10}")
+    print(f"{'ENDED':16} {'JOB':>8} {'WALL s':>7} {'CPUS':>5} {'BUSY':>5} {'NEED':>5} {'LATE %':>6}", end="")
+    print(f" {'ASKED':>7} {'HELD':>7} {'WITH CACHE':>10}")
     for r in runs[-RUNS:]:
         busy = r["cpu"] / max(1, r["wall"])
         ended = time.strftime("%Y-%m-%d %H:%M", time.localtime(r["end"]))
         print(f"{ended:16} {r['id']:>8} {r['wall']:7} {r['cpus']:>5} {busy:5.1f}", end="")
+        print(f" {r['need'] or '?':>5} {r['late'] if r['need'] else '?':>6}", end="")
         print(f" {r['asked']:7} {r['held']:7} {r['peak']:10}{'  killed for memory' if r['kills'] else ''}")
     print(f"\nask for --mem={advice(runs)}M")
     return 0
