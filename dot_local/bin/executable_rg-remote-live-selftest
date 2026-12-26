@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""Exercise live workspaces inside a single scheduled allocation without a login."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+
+
+def executable(path, source):
+    path.write_text(source)
+    path.chmod(0o700)
+
+
+def prepare(root, source, sshfs, primary, secondary):
+    home = root / "home"
+    project = home / "local project with 'quotes'"
+    config = home / ".config/rg-remote-session"
+    bin_dir = root / "bin"
+    for directory in (project / ".git", project / "nested", config, bin_dir, root / "runtime"):
+        directory.mkdir(mode=0o700, parents=True)
+    (project / "live").write_text("local data")
+    (project / ".env").write_text("private")
+    (project / ".git/config").write_text("private")
+    (home / "private").write_text("private")
+    (project / "escape").symlink_to("../private")
+    (project / ".git/HEAD").write_text("ref: refs/heads/sample\n")
+    (home / "domains").write_text("secondary.test\n")
+    (home / "location").write_text("12.00\n1.00\n")
+    (home / "public.pem").write_text("-----BEGIN CERTIFICATE-----\nPUBLIC\n-----END CERTIFICATE-----\n")
+    # The driver and job share a host. Hard-linking the private Unix sockets
+    # replaces the SSH hop. The mount, sandbox and service remain real.
+    executable(bin_dir / "ssh", """#!/usr/bin/python3
+import os, sys
+from pathlib import Path
+a = sys.argv[1:]
+assert "-a" in a and "-x" in a and "-T" in a
+if "-G" in a:
+    if os.getenv("EXTRA_FORWARD"):
+        print("remoteforward unexpected")
+    sys.exit(0)
+assert a[-2] == "fixture"
+for i, flag in enumerate(a):
+    if flag == "-R":
+        dst, src = a[i+1].split(":")
+        assert dst.startswith("/run/user/") and src.startswith(os.environ["XDG_RUNTIME_DIR"])
+        os.link(src, dst)
+os.chdir(Path.home())
+os.execv("/bin/sh", ["sh", "-c", a[-1]])
+""")
+    executable(bin_dir / "rsync", """#!/usr/bin/python3
+import os, sys
+from pathlib import Path
+args = sys.argv[sys.argv.index("--") + 1:]
+assert args[-1].startswith("fixture:/run/user/")
+args[-1] = args[-1].split(":", 1)[1]
+Path(os.environ["STAGED"]).write_text(args[-1])
+os.execv("/usr/bin/rsync", ["rsync", "-a", "--", *args])
+""")
+    executable(bin_dir / "srun", """#!/bin/sh
+set -eu
+test -n "$SLURM_JOB_ID"
+printf 'start\\n' >>"$STARTS"
+while [ "$1" != "--" ]; do shift; done
+shift
+exec "$@"
+""")
+    executable(bin_dir / "terminal", """#!/bin/sh
+set -eu
+if [ "$2" = session ]; then
+    echo '{"sessions":[]}'
+    exit 0
+fi
+test "$2" = attach && test "$5" = --shell
+exec "$6"
+""")
+    executable(home / "guard", """#!/bin/sh
+set -eu
+test -z "${REFUSE:-}" || exit 1
+export HTTPS_PROXY="$TEST_UPSTREAM" TZ=UTC
+exec "$GUARD_PROGRAM" "$@"
+""")
+    executable(home / "location-env", """#!/bin/sh
+echo TZ=UTC
+echo RG_LOCATION_NAME=sample
+echo BAD_LOCAL_VALUE=private
+""")
+    marker = json.dumps({"service:one": {"key": "placeholder"}, "unrelated": {"key": "different"}})
+    (config / "sample.toml").write_text(f"""[remote]
+ssh_target = "fixture"
+[proxy]
+ca_cert = "~/public.pem"
+[[remote_files.files]]
+path = "marker"
+content = '{marker}'
+[[remote_files.files]]
+path = "extra"
+content = "private"
+""")
+    (home / "policy.json").write_text(json.dumps({
+        "upstream": primary,
+        "rules": [{
+            "hosts": ["service.test"], "header": "authorization", "prefix": "Bearer ",
+            "strict_sentinel": True, "require_sentinel": "placeholder", "inject_if_missing": False,
+            "token_source": {"type": "json", "path": str(home / "does-not-exist"), "keys": ["key"]},
+        }],
+    }))
+    (home / "policy.json").chmod(0o600)
+    (config / "workspaces.toml").write_text(f"""default = "sample"
+[profiles.sample]
+ssh_target = "fixture"
+hostname = "{socket.gethostname()}"
+terminal = "terminal"
+sshfs = "{sshfs}"
+[profiles.sample.application]
+alias = "protected"
+program = "/usr/bin/bash"
+options = ["--noprofile", "--norc", "-ec"]
+bind = []
+path = []
+writable = []
+guard = "~/guard"
+guard_executable_key = "GUARD_PROGRAM"
+guard_keys = []
+location = "~/location-env"
+location_name = "sample"
+location_file = "~/location"
+broker_config = "~/policy.json"
+domains = "~/domains"
+upstream = "{primary}"
+secondary = "{secondary}"
+pinned = ["service.test"]
+hosts = ["service.test"]
+service = "service.test"
+issuer = "service:"
+placeholder = "marker"
+placeholder_sha256 = "{hashlib.sha256(marker.encode()).hexdigest()}"
+marker_path = "~/.example/marker"
+[profiles.sample.application.environment]
+PUBLIC_FILE = "/run/rg-web/ca.pem"
+[profiles.sample.application.files]
+"/etc/geolocation" = "location"
+""")
+    # Install the two command names and the helper directory as in the live tree.
+    install = root / "install"
+    (install / "bin").mkdir(parents=True)
+    for name in ["rg-remote-session", "rg-auth-inject-proxy"]:
+        shutil.copy2(source / "bin" / ("executable_" + name), install / "bin" / name)
+    (install / "bin/rg-remote").symlink_to("rg-remote-session")
+    shutil.copytree(source / "libexec/rg-remote", install / "libexec/rg-remote")
+    return home, project, install / "bin/rg-remote"
+
+
+def check(root, source, sshfs):
+    with socket.socket() as first, socket.socket() as other:
+        for sock in (first, other):
+            sock.bind(("127.0.0.1", 0))
+            sock.listen()
+        primary, secondary = (f"socks5h://127.0.0.1:{s.getsockname()[1]}" for s in (first, other))
+        home, project, tool = prepare(root, source, sshfs, primary, secondary)
+        started = root / "starts"
+        staged = root / "staged"
+        env = {
+            **os.environ, "HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"),
+            "XDG_RUNTIME_DIR": str(root / "runtime"), "XDG_STATE_HOME": str(root / "state"),
+            "PATH": str(root / "bin") + ":" + os.environ["PATH"],
+            "STARTS": str(started), "STAGED": str(staged), "TEST_UPSTREAM": primary,
+            "TEST_PRIVATE_VALUE": "private",
+        }
+        checks = 0
+
+        def expect(value, label):
+            nonlocal checks
+            if not value:
+                raise AssertionError(label)
+            checks += 1
+
+        def run(*args, code=0, cwd=project / "nested", data=b"", **extra):
+            result = subprocess.run([tool, *args], cwd=cwd, input=data, capture_output=True,
+                                    env={**env, **extra}, timeout=60, check=False)
+            expect(result.returncode == code,
+                   f"{args}: exit {result.returncode}, expected {code}: {result.stderr!r}")
+            expect(b"Traceback" not in result.stderr, f"unexpected exception: {result.stderr!r}")
+            if staged.exists():
+                expect(not Path(staged.read_text()).exists(), "job did not release the workspace")
+            return result
+
+        details = json.loads(run("--here", "--dry-run", "--", "cat").stdout)
+        expect(details["root"] == str(project) and details["network"] == "none", "live root")
+        run("--here", "--check")
+        run("--here", "--check", "--", "protected")
+        run("--here", "--check", "--", "protected", REFUSE="1", code=1)
+        run("--here", "--", "true", EXTRA_FORWARD="1", code=1)
+        run("--here", "--", "true", cwd=home, code=1)
+        for options in [
+            ("--here", "--bridge"), ("--here", "--ssh"), ("--here", "--require-head"),
+            ("--here", "--cwd", "/"), ("--here", "--resume", "unknown"),
+            ("--read-only", "--", "true"), ("--", "protected"),
+        ]:
+            run(*options, code=1)
+        expect(not started.exists(), "checks or refusals started a job")
+
+        data = b"local\0project\xff\nno newline"
+        result = run("--here", "--", "sh", "-ec", """
+test -n "$SLURM_JOB_ID"
+test -z "${TEST_PRIVATE_VALUE:-}${SSH_AUTH_SOCK:-}${HTTP_PROXY:-}"
+test "$(pwd)" = "$1"
+test ! -s ../.env && test ! -s ../.git/config && test ! -r ../escape
+test "$(cat ../live)" = 'local data'
+test "$(wc -l </proc/net/route)" = 1
+printf '%s' "$2" > ../saved
+cat
+printf 'error-only' >&2
+exit 19
+""", "job", str(project / "nested"), "literal ' $HOME *", code=19, data=data)
+        expect(result.stdout == data and b"error-only" in result.stderr, "binary streams and stderr")
+        expect((project / "saved").read_text() == "literal ' $HOME *", "write-through")
+        (project / "live").write_text("uncommitted change")
+        result = run("--here", "--read-only", "-n", "viewer", "--", "/bin/sh", "-ec",
+                     "if touch ../forbidden; then exit 99; fi; cat ../live")
+        expect(result.stdout == b"uncommitted change", "named terminal reads local change")
+        expect(not (project / "forbidden").exists(), "read-only mode protected files")
+
+        result = run("--here", "--", "protected", """
+test -z "${BAD_LOCAL_VALUE:-}${TEST_PRIVATE_VALUE:-}"
+test "$TZ" = UTC && test "$RG_LOCATION_NAME" = sample
+test "$(wc -l </etc/geolocation)" = 2
+test -r "$PUBLIC_FILE"
+grep -q placeholder "$HOME/.example/marker"
+! grep -q unrelated "$HOME/.example/marker"
+test ! -e "$HOME/policy.json"
+test "$(wc -l </proc/net/route)" = 1
+test "$HTTPS_PROXY" = "$http_proxy"
+curl --silent --show-error --max-time 5 --noproxy '' --proxy "$HTTP_PROXY" -o /dev/null -w '%{http_code}' http://127.0.0.1/
+""")
+        expect(result.stdout == b"403", "sandbox reached the private web socket")
+        config = home / ".config/rg-remote-session/sample.toml"
+        before = config.read_text()
+        config.write_text(before.replace("placeholder", "unexpected"))
+        run("--here", "--", "protected", "true", code=1)
+        config.write_text(before)
+        other.close()
+        run("--here", "--", "protected", "true", code=1)
+        expect(len(started.read_text().splitlines()) == 3, "exactly three admitted launches")
+        expect(not list((root / "runtime").rglob("live-*")), "no remaining session records or sockets")
+        print(f"live workspace selftest OK ({checks} checks)")
+
+
+if __name__ == "__main__":
+    if not os.environ.get("SLURM_JOB_ID"):
+        sys.exit("run in a scheduled job")
+    source = Path(__file__).resolve().parents[1]
+    sshfs = Path(sys.argv[1] if len(sys.argv) == 2 else "/usr/bin/sshfs").resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="ws-", dir=f"/run/user/{os.getuid()}") as directory:
+        check(Path(directory), source, sshfs)
