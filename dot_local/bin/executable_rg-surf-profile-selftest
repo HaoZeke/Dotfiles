@@ -64,4 +64,36 @@ RG_ENGINE_LOG="$tmp/auto-bat.txt" \
 rg -q '^apply cool-daily$' "$tmp/auto-bat.txt" \
     || fail "battery with no mains supply must select cool-daily"
 
+# One service that does not start must not keep the others down, and the doctor
+# decides the exit code.
+mkdir -p "$tmp/recover"
+cat >"$tmp/recover/sudo" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${RG_SUDO_LOG:?}"
+[ "$*" != "systemctl restart unbound.service" ]
+SH
+cat >"$tmp/recover/systemctl" <<'SH'
+#!/usr/bin/env bash
+case "$*" in
+    *"show -P SubState"*) echo waiting ;;
+    "is-active --quiet ${RG_DOWN:-none}") exit 3 ;;
+esac
+SH
+printf '#!/usr/bin/env bash\necho eduVPN:activated\n' >"$tmp/recover/nmcli"
+printf '#!/usr/bin/env bash\necho Europe/Amsterdam\n' >"$tmp/recover/timedatectl"
+chmod +x "$tmp/recover"/*
+recover_with() {
+    : >"$tmp/sudo.log"
+    env "$@" PATH="$tmp/recover:$PATH" RG_SUDO_LOG="$tmp/sudo.log" RG_ENGINE_LOG="$tmp/engine.txt" \
+        RG_SURF_STATE_DIR="$tmp/state" RG_SURF_PROFILES="$PROFILES" RG_SURF_ENGINE="$tmp/engine" \
+        RG_SURF_SYSFS_ROOT="$tmp/batonly" bash "$SCRIPT" recover >"$tmp/recover.txt" 2>&1
+}
+recover_with RG_DOWN=none || fail "recover fails although the doctor finds nothing: $(cat "$tmp/recover.txt")"
+[ "$(tr '\n' ';' <"$tmp/sudo.log")" = "systemctl start NetworkManager.service;systemctl restart systemd-resolved.service;systemctl restart unbound.service;systemctl start tailscaled.service;systemctl start rg-eduvpn-ensure.service;" ] \
+    || fail "recover ran: $(cat "$tmp/sudo.log")"
+rg -q '^rg-surf-profile: restart unbound failed$' "$tmp/recover.txt" || fail "recover hides a step that failed"
+if recover_with RG_DOWN=unbound.service; then
+    fail "recover reports success while unbound is down"
+fi
+
 printf 'ok\n'

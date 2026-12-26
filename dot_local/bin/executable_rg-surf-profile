@@ -32,6 +32,7 @@ Commands:
   apply-user PROFILE Apply user-manager slice caps only.
   auto               Apply ac-workstation on AC power, or cool-daily on battery.
   doctor             Audit Dell ACPI/battery, TLP, NM, SURF eduVPN, Tailscale, DNS, and role isolation.
+  recover            Start the network over (asks for sudo), then run the doctor.
   -h, --help         Show this help.
 USAGE
 }
@@ -159,6 +160,22 @@ run_doctor() {
     [ "$bad_n" -eq 0 ]
 }
 
+# A step that fails is reported and the rest goes on: the doctor says at the end
+# what is still down.
+recover() {
+    again() {
+        sudo systemctl "$1" "$2.service" \
+            || printf 'rg-surf-profile: %s %s failed\n' "$1" "$2" >&2
+    }
+    again start NetworkManager
+    again restart systemd-resolved
+    again restart unbound
+    again start tailscaled
+    # This one turns the radio on and connects the VPN.
+    again start rg-eduvpn-ensure
+    run_doctor
+}
+
 cmd="${1:-doctor}"
 [ $# -eq 0 ] || shift
 
@@ -166,6 +183,7 @@ case "$cmd" in
     list | show | current | apply | apply-user) run_engine "$cmd" "$@" ;;
     auto) auto_profile ;;
     doctor | status) run_doctor ;;
+    recover) recover ;;
     -h | --help | help) usage ;;
     *) die "unknown command: $cmd" ;;
 esac
