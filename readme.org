@@ -48,6 +48,81 @@ host; shared role capabilities list every host in that role.
   sandboxed execution (~rg-agent-sandbox~), commit-hook enforcement shims
   (~dot_local/libexec/rg-git-shim/~), and hermetic ~*-selftest~ suites.
 
+* Run a command from the same directory on a build host
+
+=rg-remote= uses the remote checkout. From =~/src/project/lib= it opens
+=~/src/project/lib= under the remote user's home. A missing directory stops
+the launch. Local edits stay on the laptop. Run =--check= to see both Git
+commits, the directory and the scheduler's memory allocation.
+
+#+begin_src sh
+rg-remote --check
+rg-remote --require-head -J project-check -c 2 --mem 1G -t 10 -- sh -c 'make -j "$SLURM_CPUS_PER_TASK" check'
+rg-remote -n editor -- vi README
+rg-remote --list
+rg-remote --resume editor
+#+end_src
+
+With no command, =rg-remote= opens a shell and prints its name. Use =-n=
+to choose a name or =-i= to give a program a terminal. Close the local
+terminal to disconnect. The allocation's time limit still applies. Rejoin
+with =--resume NAME= from any directory. A missing or finished terminal
+returns an error. Reconnecting never submits another job.
+
+A command after =--= runs once over SSH with separate input, output and
+error streams. Its exit status passes through Slurm. Quote arguments as
+for a local command. Use =-- sh -c '...'= when the remote shell should
+interpret a pipeline. For a terminal over SSH, use =-i --ssh=. This mode
+ends with the connection. The launcher never retries a command on a
+different transport.
+
+Use =--dry-run= to see the plan offline. =--require-head= checks the commit
+before submission and again inside the allocation. Uncommitted changes can
+still differ. The default request is one CPU and either 1 GiB for 15 minutes
+for a command or 2 GiB for 120 minutes for a terminal. Use =--peak= to
+measure a first run. When the shared memory budget is full the launcher
+returns 75 before submission. =--wait 300= allows five minutes for capacity.
+Slurm may still queue the job.
+
+** Configure a destination
+
+Put the machine settings in =~/.config/rg-remote-session/workspaces.toml=.
+Choose an SSH alias and the name reported by the remote host. Set
+=terminal= to the installed client that provides =target session list= and
+=target attach --name NAME --shell PATH=. The terminal service and SSH
+must reach the same user on the same host. The client uses the hostname
+as its target unless the profile supplies =target=.
+
+#+begin_src toml
+default = "build"
+
+[profiles.build]
+ssh_target = "build"
+hostname = "builder"
+terminal = "terminal-client"
+local_root = "~/src"
+remote_root = "~/projects"
+#+end_src
+
+Both roots default to =~=. Pass =--cwd= to select a remote directory
+explicitly. A relative path starts at the remote home. =rg-remote build=
+names the profile directly. The long command is =rg-remote-session run build=.
+
+** Authentication
+
+Ordinary launches use the account already on the host. They request no
+SSH agent forwarding and open no reverse tunnels. Keep secrets out of
+arguments, paths and configuration. Programs that need a sign-in can use
+their own supported remote login.
+
+To use an existing forwarding profile, open it explicitly with
+=rg-remote-session up build=, check =rg-remote-session status build=,
+then pass =--bridge= to the launcher. This grants the remote program
+access to the configured local services while the tunnel is open.
+The program reads the profile environment inside its allocation.
+If the bridge goes away, restore it before reconnecting. Close it with
+=rg-remote-session down build= once the programs using it have exited.
+
 * Verification
 Run the full hermetic self-test, template-render, and ~shellcheck~ suite from
 any checkout:
