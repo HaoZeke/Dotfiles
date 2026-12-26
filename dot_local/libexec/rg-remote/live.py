@@ -14,6 +14,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -132,8 +133,13 @@ def connect(ssh, remote, root, tmp, readonly, policy):
         # No shared master. Tunnel termination must revoke exactly these sockets.
         tunnel = ["ssh", "-a", "-x", "-T", "-S", "none", "-o", "ControlMaster=no",
                   "-o", "ExitOnForwardFailure=yes", "-o", "BatchMode=yes",
-                  "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
-                  *forwards, "--", ssh[-1]]
+                  "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"]
+        resolved = subprocess.run([*tunnel, "-G", "--", ssh[-1]], check=True, text=True,
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=15)
+        if any(line.startswith(("localforward ", "remoteforward ", "dynamicforward ", "setenv "))
+               for line in resolved.stdout.splitlines()):
+            raise ValueError("choose an SSH alias without additional forwards or environment settings")
+        tunnel += [*forwards, "--", ssh[-1]]
         ready = " && ".join("test -S " + dest for dest, _ in pairs)
         channel = stack.enter_context(foreground(
             [*tunnel, ready + " && echo connected && exec cat >/dev/null"],
@@ -144,15 +150,14 @@ def connect(ssh, remote, root, tmp, readonly, policy):
         yield
 
 
-def stage(api, ssh, remote, tmp, settings, public):
-    api.probe([*ssh, f"umask 077; mkdir -m 700 {remote} && mkdir -m 700 {remote}/net"])
+def stage(ssh, remote, tmp, settings, public, sshfs):
     net = tmp / "net"
     net.mkdir(mode=0o700)
     for name, material in public.items():
         (net / name).write_bytes(material)
     plan = tmp / "settings.json"
     plan.write_text(json.dumps(settings))
-    sources = [LIB / "worker.py", "/usr/bin/sshfs", plan, net]
+    sources = [LIB / "worker.py", sshfs, plan, net]
     subprocess.run(["rsync", "-a", "-e", shlex.join(ssh[:-2]), "--", *sources,
                     ssh[-1] + ":" + remote + "/"], stdin=subprocess.DEVNULL, check=True, timeout=45)
 
@@ -231,8 +236,10 @@ def serve(api, args, profile, workspace, job, terminal, name, prefix, record):
                           "network": "local service" if app else "none", "terminal": name,
                           "submit": [] if attach or args.check else job}))
         return 0
-    if not all(shutil.which(p) for p in ("systemd-socket-activate", "/usr/bin/bwrap", str(SFTP),
-                                         "/usr/bin/sshfs", "rsync")):
+    sshfs = Path(workspace.get("sshfs", "/usr/bin/sshfs")).expanduser()
+    if not sshfs.is_absolute() or sshfs.name != "sshfs" or not all(
+            shutil.which(p) for p in ("systemd-socket-activate", "/usr/bin/bwrap", str(SFTP),
+                                      str(sshfs), "rsync")):
         raise ValueError("live mode needs the system file server, socket activation, bwrap, sshfs and rsync")
     ssh, _ = api.workspace_ssh(profile, False, False)
     host, uid, allocated, total, _ = runtime_checks(api, ssh, host, app)
@@ -272,9 +279,11 @@ def serve(api, args, profile, workspace, job, terminal, name, prefix, record):
         if attach:
             existing(api, ssh, remote)
         else:
-            stage(api, ssh, remote, tmp, settings, public)
+            api.probe([*ssh, f"umask 077; mkdir -m 700 {remote}"])
         started = False
         try:
+            if not attach:
+                stage(ssh, remote, tmp, settings, public, sshfs)
             with connect(ssh, remote, root, tmp, readonly, policy):
                 if attach:
                     started = True
