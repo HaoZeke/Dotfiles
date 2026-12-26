@@ -10,8 +10,9 @@ usage: rg-jobs                 the running jobs, then every kind of job on recor
 Slurm without accounting forgets a job when it ends, so the record is taken from
 the control groups of the running jobs every three seconds. "held" is what the
 programs had in memory without the file cache, which gives way when memory is
-short. Long numbers in a name are left out, so that `pages-1234567` and
-`pages-1234568` count as one kind of job.
+short. Nix builds in its daemon, outside the job that calls it: what the daemon
+holds and computes for a job counts as the job's own. Long numbers in a name are
+left out, so that `pages-1234567` and `pages-1234568` count as one kind of job.
 """
 
 import os
@@ -24,6 +25,9 @@ from pathlib import Path
 
 MIB = 1 << 20
 GROUPS = Path(os.environ.get("RG_JOBS_GROUPS", "/sys/fs/cgroup/system.slice/slurmstepd.scope"))
+NIX = Path(os.environ.get("RG_JOBS_NIX", "/sys/fs/cgroup/system.slice/nix-daemon.service"))
+PROC = Path(os.environ.get("RG_JOBS_PROC", "/proc"))
+PAGE, TICK = os.sysconf("SC_PAGE_SIZE"), 1_000_000 // os.sysconf("SC_CLK_TCK")
 STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "rg-jobs"
 RECORD = STATE / "jobs.tsv"
 # The record is cut to its newest rows, so that reading it stays cheap.
@@ -67,15 +71,69 @@ def table(path):
         return {}
 
 
+def in_memory(group):
+    """Bytes that the programs of a control group hold without the file cache; None when the group is gone."""
+    current, stat = number(group / "memory.current", -1), table(group / "memory.stat")
+    if current < 0 or not stat:
+        return None
+    return max(0, current - sum(stat.get(k, 0) for k in ("active_file", "inactive_file", "slab_reclaimable")))
+
+
 # --- the record -----------------------------------------------------------------
 
 
+def builds():
+    """What the nix daemon does for each job: {job: {worker: [bytes held, microseconds of processor]}}.
+
+    The daemon starts a worker for every client and writes the client's process
+    number behind the worker's name. The builders are children of the worker.
+    """
+    try:
+        pids = (NIX / "cgroup.procs").read_text().split()
+    except OSError:
+        return {}
+    parent, used, client = {}, {}, {}
+    for pid in pids if len(pids) > 1 else ():
+        try:
+            stat = (PROC / pid / "stat").read_text(errors="replace").rpartition(")")[2].split()
+            size = (PROC / pid / "statm").read_text().split()
+            words = (PROC / pid / "cmdline").read_bytes().split(b"\0")
+            # Resident without the pages of files, and the time of the process and of the children it has waited for.
+            used[pid] = (int(size[1]) - int(size[2])) * PAGE, sum(map(int, stat[11:15])) * TICK
+            parent[pid] = stat[1]
+        except (OSError, ValueError, IndexError):
+            continue
+        if words[0].endswith(b"nix-daemon") and words[1:] and words[1].isdigit():
+            client[pid] = words[1].decode()
+    found = {}
+    for worker, caller in client.items():
+        try:
+            job = (PROC / caller / "cgroup").read_text().partition(f"/{GROUPS.name}/")[2].partition("/")[0]
+        except OSError:
+            continue
+        if job:
+            found.setdefault(job, {})[worker] = [0, 0]
+    owner = {worker: work for workers in found.values() for worker, work in workers.items()}
+    # Forked processes share memory, which counts in each of them. The control group
+    # knows how much it is, and the processes tell how to divide it.
+    total, counted = in_memory(NIX) or 0, max(1, sum(held for held, _ in used.values()))
+    for pid, (held, cpu) in used.items():
+        above = pid
+        while above in parent and above not in client:
+            above = parent[above]
+        if above in owner:
+            owner[above][0] += held * total // counted
+            owner[above][1] += cpu
+    return found
+
+
 class Job:
-    """One running job, as its control group shows it."""
+    """One running job, as its control group and the nix daemon show it."""
 
     def __init__(self, group):
         self.group, self.name, self.id = group, None, "?"
-        self.asked = self.now = self.held = self.peak = self.kills = self.cpu = 0
+        self.asked = self.now = self.held = self.peak = self.kills = self.cpu = self.own = 0
+        self.outside = {}  # microseconds of processor of each nix worker
         self.cpus = "?"
         self.begin = self.seen = time.time()
 
@@ -102,20 +160,23 @@ class Job:
                     self.begin = min(self.begin, int(start))
                 return
 
-    def read(self):
-        current = number(self.group / "memory.current", -1)
-        stat = table(self.group / "memory.stat")
-        if current < 0 or not stat:
+    def read(self, outside):
+        """One look at the job; `outside` is its part of what builds() found."""
+        own = in_memory(self.group)
+        if own is None:
             return
         if self.name is None:
             self.identify()
-        cache = sum(stat.get(k, 0) for k in ("active_file", "inactive_file", "slab_reclaimable"))
-        self.now = max(0, current - cache)
+        beside = sum(held for held, _ in outside.values())
+        self.now = own + beside
         self.held = max(self.held, self.now)
-        self.peak = max(self.peak, number(self.group / "memory.peak"))
+        self.peak = max(self.peak, number(self.group / "memory.peak") + beside)
         self.asked = number(self.group / "memory.max") or self.asked
         self.kills = table(self.group / "memory.events").get("oom_kill", self.kills)
-        self.cpu = table(self.group / "cpu.stat").get("usage_usec", self.cpu)
+        self.own = table(self.group / "cpu.stat").get("usage_usec", self.own)
+        for worker, (_, cpu) in outside.items():
+            self.outside[worker] = max(cpu, self.outside.get(worker, 0))
+        self.cpu = self.own + sum(self.outside.values())
         self.seen = time.time()
 
     def row(self):
@@ -154,9 +215,9 @@ def watch():
     for name in (signal.SIGTERM, signal.SIGINT):
         signal.signal(name, lambda *_: stopping.append(1))
     while not stopping:
-        now = groups()
+        now, outside = groups(), builds()
         for name, path in now.items():
-            jobs.setdefault(name, Job(path)).read()
+            jobs.setdefault(name, Job(path)).read(outside.get(name, {}))
         ended = [jobs.pop(name) for name in list(jobs) if name not in now]
         rows = [job.row() for job in ended if job.name]
         if rows:
@@ -195,7 +256,10 @@ def need(run):
         return run["asked"] * 3 / 2
     # What it ran with was enough. The kernel's own peak misses nothing, but counts
     # the file cache as well, which fills whatever a job is given.
-    most = min(run["asked"], run["peak"] * 5 / 4)
+    most = run["peak"] * 5 / 4
+    # A nix build is not held to what its job asked for, and may have needed more.
+    if run["held"] <= run["asked"]:
+        most = min(most, run["asked"])
     # A look every three seconds misses short peaks: half as much again, and in
     # a short run it says too little to go by.
     return most if run["wall"] < SHORT else min(most, run["held"] * 3 / 2)
@@ -305,9 +369,9 @@ def advise(args):
 
 
 def show_running():
-    jobs = [Job(path) for path in groups().values()]
+    jobs, outside = [Job(path) for path in groups().values()], builds()
     for job in jobs:
-        job.read()
+        job.read(outside.get(job.group.name, {}))
     jobs = sorted((j for j in jobs if j.name), key=lambda j: j.held - j.asked)
     if not jobs:
         print("no job runs")

@@ -20,6 +20,9 @@ Secrets: `~/.config/borgmatic/config.yaml` via **nimvault** (passphrase via `pas
   `rg-jobs NAME` the last runs of one kind. `srun` and `sbatch` in
   `~/.local/bin` look into it, print one line when a request is far from what
   the job used before, and then run the real program.
+- A job that calls `nix` only waits: the nix daemon builds outside of it, and
+  no limit of the job holds there. The record adds what the daemon held for
+  the job, so ask for that much to keep the memory free for it.
 - In its plan the queue keeps the whole machine for each waiting job. A later
   job starts early only when it fits beside the running ones and ends before
   the next planned start: small requests and short time limits start soonest.
