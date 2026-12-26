@@ -502,17 +502,20 @@ ok("sensitive-argument" not in r.stdout and not rows(calls_log), "dry run neithe
 r = workspace("--check", "--require-head")
 eq(r.returncode, 0, f"checks matching HEAD: {r.stderr}")
 ok("compute" in r.stdout and "aabbcc" in r.stdout and not rows(jobs_log), "probe has no jobs")
+before_reconnect = rows(calls_log)
 r = workspace("--list")
 eq((r.returncode, r.stdout), (0, "existing\n"), f"list live names: {r.stderr}")
 r = workspace("--resume", "existing")
 eq((r.returncode, r.stdout), (0, "resumed\n"), f"resume joins existing session: {r.stderr}")
 ok(not rows(jobs_log), "list and resume submit nothing")
+eq(rows(calls_log), before_reconnect, "a configured terminal reconnects without SSH")
 for opts in [
     ["-n", "existing"], ["--resume", "finished"], ["--resume", "unknown"],
     ["--resume", "existing", "--", "true"], ["--resume", "existing", "--cwd", "/"],
     ["--name", "../outside"], ["--mem", "0"], ["--mem", "42G"], ["-c", "33"],
     ["-t", "0"], ["-t", "1:99:20"], ["-J", "-bad"], ["--cwd", "/wrong/dir", "--", "true"],
     ["--bridge", "--", "true"], ["--ssh", "--name", "editor"], ["..", "--", "true"],
+    ["--wait", "-1"], ["--"], ["--", "-i"], ["--wait", "5", "--resume", "existing"],
 ]:
     r = workspace(*opts)
     ok(r.returncode != 0 and "Traceback" not in r.stderr, f"refuse {opts}: {r.stderr}")
@@ -522,6 +525,8 @@ r = workspace("--require-head", "--", "true", FAKE_HEAD="different")
 ok(r.returncode and "Git commits" in r.stderr, "reject a different checkout")
 r = workspace("--", "true", FAKE_ALLOC="26400")
 eq(r.returncode, 75, "pressure returns a temporary failure")
+r = workspace("--wait", "1", "--", "true", FAKE_ALLOC="26400")
+ok(r.returncode == 75 and "waiting for memory" in r.stderr, "bounded wait expires with no job")
 r = workspace("-n", "unreachable", "--", "true", FAIL_ATTACH="yes")
 eq(r.returncode, 23, f"report transport failure: {r.stderr}")
 ok(not list(fake_remote_run.glob("rg-remote-*")), "refused attach cleans up the entry")

@@ -855,8 +855,8 @@ def add_run_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("profile", nargs="?", help="default from workspaces.toml")
     parser.add_argument("--config", help="path to the profile TOML")
     action = parser.add_mutually_exclusive_group()
-    action.add_argument("--list", action="store_true", help="list live terminals")
-    action.add_argument("--resume", metavar="NAME", help="attach to a live terminal")
+    action.add_argument("-l", "--list", action="store_true", help="list live terminals")
+    action.add_argument("-r", "--resume", metavar="NAME", help="attach to a live terminal")
     action.add_argument("--check", action="store_true", help="inspect both ends without submitting")
     parser.add_argument("-i", "--interactive", action="store_true", help="use a terminal for COMMAND")
     parser.add_argument("-n", "--name", help="name a new interactive terminal")
@@ -869,23 +869,25 @@ def add_run_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--mem", help="memory in MiB or with M/G suffix (default 2G terminal, 1G command)")
     parser.add_argument("-t", "--time", help="minutes or HH:MM:SS (default 120 terminal, 15 command)")
     parser.add_argument("--peak", action="store_true", help="measure the job with rg-job-peak")
+    parser.add_argument("--wait", type=int, default=0, metavar="SECONDS",
+                        help="wait up to this long for shared memory before submitting")
     parser.add_argument("--dry-run", action="store_true", help="print a plan without connecting")
     parser.set_defaults(run=cmd_run, command=[])
 
 
 def workspace_profile(args: argparse.Namespace) -> tuple[dict, dict]:
     # A plain launch can work without opening the separate forwarding profile.
-    defaults = config_dir() / "workspaces.toml"
+    path = config_dir() / "workspaces.toml"
     settings = {}
-    if args.config is None and defaults.is_file():
+    if args.config is None and path.is_file():
         try:
-            settings = tomllib.loads(defaults.read_text(encoding="utf-8"))
+            settings = tomllib.loads(path.read_text(encoding="utf-8"))
         except tomllib.TOMLDecodeError as err:
-            raise BridgeError(f"cannot parse {defaults}") from err
-    name = args.profile or settings.get("default")
+            raise BridgeError(f"cannot parse {path}") from err
+    name = args.profile or (Path(args.config).stem if args.config else settings.get("default"))
     if not isinstance(name, str):
         raise BridgeError("specify a profile or set default in workspaces.toml")
-    checked_name(name)
+    args.profile = checked_name(name)
     profiles = settings.get("profiles", {})
     if not isinstance(profiles, dict) or not isinstance(profiles.get(name, {}), dict):
         raise BridgeError("invalid workspace settings")
@@ -907,13 +909,17 @@ def workspace_dir(args: argparse.Namespace, workspace: dict) -> str:
     if args.cwd is not None:
         cwd = args.cwd
     else:
-        root = expand_path(workspace.get("local_root", "~")).resolve()
+        local = workspace.get("local_root", "~")
+        remote = workspace.get("remote_root", "~")
+        if not isinstance(local, str) or not local or not isinstance(remote, str) or not remote:
+            raise BridgeError("local_root and remote_root must be nonempty paths")
+        root = expand_path(local).resolve()
         try:
             rel = Path.cwd().relative_to(root)
         except ValueError:
             raise BridgeError("outside the mapped tree; specify --cwd on the remote host") from None
-        cwd = str(Path(workspace.get("remote_root", "~")) / rel)
-    if not cwd or "\n" in cwd or "\r" in cwd or cwd.startswith("~") and cwd != "~" and not cwd.startswith("~/"):
+        cwd = str(Path(remote) / rel)
+    if not cwd or "\n" in cwd or "\r" in cwd or (cwd.startswith("~") and cwd != "~" and not cwd.startswith("~/")):
         raise BridgeError("invalid remote directory")
     return cwd
 
@@ -988,18 +994,15 @@ def terminal_list(terminal: str, target: str, prefix: str) -> list[str]:
         raise BridgeError("unexpected terminal list") from err
 
 
-def remote_head(path: str) -> str:
-    return f"git -C {path} rev-parse --verify HEAD 2>/dev/null"
-
-
 def local_head() -> str:
     result = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], capture_output=True, text=True)
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
-def workspace_probe(ssh: list[str], directory: str, env_file: str) -> tuple[str, str, int, str]:
+def workspace_probe(ssh: list[str], directory: str, env_file: str, read_head: bool) -> tuple[str, str, int, str]:
     # Read the build host's allocation counters. It can advertise more memory
     # to the controller than the budget shared by the jobs on the machine.
+    revision = f'$(git -C {directory} rev-parse --verify HEAD 2>/dev/null || :)' if read_head else ""
     script = (
         'set -eu; host=$(hostname); '
         'command -v srun >/dev/null || { echo "srun unavailable" >&2; exit 1; }; '
@@ -1007,7 +1010,7 @@ def workspace_probe(ssh: list[str], directory: str, env_file: str) -> tuple[str,
         + (f'test -r {shlex.quote(env_file)} || {{ echo "bridge environment missing" >&2; exit 1; }}; ' if env_file else "")
         + 'node=$(scontrol show node "$host" -o); '
         + 'printf "%s\\t%s\\t%s\\t%s\\n" "$host" "$(id -u)" "$node" '
-        + f'"$({remote_head(directory)} || :)"'
+        + f'"{revision}"'
     )
     raw = probe([*ssh, script])
     fields = raw.split("\t")
@@ -1028,13 +1031,12 @@ def submission(job: list[str], directory: str, env_file: str, args: argparse.Nam
         )
     if env_file:
         setup.append(". " + shlex.quote(env_file))
-    command = args.command or ['"$SHELL"']
-    program = shlex.join(command) if args.command else '"$SHELL" -l'
+    program = '"$@"' if args.command else '"${SHELL:-/bin/sh}" -l'
     setup.append("exec " + ("rg-job-peak " if args.peak else "") + program)
     # The login shell submits only. Source the optional bridge and execute the
     # command inside the allocation, including when the terminal starts a shell.
     return 'export PATH="$HOME/.local/bin:$PATH"; exec ' + shlex.join(
-        [*job, "--", "/bin/sh", "-c", "; ".join(setup)]
+        [*job, "--", "/bin/sh", "-c", "; ".join(setup), "remote", *args.command]
     )
 
 def launch_terminal(ssh: list[str], terminal: str, target: str, uid: str, session: str, submit: str) -> int:
@@ -1077,13 +1079,15 @@ def cmd_run(args: argparse.Namespace) -> int:
     admin = args.list or args.resume is not None
     if (admin or args.check) and (args.command or args.name is not None or args.interactive or args.ssh):
         raise BridgeError("listing, resuming and checking do not take launch options or a command")
-    if admin and (args.cwd or args.bridge or args.require_head or args.peak or args.job_name
+    if admin and (args.cwd or args.bridge or args.require_head or args.peak or args.job_name or args.wait
                   or args.cpus is not None or args.mem or args.time):
         raise BridgeError("an existing terminal keeps its directory, bridge and allocation")
+    if args.wait < 0 or args.wait > 86400 or (args.check and args.wait):
+        raise BridgeError("use --wait with a launch and a limit of 0 to 86400 seconds")
     if args.ssh and args.name is not None:
         raise BridgeError("SSH terminals cannot be named or resumed")
-    if args.command and not args.command[0]:
-        raise BridgeError("empty program name")
+    if args.command and (not args.command[0] or args.command[0].startswith("-")):
+        raise BridgeError("expected a program after --")
     interactive = args.interactive or args.name is not None or not args.command
     persistent = interactive and not args.ssh
     terminal = workspace.get("terminal")
@@ -1094,7 +1098,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     name = checked_name(args.resume) if args.resume is not None else None
     if persistent and not admin and not args.check:
         name = checked_name(args.name if args.name is not None else "shell-" + secrets.token_hex(4))
-    prefix = f"rg-{profile['_slug']}-"
+    prefix = f"rg-{args.profile}-"
     cwd = workspace_dir(args, workspace) if not admin else "~"
     job, mib = job_options(args, interactive)
     if interactive:
@@ -1110,14 +1114,26 @@ def cmd_run(args: argparse.Namespace) -> int:
     ssh, env_file = workspace_ssh(profile, False, args.bridge)
     directory = directory_word(cwd)
     if admin:
-        host = probe([*ssh, "hostname"])
+        # Reconnect through the terminal transport even when SSH is offline.
+        host = workspace.get("hostname") or workspace.get("target") or probe([*ssh, "hostname"])
     else:
-        host, uid, allocated, remote = workspace_probe(ssh, directory, env_file)
+        deadline = time.monotonic() + args.wait
+        while True:
+            host, uid, allocated, remote = workspace_probe(ssh, directory, env_file, args.check or args.require_head)
+            if workspace.get("hostname", host) != host:
+                raise BridgeError("SSH host does not match the profile")
+            if args.check or allocated + mib <= 26 * 1024:
+                break
+            left = deadline - time.monotonic()
+            if left <= 0:
+                print(f"shared memory budget busy ({allocated} + {mib} MiB exceeds {26 * 1024}); no job submitted",
+                      file=sys.stderr)
+                return 75
+            print(f"waiting for memory ({allocated} MiB allocated, {mib} MiB requested)", file=sys.stderr)
+            time.sleep(min(15, left))
     target = workspace.get("target", host)
     if not isinstance(target, str) or not SLUG_RE.fullmatch(target) or target.startswith("-"):
         raise BridgeError("invalid terminal target")
-    if workspace.get("hostname", host) != host:
-        raise BridgeError("SSH host does not match the profile")
     if admin or args.check or persistent:
         live = terminal_list(terminal, target, prefix)
         if args.list:
@@ -1143,11 +1159,6 @@ def cmd_run(args: argparse.Namespace) -> int:
         raise BridgeError("Git commits differ or a directory is not a checkout")
     if args.check:
         return 0
-    if allocated + mib > 26 * 1024:
-        print(f"shared memory budget busy ({allocated} + {mib} MiB exceeds {26 * 1024}); no job submitted",
-              file=sys.stderr)
-        return 75
-
     submit = submission(job, directory, env_file, args, head)
     if persistent:
         print(f"terminal {name} on {host}; reconnect with --resume {name}", file=sys.stderr, flush=True)
@@ -1225,6 +1236,8 @@ def dispatch(parser: argparse.ArgumentParser) -> int:
     if split < len(argv):
         if not hasattr(args, "command"):
             parser.error("this operation does not take a command")
+        if args.run == cmd_run and split == len(argv) - 1:
+            parser.error("expected a program after --")
         args.command.extend(argv[split + 1:])
     try:
         return args.run(args)
