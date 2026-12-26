@@ -2,12 +2,16 @@
 """Exercise the mail backup with disposable directories and offline commands."""
 
 import os
+import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 SCRIPT = Path(str(Path(__file__).resolve()).removesuffix("-selftest"))
+# The program that applies this repository has the name of its directory.
+MANAGER = Path("~/.local/share/chezmoi").name
 DRIVER = """#!/bin/bash
 set -eu
 name=${0##*/}
@@ -170,16 +174,28 @@ class BackupTest(unittest.TestCase):
         self.assertEqual(self.events.read_text(), "")
 
     def personal(self):
-        # The source suite takes the rendered partner script. Installed tests use its sibling.
+        # Installed tests use its sibling. In the source tree the partner script is a
+        # template that does something only on the machine it names.
         target = Path(
             os.environ.get(
                 "RG_MAILBK_TEST_PROGRAM", SCRIPT.with_name("rg-mail-pcloud-backup")
             )
         )
-        if not target.is_file():
-            raise FileNotFoundError(
-                "Set RG_MAILBK_TEST_PROGRAM to the rendered personal backup"
-            )
+        if target.is_file():
+            return target
+        source = SCRIPT.with_name("executable_rg-mail-pcloud-backup.tmpl").read_text()
+        machine = re.search(r'\.hostname ("[^"]+")', source)
+        self.assertIsNotNone(machine)
+        render = [MANAGER, "--source", str(SCRIPT.parents[2]), "--no-tty"]
+        rendered = subprocess.run(
+            [*render, "--refresh-externals=never", "execute-template"],
+            input=source.replace(f".{MANAGER}.hostname", machine[1]),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        target = self.home / "partner"
+        target.write_text(rendered.stdout)
         return target
 
     def test_personal_metadata_error_leaves_previous_success(self):
@@ -214,4 +230,5 @@ class BackupTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    # The suite passes the repository on, which is no name of a test.
+    unittest.main(argv=sys.argv[:1])
