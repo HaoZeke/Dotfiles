@@ -19,6 +19,11 @@ STAMP="${RG_TTECH_STAMP:-$HOME/.local/state/rg-ttech-backup.last}"
 STALE_DAYS="${RG_TTECH_STALE_DAYS:-7}"
 LOCK="${RG_TTECH_LOCK:-/run/user/$(id -u)/rg-ttech-backup.lock}"
 
+if (( $# > 1 )) || { (( $# == 1 )) && [[ $1 != --verify-only ]]; }; then
+    echo 'usage: rg-ttech-backup [--verify-only]' >&2
+    exit 2
+fi
+
 alert() {
     notify-send -u critical "TurtleTech mail backup" "$1" 2>/dev/null || true
     logger -t rg-ttech-backup -- "$1"
@@ -36,18 +41,51 @@ if ! { exec 9>"$LOCK"; } 2>/dev/null; then
     alert "cannot open lock $LOCK; not backing up"
     exit 1
 fi
-flock -n 9 || { echo "another run holds the lock; skipping"; exit 0; }
+if ! flock -n 9; then
+    echo "another run holds the lock; skipping"
+    [[ $# == 0 ]] && exit 0
+    exit 1
+fi
 
-# Pre-flight PassCmd before invoking mbsync: upstream mbsync aborts with SIGABRT
-# (drv_imap.c:2033: Assertion `!ctx->pending && !ctx->in_progress' failed) when
-# PassCmd fails across a multi-account channel because gpg-agent's passphrase
-# cache expired overnight.
+verify_copy() {
+    rclone check "$REPO_LOCAL" "$REMOTE" --download --checkers 2 "$@"
+}
+
+if [[ ${1:-} == --verify-only ]]; then
+    [[ -d $REPO_LOCAL/data ]] || exit 1
+    verify_copy
+    exit $?
+fi
+
+# A single failed lookup can abort the whole multi-account pull.
+check_accounts() {
+    local line entry found=0
+    local lookup='^[[:space:]]*PassCmd[[:space:]]+"pass[[:space:]]+show[[:space:]]+([[:alnum:]_.@+/-]+)"[[:space:]]*(#.*)?$'
+    while IFS= read -r line || [[ -n $line ]]; do
+        [[ $line =~ ^[[:space:]]*PassCmd[[:space:]] ]] || continue
+        [[ $line =~ $lookup ]] || return 2
+        entry=${BASH_REMATCH[1]}
+        [[ $entry != -* ]] || return 2
+        found=1
+        timeout 8 pass show "$entry" </dev/null >/dev/null 2>&1 || return 1
+    done <"$RC" || return 2
+    (( found )) || return 2
+}
+
 MIRROR=ok
-first_passcmd="$(awk -F'"' '/^[[:space:]]*PassCmd[[:space:]]+"/ {print $2; exit}' "$RC" 2>/dev/null || true)"
-if [ -n "$first_passcmd" ] && ! timeout 8 bash -c "$first_passcmd" >/dev/null 2>&1; then
-    MIRROR=locked
-    echo "rg-ttech-backup: gpg-agent cache locked; skipping mbsync (avoiding mbsync PassCmd SIGABRT)"
-elif ! mbsync -c "$RC" ttech; then
+check_accounts
+case $? in
+    1)
+        MIRROR=locked
+        echo "rg-ttech-backup: a mail credential is unavailable; skipping mbsync"
+        ;;
+    2)
+        alert "check the mail account configuration before the next pull"
+        exit 1
+        ;;
+esac
+
+if [[ $MIRROR == ok ]] && ! mbsync -c "$RC" ttech; then
     MIRROR=failed
     alert "mbsync failed; archiving whatever is already mirrored"
 fi
@@ -78,11 +116,17 @@ if ! rclone sync "$REPO_LOCAL" "$REMOTE" --transfers 8 --checkers 8; then
     exit 1
 fi
 
-mkdir -p "$(dirname "$STAMP")"
-touch "$STAMP"
-echo "ttech mirror ${MIRROR}; archive + offsite sync ok"
-
-# The archive above is still worth shipping when the mirror fails, but the run
-# must not read as success: a mirror that fails every day while the unit stays
-# green leaves the archive frozen with nobody told.
-[ "$MIRROR" = ok ] || exit 1
+# Equal-length control files can differ on remotes that compare only sizes.
+if ! verify_copy --max-depth 1; then
+    alert "offsite archive metadata differs or could not be read"
+    exit 1
+fi
+if [[ $MIRROR != ok ]]; then
+    echo "ttech mirror ${MIRROR}; archive + offsite sync ok"
+    exit 1
+fi
+if ! mkdir -p "$(dirname "$STAMP")" || ! touch "$STAMP"; then
+    alert "could not record completion of the mail backup"
+    exit 1
+fi
+echo "ttech mirror ok; archive + offsite sync ok"

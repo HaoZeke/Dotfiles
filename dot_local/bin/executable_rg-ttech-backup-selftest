@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""Exercise the mail backup with disposable directories and offline commands."""
+
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT = Path(str(Path(__file__).resolve()).removesuffix("-selftest"))
+DRIVER = """#!/bin/bash
+set -eu
+name=${0##*/}
+echo "$name $1" >> "$HOME/events"
+case "$name" in
+    pass)
+        [ "$1" = show ] && [ "$2" != "${LOCKED:-}" ] || exit 1
+        echo 'sensitive fixture'
+        ;;
+    mbsync) exit "${MIRROR_STATUS:-0}" ;;
+    borgmatic) exit "${ARCHIVE_STATUS:-0}" ;;
+    rclone)
+        case "$1" in
+            sync)
+                [ "${COPY_STATUS:-0}" = 0 ] || exit 1
+                cp "$2/index.1" "$3/index.1"
+                if [ "${STALE_COPY:-0}" = 0 ]; then cp "$2/nonce" "$3/nonce"; fi
+                ;;
+            check)
+                [[ " $* " == *" --download "* ]] || exit 7
+                cmp -s "$2/index.1" "$3/index.1" && cmp -s "$2/nonce" "$3/nonce" || exit 8
+                ;;
+            *) exit 9 ;;
+        esac
+        ;;
+    logger|notify-send) ;;
+    *) exit 10 ;;
+esac
+"""
+
+
+class BackupTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name)
+        self.rc = self.home / "mail.rc"
+        self.rc.write_text('PassCmd "pass show first"\nPassCmd "pass show second"\n')
+        self.repo, self.remote = self.home / "local", self.home / "replica"
+        (self.repo / "data").mkdir(parents=True)
+        self.remote.mkdir()
+        (self.repo / "index.1").write_text("index")
+        (self.repo / "nonce").write_text("current")
+        (self.remote / "nonce").write_text("outdate")
+        self.stamp = self.home / "completed"
+        self.events = self.home / "events"
+        self.events.touch()
+        for name in ("pass", "mbsync", "borgmatic", "rclone", "logger", "notify-send"):
+            p = self.home / name
+            p.write_text(DRIVER)
+            p.chmod(0o700)
+
+    def invoke(self, *args, **overrides):
+        env = {
+            "PATH": f"{self.home}:/usr/bin:/bin",
+            "HOME": str(self.home),
+            "RG_TTECH_RC": str(self.rc),
+            "RG_TTECH_BM": str(self.home / "archive.yaml"),
+            "RG_TTECH_REPO": str(self.repo),
+            "RG_TTECH_REMOTE": str(self.remote),
+            "RG_TTECH_STAMP": str(self.stamp),
+            "RG_TTECH_LOCK": str(self.home / "run.lock"),
+            **overrides,
+        }
+        proc = subprocess.run(
+            ["/bin/bash", str(SCRIPT), *args],
+            capture_output=True,
+            text=True,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            timeout=15,
+            check=False,
+        )
+        self.assertNotIn(
+            "sensitive fixture", proc.stdout + proc.stderr + self.events.read_text()
+        )
+        return proc
+
+    def test_complete_run_verifies_copy(self):
+        proc = self.invoke()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(self.stamp.exists())
+        self.assertEqual(
+            self.events.read_text().splitlines(),
+            [
+                "pass show",
+                "pass show",
+                "mbsync -c",
+                "borgmatic -c",
+                "rclone sync",
+                "rclone check",
+            ],
+        )
+        self.assertIn("mirror ok", proc.stdout)
+
+    def test_second_credential_defers_without_touching_previous_time(self):
+        self.stamp.touch()
+        before = self.stamp.stat().st_mtime_ns
+        self.assertEqual(self.invoke(LOCKED="second").returncode, 0)
+        self.assertEqual(self.stamp.stat().st_mtime_ns, before)
+        self.assertNotIn("mbsync", self.events.read_text())
+        self.assertNotIn("rclone", self.events.read_text())
+
+    def test_same_size_different_content(self):
+        proc = self.invoke(STALE_COPY="1")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse(self.stamp.exists())
+        self.assertNotIn("sync ok", proc.stdout)
+
+    def test_failed_mirror_preserves_archive_without_advancing_success(self):
+        proc = self.invoke(MIRROR_STATUS="1")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("rclone check", self.events.read_text())
+        self.assertIn("mirror failed", proc.stdout)
+        self.assertFalse(self.stamp.exists())
+
+    def test_failed_local_archive_stops_copy(self):
+        self.assertNotEqual(self.invoke(ARCHIVE_STATUS="1").returncode, 0)
+        self.assertNotIn("rclone", self.events.read_text())
+        self.assertFalse(self.stamp.exists())
+
+    def test_failed_upload_stops_verification(self):
+        self.assertNotEqual(self.invoke(COPY_STATUS="1").returncode, 0)
+        self.assertNotIn("rclone check", self.events.read_text())
+        self.assertFalse(self.stamp.exists())
+
+    def test_cannot_create_completion_file(self):
+        self.assertNotEqual(
+            self.invoke(RG_TTECH_STAMP=str(self.rc / "invalid")).returncode, 0
+        )
+
+    def test_refuse_unexpected_command_without_evaluation(self):
+        self.rc.write_text('PassCmd "touch $HOME/evaluated"\n')
+        self.assertNotEqual(self.invoke().returncode, 0)
+        self.assertFalse((self.home / "evaluated").exists())
+        self.assertNotIn("mbsync", self.events.read_text())
+
+    def test_lock_error_is_visible(self):
+        self.assertNotEqual(
+            self.invoke(RG_TTECH_LOCK=str(self.rc / "invalid")).returncode, 0
+        )
+        self.assertNotIn("mbsync", self.events.read_text())
+
+    def test_verify_only_never_pulls_uploads_or_marks_success(self):
+        self.assertNotEqual(self.invoke("--verify-only").returncode, 0)
+        for name in ("nonce", "index.1"):
+            (self.remote / name).write_bytes((self.repo / name).read_bytes())
+        self.assertEqual(self.invoke("--verify-only").returncode, 0)
+        self.assertEqual(
+            self.events.read_text().splitlines(), ["rclone check", "rclone check"]
+        )
+        self.assertFalse(self.stamp.exists())
+
+    def test_unknown_option_does_not_start_backup(self):
+        self.assertEqual(self.invoke("--unknown").returncode, 2)
+        self.assertEqual(self.events.read_text(), "")
+
+
+if __name__ == "__main__":
+    unittest.main()
