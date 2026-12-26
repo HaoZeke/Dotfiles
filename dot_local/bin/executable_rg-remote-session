@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import runpy
 import secrets
 import shlex
 import signal
@@ -865,6 +866,8 @@ RUN_HELP = """Run in the matching directory on a Slurm host.
   rg-remote --list                  show terminals for this profile
   rg-remote --resume editor         reconnect without submitting
   rg-remote -- grep -n word file    run once with separate streams
+  rg-remote --here -- cat file      read the live local file inside a job
+  rg-remote --here -n editor        work on the local project in a remote shell
 
 A plain run sends no profile files or proxy settings. Use --bridge only
 with a tunnel you have explicitly opened. The remote checkout supplies
@@ -882,6 +885,8 @@ def add_run_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("-n", "--name", help="name a new interactive terminal")
     parser.add_argument("--ssh", action="store_true", help="use a non-resumable SSH terminal")
     parser.add_argument("--cwd", help="remote directory, absolute or relative to the remote home")
+    parser.add_argument("--here", action="store_true", help="mount the local project inside the job")
+    parser.add_argument("--read-only", action="store_true", help="prevent writes to the --here project")
     parser.add_argument("--bridge", action="store_true", help="use this profile's active reverse tunnel")
     parser.add_argument("--require-head", action="store_true", help="require the same Git commit")
     parser.add_argument("-J", "--job-name", help="stable name for jobs of this kind")
@@ -1103,7 +1108,8 @@ trap 'exit 143' TERM
 """
 
 
-def launch_terminal(ssh: list[str], terminal: str, target: str, uid: str, session: str, submit: str) -> int:
+def launch_terminal(ssh: list[str], terminal: str, target: str, uid: str, session: str, submit: str,
+                    *, managed: bool = False) -> int:
     # target attach accepts one executable path. Give a new PTY its own
     # private entry point so starting the program needs a single Hello.
     # A reconnect never has this path and cannot submit a second job.
@@ -1127,11 +1133,13 @@ def launch_terminal(ssh: list[str], terminal: str, target: str, uid: str, sessio
         result = subprocess.run([*ssh, stage], input=script, text=True, timeout=30, check=False)
         if result.returncode:
             raise BridgeError("cannot stage the terminal entry point")
+        if managed:
+            # A live mount keeps its local file service in the foreground.
+            return subprocess.call([terminal, "target", "attach", "--name", session, "--shell", path, target])
         os.execv("/bin/sh", ["sh", "-c", ATTACH_TERMINAL, "rg-remote",
                               terminal, session, path, target, cleanup, *ssh])
     finally:
-        # Only a failed stage or exec reaches this point. The terminal and
-        # any job it started live independently of this temporary file.
+        # The terminal and any job it started live independently of this file.
         try:
             result = subprocess.run([*ssh, cleanup], stdin=subprocess.DEVNULL, timeout=10, check=False)
             if result.returncode:
@@ -1143,7 +1151,18 @@ def launch_terminal(ssh: list[str], terminal: str, target: str, uid: str, sessio
 def cmd_run(args: argparse.Namespace) -> int:
     profile, workspace = workspace_profile(args)
     admin = args.list or args.resume is not None
-    if (admin or args.check) and (args.command or args.name is not None or args.interactive or args.ssh):
+    app = workspace.get("application", {})
+    if not isinstance(app, dict):
+        raise BridgeError("invalid application configuration")
+    selected = bool(args.command and args.command[0] == app.get("alias"))
+    if selected and not args.here:
+        raise BridgeError("the configured application needs --here for its protected local services")
+    if args.read_only and not args.here:
+        raise BridgeError("--read-only requires --here")
+    if args.here and (admin or args.bridge or args.ssh or args.require_head or args.cwd is not None):
+        raise BridgeError("--here uses its own directory, services and transport; resume by name alone")
+    check_app = args.here and args.check and selected and len(args.command) == 1
+    if (admin or args.check) and ((args.command and not check_app) or args.name is not None or args.interactive or args.ssh):
         raise BridgeError("listing, resuming and checking do not take launch options or a command")
     if admin and (args.cwd or args.bridge or args.require_head or args.peak or args.job_name or args.wait
                   or args.cpus is not None or args.mem or args.time):
@@ -1165,8 +1184,13 @@ def cmd_run(args: argparse.Namespace) -> int:
     if persistent and not admin and not args.check:
         name = checked_name(args.name if args.name is not None else "shell-" + secrets.token_hex(4))
     prefix = f"rg-{args.profile}-"
-    cwd = workspace_dir(args, workspace) if not admin else "~"
     job = job_options(args, interactive)
+    if args.here or (args.resume and (local_runtime_root() / args.profile / f"live-{name}.json").is_file()):
+        module = Path(__file__).resolve().parents[1] / "libexec/rg-remote/live.py"
+        return runpy.run_path(str(module))["run"](
+            sys.modules[__name__], args, profile, workspace, job, terminal, name, prefix,
+        )
+    cwd = workspace_dir(args, workspace) if not admin else "~"
     if args.dry_run:
         print(json.dumps({
             "host": profile["remote"]["ssh_target"], "cwd": None if admin else cwd,
