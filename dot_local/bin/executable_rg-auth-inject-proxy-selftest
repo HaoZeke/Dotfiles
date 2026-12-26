@@ -282,9 +282,11 @@ async function upgradeProbe(socketPath, ca, marker) {
       const end = data.indexOf('\r\n\r\n');
       if (end < 0) return;
       const headers = data.subarray(0, end).toString();
-      if (headers.includes(' 101 ') && data.length < end + 8) return;
+      const upgraded = headers.includes(' 101 ');
+      if (upgraded && data.length < end + 10) return;
       stream.destroy();
-      resolve({ headers, frame: data.subarray(end + 4) });
+      if (upgraded) ok(data.subarray(end + 4, end + 6).equals(Buffer.from([137, 0])), 'buffered server ping');
+      resolve({ headers, frame: data.subarray(end + 6) });
     });
   });
 }
@@ -687,12 +689,15 @@ async function main() {
         upgraded++;
         authorized = req.headers.authorization === 'Bearer ' + SECRET_A2
           && req.headers.host === 'api.inject.test' && req.url === '/stream';
+        // Accept before waiting for the peer's first frame. The proxy
+        // withholds application data until the upstream accepts the upgrade.
+        const response = Buffer.from('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n'
+          + 'Connection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n');
+        socket.write(Buffer.concat([response, Buffer.from([137, 0])]));
         let request = head;
         const answer = () => {
           if (request.length < 8) return;
-          const response = Buffer.from('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n'
-            + 'Connection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n');
-          socket.end(Buffer.concat([response, Buffer.from([129, 2, request[6] ^ request[2], request[7] ^ request[3]])]));
+          socket.end(Buffer.from([129, 2, request[6] ^ request[2], request[7] ^ request[3]]));
         };
         socket.on('data', chunk => {
           request = Buffer.concat([request, chunk]);
