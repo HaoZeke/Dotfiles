@@ -225,7 +225,7 @@ def submit_command(remote, job, args):
 def runtime_checks(api, ssh, host, app):
     checks = api.preflight(host, '"$HOME"', "", "", False)
     checks += ('; test -w "/run/user/$(id -u)"; test -c /dev/fuse; '
-               'for cmd in bwrap rg-job-peak uv rsync fusermount3 rtrash; do '
+               'for cmd in bwrap rg-job-peak uv rsync fusermount3 rtrash /usr/bin/script; do '
                'command -v "$cmd" >/dev/null || { echo "missing $cmd" >&2; exit 1; }; done')
     if app:
         for path in app["bind"]:
