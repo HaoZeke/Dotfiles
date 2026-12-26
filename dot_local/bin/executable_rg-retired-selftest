@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# What the data of this repository calls retired leaves every machine that still
+# holds it, and none of it is applied or run again. The applies happen in a home of
+# their own.
+set -euo pipefail
+
+repo=${1:-"$HOME/.local/share/chezmoi"}
+# The program that applies them gives its name to its own files.
+manager=$(basename "$HOME/.local/share/chezmoi")
+own=$repo/.$manager
+
+fail() {
+    printf 'FAIL: %s\n' "$*" >&2
+    exit 1
+}
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+home=$tmp/home
+src=$tmp/source
+mkdir -p "$tmp"/{bin,vault} "$home" "$src/.${manager}scripts"
+
+# --- the lists ------------------------------------------------------------------
+# Leaves the sealed sources in $tmp/sealed, and what must go from a home in $tmp/targets.
+python3 -I - "$repo" "${own}data.toml" "$tmp" "${RG_NET_REPO:-/nonexistent}" <<'PY' || fail "the lists do not fit this tree"
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tomllib
+
+repo, data, tmp, rg_net = map(pathlib.Path, sys.argv[1:])
+retired = tomllib.loads(data.read_text())["retired"]
+sealed, home = retired["sealed"], retired["home"]
+for entries in (sealed, home):
+    assert entries == sorted(set(entries)), "an entry stands twice or out of order"
+
+WORDS = (
+    "after before create encrypted exact executable external literal modify once onchange "
+    "private readonly remove run symlink"
+)
+ATTRIBUTES = re.compile(f"^(?:(?:{'|'.join(WORDS.split())})_)*")
+
+
+def target(source):
+    """The path in the home that this source makes."""
+    names = [re.sub("^dot_", ".", ATTRIBUTES.sub("", name)) for name in source.split("/")]
+    return re.sub(r"(\.tmpl)?(\.age)?$", "", "/".join(names))
+
+
+sources = []
+for where, directories, files in os.walk(repo):
+    directories[:] = [name for name in directories if name != ".git"]
+    sources += [os.path.relpath(os.path.join(where, name), repo) for name in files]
+# An old checkout may still hold the plaintext of a retired source, and nothing else.
+made = {target(name): name for name in sources if name not in sealed}
+targets = sorted({*home, *(target(name) for name in sealed if name.startswith("dot_"))})
+back = [f"{name} from {made[name]}" for name in targets if name in made]
+assert not back, f"retired, and yet there is a source for it: {back}"
+
+# Its plaintext stays out of the history, also when a vault that is behind brings it back.
+git = ["git", "-C", tmp / "git", "-c", "core.excludesFile=/dev/null"]
+subprocess.run(["git", "init", "-q", "--template=", tmp / "git"], check=True)
+(tmp / "git/.gitignore").write_text((repo / ".gitignore").read_text())
+ignored = subprocess.run(
+    [*git, "check-ignore", "--no-index", "--stdin"], input="\n".join(sealed), text=True, capture_output=True
+).stdout.splitlines()
+assert ignored == sealed, f"git would take these: {sorted(set(sealed) - set(ignored))}"
+if (repo / ".git").exists():
+    tracked = subprocess.run(["git", "-C", repo, "ls-files", "--", *sealed], text=True, capture_output=True, check=True)
+    assert not tracked.stdout, f"git has these: {tracked.stdout}"
+
+# rg-root-files copies a program of the home over root's program of that name. What rg-net
+# installs for root may therefore have no source here.
+for program in (rg_net / "system/usr/local/sbin").glob("*"):
+    name = f".local/bin/{program.name}"
+    assert name not in made, f"{made[name]} would replace the program that rg-net installs"
+
+(tmp / "sealed").write_text("".join(f"{name}\n" for name in sealed))
+(tmp / "targets").write_text("".join(f"{name}\n" for name in targets))
+PY
+
+# --- a whole apply ----------------------------------------------------------------
+cp -R "$own"{data.toml,ignore,remove,templates} "$src/"
+cp "${own}scripts/run_before_unseal_vault.sh.tmpl" "$src/.${manager}scripts/"
+echo 'stays' >"$src/dot_stays"
+printf '[data]\ndisplay_manager = "sway"\nencrypted = "yes"\n"setup_claude" = "yes"\n' >"$tmp/config.toml"
+# The vault gives back what it holds. A retired source in it is a program that leaves a trace.
+cat >"$tmp/bin/nimvault" <<'EOF'
+#!/usr/bin/env bash
+[ "$*" = unseal ] && cp -R "$VAULT/." .
+EOF
+cat >"$tmp/bin/rtrash" <<'EOF'
+#!/usr/bin/env bash
+[ "$1 $2" = '-rf --' ] && rm -rf -- "${@:3}"
+EOF
+printf '#!/bin/sh\n' >"$tmp/bin/gpg"
+chmod 755 "$tmp/bin/"*
+
+plaintexts_in() { # DIRECTORY
+    local name
+    while read -r name; do
+        mkdir -p "$1/$(dirname "$name")"
+        # shellcheck disable=SC2016 # for the program
+        printf '#!/bin/sh\necho %s >>"$HOME/ran"\n' "$name" >"$1/$name"
+    done <"$tmp/sealed"
+}
+copies_in_the_home() {
+    local name
+    while read -r name; do
+        mkdir -p "$home/$(dirname "$name")"
+        echo old >"$home/$name"
+    done <"$tmp/targets"
+}
+left() { # DIRECTORY LIST: which names of the list are there
+    local name
+    while read -r name; do
+        if [ -e "$1/$name" ] || [ -L "$1/$name" ]; then echo "$name"; fi
+    done <"$2"
+}
+apply() { # WHERE: one apply, and nothing retired is left
+    env -i HOME="$home" PATH="$tmp/bin:$PATH" TMPDIR="$tmp" VAULT="$tmp/vault" "$manager" --config "$tmp/config.toml" \
+        --source "$src" --destination "$home" --persistent-state "$tmp/state.boltdb" --cache "$tmp/cache" \
+        --no-tty --force apply >"$tmp/said" 2>&1 || fail "$1: the apply fails: $(cat "$tmp/said")"
+    [ ! -e "$home/ran" ] || fail "$1: a retired installer ran: $(cat "$home/ran")"
+    [ -z "$(left "$home" "$tmp/targets")" ] || fail "$1: these stay in the home: $(left "$home" "$tmp/targets")"
+    [ -z "$(left "$src" "$tmp/sealed")" ] || fail "$1: their plaintext stays: $(left "$src" "$tmp/sealed")"
+    [ -e "$home/.stays" ] || fail "$1: a file with a source is missing"
+}
+
+copies_in_the_home
+plaintexts_in "$src"
+apply "where the plaintext still lies in the checkout"
+copies_in_the_home
+apply "where only the home has them"
+copies_in_the_home
+plaintexts_in "$tmp/vault"
+apply "with a vault that is behind"
+grep -q 'is retired$' "$tmp/said" || fail "it deletes what the vault brought back and does not say so"
+rm -rf "$tmp/vault" && mkdir "$tmp/vault"
+apply "where nothing is left to do"
+[ ! -s "$tmp/said" ] || fail "an apply with nothing to do is not silent: $(cat "$tmp/said")"
+
+printf 'ok\n'

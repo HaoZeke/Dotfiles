@@ -1,7 +1,18 @@
 #!/usr/bin/env bash
 {{ if and (eq .setup_claude "yes") (eq .encrypted "yes") -}}
-cd "{{ .chezmoi.sourceDir }}"
+cd "{{ .chezmoi.sourceDir }}" || exit 1
 if [ "${RG_SKIP_VAULT_UNSEAL:-0}" != "1" ] && command -v nimvault &>/dev/null && command -v gpg &>/dev/null; then
     nimvault unseal 2>/dev/null || true
 fi
+
+# After the unseal, because a vault that is behind brings them back. The copy
+# in the home goes too: `rg-root-files update` would install it for root.
+retire() {
+    [ -e "$1" ] || return 0
+    echo "chezmoi: $1 is retired"
+    rtrash -rf -- "$@"
+}
+{{ range .retired.sealed -}}
+retire {{ . | quote }}{{ if hasPrefix "dot_" . }} "{{ $.chezmoi.homeDir }}/{{ includeTemplate "retired-target" . }}"{{ end }}
+{{ end -}}
 {{ end -}}
