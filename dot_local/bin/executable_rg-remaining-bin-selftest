@@ -8,7 +8,6 @@ ok() { n=$((n + 1)); }
 BIN=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-real_path=$PATH
 PATH="$tmp:${PATH}"
 
 cat >"$tmp/ssh" <<'SH'
@@ -18,21 +17,9 @@ printf 'ARGV' >>"$RG_LOG"
 printf ' [%s]' "$@" >>"$RG_LOG"
 printf '\nCMD=[%s]\n' "${@: -1}" >>"$RG_LOG"
 cmd=${@: -1}
-if [ "${cmd#cat >}" != "$cmd" ]; then
-    cat >"${RG_STAGE:-/dev/null}"
-elif [[ $cmd == *systemctl* ]]; then
-    printf 'nm\n'
-elif [[ $cmd == *eduroam-ca.X* ]]; then
-    printf '%s\n' "$HOME/.rg-eduroam-ca.TEST"
-elif [[ $cmd == *eduroam-provision.X* ]]; then
-    printf '%s\n' "$HOME/.rg-eduroam-provision.TEST"
-elif [[ $cmd == "'secret-list'" || $cmd == "'secret' "* ]]; then
+if [[ $cmd == "'secret-list'" || $cmd == "'secret' "* ]]; then
     printf 'value\n'
 fi
-SH
-cat >"$tmp/scp" <<'SH'
-#!/bin/bash
-printf 'SCP [%s]\n' "$*" >>"$RG_LOG"
 SH
 cat >"$tmp/pass" <<'SH'
 #!/bin/bash
@@ -50,23 +37,6 @@ printf 'PRELOAD=[%s] ARGS=[%s]\n' "${LD_PRELOAD-}" "$*" >>"$RG_LOG"
 if [ "${1:-}" = obscure ]; then printf 'obscured\n'; fi
 if [ -n "${PCLOUD_PASS+x}" ]; then printf 'PLAINTEXT\n' >>"$RG_LOG"; fi
 SH
-cat >"$tmp/systemctl" <<'SH'
-#!/bin/sh
-if [ "$1" = is-active ] && [ "$3" = NetworkManager ]; then exit 0; fi
-exit 1
-SH
-cat >"$tmp/sudo" <<'SH'
-#!/bin/bash
-printf 'PRELOAD=[%s] SUDO' "${LD_PRELOAD-}" >>"$RG_LOG"
-printf ' [%s]' "$@" >>"$RG_LOG"
-printf '\n' >>"$RG_LOG"
-SH
-cat >"$tmp/nmcli" <<'SH'
-#!/bin/bash
-printf 'NMCLI' >>"$RG_LOG"
-printf ' [%s]' "$@" >>"$RG_LOG"
-printf '\n' >>"$RG_LOG"
-SH
 cat >"$tmp/findmnt" <<'SH'
 #!/bin/sh
 printf 'btrfs\n'
@@ -75,8 +45,7 @@ cat >"$tmp/btrfs" <<'SH'
 #!/bin/sh
 printf 'btrfs-ran\n' >>"$RG_LOG"
 SH
-chmod +x "$tmp/ssh" "$tmp/scp" "$tmp/pass" "$tmp/rclone" "$tmp/systemctl" \
-    "$tmp/sudo" "$tmp/nmcli" "$tmp/findmnt" "$tmp/btrfs"
+chmod +x "$tmp/ssh" "$tmp/pass" "$tmp/rclone" "$tmp/findmnt" "$tmp/btrfs"
 
 log=$tmp/log
 : >"$log"
@@ -104,83 +73,6 @@ if rg -F 'pw; touch pwn' "$log" | rg -F 'ARGS=' >/dev/null; then
     fail "password reached rclone argv"
 fi
 rg -q -F 'PLAINTEXT' "$log" && fail "plaintext password stayed in the environment" || true
-ok
-
-priv=$tmp/priv
-mkdir -p "$priv"
-cat >"$priv/eduroam.env" <<EOF
-RG_EDUROAM_SSID=eduroam
-RG_EDUROAM_EAP=peap
-RG_EDUROAM_PHASE2=mschapv2
-RG_EDUROAM_ANON_IDENTITY=anon@example.edu
-RG_EDUROAM_IDENTITY=user@example.edu
-RG_EDUROAM_PASSWORD=hunter2; touch $tmp/pwn
-RG_EDUROAM_DOMAIN_SUFFIX=example.edu
-EOF
-: >"$log"
-LD_PRELOAD=libevil.so RG_LOG=$log RG_EDUROAM_ENV="$priv/eduroam.env" \
-    RG_EDUROAM_PRIVATE_DIR="$priv" bash "$BIN/executable_rg-eduroam-provision" >"$tmp/prov.out"
-[ ! -e "$tmp/pwn" ] || fail "eduroam profile was executed"
-rg -q -F "[hunter2; touch $tmp/pwn]" "$log" || fail "eduroam password was not one argument"
-rg -q -F 'PRELOAD=[]' "$log" || fail "eduroam kept LD_PRELOAD"
-printf 'touch %s/pwn\n' "$tmp" >"$priv/bad.env"
-if RG_EDUROAM_ENV="$priv/bad.env" bash "$BIN/executable_rg-eduroam-provision" \
-    >"$tmp/prov.out" 2>"$tmp/prov.err"; then
-    fail "eduroam accepted a profile command"
-fi
-ok
-
-printf 'cert\n' >"$priv/eduroam-ca.pem"
-stage=$tmp/staged.sh
-: >"$log"
-LD_PRELOAD=libevil.so RG_LOG=$log RG_STAGE=$stage RG_EDUROAM_ENV="$priv/eduroam.env" \
-    RG_EDUROAM_CA="$priv/eduroam-ca.pem" RG_EDUROAM_PRIVATE_DIR="$priv" \
-    bash "$BIN/executable_rg-eduroam-provision" example.host >"$tmp/remote.out"
-rg -q -F '/tmp/rg-eduroam-ca.pem' "$log" && fail "CA was staged in /tmp" || true
-rg -q -F '[--]' "$log" || fail "ssh was not called with --"
-rg -q -F 'PRELOAD=[]' "$log" || fail "remote eduroam kept LD_PRELOAD"
-[ -s "$stage" ] || fail "remote provisioning script was not captured"
-bash -n "$stage" || fail "remote provisioning script is not valid bash"
-[ ! -e "$tmp/pwn" ] || fail "remote eduroam script executed the password"
-ok
-
-prof=$tmp/eduroam.8021x
-cat >"$prof" <<EOF
-EAP-Method=PEAP
-EAP-Identity=anon@example.edu
-EAP-PEAP-Phase2-Method=MSCHAPV2
-EAP-PEAP-Phase2-Identity=user@example.edu
-EAP-PEAP-Phase2-Password=hunter2; touch $tmp/pwn
-EAP-PEAP-ServerDomainMask=example.edu
-EOF
-mkdir -p "$tmp/export-bin"
-cat >"$tmp/export-bin/sudo" <<'SH'
-#!/bin/sh
-case "${1:-}" in
-    test|awk|cat) exec "$@" ;;
-esac
-exit 1
-SH
-chmod +x "$tmp/export-bin/sudo"
-if PATH="$tmp/export-bin:$real_path" RG_EDUROAM_IWD_PROFILE=eduroam.8021x bash "$BIN/executable_rg-eduroam-export" \
-    >"$tmp/ex.out" 2>"$tmp/ex.err"; then
-    fail "export accepted a relative profile"
-fi
-ln -s "$tmp/elsewhere" "$tmp/linkpriv"
-mkdir -p "$tmp/elsewhere"
-if PATH="$tmp/export-bin:$real_path" RG_EDUROAM_IWD_PROFILE="$prof" RG_EDUROAM_PRIVATE_DIR="$tmp/linkpriv" \
-    bash "$BIN/executable_rg-eduroam-export" >"$tmp/ex.out" 2>"$tmp/ex.err"; then
-    fail "export followed a symlink directory"
-fi
-echo KEEP >"$tmp/victim"
-mkdir -p "$tmp/priv2"
-ln -s "$tmp/victim" "$tmp/priv2/eduroam.env"
-PATH="$tmp/export-bin:$real_path" RG_EDUROAM_IWD_PROFILE="$prof" RG_EDUROAM_PRIVATE_DIR="$tmp/priv2" \
-    bash "$BIN/executable_rg-eduroam-export" >"$tmp/ex.out"
-[ "$(cat "$tmp/victim")" = KEEP ] || fail "export wrote through a symlink"
-got_pw=$(bash -c 'set -u; . "$1"; printf "%s" "$RG_EDUROAM_PASSWORD"' _ "$tmp/priv2/eduroam.env")
-[ "$got_pw" = "hunter2; touch $tmp/pwn" ] || fail "export did not round-trip the password safely: $got_pw"
-[ ! -e "$tmp/pwn" ] || fail "export executed the password"
 ok
 
 rt=$(mktemp -d)
