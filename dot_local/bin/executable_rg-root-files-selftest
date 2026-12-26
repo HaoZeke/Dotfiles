@@ -112,13 +112,13 @@ test -z "$out" || fail "a clean machine is not silent: $out"
 
 echo 'echo old' >"$root/usr/local/sbin/rg-demo"
 out=$(root_files check) && fail "an outdated copy passes"
-says 'outdated copy of rg-demo' "an outdated copy is not named"
+says 'no current copy of rg-demo' "an outdated copy is not named"
 silent_on rg-home-only "a script root never had is asked for"
 silent_on rg-root-only "a file only root has is compared with nothing"
 
 ln -sf "$home/.local/bin/rg-demo" "$root/usr/local/sbin/rg-demo"
 out=$(root_files check) && fail "a link into the home directory passes as a copy"
-says 'outdated copy of rg-demo' "a link in place of a copy is not named"
+says 'no current copy of rg-demo' "a link in place of a copy is not named"
 unlink "$root/usr/local/sbin/rg-demo"
 install -m 775 "$home/.local/bin/rg-demo" "$root/usr/local/sbin/rg-demo"
 out=$(root_files check) && fail "a group-writable copy passes"
@@ -206,5 +206,12 @@ test ! -L "$root/usr/local/sbin/rg-demo" || fail "a link into the home directory
 : >"$notes/run_onchange_retired.sh.tmpl"
 apply || fail "a note for a retired installer stops the apply: $out"
 test ! -e "$notes/run_onchange_retired.sh.tmpl" || fail "a note for a retired installer is kept for ever"
+
+# No installer owns this one, so its first copy is made here.
+echo 'echo trash' >"$home/.local/bin/rtrash"
+out=$(root_files check) && fail "root has no rtrash and nobody says so"
+says 'no current copy of rtrash' "the missing program is not named"
+out=$(root_files update) || fail "the first copy of rtrash fails: $out"
+cmp -s "$home/.local/bin/rtrash" "$root/usr/local/sbin/rtrash" || fail "root gets no rtrash"
 
 printf 'rg-root-files-selftest: ok\n'

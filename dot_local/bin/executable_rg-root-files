@@ -12,7 +12,7 @@
 # command (the shared text sudo-or-skip.sh). And a script can change without its
 # installer changing, so the copies are compared each time: the same name in
 # both directories means that one is a copy of the other. First installs stay
-# with the installers.
+# with the installers, except for `rtrash`, which belongs to none of them.
 set -euo pipefail
 
 root="${RG_ROOT_PREFIX:-}"
@@ -25,9 +25,9 @@ stale_copies() {
     for copy in "$root_bin"/rg-* "$root_bin/rtrash"; do
         name=${copy##*/}
         [ -f "$home_bin/$name" ] || continue
-        [ -e "$copy" ] || [ -L "$copy" ] || continue
+        [ -e "$copy" ] || [ -L "$copy" ] || [ "$name" = rtrash ] || continue
         # A link, another owner or a writable file is no copy of root's own.
-        if [ -L "$copy" ] || [ "$(stat -c '%u %a' "$copy")" != "0 755" ] \
+        if [ -L "$copy" ] || [ "$(stat -c '%u %a' "$copy" 2>/dev/null)" != "0 755" ] \
             || ! cmp -s "$home_bin/$name" "$copy"; then
             printf '%s\n' "$name"
         fi
@@ -101,7 +101,7 @@ strays_on_root_path() {
 check() {
     local problems rights
     problems="$(
-        stale_copies | sed 's/^/root runs an outdated copy of /'
+        stale_copies | sed 's/^/root has no current copy of /'
         skipped_installers | sed 's/$/ was skipped without sudo and has not run since/'
         units_outside_root
         hooks_outside_root
