@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import select
+import shlex
 import signal
 import socket
 import subprocess
@@ -205,8 +206,10 @@ def sandbox(settings, mount, command):
     command = command or ["/bin/bash", "--noprofile", "--norc", "-i"]
     if os.isatty(0) and os.isatty(1):
         # The isolated session has no controlling terminal. Give it a new
-        # one inside the namespace, with no transcript or shell evaluation.
-        command = ["/usr/bin/script", "-q", "-e", "-O", "/dev/null", "--", *command]
+        # one inside the namespace, with no transcript. Even the positional
+        # form of script joins its arguments into shell input. Quote each.
+        command = ["/usr/bin/script", "-q", "-e", "-O", "/dev/null", "-c",
+                   "exec " + shlex.join(command)]
     return [*args, "--chdir", str(cwd), "--", *command]
 
 

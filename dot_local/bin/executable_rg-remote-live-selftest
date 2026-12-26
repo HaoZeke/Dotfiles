@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import socket
 import subprocess
@@ -282,10 +283,10 @@ curl --silent --show-error --max-time 5 --noproxy '' --proxy "$HTTP_PROXY" -o /d
         other.close()
         run("--here", "--", "protected", "true", code=1)
         expect(len(started.read_text().splitlines()) == 6, "one step per admitted launch")
+        argv = [str(tool), "--here", "-n", "interactive", "--", "/bin/sh", "-ec",
+                'test -t 0; test -t 1; printf "%s" "$1" >/dev/tty; exit 23', "test", "literal ' $HOME *"]
         terminal = subprocess.run(
-            ["/usr/bin/script", "-q", "-e", "-O", "/dev/null", "--", tool,
-             "--here", "-n", "interactive", "--", "/bin/sh", "-ec",
-             'test -t 0; test -t 1; printf "%s" "$1" >/dev/tty; exit 23', "test", "literal ' $HOME *"],
+            ["/usr/bin/script", "-q", "-e", "-O", "/dev/null", "-c", "exec " + shlex.join(argv)],
             cwd=project, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=60,
         )
         expect(terminal.returncode == 23 and b"literal ' $HOME *" in terminal.stdout,
