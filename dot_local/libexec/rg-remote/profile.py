@@ -8,11 +8,12 @@ import subprocess
 import os
 
 
-def private_json(path):
+def private_file(path, label):
     path = Path(path).expanduser()
-    if path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077:
-        raise ValueError("expected an owner-only local service configuration")
-    return json.loads(path.read_text(encoding="utf-8"))
+    if (not path.is_file() or path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077
+            or not path.stat().st_size or not os.access(path, os.R_OK)):
+        raise ValueError(f"missing or insecure local {label}")
+    return path
 
 
 def guarded_environment(app):
@@ -55,8 +56,13 @@ def application(api, args, profile, app):
         raise ValueError("the service and workspace hosts differ")
     if source["proxy"].get("enabled") is False:
         raise ValueError("the application service is disabled")
-    ca = api.validate_public_ca(api.expand_path(source["proxy"]["ca_cert"]))
-    broker = private_json(app["broker_config"])
+    cert = api.expand_path(source["proxy"]["ca_cert"])
+    if not cert.is_absolute() or cert.name != "ca.cert.pem" or cert.is_symlink():
+        raise ValueError("expected the local service's public certificate")
+    ca = api.validate_public_ca(cert)
+    private_file(cert.with_name("ca.key.pem"), "certificate key")
+    config = private_file(app["broker_config"], "service configuration")
+    broker = json.loads(config.read_text(encoding="utf-8"))
     if broker.get("upstream") != app["upstream"]:
         raise ValueError("the local proxy route changed")
     selected = [rule for rule in broker["rules"] if app["service"] in rule["hosts"]]
@@ -66,6 +72,9 @@ def application(api, args, profile, app):
     if (rule.get("strict_sentinel") is not True or rule.get("inject_if_missing") is not False
             or rule["token_source"]["type"] != "json" or not rule.get("require_sentinel")):
         raise ValueError("expected strict placeholder authentication")
+    # Check metadata only. The local service reads the account file when
+    # it receives an authorized request. No account data enters the plan.
+    private_file(rule["token_source"]["path"], "account file")
     hosts = app["hosts"]
     if not hosts or any(not any(
             host == pattern or (pattern.startswith("*.") and host.endswith(pattern[1:]))
@@ -87,6 +96,7 @@ def application(api, args, profile, app):
     if not domains:
         raise ValueError("the local routing list is empty")
     local_policy = {
+        "state_dir": str(cert.parent),
         "upstream": app["upstream"],
         "workspace": {"upstream": app["secondary"], "domains": domains, "pinned": app["pinned"]},
         "rules": [{**{k: rule[k] for k in ("header", "prefix", "token_source", "strict_sentinel",

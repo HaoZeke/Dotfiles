@@ -322,6 +322,9 @@ def serve(api, args, profile, workspace, job, terminal, name, prefix, record):
     public, policy = {}, None
     settings = {"root": str(root), "cwd": str(cwd), "readonly": readonly, "uid": uid, "host": host}
     if app:
+        if not all(shutil.which(path) for path in
+                   ("node", "openssl", str(LIB.parent.parent / "bin/rg-auth-inject-proxy"))):
+            raise ValueError("missing local application service or its runtime")
         settings["application"], public, policy = APPLY_PROFILE(api, args, profile, app)
         if readonly:
             settings["application"]["history"] = {}
