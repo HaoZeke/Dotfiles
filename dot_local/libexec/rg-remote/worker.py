@@ -97,6 +97,9 @@ def run_application(command):
         for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
             os.environ[name] = os.environ[name.lower()] = url
         os.environ["NO_PROXY"] = os.environ["no_proxy"] = "localhost,127.0.0.1,::1"
+        # The foreground program receives terminal interrupts directly. Keep
+        # its transport alive if it handles an interrupt without exiting.
+        signal.signal(signal.SIGINT, lambda *_: None)
         return child_status(subprocess.call(command))
 
 
@@ -199,7 +202,12 @@ def sandbox(settings, mount, command):
                    expand(app["program"]), *app["options"], *command[1:]]
     for name, value in env.items():
         args += ["--setenv", name, value]
-    return [*args, "--chdir", str(cwd), "--", *(command or ["/bin/bash", "--noprofile", "--norc", "-i"])]
+    command = command or ["/bin/bash", "--noprofile", "--norc", "-i"]
+    if os.isatty(0) and os.isatty(1):
+        # The isolated session has no controlling terminal. Give it a new
+        # one inside the namespace, with no transcript or shell evaluation.
+        command = ["/usr/bin/script", "-q", "-e", "-O", "/dev/null", "--", *command]
+    return [*args, "--chdir", str(cwd), "--", *command]
 
 
 def job(command):

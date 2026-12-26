@@ -282,6 +282,17 @@ curl --silent --show-error --max-time 5 --noproxy '' --proxy "$HTTP_PROXY" -o /d
         other.close()
         run("--here", "--", "protected", "true", code=1)
         expect(len(started.read_text().splitlines()) == 6, "one step per admitted launch")
+        terminal = subprocess.run(
+            ["/usr/bin/script", "-q", "-e", "-O", "/dev/null", "--", tool,
+             "--here", "-n", "interactive", "--", "/bin/sh", "-ec",
+             'test -t 0; test -t 1; printf "%s" "$1" >/dev/tty; exit 23', "test", "literal ' $HOME *"],
+            cwd=project, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=60,
+        )
+        expect(terminal.returncode == 23 and b"literal ' $HOME *" in terminal.stdout,
+               f"missing controlling terminal or altered argv: {terminal!r}")
+        expect(not (project / "typescript").exists(), "terminal left a transcript")
+        expect(not Path(staged.read_text()).exists(), "terminal left a mount")
+        expect(len(started.read_text().splitlines()) == 7, "one interactive step")
         expect(not list((root / "runtime").rglob("live-*")), "no remaining session records or sockets")
         print(f"live workspace selftest OK ({checks} checks)")
 
