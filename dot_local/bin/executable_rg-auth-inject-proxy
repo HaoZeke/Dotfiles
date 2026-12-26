@@ -59,6 +59,7 @@ function printUsage(code = 0) {
 
 Serve options:
   --listen HOST:PORT          Bind address (default 127.0.0.1:18181)
+  --workspace-socket PATH     Use a private socket with required workspace routing rules
   --allow-non-loopback        Permit binding a non-loopback address
   --state-dir DIR             CA storage directory (default ~/.local/state/rg-auth-inject-proxy)
   --upstream URL              Upstream proxy: socks5://, socks5h://, or http://
@@ -717,11 +718,49 @@ function cleanH2ResponseHeaders(resHeaders) {
   return out;
 }
 
+function webName(host) {
+  return /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]*$/.test(host)
+    && !/(?:^|\.)(?:local|localhost|internal|arpa)$/.test(host);
+}
+
+function workspaceRoutes(opts, policy) {
+  // Both routes carry hostnames to a local SOCKS service. No direct fallback
+  // is available, even when the secondary route or its domain list is down.
+  if (!policy || !Array.isArray(policy.pinned) || !Array.isArray(policy.domains)
+      || !policy.domains.length || !policy.pinned.every(webName) || !policy.domains.every(webName)
+      || opts.reverseMaps.length || !opts.rules.length) {
+    throw new Error('incomplete workspace routing policy');
+  }
+  for (const route of [opts.upstream, policy.upstream]) {
+    if (!/^socks5h:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/.test(route) || Number(new URL(route).port) > 65535) {
+      throw new Error('workspace requires local hostname-resolving SOCKS routes');
+    }
+  }
+  for (const rule of opts.rules) {
+    if (rule.token_source?.type !== 'json' || rule.strict_sentinel !== true
+        || !rule.require_sentinel || rule.inject_if_missing || rule.on_401_cmd
+        || !rule.hosts.every(webName)) {
+      throw new Error('unsafe workspace authorization rule');
+    }
+  }
+  const pinned = new Set(policy.pinned);
+  const secondary = new Set(policy.domains);
+  return (host) => {
+    let route = opts.upstream;
+    for (let domain = host; domain.includes('.'); domain = domain.slice(domain.indexOf('.') + 1)) {
+      if (pinned.has(domain)) return opts.upstream;
+      if (secondary.has(domain)) route = policy.upstream;
+    }
+    return route;
+  };
+}
+
 function createServerApp(opts) {
   const rules = opts.rules.map((r) => new CompiledRule(r));
   const reverseMaps = opts.reverseMaps || [];
   const ca = new LeafCertAuthority(opts.stateDir);
   const upstreamUrl = opts.upstream || null;
+  const route = opts.workspace ? workspaceRoutes(opts, opts.workspace) : () => upstreamUrl;
   const upstreamCa = opts.upstreamCa ? fs.readFileSync(expandHome(opts.upstreamCa)) : null;
 
   const log = (msg) => {
@@ -740,6 +779,12 @@ function createServerApp(opts) {
   }
 
   function forwardHttp1ToUpstream(req, res, targetHost, targetPort, isHttps, pathWithQuery, rule, protoTag) {
+    if (opts.workspace && (!webName(targetHost) ||
+        (rule ? !isHttps || targetPort !== 443 : targetPort !== (isHttps ? 443 : 80)))) {
+      res.writeHead(403);
+      res.end();
+      return;
+    }
     const baseHeaders = stripHopByHop(req.headers);
     baseHeaders.host = (isHttps && targetPort === 443) || (!isHttps && targetPort === 80)
       ? targetHost
@@ -768,8 +813,8 @@ function createServerApp(opts) {
     }
 
     const dialer = isHttps
-      ? () => dialUpstreamTls(upstreamUrl, targetHost, targetPort, ['http/1.1'], upstreamCa)
-      : () => dialUpstreamTcp(upstreamUrl, targetHost, targetPort);
+      ? () => dialUpstreamTls(rule ? upstreamUrl : route(targetHost), targetHost, targetPort, ['http/1.1'], upstreamCa)
+      : () => dialUpstreamTcp(route(targetHost), targetHost, targetPort);
 
     dialer()
       .then((upSocket) => {
@@ -1131,12 +1176,17 @@ function createServerApp(opts) {
       clientSocket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
       return;
     }
-    const { host, port } = parsed;
+    const host = opts.workspace ? parsed.host.toLowerCase().replace(/\.$/, '') : parsed.host;
+    const { port } = parsed;
+    if (opts.workspace && (!webName(host) || port !== 443)) {
+      clientSocket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
+      return;
+    }
     const rule = matchRule(host);
 
     if (!rule) {
       // Blind TCP passthrough for all unmatched hosts.
-      dialUpstreamTcp(upstreamUrl, host, port)
+      dialUpstreamTcp(route(host), host, port)
         .then((upSocket) => {
           log(`tunnel host=${host}:${port} proto=tcp injected=no`);
           clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
@@ -1264,6 +1314,11 @@ function parseArgs(argv) {
     for (let i = 0; i < rest.length; i++) {
       const a = rest[i];
       if (a === '--listen') opts.listen = rest[++i];
+      else if (a === '--workspace-socket') {
+        const value = rest[++i];
+        if (!value || !path.isAbsolute(value)) throw new Error('expected an absolute workspace socket');
+        opts.workspaceSocket = value;
+      }
       else if (a === '--allow-non-loopback') opts.allowNonLoopback = true;
       else if (a === '--state-dir') opts.stateDir = rest[++i];
       else if (a === '--upstream') opts.upstream = rest[++i];
@@ -1345,8 +1400,18 @@ function main() {
 
   let server;
   try {
+    if (opts.workspaceSocket) {
+      const dir = fs.statSync(path.dirname(opts.workspaceSocket));
+      if ((dir.mode & 0o077) || dir.uid !== process.getuid() || !cfg.workspace || opts.listen) {
+        throw new Error('workspace requires a private socket directory and a policy');
+      }
+      process.umask(0o077);
+    } else if (cfg.workspace) {
+      throw new Error('workspace requires --workspace-socket');
+    }
     server = createServerApp({
       stateDir,
+      workspace: cfg.workspace,
       upstream,
       upstreamCa,
       rules,
@@ -1359,9 +1424,11 @@ function main() {
     process.exit(1);
   }
 
-  server.listen(bind.port, bind.host, () => {
+  const endpoint = opts.workspaceSocket || { port: bind.port, host: bind.host };
+  server.listen(endpoint, () => {
     const addr = server.address();
-    const rendered = addr.family === 'IPv6' ? `[${addr.address}]:${addr.port}` : `${addr.address}:${addr.port}`;
+    const rendered = typeof addr === 'string' ? addr : addr.family === 'IPv6'
+      ? '[' + addr.address + ']:' + addr.port : addr.address + ':' + addr.port;
     if (opts.readyFile) {
       const rf = expandHome(opts.readyFile);
       fs.mkdirSync(path.dirname(rf), { recursive: true });

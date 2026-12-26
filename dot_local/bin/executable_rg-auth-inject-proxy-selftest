@@ -97,7 +97,8 @@ async function waitFile(filePath, timeoutMs = 8000) {
 
 function connectTunnel(proxyPort, authority) {
   return new Promise((resolve, reject) => {
-    const sock = net.connect({ host: '127.0.0.1', port: proxyPort });
+    const sock = net.connect(typeof proxyPort === 'string' ? { path: proxyPort }
+      : { host: '127.0.0.1', port: proxyPort });
     let buf = Buffer.alloc(0);
     sock.once('connect', () => {
       sock.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n\r\n`);
@@ -589,6 +590,76 @@ async function main() {
     ok(!allLogs.includes(SECRET_A2), 'logs do not contain SECRET_A2');
     ok(!allLogs.includes(SECRET_B), 'logs do not contain SECRET_B');
     ok(!allLogs.includes(SENTINEL), 'logs do not contain SENTINEL');
+
+    // A workspace exposes one socket and sends each hostname to its required
+    // route. All destinations here terminate on the loopback test servers.
+    const otherTargets = [];
+    const other = await startSocks5Server(hostMap, otherTargets);
+    const socketPath = path.join(tmpDir, 'private.sock');
+    const policyPath = path.join(tmpDir, 'policy.json');
+    const workspaceReady = path.join(tmpDir, 'private.ready');
+    const policy = {
+      upstream: 'socks5h://127.0.0.1:' + socks.port,
+      upstream_ca: upstreamCaBundle,
+      workspace: {
+        upstream: 'socks5h://127.0.0.1:' + other.port,
+        pinned: ['primary.pass.test'],
+        domains: ['pass.test', 'inject.test'],
+      },
+      rules: [{
+        hosts: ['api.inject.test'], require_sentinel: SENTINEL, strict_sentinel: true,
+        token_source: { type: 'json', path: authFile, keys: ['session::primary', 'key'] },
+      }],
+    };
+    hostMap.set('api.inject.test:443', apiPort);
+    hostMap.set('plain.pass.test:443', passPort);
+    hostMap.set('a.primary.pass.test:443', passPort);
+    const args = [toolPath, 'serve', '--state-dir', stateDir, '--config', policyPath,
+      '--workspace-socket', socketPath, '--ready-file', workspaceReady, '--quiet'];
+    for (const invalid of [
+      { ...policy, upstream: null },
+      { ...policy, workspace: { ...policy.workspace, domains: [] } },
+      { ...policy, rules: [{ ...policy.rules[0], inject_if_missing: true }] },
+      { ...policy, rules: [{ ...policy.rules[0], hosts: ['*.test'] }] },
+    ]) {
+      fs.writeFileSync(policyPath, JSON.stringify(invalid));
+      const bad = spawnSync(process.execPath, args, { timeout: 3000 });
+      ok(bad.status === 1 && !fs.existsSync(socketPath), 'unsafe workspace policy refused');
+    }
+    fs.writeFileSync(policyPath, JSON.stringify(policy));
+    const scoped = spawn(process.execPath, args, { stdio: ['ignore', 'ignore', 'inherit'] });
+    try {
+      eq(await waitFile(workspaceReady), socketPath, 'private socket is ready');
+      eq(fs.statSync(socketPath).mode & 0o077, 0, 'socket is owner-only');
+      const response = await h1OverConnect(socketPath, 'api.inject.test:443', 'api.inject.test',
+        proxyCaPem, '/scoped', { authorization: 'Bearer ' + SENTINEL });
+      eq(JSON.parse(response.body).auth, 'Bearer ' + SECRET_A2, 'selected service uses local credentials');
+      eq(seenSocks.at(-1).host, 'api.inject.test', 'authorized service uses the primary route');
+      for (const [authority, status] of [
+        ['a.primary.pass.test:443', 200], ['PLAIN.PASS.TEST.:443', 200],
+        ['127.0.0.1:443', 403], ['localhost:443', 403], ['api.inject.test:80', 403],
+      ]) {
+        const reply = await connectTunnel(socketPath, authority);
+        reply.sock.destroy();
+        ok(reply.status.includes(' ' + status + ' '), 'route policy for ' + authority);
+      }
+      eq(seenSocks.at(-1).host, 'a.primary.pass.test', 'pinned parent overrides a wider route');
+      eq(otherTargets.length, 1, 'one request reached the secondary route');
+      eq(otherTargets[0].host, 'plain.pass.test', 'normalized hostname sent intact');
+      eq(otherTargets[0].atyp, 3, 'no local DNS for secondary domains');
+      other.srv.close();
+      const count = seenSocks.length;
+      const down = await connectTunnel(socketPath, 'plain.pass.test:443');
+      down.sock.destroy();
+      ok(down.status.includes(' 502 '), 'stopped route is an error');
+      eq(seenSocks.length, count, 'no retry to another route');
+    } finally {
+      if (other.srv.listening) other.srv.close();
+      if (scoped.exitCode === null) {
+        scoped.kill('SIGTERM');
+        await new Promise((r) => scoped.once('exit', r));
+      }
+    }
   } finally {
     proxy.kill('SIGTERM');
     await new Promise((r) => proxy.once('exit', r));
