@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 {{- if and (eq .chezmoi.os "linux") (has .chezmoi.hostname (list "rgx1gen11" "rglat5340")) }}
-# Configure bounded realtime privileges for PipeWire on rgx1gen11.
+# Bounded realtime privileges for PipeWire, and the driver that has the
+# microphones of the laptops.
 
 set -euo pipefail
+
+{{ template "sudo-or-skip.sh" "run_onchange_linux_audio_rt.sh.tmpl" }}
 
 write_if_diff() {
     local dst="$1" content="$2"
@@ -31,11 +34,18 @@ RT_SYSCTL_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linux_audi
 kernel.sched_rt_runtime_us = 950000
 '
 
+# Left to itself, the kernel takes the legacy HDA driver on Raptor Lake, and that
+# one has no digital microphones. The option counts from the next boot: loading
+# these modules again while sound is in use can lock the machine up.
+SOF_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linux_audio_rt.sh.tmpl)
+options snd-intel-dspcfg dsp_driver=3
+'
+
 if ! getent group audio >/dev/null 2>&1; then
     sudo groupadd -r audio
 fi
 
-if ! id -nG "$USER" | grep -qw audio; then
+if ! grep -qw audio <<<"$(id -nG "$USER")"; then
     sudo usermod -aG audio "$USER"
     echo "chezmoi: added $USER to audio; start a new login session for PAM limits to apply."
 fi
@@ -44,6 +54,7 @@ LIMITS_CHANGED=0
 SYSCTL_CHANGED=0
 write_if_diff /etc/security/limits.d/95-rg-audio-rt.conf "$RT_LIMITS_CONTENT" && LIMITS_CHANGED=1 || true
 write_if_diff /etc/sysctl.d/98-rg-realtime.conf "$RT_SYSCTL_CONTENT" && SYSCTL_CHANGED=1 || true
+write_if_diff /etc/modprobe.d/rg-sof-audio.conf "$SOF_CONTENT" || true
 
 if [ "$SYSCTL_CHANGED" = "1" ]; then
     sudo sysctl -p /etc/sysctl.d/98-rg-realtime.conf >/dev/null
