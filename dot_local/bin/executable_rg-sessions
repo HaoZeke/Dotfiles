@@ -446,6 +446,7 @@ class AllowPass:
     expires: float
     next_at: float
     pace: float
+    shell: int | None = None
 
 
 def starts_file() -> Path:
@@ -489,10 +490,13 @@ def parse_allow(file, now: float) -> AllowPass | None:
     parts = text.split()
     if not parts:
         return None
-    if len(parts) != 4:
+    if len(parts) not in (4, 5):
         raise ValueError("invalid allow record")
     remaining = int(parts[0])
-    expires, next_at, pace = map(float, parts[1:])
+    expires, next_at, pace = map(float, parts[1:4])
+    shell = int(parts[4]) if len(parts) == 5 else None
+    if shell is not None and (shell <= 1 or remaining != 1 or pace != 0):
+        raise ValueError("invalid replacement record")
     if not (math.isfinite(expires) and math.isfinite(next_at) and math.isfinite(pace)):
         raise ValueError("invalid allow record")
     if remaining < 0 or remaining > ALLOW_MAX or pace < 0 or pace > ALLOW_PACE_MAX:
@@ -501,13 +505,14 @@ def parse_allow(file, now: float) -> AllowPass | None:
         raise ValueError("invalid allow record")
     if remaining == 0 or now > expires:
         return None
-    return AllowPass(remaining=remaining, expires=expires, next_at=next_at, pace=pace)
+    return AllowPass(remaining=remaining, expires=expires, next_at=next_at, pace=pace, shell=shell)
 
 
 def write_allow(file, active: AllowPass | None) -> None:
     file.seek(0)
     if active is not None and active.remaining > 0:
-        file.write(f"{active.remaining} {active.expires!r} {active.next_at!r} {active.pace!r}\n")
+        scope = "" if active.shell is None else f" {active.shell}"
+        file.write(f"{active.remaining} {active.expires!r} {active.next_at!r} {active.pace!r}{scope}\n")
     file.truncate()
     file.flush()
 
@@ -535,18 +540,32 @@ def grant_allow(count: int, pace: float = ALLOW_PACE_DEFAULT) -> AllowPass:
         return active
 
 
-def clear_allow() -> bool:
+def clear_allow(*, expected: AllowPass | None = None) -> bool:
     try:
         with runtime_record(allow_file(), create=False, write=True) as file:
             fcntl.flock(file, fcntl.LOCK_EX)
             try:
-                was_active = parse_allow(file, time.monotonic()) is not None
+                active = parse_allow(file, time.monotonic())
+                if expected is not None and active != expected:
+                    return False
+                was_active = active is not None
             except ValueError:
+                if expected is not None:
+                    return False
                 was_active = True
             write_allow(file, None)
             return was_active
     except FileNotFoundError:
         return False
+
+
+def from_shell(shell: int) -> bool:
+    """The interactive shell starts the launcher, which asks for admission."""
+    parent = os.getppid()
+    if parent == shell:
+        return True
+    fields = proc(parent, "stat").rpartition(") ")[2].split()
+    return len(fields) > 1 and fields[1] == str(shell)
 
 
 def claim_allow(now: float) -> tuple[bool, float]:
@@ -557,6 +576,8 @@ def claim_allow(now: float) -> tuple[bool, float]:
             active = parse_allow(file, now)
             if active is None:
                 write_allow(file, None)
+                return False, 0.0
+            if active.shell is not None and not from_shell(active.shell):
                 return False, 0.0
             if now < active.next_at:
                 return False, min(ADMIT_POLL, max(0.1, active.next_at - now))
@@ -1469,16 +1490,18 @@ def refresh_hold(window: Window) -> str:
     return "" if fits else f"no room to reopen ({reason})"
 
 
-def replacement_pass() -> None:
-    """Let the launcher start the successor of a window that was just closed.
-
-    The launcher asks for room as for a new session and would hold the start
-    in a closed window. The owner agreed to this reopening in the terminal, so
-    it gets one slot. A pass that is already active is left as it is, and the
-    start takes a slot of that one.
-    """
-    if DESKTOP_LIMITS.is_file() and not room()[0] and allow_status() is None:
-        grant_allow(1, 0.0)
+def replacement_pass(shell: int) -> AllowPass | None:
+    """Reserve the closed window's place for its own shell, under the pass lock."""
+    if not DESKTOP_LIMITS.is_file() or room()[0] or shell <= 1:
+        return None
+    with runtime_record(allow_file(), create=True) as file:
+        fcntl.flock(file, fcntl.LOCK_EX)
+        now = time.monotonic()
+        if parse_allow(file, now) is not None:
+            return None
+        slot = AllowPass(1, now + ALLOW_TTL, now, 0.0, shell)
+        write_allow(file, slot)
+        return slot
 
 
 def reopen(window: Window) -> tuple[bool, str]:
@@ -1487,7 +1510,6 @@ def reopen(window: Window) -> tuple[bool, str]:
     why = refresh_hold(window) or close(window)
     if why:
         return False, why
-    replacement_pass()
 
     def shell_is_back() -> bool:
         info = api("pane", "process-info", "--pane", window.pane)["process_info"]
@@ -1495,6 +1517,17 @@ def reopen(window: Window) -> tuple[bool, str]:
 
     if not wait(shell_is_back, 15):
         return False, f"closed, but its shell did not come back. Type there: {again(window)}"
+    slot = replacement_pass(window.shell)
+    started = False
+    try:
+        started, message = start_in_shell(window, shell_is_back)
+    finally:
+        if slot is not None and not started:
+            clear_allow(expected=slot)
+    return started, message
+
+
+def start_in_shell(window: Window, shell_is_back) -> tuple[bool, str]:
     for start in range(STARTS):
         # A start can be refused, for example while the network is away. Then the shell stays alone.
         # A slow start looks the same for a while, and a line typed again would be a message to the program.
