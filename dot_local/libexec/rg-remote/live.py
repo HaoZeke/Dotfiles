@@ -42,7 +42,27 @@ def project_root(cwd):
     return root
 
 
-def file_server(root, tmp, readonly):
+def project_history(profile, identity, paths):
+    # Keep new history on this machine, separate from ordinary local sessions.
+    # Replacing the checkout at the same path must not inherit its history.
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    if not state.is_absolute() or state.resolve().is_relative_to(identity["root"]):
+        raise ValueError("project history needs a separate local state directory")
+    keys = ("root", "device", "inode", "host", "uid")
+    key = json.dumps([identity[k] for k in keys]).encode()
+    folder = state / "rg-remote-session" / profile / hashlib.sha256(key).hexdigest()[:24]
+    mounts = {}
+    for name in paths:
+        path = folder / name
+        path.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if (path.is_symlink() or path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077
+                or not path.resolve().is_relative_to(state.resolve())):
+            raise ValueError("project history must be private to the local user")
+        mounts[name] = path
+    return mounts
+
+
+def file_server(root, tmp, readonly, history):
     # SFTP's starting directory by itself is not a confinement boundary.
     # Expose only the project and the runtime needed by the system server.
     user = tmp / "passwd"
@@ -75,6 +95,8 @@ def file_server(root, tmp, readonly):
             raise ValueError("a protected project path is a symlink")
         if path.exists():
             argv += ["--ro-bind", str(blank if path.is_dir() else empty), "/work/" + name]
+    for name, path in history.items():
+        argv += ["--bind", str(path), "/history-" + name]
     argv += ["--chdir", "/work", "--", str(SFTP), "-e", "-d", "/work", "-u", "0077"]
     if readonly:
         argv.append("-R")
@@ -123,11 +145,11 @@ def tunnel_options(ssh):
 
 
 @contextlib.contextmanager
-def connect(ssh, tunnel, remote, root, tmp, readonly, policy):
+def connect(ssh, tunnel, remote, root, tmp, readonly, policy, history):
     # A foreground owner for each socket limits the lifetime of the grant.
     with contextlib.ExitStack() as stack:
         files = stack.enter_context(foreground(
-            file_server(root, tmp, readonly), stdin=subprocess.DEVNULL,
+            file_server(root, tmp, readonly, history), stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         ))
         wait_socket(tmp / "files", files)
@@ -257,6 +279,8 @@ def serve(api, args, profile, workspace, job, terminal, name, prefix, record):
     settings = {"root": str(root), "cwd": str(cwd), "readonly": readonly, "uid": uid, "host": host}
     if app:
         settings["application"], public, policy = APPLY_PROFILE(api, args, profile, app)
+        if readonly:
+            settings["application"]["history"] = {}
     identity = {
         **settings, "app": use_app, "device": directory.st_dev, "inode": directory.st_ino,
         "target": target, "ssh": ssh[-1],
@@ -294,7 +318,9 @@ def serve(api, args, profile, workspace, job, terminal, name, prefix, record):
         try:
             if not attach:
                 stage(ssh, remote, tmp, settings, public, sshfs)
-            with connect(ssh, tunnel, remote, root, tmp, readonly, policy):
+            paths = settings.get("application", {}).get("history", {})
+            history = project_history(args.profile, identity, paths) if paths else {}
+            with connect(ssh, tunnel, remote, root, tmp, readonly, policy, history):
                 if attach:
                     started = True
                     return subprocess.call([terminal, "target", "attach", "--name", prefix + name,

@@ -124,7 +124,7 @@ def launch_mount(mount):
         "sshfs_sync", "ssh_command=" + transport,
     ]
     client = subprocess.Popen(
-        [BASE / "sshfs", "workspace:/work", mount, "-f", "-o", ",".join(options)],
+        [BASE / "sshfs", "workspace:/", mount, "-f", "-o", ",".join(options)],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
     )
     try:
@@ -172,7 +172,7 @@ def sandbox(settings, mount, command):
         path = "/etc/" + item
         if Path(path).exists():
             args += ["--ro-bind", path, path]
-    args += ["--ro-bind" if settings["readonly"] else "--bind", str(mount), str(root)]
+    args += ["--ro-bind" if settings["readonly"] else "--bind", str(mount / "work"), str(root)]
     app = settings.get("application")
     if app:
         # Bind the selected installation and policy files. The empty home
@@ -187,6 +187,8 @@ def sandbox(settings, mount, command):
             args += ["--ro-bind", path, path]
         for path in app["writable"]:
             args += ["--dir", expand(path)]
+        for name, path in app.get("history", {}).items():
+            args += ["--bind", str(mount / ("history-" + name)), expand(path)]
         args += ["--ro-bind", str(BASE / "net"), str(NETWORK),
                  "--ro-bind", str(BASE / "worker.py"), "/run/worker.py"]
         for path, name in app["files"].items():
