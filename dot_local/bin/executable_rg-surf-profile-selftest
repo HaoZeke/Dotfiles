@@ -96,4 +96,58 @@ if recover_with RG_DOWN=unbound.service; then
     fail "recover reports success while unbound is down"
 fi
 
+# The login page of a network: one kind is accepted, any other one reported.
+mkdir "$tmp/portal"
+cat >"$tmp/portal/ip" <<'SH'
+#!/usr/bin/env bash
+printf 'default via 10.8.0.1 dev tun0 metric 50\n'
+printf 'default via 192.0.2.1 dev wlp0s20f3 proto dhcp metric 600\n'
+SH
+cat >"$tmp/portal/curl" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${RG_OUT:?}/asked"
+case "$*" in
+    *" --data "*) [ "$RG_PAGE" = stubborn ] || : >"$RG_OUT/let-in"; exit 0 ;;
+esac
+[ ! -e "$RG_OUT/let-in" ] || RG_PAGE=none
+case "$RG_PAGE" in
+    none) printf 'success\n\n200 ' ;;
+    known | stubborn) printf '\n302 https://nap.nebula.zyxel.com/login?for=me' ;;
+    foreign) printf '\n302 http://portal.airport.example/login' ;;
+    disguised) printf '\n302 http://portal.example#.nebula.zyxel.com/' ;;
+    page) printf '<html>\nsuccess\n200 '; exit 63 ;;
+    silent) printf '\n000 '; exit 28 ;;
+esac
+SH
+cat >"$tmp/portal/notify-send" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${RG_OUT:?}/told"
+SH
+chmod +x "$tmp/portal"/*
+# portal_is PAGE CODE TOLD REQUESTS, where TOLD is a pattern
+portal_is() {
+    local out="$tmp/portal/$1" code=0 told asked
+    mkdir "$out"
+    : >"$out/told"
+    : >"$out/asked"
+    env PATH="$tmp/portal:$PATH" RG_OUT="$out" RG_PAGE="$1" bash "$SCRIPT" portal >"$out/said" 2>&1 || code=$?
+    [ "$code" = "$2" ] || fail "portal $1: exit $code, wanted $2: $(cat "$out/said")"
+    told=$(cat "$out/told")
+    [[ $told =~ $3 ]] || fail "portal $1 told: $told"
+    asked=$(wc -l <"$out/asked")
+    [ "$asked" -eq "$4" ] || fail "portal $1 asked $asked times: $(cat "$out/asked")"
+    [ -z "$(rg -v -F -- "--noproxy * --interface wlp0s20f3 " "$out/asked")" ] \
+        || fail "portal $1 asked behind the VPN: $(cat "$out/asked")"
+}
+portal_is none 0 '^$' 1
+portal_is known 0 '^$' 3
+rg -q -F "accepted the login page at nap.nebula.zyxel.com" "$tmp/portal/known/said" || fail "portal says nothing of the page it accepted"
+rg -q -F -- "-e https://nap.nebula.zyxel.com/login?for=me --data  -- https://nap.nebula.zyxel.com/login?for=me" "$tmp/portal/known/asked" \
+    || fail "portal sent: $(cat "$tmp/portal/known/asked")"
+portal_is stubborn 1 ' nap\.nebula\.zyxel\.com did not let this machine through\.$' 3
+portal_is foreign 2 ' wants a login at portal\.airport\.example\. ' 1
+portal_is disguised 2 ' wants a login at portal\.example\. ' 1
+portal_is page 2 ' wants a login at detectportal\.firefox\.com\. ' 1
+portal_is silent 1 '^$' 1
+
 printf 'ok\n'

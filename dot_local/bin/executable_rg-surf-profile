@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Managed by dotfiles (dot_local/bin/executable_rg-surf-profile).
 #
-# Workload profile switcher, AC/battery auto-selector, and system health doctor
-# for rgSURFLat (Dell Latitude 7430, Sway, NetworkManager + SURF eduVPN).
+# Workload profile switcher, AC/battery auto-selector, login pages of networks,
+# and system health doctor for rgSURFLat (Dell Latitude 7430, Sway,
+# NetworkManager + SURF eduVPN).
 
 set -euo pipefail
 
@@ -12,6 +13,8 @@ PROFILES_JSON="${RG_SURF_PROFILES:-$STATE_DIR/profiles.json}"
 SOURCE_PROFILES="$SCRIPT_DIR/../../dot_config/rgsurflat/profiles.json"
 X1_ENGINE="${RG_SURF_ENGINE:-$HOME/.local/bin/rg-x1gen11-profile}"
 SYSFS_ROOT="${RG_SURF_SYSFS_ROOT:-/sys}"
+# Answers with the one word "success", unless a network puts its own page there.
+readonly PORTAL_PROBE=http://detectportal.firefox.com/success.txt
 
 if [ ! -r "$PROFILES_JSON" ] && [ -r "$SOURCE_PROFILES" ]; then
     PROFILES_JSON="$SOURCE_PROFILES"
@@ -33,6 +36,7 @@ Commands:
   auto               Apply ac-workstation on AC power, or cool-daily on battery.
   doctor             Audit Dell ACPI/battery, TLP, NM, SURF eduVPN, Tailscale, DNS, and role isolation.
   recover            Start the network over (asks for sudo), then run the doctor.
+  portal             Accept the login page of this network, or say that it has one.
   -h, --help         Show this help.
 USAGE
 }
@@ -176,6 +180,62 @@ recover() {
     run_doctor
 }
 
+# Ask on the network itself: a VPN would answer from behind the login page.
+on_uplink() {
+    local device
+    device=$(ip -4 route show default table main 2>/dev/null | awk '{
+        for (i = 1; i < NF; i++)
+            if ($i == "dev" && $(i + 1) !~ /^(tun|wg|tailscale)/) { print $(i + 1); exit }
+    }')
+    curl -s --noproxy '*' ${device:+--interface "$device"} --max-filesize 65536 \
+        -A 'Mozilla/5.0 (X11; Linux x86_64)' "$@"
+}
+
+# Prints "online", or the address of the page that the network shows instead.
+login_page() {
+    local answer status=0 code address
+    answer=$(on_uplink -m 8 -w '\n%{http_code} %{redirect_url}' -- "$PORTAL_PROBE") || status=$?
+    # 63: longer than allowed. What came until then says enough.
+    [ "$status" -eq 0 ] || [ "$status" -eq 63 ] || return 1
+    read -r code address <<<"${answer##*$'\n'}"
+    case "$code ${answer%%$'\n'*}" in
+        "200 success") echo online ;;
+        200\ * | 511\ *) echo "$PORTAL_PROBE" ;;
+        30[12378]\ *) echo "${address:-$PORTAL_PROBE}" ;;
+        *) return 1 ;;
+    esac
+}
+
+# This machine asks the resolvers of its network, so any browser shows the page.
+# The kind that only wants an empty form is accepted here.
+portal() {
+    local page host
+    tell() {
+        printf 'rg-surf-profile: %s\n' "$1" >&2
+        notify-send -a rg-surf-profile "Login page" "$1" 2>/dev/null || true
+    }
+    page=$(login_page) || {
+        printf 'rg-surf-profile: no answer from the network\n' >&2
+        return 1
+    }
+    [ "$page" != online ] || return 0
+    host=${page#*://}
+    host=${host%%[/:?#]*}
+    case $host in
+        *.nebula.zyxel.com) ;;
+        *)
+            tell "This network wants a login at $host. Any browser shows the page."
+            return 2
+            ;;
+    esac
+    on_uplink -m 20 -o /dev/null -e "$page" --data '' -- "$page" || true
+    if [ "$(login_page)" != online ]; then
+        tell "The login page at $host did not let this machine through."
+        return 1
+    fi
+    printf 'rg-surf-profile: accepted the login page at %s\n' "$host"
+}
+
 cmd="${1:-doctor}"
 [ $# -eq 0 ] || shift
 
@@ -184,6 +244,7 @@ case "$cmd" in
     auto) auto_profile ;;
     doctor | status) run_doctor ;;
     recover) recover ;;
+    portal) portal ;;
     -h | --help | help) usage ;;
     *) die "unknown command: $cmd" ;;
 esac
