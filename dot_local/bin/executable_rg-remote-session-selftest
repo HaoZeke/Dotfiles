@@ -428,6 +428,10 @@ assert "-a" in argv and "-x" in argv and "BatchMode=yes" in argv, argv
 assert "ClearAllForwardings=yes" in argv and "-R" not in argv and "-f" not in argv
 cmd = argv[-1].replace("/run/user/1042/", {str(fake_remote_run) + "/"!r})
 cmd = cmd.replace("test -d /run/user/1042;", "test -d " + {str(fake_remote_run)!r} + ";")
+if cmd.startswith("set -euC;") and os.getenv("FAIL_STAGE"):
+    cmd += "; exit 41"
+if cmd.startswith("if test -f ") and os.getenv("FAIL_CLEANUP"):
+    sys.exit(43)
 os.environ["HOME"] = {str(remote_home)!r}
 os.environ["SHELL"] = "/bin/sh"
 os.environ["PATH"] = {str(remote_bin)!r} + ":" + os.environ["PATH"]
@@ -490,6 +494,8 @@ if args[args.index("--name")+1] == "rg-work-existing":
     sys.exit(0)
 if os.environ.get("FAIL_ATTACH"):
     sys.exit(23)
+parent = Path(os.readlink("/proc/" + str(os.getppid()) + "/exe"))
+assert not parent.name.startswith("python"), parent
 entry = entry.replace("/run/user/1042/", {str(fake_remote_run) + "/"!r})
 assert os.stat(entry).st_mode & 0o777 == 0o700
 os.environ["HOME"] = {str(remote_home)!r}
@@ -547,6 +553,9 @@ ok(r.returncode == 75 and "waiting for memory" in r.stderr, "bounded wait expire
 r = workspace("-n", "unreachable", "--", "true", FAIL_ATTACH="yes")
 eq(r.returncode, 23, f"report transport failure: {r.stderr}")
 ok(not list(fake_remote_run.glob("rg-remote-*")), "refused attach cleans up the entry")
+r = workspace("-n", "partial", "--", "true", FAIL_STAGE="yes")
+ok(r.returncode and "cannot stage" in r.stderr, "report a partial upload")
+ok(not list(fake_remote_run.glob("rg-remote-*")), "failed upload cleans up the entry")
 ok(not rows(jobs_log), "no submission during failure paths")
 r = workspace("--", "true", FAKE_ALLOC="43008")
 eq(r.returncode, 0, f"controller may grant the job after a full allocation snapshot: {r.stderr}")
@@ -581,6 +590,9 @@ eq(json.loads(r.stdout), [str(remote_home / rel), "512", values], "terminal argv
 ok("--pty" in rows(jobs_log)[-1] and "rg-work-editor" in rows(terminal_log)[-1], "PTY has a stable name")
 ok(not list(fake_remote_run.glob("rg-remote-*")), "terminal consumed its entry")
 eq((remote_home / "empty-entry").read_bytes(), b"", "entry contents are cleared")
+r = workspace("-n", "status", "--", "sh", "-c", "exit 27", FAIL_CLEANUP="yes")
+eq(r.returncode, 27, "a failed cleanup preserves terminal status")
+ok("could not check entry point" in r.stderr, "report a failed cleanup")
 r = workspace("--ssh", "-i", "--", "sh", "-c", "exit 9")
 eq(r.returncode, 9, f"SSH interactive status: {r.stderr}")
 ok("--pty" in rows(jobs_log)[-1] and "-t" in rows(calls_log)[-1], "explicit SSH terminal")

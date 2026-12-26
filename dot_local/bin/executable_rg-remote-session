@@ -1085,6 +1085,24 @@ def submission(job: list[str], directory: str, env_file: str, args: argparse.Nam
     )
 
 
+# Keep Python out of the idle process tree. The shell waits in the foreground
+# and cleans up an unused entry on a refused attach or disconnect. All values
+# arrive as arguments, including the SSH command and its options.
+ATTACH_TERMINAL = r"""
+client=$1 name=$2 entry=$3 target=$4 cleanup=$5
+shift 5
+check_entry() {
+    timeout 10s "$@" "$cleanup" </dev/null ||
+        printf 'could not check entry point %s\n' "$entry" >&2
+}
+trap 'check_entry "$@"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+"$client" target attach --name "$name" --shell "$entry" "$target"
+"""
+
+
 def launch_terminal(ssh: list[str], terminal: str, target: str, uid: str, session: str, submit: str) -> int:
     # target attach accepts one executable path. Give a new PTY its own
     # private entry point so starting the program needs a single Hello.
@@ -1103,15 +1121,17 @@ def launch_terminal(ssh: list[str], terminal: str, target: str, uid: str, sessio
         ': > "$0"\nrtrash put -f -- "$0" >/dev/null\n'
         + submit + "\n}\n"
     )
-    result = subprocess.run([*ssh, stage], input=script, text=True, check=False)
-    if result.returncode:
-        raise BridgeError("cannot stage the terminal entry point")
+    cleanup = (f'if test -f {path} && test ! -L {path}; then '
+               f': > {path} && rtrash put -f -- {path} >/dev/null; fi')
     try:
-        return subprocess.call([terminal, "target", "attach", "--name", session, "--shell", path, target])
+        result = subprocess.run([*ssh, stage], input=script, text=True, timeout=30, check=False)
+        if result.returncode:
+            raise BridgeError("cannot stage the terminal entry point")
+        os.execv("/bin/sh", ["sh", "-c", ATTACH_TERMINAL, "rg-remote",
+                              terminal, session, path, target, cleanup, *ssh])
     finally:
-        # A refused connection leaves the entry point unused. Only remove
-        # this invocation's private file, never the session it may have begun.
-        cleanup = f'if test -f {path}; then : > {path} && rtrash put -f -- {path} >/dev/null; fi'
+        # Only a failed stage or exec reaches this point. The terminal and
+        # any job it started live independently of this temporary file.
         try:
             result = subprocess.run([*ssh, cleanup], stdin=subprocess.DEVNULL, timeout=10, check=False)
             if result.returncode:
