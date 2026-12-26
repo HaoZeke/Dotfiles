@@ -53,6 +53,8 @@ def application(api, args, profile, app):
     source = api.load_profile(args.profile, args.config)
     if source["remote"]["ssh_target"] != profile["remote"]["ssh_target"]:
         raise ValueError("the service and workspace hosts differ")
+    if source["proxy"].get("enabled") is False:
+        raise ValueError("the application service is disabled")
     ca = api.validate_public_ca(api.expand_path(source["proxy"]["ca_cert"]))
     broker = private_json(app["broker_config"])
     if broker.get("upstream") != app["upstream"]:
@@ -99,7 +101,13 @@ def application(api, args, profile, app):
     runtime["files"] = {app["marker_path"]: "placeholder", **app.get("files", {})}
     public = {"ca.pem": ca, "placeholder": json.dumps(markers).encode()}
     if app.get("location_file"):
-        public["location"] = Path(app["location_file"]).read_bytes()
+        public["location"] = Path(app["location_file"]).expanduser().read_bytes()
         if len(public["location"]) > 128 or not re.fullmatch(rb"[-+.\d\s]+", public["location"]):
             raise ValueError("unexpected system location format")
+        coords = public["location"].split()
+        if len(coords) < 2:
+            raise ValueError("incomplete system location")
+        for key, value in zip(("RG_LOCATION_LAT", "RG_LOCATION_LON"), coords):
+            if key in runtime["env"] and float(runtime["env"][key]) != float(value):
+                raise ValueError("the system and application locations differ")
     return runtime, public, local_policy
