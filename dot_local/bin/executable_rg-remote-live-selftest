@@ -36,7 +36,8 @@ def prepare(root, source, sshfs, primary, secondary):
     (project / ".git/HEAD").write_text("ref: refs/heads/sample\n")
     (home / "domains").write_text("secondary.test\n")
     (home / "location").write_text("12.00\n1.00\n")
-    (home / "public.pem").write_text("-----BEGIN CERTIFICATE-----\nPUBLIC\n-----END CERTIFICATE-----\n")
+    (home / "account").write_text(json.dumps({"key": "local-fixture-only"}))
+    (home / "account").chmod(0o600)
     # The driver and job share a host. Hard-linking the private Unix sockets
     # replaces the SSH hop. The mount, sandbox and service remain real.
     executable(bin_dir / "ssh", """#!/usr/bin/python3
@@ -122,7 +123,7 @@ echo BAD_LOCAL_VALUE=private
     (config / "sample.toml").write_text(f"""[remote]
 ssh_target = "fixture"
 [proxy]
-ca_cert = "~/public.pem"
+ca_cert = "~/service/ca.cert.pem"
 [[remote_files.files]]
 path = "marker"
 content = '{marker}'
@@ -135,7 +136,7 @@ content = "private"
         "rules": [{
             "hosts": ["service.test"], "header": "authorization", "prefix": "Bearer ",
             "strict_sentinel": True, "require_sentinel": "placeholder", "inject_if_missing": False,
-            "token_source": {"type": "json", "path": str(home / "does-not-exist"), "keys": ["key"]},
+            "token_source": {"type": "json", "path": str(home / "account"), "keys": ["key"]},
         }],
     }))
     (home / "policy.json").chmod(0o600)
@@ -183,6 +184,8 @@ sessions = "~/.example/history"
         shutil.copy2(source / "bin" / ("executable_" + name), install / "bin" / name)
     (install / "bin/rg-remote").symlink_to("rg-remote-session")
     shutil.copytree(source / "libexec/rg-remote", install / "libexec/rg-remote")
+    subprocess.run([install / "bin/rg-auth-inject-proxy", "init-ca", "--state-dir", home / "service"],
+                   stdout=subprocess.DEVNULL, check=True)
     return home, project, install / "bin/rg-remote"
 
 
@@ -225,6 +228,14 @@ def check(root, source, sshfs):
         run("--here", "--check")
         run("--here", "--check", "--", "protected")
         expect(not (root / "state").exists(), "checks left no history")
+        for secret in (home / "account", home / "service/ca.key.pem"):
+            alternate = secret.with_suffix(".missing")
+            secret.rename(alternate)
+            run("--here", "--check", "--", "protected", code=1)
+            alternate.rename(secret)
+        (home / "account").chmod(0o644)
+        run("--here", "--check", "--", "protected", code=1)
+        (home / "account").chmod(0o600)
         run("--here", "--check", "--", "protected", REFUSE="1", code=1)
         run("--here", "--check", EXTRA_FORWARD="1", code=1)
         run("--here", "--", "true", EXTRA_FORWARD="1", code=1)
@@ -283,6 +294,9 @@ test -r "$PUBLIC_FILE"
 grep -q placeholder "$HOME/.example/marker"
 ! grep -q unrelated "$HOME/.example/marker"
 test ! -e "$HOME/policy.json"
+test ! -e "$HOME/account"
+test ! -e "$HOME/service/ca.key.pem"
+test ! -e /run/rg-web/ca.key.pem
 test "$(wc -l </proc/net/route)" = 1
 test "$HTTPS_PROXY" = "$http_proxy"
 test ! -e "$HOME/.example/history/previous"
