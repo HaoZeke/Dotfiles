@@ -380,5 +380,194 @@ eq(r_st_after.returncode, 1, "status exits 1 after down")
 r_dn2 = run_cli("down", "work", "--json")
 eq(r_dn2.returncode, 0, "second down is idempotent")
 
+# Scheduled workspaces. These shims run the actual submission and entry
+# scripts against a private home without contacting a scheduler or a network.
+remote_home = tmp / "remote home"
+local_tree = tmp / "local"
+rel = "code with 'quotes' and $dollars"
+local_tree.mkdir()
+(local_tree / rel).mkdir()
+(remote_home / rel).mkdir(parents=True)
+remote_bin = remote_home / ".local/bin"
+remote_bin.mkdir(parents=True)
+calls_log = tmp / "calls.jsonl"
+terminal_log = tmp / "terminals.jsonl"
+jobs_log = tmp / "jobs.jsonl"
+workspaces = cfg_dir / "workspaces.toml"
+workspaces.write_text(
+    f"""default = "work"
+[profiles.work]
+ssh_target = "buildhost"
+hostname = "compute"
+terminal = "terminal-client"
+local_root = "{local_tree}"
+""", encoding="utf-8",
+)
+fake_ssh.write_text(
+    f"""#!/usr/bin/env python3
+import os, sys, json
+from pathlib import Path
+
+argv = sys.argv[1:]
+with Path({str(calls_log)!r}).open("a") as log:
+    print(json.dumps(argv), file=log)
+if "-O" in argv:
+    sys.exit(0 if Path(argv[argv.index("-S")+1]).exists() else 255)
+assert argv[-2] == "buildhost", argv
+assert "-a" in argv and "-x" in argv and "BatchMode=yes" in argv, argv
+assert "ClearAllForwardings=yes" in argv and "-R" not in argv and "-f" not in argv
+cmd = argv[-1].replace("/run/user/1042/", {str(fake_remote_run) + "/"!r})
+cmd = cmd.replace("test -d /run/user/1042;", "test -d " + {str(fake_remote_run)!r} + ";")
+os.environ["HOME"] = {str(remote_home)!r}
+os.environ["SHELL"] = "/bin/sh"
+os.environ["PATH"] = {str(remote_bin)!r} + ":" + os.environ["PATH"]
+os.chdir(os.environ["HOME"])
+os.execvp("sh", ["sh", "-c", cmd])
+""", encoding="utf-8",
+)
+
+
+def executable(path, script):
+    path.write_text(script, encoding="utf-8")
+    path.chmod(0o755)
+
+
+executable(remote_bin / "hostname", '#!/bin/sh\necho "$FAKE_HOST"\n')
+executable(remote_bin / "id", '#!/bin/sh\necho 1042\n')
+executable(remote_bin / "scontrol", '#!/bin/sh\necho "NodeName=compute AllocMem=$FAKE_ALLOC"\n')
+executable(remote_bin / "git", '#!/bin/sh\necho "$FAKE_HEAD"\n')
+executable(fake_bin / "git", '#!/bin/sh\necho aabbcc\n')
+executable(remote_bin / "rtrash", '#!/bin/sh\nmv -- "$4" "$HOME/empty-entry"\n')
+executable(remote_bin / "srun", f"""#!/usr/bin/env python3
+import os, sys, json
+from pathlib import Path
+args = sys.argv[1:]
+with Path({str(jobs_log)!r}).open("a") as log:
+    print(json.dumps(args), file=log)
+assert not os.environ.get("RG_REMOTE_SESSION_DIR")
+assert all(option in args for option in ("-J", "-c", "-t", "-n"))
+assert any(option.startswith("--mem=") for option in args)
+args = args[args.index("--")+1:]
+os.environ["SLURM_JOB_ID"] = "512"
+os.execvp(args[0], args)
+""")
+executable(fake_bin / "terminal-client", f"""#!/usr/bin/env python3
+import sys, os, json
+from pathlib import Path
+
+args = sys.argv[1:]
+with Path({str(terminal_log)!r}).open("a") as log:
+    print(json.dumps(args), file=log)
+if args[:3] == ["target", "session", "list"]:
+    assert args[3:] == ["compute", "--prefix", "rg-work-"], args
+    print(json.dumps(dict(sessions=[
+        dict(name="rg-work-existing", alive=True),
+        dict(name="rg-work-finished", alive=False),
+        dict(name="other", alive=True),
+    ])))
+    sys.exit(0)
+assert args[:2] == ["target", "attach"] and args[-1] == "compute", args
+entry = args[args.index("--shell")+1]
+if args[args.index("--name")+1] == "rg-work-existing":
+    assert entry == "/bin/false"
+    print("resumed")
+    sys.exit(0)
+if os.environ.get("FAIL_ATTACH"):
+    sys.exit(23)
+entry = entry.replace("/run/user/1042/", {str(fake_remote_run) + "/"!r})
+assert os.stat(entry).st_mode & 0o777 == 0o700
+os.environ["HOME"] = {str(remote_home)!r}
+os.environ["SHELL"] = "/bin/sh"
+os.execv(entry, [entry])
+""")
+env.update(FAKE_HOST="compute", FAKE_ALLOC="1024", FAKE_HEAD="aabbcc")
+
+
+def workspace(*options, **extra):
+    return subprocess.run(
+        [sys.executable, str(tool), "run", *options],
+        cwd=local_tree / rel, env={**env, **extra}, capture_output=True, text=True, check=False,
+    )
+
+
+def rows(path):
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+r = workspace("--dry-run", "--", "printf", "sensitive-argument")
+eq(r.returncode, 0, f"dry run succeeds: {r.stderr}")
+plan = json.loads(r.stdout)
+eq((plan["cwd"], plan["transport"], plan["bridge"]), ("~/" + rel, "ssh", False), "default mapping")
+ok("sensitive-argument" not in r.stdout and not rows(calls_log), "dry run neither discloses argv nor connects")
+r = workspace("--check", "--require-head")
+eq(r.returncode, 0, f"checks matching HEAD: {r.stderr}")
+ok("compute" in r.stdout and "aabbcc" in r.stdout and not rows(jobs_log), "probe has no jobs")
+r = workspace("--list")
+eq((r.returncode, r.stdout), (0, "existing\n"), f"list live names: {r.stderr}")
+r = workspace("--resume", "existing")
+eq((r.returncode, r.stdout), (0, "resumed\n"), f"resume joins existing session: {r.stderr}")
+ok(not rows(jobs_log), "list and resume submit nothing")
+for opts in [
+    ["-n", "existing"], ["--resume", "finished"], ["--resume", "unknown"],
+    ["--resume", "existing", "--", "true"], ["--resume", "existing", "--cwd", "/"],
+    ["--name", "../outside"], ["--mem", "0"], ["--mem", "42G"], ["-c", "33"],
+    ["-t", "0"], ["-t", "1:99:20"], ["-J", "-bad"], ["--cwd", "/wrong/dir", "--", "true"],
+    ["--bridge", "--", "true"], ["--ssh", "--name", "editor"], ["..", "--", "true"],
+]:
+    r = workspace(*opts)
+    ok(r.returncode != 0 and "Traceback" not in r.stderr, f"refuse {opts}: {r.stderr}")
+r = workspace("--", "true", FAKE_HOST="unexpected")
+ok(r.returncode and "host" in r.stderr, "destination mismatch refused")
+r = workspace("--require-head", "--", "true", FAKE_HEAD="different")
+ok(r.returncode and "Git commits" in r.stderr, "reject a different checkout")
+r = workspace("--", "true", FAKE_ALLOC="26400")
+eq(r.returncode, 75, "pressure returns a temporary failure")
+r = workspace("-n", "unreachable", "--", "true", FAIL_ATTACH="yes")
+eq(r.returncode, 23, f"report transport failure: {r.stderr}")
+ok(not list(fake_remote_run.glob("rg-remote-*")), "refused attach cleans up the entry")
+ok(not rows(jobs_log), "no submission during failure paths")
+
+values = ["", "-n", "--", "line 1\nline 2", "$(false); 'quoted'", "name with spaces", "{cwd}"]
+payload = 'import json,sys,os; print(json.dumps([os.getcwd(),os.getenv("SLURM_JOB_ID"),sys.argv[1:]]))'
+r = workspace("--require-head", "-c", "2", "--mem", "3G", "-t", "00:02:30", "-J", "compile",
+              "--", sys.executable, "-c", payload, *values)
+eq(r.returncode, 0, f"one-shot command: {r.stderr}")
+eq(json.loads(r.stdout), [str(remote_home / rel), "512", values], "literal argv and mapped project")
+eq(rows(jobs_log)[-1][:9], ["-J", "compile", "-n", "1", "-c", "2", "--mem=3072M", "-t", "00:02:30"],
+   "resource options")
+ok("--pty" not in rows(jobs_log)[-1] and "-T" in rows(calls_log)[-1], "one-shot avoids terminals")
+r = workspace("--cwd", "~", "--", "sh", "-c", 'printf output; printf error >&2; exit 19')
+eq((r.returncode, r.stdout, r.stderr), (19, "output", "error"), "separate streams and exit status")
+r = workspace("--", "sh", "-c", 'test -z "$RG_REMOTE_SESSION_DIR" && test -z "$CUSTOM_LABEL"')
+eq(r.returncode, 0, "plain command omits profile environment")
+r = workspace("-n", "editor", "--", sys.executable, "-c", payload, *values)
+eq(r.returncode, 0, f"named interactive command: {r.stderr}")
+eq(json.loads(r.stdout), [str(remote_home / rel), "512", values], "terminal argv and mapped project")
+ok("--pty" in rows(jobs_log)[-1] and "rg-work-editor" in rows(terminal_log)[-1], "PTY has a stable name")
+ok(not list(fake_remote_run.glob("rg-remote-*")), "terminal consumed its entry")
+eq((remote_home / "empty-entry").read_bytes(), b"", "entry contents are cleared")
+r = workspace("--ssh", "-i", "--", "sh", "-c", "exit 9")
+eq(r.returncode, 9, f"SSH interactive status: {r.stderr}")
+ok("--pty" in rows(jobs_log)[-1] and "-t" in rows(calls_log)[-1], "explicit SSH terminal")
+
+# An established bridge is a separate, explicit capability. No credentials
+# or external services are needed to check where its environment is sourced.
+profile_path.write_text('[remote]\nssh_target = "buildhost"\nslug = "work"\n', encoding="utf-8")
+bridge_dir = tmp / "run/rg-remote-session/work"
+bridge_dir.mkdir(parents=True, exist_ok=True)
+(bridge_dir / "control.sock").touch()
+runtime = fake_remote_run / "rg-remote-session-work"
+runtime.mkdir(mode=0o700)
+(runtime / "env.sh").write_text('export RG_REMOTE_SESSION_DIR=inside-job\n', encoding="utf-8")
+state = dict(remote_runtime_dir=str(runtime), ssh_target="buildhost", remote_tmpfs=True)
+(bridge_dir / "state.json").write_text(json.dumps(state))
+r = workspace("--bridge", "--", "sh", "-c", 'printf "%s/%s" "$SLURM_JOB_ID" "$RG_REMOTE_SESSION_DIR"')
+eq((r.returncode, r.stdout), (0, "512/inside-job"), f"explicit bridge in allocation: {r.stderr}")
+ok("ProxyCommand=false" in rows(calls_log)[-1], "bridge refuses a second SSH connection")
+state["ssh_target"] = "other"
+(bridge_dir / "state.json").write_text(json.dumps(state))
+r = workspace("--bridge", "--", "true")
+ok(r.returncode != 0 and "another host" in r.stderr, "refuse stale bridge from a different host")
+
 print(f"rg-remote-session selftest OK ({checks} checks)")
 PY
