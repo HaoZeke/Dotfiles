@@ -1004,20 +1004,36 @@ def local_head() -> str:
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
-def workspace_probe(ssh: list[str], directory: str, env_file: str, read_head: bool) -> tuple[str, str, int, int, str]:
-    # These counters describe the node at inspection time. The controller
-    # decides when it can grant the requested memory and CPUs.
-    revision = f'$(git -C {directory} rev-parse --verify HEAD 2>/dev/null || :)' if read_head else ""
-    script = (
-        'set -eu; host=$(hostname); '
-        'command -v srun >/dev/null || { echo "srun unavailable" >&2; exit 1; }; '
-        f'test -d {directory} || {{ echo "remote directory missing; specify --cwd" >&2; exit 1; }}; '
-        + (f'test -r {shlex.quote(env_file)} || {{ echo "bridge environment missing" >&2; exit 1; }}; ' if env_file else "")
-        + 'node=$(scontrol show node "$host" -o); '
-        + 'printf "%s\\t%s\\t%s\\t%s\\n" "$host" "$(id -u)" "$node" '
-        + f'"{revision}"'
-    )
-    raw = probe([*ssh, script])
+def preflight(hostname: str | None, directory: str, env_file: str, head: str, inspect: bool) -> str:
+    steps = ["set -eu", "host=$(hostname)"]
+    if hostname is not None:
+        if not isinstance(hostname, str) or not SLUG_RE.fullmatch(hostname):
+            raise BridgeError("invalid hostname")
+        steps.append(
+            f'test "$host" = {shlex.quote(hostname)} '
+            '|| { echo "SSH host does not match the profile" >&2; exit 1; }'
+        )
+    steps += [
+        'command -v srun >/dev/null || { echo "srun unavailable" >&2; exit 1; }',
+        f'test -d {directory} || {{ echo "remote directory missing; specify --cwd" >&2; exit 1; }}',
+        'node=$(scontrol show node "$host" -o) || exit 1',
+        'case "$node" in *AllocMem=*) ;; *) echo "missing Slurm allocation" >&2; exit 1 ;; esac',
+    ]
+    if env_file:
+        steps.append(f'test -r {shlex.quote(env_file)} || {{ echo "bridge environment missing" >&2; exit 1; }}')
+    if head or inspect:
+        steps.append(f'revision=$(git -C {directory} rev-parse --verify HEAD 2>/dev/null || :)')
+    if head:
+        steps.append(
+            f'test "$revision" = {shlex.quote(head)} '
+            '|| { echo "Git commits differ or remote directory is not a checkout" >&2; exit 1; }'
+        )
+    return "; ".join(steps)
+
+
+def workspace_probe(ssh: list[str], checks: str) -> tuple[str, str, int, int, str]:
+    report = 'printf "%s\\t%s\\t%s\\t%s\\n" "$host" "$(id -u)" "$node" "${revision:-}"'
+    raw = probe([*ssh, checks + "; " + report])
     fields = raw.split("\t")
     if len(fields) not in (3, 4) or not fields[1].isdigit() or not SLUG_RE.fullmatch(fields[0]):
         raise BridgeError("unexpected host information")
@@ -1044,6 +1060,7 @@ def submission(job: list[str], directory: str, env_file: str, args: argparse.Nam
     return 'export PATH="$HOME/.local/bin:$PATH" SLURM_EXIT_IMMEDIATE=75; exec ' + shlex.join(
         [*job, "--", "/bin/sh", "-c", "; ".join(setup), "remote", *args.command]
     )
+
 
 def launch_terminal(ssh: list[str], terminal: str, target: str, uid: str, session: str, submit: str) -> int:
     # target attach accepts one executable path. Give a new PTY its own
@@ -1115,50 +1132,50 @@ def cmd_run(args: argparse.Namespace) -> int:
         }))
         return 0
 
-    ssh, env_file = workspace_ssh(profile, False, args.bridge)
+    ssh, env_file = workspace_ssh(profile, args.ssh, args.bridge)
     directory = directory_word(cwd)
     if admin:
         # Reconnect through the terminal transport even when SSH is offline.
         host = workspace.get("hostname") or workspace.get("target") or probe([*ssh, "hostname"])
     else:
-        host, uid, allocated, total, remote = workspace_probe(ssh, directory, env_file, args.check or args.require_head)
-        if workspace.get("hostname", host) != host:
-            raise BridgeError("SSH host does not match the profile")
+        head = local_head() if args.check or args.require_head else ""
+        if args.require_head and not head:
+            raise BridgeError("local directory is not a Git checkout")
+        checks = preflight(workspace.get("hostname"), directory, env_file,
+                           head if args.require_head and not args.check else "", args.check)
+        if not persistent:
+            # One SSH channel carries both the checks and the job. Only the
+            # job can consume the caller's standard input.
+            submit = submission(job, directory, env_file, args, head)
+            os.execvp("ssh", [*ssh, f"({checks}) </dev/null || exit 1; {submit}"])
+        host, uid, allocated, total, remote = workspace_probe(ssh, checks)
     target = workspace.get("target", host)
     if not isinstance(target, str) or not SLUG_RE.fullmatch(target) or target.startswith("-"):
         raise BridgeError("invalid terminal target")
-    if admin or args.check or persistent:
-        live = terminal_list(terminal, target, prefix)
-        if args.list:
-            for item in live:
-                print(item)
-            return 0
-        if args.resume is not None:
-            if name not in live:
-                raise BridgeError("no live terminal with that name; use --list")
-            # The session may end between list and attach. Never start a login shell.
-            os.execvp(terminal, [terminal, "target", "attach", "--name", prefix + name,
-                                   "--shell", "/bin/false", target])
-        if name in live:
-            raise BridgeError(f"terminal {name} is already running; use --resume {name}")
-
-    head = local_head() if args.check or args.require_head else ""
+    live = terminal_list(terminal, target, prefix)
+    if args.list:
+        for item in live:
+            print(item)
+        return 0
+    if args.resume is not None:
+        if name not in live:
+            raise BridgeError("no live terminal with that name; use --list")
+        # The session may end between list and attach. Never start a login shell.
+        os.execvp(terminal, [terminal, "target", "attach", "--name", prefix + name,
+                             "--shell", "/bin/false", target])
+    if name in live:
+        raise BridgeError(f"terminal {name} is already running; use --resume {name}")
     if args.check:
         print(f"host {host}   directory {cwd}   terminal target {target} ({len(live)} live)")
         print(f"Slurm allocated {allocated} of {total} MiB")
         print(f"local HEAD {head or '-'}   remote HEAD {remote or '-'}")
         print("bridge active" if args.bridge else "bridge off")
-    if args.require_head and (not head or head != remote):
-        raise BridgeError("Git commits differ or a directory is not a checkout")
-    if args.check:
+        if args.require_head and head != remote:
+            raise BridgeError("Git commits differ or remote directory is not a checkout")
         return 0
     submit = submission(job, directory, env_file, args, head)
-    if persistent:
-        print(f"terminal {name} on {host}; reconnect with --resume {name}", file=sys.stderr, flush=True)
-        return launch_terminal(ssh, terminal, target, uid, prefix + name, submit)
-    if interactive:
-        ssh, _ = workspace_ssh(profile, True, args.bridge)
-    os.execvp("ssh", [*ssh, submit])
+    print(f"terminal {name} on {host}; reconnect with --resume {name}", file=sys.stderr, flush=True)
+    return launch_terminal(ssh, terminal, target, uid, prefix + name, submit)
 
 
 def main() -> int:

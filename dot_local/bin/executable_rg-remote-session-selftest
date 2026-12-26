@@ -453,6 +453,8 @@ assert all(option in args for option in ("-J", "-c", "-t", "-n"))
 assert any(option.startswith("--mem=") for option in args)
 args = args[args.index("--")+1:]
 os.environ["SLURM_JOB_ID"] = "512"
+if "AFTER_QUEUE" in os.environ:
+    os.environ["FAKE_HEAD"] = os.environ["AFTER_QUEUE"]
 os.execvp(args[0], args)
 """)
 executable(fake_bin / "terminal-client", f"""#!/usr/bin/env python3
@@ -542,13 +544,23 @@ ok(not any(arg.startswith("--immediate") for arg in rows(jobs_log)[-1]), "defaul
 
 values = ["", "-n", "--", "line 1\nline 2", "$(false); 'quoted'", "name with spaces", "{cwd}"]
 payload = 'import json,sys,os; print(json.dumps([os.getcwd(),os.getenv("SLURM_JOB_ID"),sys.argv[1:]]))'
+before_run = len(rows(calls_log))
 r = workspace("--require-head", "-c", "2", "--mem", "3G", "-t", "00:02:30", "-J", "compile",
               "--", sys.executable, "-c", payload, *values)
 eq(r.returncode, 0, f"one-shot command: {r.stderr}")
+eq(len(rows(calls_log)) - before_run, 1, "one SSH channel for directory, host, Git and job")
 eq(json.loads(r.stdout), [str(remote_home / rel), "512", values], "literal argv and mapped project")
 eq(rows(jobs_log)[-1][:9], ["-J", "compile", "-n", "1", "-c", "2", "--mem=3072M", "-t", "00:02:30"],
    "resource options")
 ok("--pty" not in rows(jobs_log)[-1] and "-T" in rows(calls_log)[-1], "one-shot avoids terminals")
+data = b"zero\0byte\xff\nmissing newline"
+shortcut = fake_bin / "rg-remote"
+shortcut.symlink_to(tool)
+r = subprocess.run([str(shortcut), "--", "cat"], env=env, cwd=local_tree / rel,
+                   input=data, capture_output=True, check=False)
+eq((r.returncode, r.stdout, r.stderr), (0, data, b""), "shortcut preserves binary input and output")
+r = workspace("--require-head", "--", "echo", "must not run", AFTER_QUEUE="different")
+ok(r.returncode != 0 and not r.stdout and "changed while queued" in r.stderr, "guard the queued revision")
 r = workspace("--cwd", "~", "--", "sh", "-c", 'printf output; printf error >&2; exit 19')
 eq((r.returncode, r.stdout, r.stderr), (19, "output", "error"), "separate streams and exit status")
 r = workspace("--", "sh", "-c", 'test -z "$RG_REMOTE_SESSION_DIR" && test -z "$CUSTOM_LABEL"')
