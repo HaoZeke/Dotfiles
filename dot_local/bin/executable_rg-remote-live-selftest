@@ -203,6 +203,9 @@ issuer = "projects:session"
     for name in ["rg-remote-session", "rg-auth-inject-proxy"]:
         shutil.copy2(source / "bin" / ("executable_" + name), install / "bin" / name)
     (install / "bin/rg-remote").symlink_to("rg-remote-session")
+    shutil.copy2(source / "bin/executable_rg-agent-sandbox", install / "bin/rg-agent-sandbox")
+    (install / "bin/rg-agent-sandbox").chmod(0o700)
+    (home / ".local").symlink_to(install)
     shutil.copytree(source / "libexec/rg-remote", install / "libexec/rg-remote")
     subprocess.run([install / "bin/rg-auth-inject-proxy", "init-ca", "--state-dir", home / "service"],
                    stdout=subprocess.DEVNULL, check=True)
@@ -248,6 +251,16 @@ def check(root, source, sshfs):
         run("--here", "--check")
         run("--here", "--check", "--", "protected")
         run("--here", "--check", "--", "protected", "pwd")
+        run("--service", "--check", "--", "protected", "pwd")
+        for command in ([], ["true"], ["protected"], ["protected", "unknown"]):
+            run("--service", "--", *command, code=1)
+        box = tool.with_name("rg-agent-sandbox")
+        for flags in (["--net", "none"], ["--net", "share"], ["--allow", str(project)],
+                      ["--env", "TERM"], ["--no-seat-home"]):
+            refused = subprocess.run([box, "--remote", *flags, "--", "protected", "pwd"],
+                                     cwd=project, env=env, capture_output=True, timeout=15)
+            expect(refused.returncode == 2 and b"--remote" in refused.stderr,
+                   "remote sandbox dropped a local isolation option")
         run("--here", "--check", "--", "protected", "unknown", code=1)
         account = home / "account"
         original_account = account.read_text()
@@ -356,9 +369,14 @@ curl --silent --show-error --max-time 5 --noproxy '' --proxy "$HTTP_PROXY" -o /d
         config.write_text(before)
         result = run("--here", "--", "protected", "pwd", EXPECT_ENTRY="projects:session")
         expect(result.stdout.rstrip() == os.fsencode(project / "nested"), "selected command ran")
+        boxed = subprocess.run([box, "--remote", "--workdir", project / "nested", "--", "protected", "pwd"],
+                               cwd=home, env={**env, "EXPECT_ENTRY": "projects:session"},
+                               capture_output=True, timeout=60)
+        expect(boxed.returncode == 0 and boxed.stdout == result.stdout,
+               f"remote sandbox selected the service and kept the directory: {boxed.stderr!r}")
         other.close()
         run("--here", "--", "protected", "true", code=1)
-        expect(len(started.read_text().splitlines()) == 7, "one step per admitted launch")
+        expect(len(started.read_text().splitlines()) == 8, "one step per admitted launch")
         argv = [str(tool), "--here", "-n", "interactive", "--", "/bin/sh", "-ec",
                 'test -t 0; test -t 1; printf "%s" "$1" >/dev/tty; exit 23', "test", "literal ' $HOME *"]
         terminal = subprocess.run(
@@ -369,13 +387,13 @@ curl --silent --show-error --max-time 5 --noproxy '' --proxy "$HTTP_PROXY" -o /d
                f"missing controlling terminal or altered argv: {terminal!r}")
         expect(not (project / "typescript").exists(), "terminal left a transcript")
         expect(not Path(staged.read_text()).exists(), "terminal left a mount")
-        expect(len(started.read_text().splitlines()) == 8, "one interactive step")
+        expect(len(started.read_text().splitlines()) == 9, "one interactive step")
         result = run("--here", "-n", "restore", "--", "/bin/sh", "-ec",
                      'printf first > ../cut; sleep 1; cat ../restored; cat ../cut',
                      INTERRUPT_FILES=str(project))
         expect(result.stdout == b"new connectionfirst", "second file connection and original write")
         expect(result.stderr.count(b"restoring the live file connection") == 1, "one repair attempt")
-        expect(len(started.read_text().splitlines()) == 9, "repair did not resubmit")
+        expect(len(started.read_text().splitlines()) == 10, "repair did not resubmit")
         expect(not list((root / "runtime").rglob("live-*")), "no remaining session records or sockets")
         print(f"live workspace selftest OK ({checks} checks)")
 
