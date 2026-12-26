@@ -875,6 +875,70 @@ function createServerApp(opts) {
     } catch {}
   });
 
+  // A WebSocket opens with a single authenticated HTTP request. Keep the
+  // checked CONNECT destination, then pass frames in both directions.
+  if (opts.workspace) mitmHttp1Server.on('upgrade', async (req, client, head) => {
+    const target = client._rgTarget;
+    const deny = (status) => {
+      if (!client.destroyed) client.end('HTTP/1.1 ' + status + '\r\nConnection: close\r\n\r\n');
+    };
+    if (req.method !== 'GET' || !req.url.startsWith('/') || !target?.rule
+        || target.port !== 443 || req.headers.upgrade?.toLowerCase() !== 'websocket'
+        || !req.headers['sec-websocket-key']) {
+      deny('403 Forbidden');
+      return;
+    }
+    let upstream;
+    client.pause();
+    try {
+      const decision = target.rule.rewriteHeaders(stripHopByHop(req.headers));
+      if (!decision.injected) {
+        deny('403 Forbidden');
+        return;
+      }
+      upstream = await dialUpstreamTls(upstreamUrl, target.host, target.port, ['http/1.1'], upstreamCa);
+      if (client.destroyed) {
+        upstream.destroy();
+        return;
+      }
+      const agent = new http.Agent({ keepAlive: false });
+      agent.createConnection = () => upstream;
+      const outgoing = http.request({
+        agent, method: 'GET', path: req.url,
+        headers: { ...decision.headers, host: target.host, connection: 'Upgrade', upgrade: 'websocket' },
+      });
+      client.once('close', () => upstream.destroy());
+      outgoing.once('error', () => deny('502 Bad Gateway'));
+      outgoing.once('response', (response) => {
+        response.resume();
+        deny(response.statusCode === 401 ? '401 Unauthorized' : '502 Bad Gateway');
+      });
+      outgoing.once('upgrade', (response, stream, buffered) => {
+        if (response.statusCode !== 101 || response.headers.upgrade?.toLowerCase() !== 'websocket'
+            || !response.headers['sec-websocket-accept']) {
+          stream.destroy();
+          deny('502 Bad Gateway');
+          return;
+        }
+        const headers = ['HTTP/1.1 101 Switching Protocols', 'Connection: Upgrade', 'Upgrade: websocket'];
+        for (const key of ['sec-websocket-accept', 'sec-websocket-protocol', 'sec-websocket-extensions']) {
+          if (response.headers[key]) headers.push(key + ': ' + response.headers[key]);
+        }
+        client.write(headers.join('\r\n') + '\r\n\r\n');
+        if (buffered.length) client.write(buffered);
+        if (head.length) stream.write(head);
+        stream.on('error', () => client.destroy());
+        client.on('error', () => stream.destroy());
+        stream.pipe(client);
+        client.pipe(stream);
+      });
+      outgoing.end();
+    } catch {
+      upstream?.destroy();
+      deny('502 Bad Gateway');
+    }
+  });
+
   // Internal HTTP/2 server fed decrypted ALPN h2 MITM sockets.
   const mitmH2Server = http2.createServer();
   mitmH2Server.on('session', (downSession) => {
