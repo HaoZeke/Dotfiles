@@ -36,7 +36,10 @@ def prepare(root, source, sshfs, primary, secondary):
     (project / ".git/HEAD").write_text("ref: refs/heads/sample\n")
     (home / "domains").write_text("secondary.test\n")
     (home / "location").write_text("12.00\n1.00\n")
-    (home / "account").write_text(json.dumps({"key": "local-fixture-only"}))
+    (home / "account").write_text(json.dumps({
+        "service:other": {"key": "wrong-entry"}, "service:one": {"key": "local-fixture-only"},
+        "projects:session": {"key": "local-projects-only"},
+    }))
     (home / "account").chmod(0o600)
     # The driver and job share a host. Hard-linking the private Unix sockets
     # replaces the SSH hop. The mount, sandbox and service remain real.
@@ -83,12 +86,18 @@ os.chdir(Path.home())
 os.execv("/bin/sh", ["sh", "-c", a[-1]])
 """)
     executable(bin_dir / "rsync", """#!/usr/bin/python3
-import os, sys
+import json, os, sys
 from pathlib import Path
 args = sys.argv[sys.argv.index("--") + 1:]
 assert args[-1].startswith("fixture:/run/user/")
 args[-1] = args[-1].split(":", 1)[1]
 Path(os.environ["STAGED"]).write_text(args[-1])
+if os.getenv("EXPECT_ENTRY"):
+    marker = Path(args[-2], "placeholder")
+    assert list(json.loads(marker.read_text())) == [os.environ["EXPECT_ENTRY"]]
+    for path in [Path(args[-3]), *marker.parent.iterdir()]:
+        assert b"local-fixture-only" not in path.read_bytes()
+        assert b"local-projects-only" not in path.read_bytes()
 os.execv("/usr/bin/rsync", ["rsync", "-a", "--", *args])
 """)
     executable(bin_dir / "srun", """#!/bin/sh
@@ -119,7 +128,8 @@ echo TZ=UTC
 echo RG_LOCATION_NAME=sample
 echo BAD_LOCAL_VALUE=private
 """)
-    marker = json.dumps({"service:one": {"key": "placeholder"}, "unrelated": {"key": "different"}})
+    marker = json.dumps({"service:one": {"key": "placeholder"}, "unrelated": {"key": "different"},
+                         "projects:session": {"key": "projects-only"}})
     (config / "sample.toml").write_text(f"""[remote]
 ssh_target = "fixture"
 [proxy]
@@ -136,7 +146,13 @@ content = "private"
         "rules": [{
             "hosts": ["service.test"], "header": "authorization", "prefix": "Bearer ",
             "strict_sentinel": True, "require_sentinel": "placeholder", "inject_if_missing": False,
-            "token_source": {"type": "json", "path": str(home / "account"), "keys": ["key"]},
+            "token_source": {"type": "json", "path": str(home / "account"),
+                             "key_prefix": "service:", "subkeys": ["key"]},
+        }, {
+            "hosts": ["projects.test"], "header": "authorization", "prefix": "Bearer ",
+            "strict_sentinel": True, "require_sentinel": "projects-only", "inject_if_missing": False,
+            "token_source": {"type": "json", "path": str(home / "account"),
+                             "keys": ["projects:session", "key"]},
         }],
     }))
     (home / "policy.json").chmod(0o600)
@@ -176,6 +192,10 @@ PUBLIC_FILE = "/run/rg-web/ca.pem"
 "/etc/geolocation" = "location"
 [profiles.sample.application.history]
 sessions = "~/.example/history"
+[profiles.sample.application.subcommands.pwd]
+service = "projects.test"
+hosts = ["projects.test"]
+issuer = "projects:session"
 """)
     # Install the two command names and the helper directory as in the live tree.
     install = root / "install"
@@ -227,6 +247,21 @@ def check(root, source, sshfs):
         expect(details["root"] == str(project) and details["network"] == "none", "live root")
         run("--here", "--check")
         run("--here", "--check", "--", "protected")
+        run("--here", "--check", "--", "protected", "pwd")
+        run("--here", "--check", "--", "protected", "unknown", code=1)
+        account = home / "account"
+        original_account = account.read_text()
+        for key, command in [("service:one", []), ("projects:session", ["pwd"])]:
+            entries = json.loads(original_account)
+            del entries[key]
+            account.write_text(json.dumps(entries))
+            run("--here", "--check", "--", "protected", *command, code=1)
+        account.write_text(original_account)
+        policy = home / "policy.json"
+        original_policy = policy.read_text()
+        policy.write_text(original_policy.replace("projects:session", "service:one"))
+        run("--here", "--check", "--", "protected", "pwd", code=1)
+        policy.write_text(original_policy)
         expect(not (root / "state").exists(), "checks left no history")
         for secret in (home / "account", home / "service/ca.key.pem"):
             alternate = secret.with_suffix(".missing")
@@ -293,6 +328,7 @@ test "$(wc -l </etc/geolocation)" = 2
 test -r "$PUBLIC_FILE"
 grep -q placeholder "$HOME/.example/marker"
 ! grep -q unrelated "$HOME/.example/marker"
+! grep -q projects-only "$HOME/.example/marker"
 test ! -e "$HOME/policy.json"
 test ! -e "$HOME/account"
 test ! -e "$HOME/service/ca.key.pem"
@@ -302,7 +338,7 @@ test "$HTTPS_PROXY" = "$http_proxy"
 test ! -e "$HOME/.example/history/previous"
 printf '%s' saved > "$HOME/.example/history/previous"
 curl --silent --show-error --max-time 5 --noproxy '' --proxy "$HTTP_PROXY" -o /dev/null -w '%{http_code}' http://127.0.0.1/
-""")
+""", EXPECT_ENTRY="service:one")
         expect(result.stdout == b"403", "sandbox reached the private web socket")
         expect(len(started.read_text().splitlines()) == 3, "exactly three admitted launches")
         records = list((root / "state").glob("rg-remote-session/sample/*/sessions/previous"))
@@ -318,9 +354,11 @@ curl --silent --show-error --max-time 5 --noproxy '' --proxy "$HTTP_PROXY" -o /d
         config.write_text(before.replace("placeholder", "unexpected"))
         run("--here", "--", "protected", "true", code=1)
         config.write_text(before)
+        result = run("--here", "--", "protected", "pwd", EXPECT_ENTRY="projects:session")
+        expect(result.stdout.rstrip() == os.fsencode(project / "nested"), "selected command ran")
         other.close()
         run("--here", "--", "protected", "true", code=1)
-        expect(len(started.read_text().splitlines()) == 6, "one step per admitted launch")
+        expect(len(started.read_text().splitlines()) == 7, "one step per admitted launch")
         argv = [str(tool), "--here", "-n", "interactive", "--", "/bin/sh", "-ec",
                 'test -t 0; test -t 1; printf "%s" "$1" >/dev/tty; exit 23', "test", "literal ' $HOME *"]
         terminal = subprocess.run(
@@ -331,13 +369,13 @@ curl --silent --show-error --max-time 5 --noproxy '' --proxy "$HTTP_PROXY" -o /d
                f"missing controlling terminal or altered argv: {terminal!r}")
         expect(not (project / "typescript").exists(), "terminal left a transcript")
         expect(not Path(staged.read_text()).exists(), "terminal left a mount")
-        expect(len(started.read_text().splitlines()) == 7, "one interactive step")
+        expect(len(started.read_text().splitlines()) == 8, "one interactive step")
         result = run("--here", "-n", "restore", "--", "/bin/sh", "-ec",
                      'printf first > ../cut; sleep 1; cat ../restored; cat ../cut',
                      INTERRUPT_FILES=str(project))
         expect(result.stdout == b"new connectionfirst", "second file connection and original write")
         expect(result.stderr.count(b"restoring the live file connection") == 1, "one repair attempt")
-        expect(len(started.read_text().splitlines()) == 8, "repair did not resubmit")
+        expect(len(started.read_text().splitlines()) == 9, "repair did not resubmit")
         expect(not list((root / "runtime").rglob("live-*")), "no remaining session records or sockets")
         print(f"live workspace selftest OK ({checks} checks)")
 
