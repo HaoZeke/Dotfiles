@@ -144,8 +144,21 @@ def tunnel_options(ssh):
     return tunnel
 
 
+def wait_for_exit(processes):
+    # Sleep in the kernel while the client and its transports are idle.
+    poll = select.poll()
+    with contextlib.ExitStack() as stack:
+        for process in processes:
+            if process.poll() is not None:
+                return
+            fd = os.pidfd_open(process.pid)
+            stack.callback(os.close, fd)
+            poll.register(fd, select.POLLIN)
+        poll.poll()
+
+
 @contextlib.contextmanager
-def connect(ssh, tunnel, remote, root, tmp, readonly, policy, history):
+def connect(ssh, tunnel, remote, root, tmp, readonly, policy, history, restore):
     # A foreground owner for each socket limits the lifetime of the grant.
     with contextlib.ExitStack() as stack:
         files = stack.enter_context(foreground(
@@ -153,6 +166,7 @@ def connect(ssh, tunnel, remote, root, tmp, readonly, policy, history):
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         ))
         wait_socket(tmp / "files", files)
+        services = [files]
         pairs = [(remote + "/files.sock", tmp / "files")]
         if policy:
             config = tmp / "broker.json"
@@ -164,6 +178,7 @@ def connect(ssh, tunnel, remote, root, tmp, readonly, policy, history):
                 stdout=subprocess.DEVNULL,
             ))
             wait_socket(socket_path, broker)
+            services.append(broker)
             pairs.append((remote + "/net/proxy.sock", socket_path))
 
         forwards = []
@@ -172,13 +187,42 @@ def connect(ssh, tunnel, remote, root, tmp, readonly, policy, history):
                 raise ValueError("workspace socket path too long")
             forwards += ["-R", f"{dest}:{src}"]
         ready = " && ".join("test -S " + dest for dest, _ in pairs)
-        channel = stack.enter_context(foreground(
-            [*tunnel, *forwards, "--", ssh[-1], ready + " && echo connected && exec cat >/dev/null"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        ))
-        if not select.select([channel.stdout], [], [], 25)[0] or channel.stdout.readline() != b"connected\n":
-            raise ValueError("SSH did not establish the private workspace sockets")
-        yield
+        link = stack.enter_context(contextlib.ExitStack())
+
+        def forward():
+            channel = link.enter_context(foreground(
+                [*tunnel, *forwards, "--", ssh[-1], ready + " && echo connected && exec cat >/dev/null"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            ))
+            if not select.select([channel.stdout], [], [], 25)[0] or channel.stdout.readline() != b"connected\n":
+                raise ValueError("SSH did not establish the private workspace sockets")
+            return channel
+
+        initial = forward()
+
+        def run(argv):
+            channel = initial
+            restored = None
+            with foreground(argv) as client:
+                while True:
+                    wait_for_exit([client, channel, *services])
+                    if client.poll() is not None:
+                        return client.returncode
+                    if any(service.poll() is not None for service in services):
+                        raise ValueError("a local workspace service stopped")
+                    if channel.poll() is None:
+                        continue
+                    if restored and time.monotonic() - restored < 30:
+                        raise ValueError("the workspace connection keeps dropping")
+                    # Only replace the socket forwards. The running command,
+                    # terminal and scheduler request are never replayed.
+                    print("restoring the live file connection", file=sys.stderr, flush=True)
+                    link.close()
+                    restore()
+                    channel = forward()
+                    restored = time.monotonic()
+
+        yield run
 
 
 def stage(ssh, remote, tmp, settings, public, sshfs):
@@ -297,6 +341,13 @@ def serve(api, args, profile, workspace, job, terminal, name, prefix, record):
     def alive():
         return name is not None and name in api.terminal_list(terminal, target, prefix)
 
+    def restore():
+        if runtime_checks(api, ssh, host, app)[1] != uid or not os.path.samestat(root.stat(), directory):
+            raise ValueError("the account or local directory changed")
+        if app and APPLY_PROFILE(api, args, profile, app)[1:] != (public, policy):
+            raise ValueError("the application service settings changed")
+        existing(api, ssh, remote)
+
     if args.check:
         print(f"host {host}   live project {root}   Slurm allocated {allocated} of {total} MiB")
         print("network via local services" if app else "network off")
@@ -320,21 +371,21 @@ def serve(api, args, profile, workspace, job, terminal, name, prefix, record):
                 stage(ssh, remote, tmp, settings, public, sshfs)
             paths = settings.get("application", {}).get("history", {})
             history = project_history(args.profile, identity, paths) if paths else {}
-            with connect(ssh, tunnel, remote, root, tmp, readonly, policy, history):
+            with connect(ssh, tunnel, remote, root, tmp, readonly, policy, history, restore) as run:
                 if attach:
                     started = True
-                    return subprocess.call([terminal, "target", "attach", "--name", prefix + name,
-                                            "--shell", "/bin/false", target])
+                    return run([terminal, "target", "attach", "--name", prefix + name,
+                                "--shell", "/bin/false", target])
                 submit = submit_command(remote, job, args)
                 if name is None:
-                    return subprocess.call([*ssh, submit])
+                    return run([*ssh, submit])
                 with record.open("x") as handle:
                     json.dump({"id": token, "identity": identity, "cwd": str(cwd),
                                "readonly": readonly, "app": use_app}, handle)
                 print(f"live project {root} on {host}; reconnect with --resume {name}",
                       file=sys.stderr, flush=True)
                 started = True
-                return api.launch_terminal(ssh, terminal, target, uid, prefix + name, submit, managed=True)
+                return api.launch_terminal(ssh, terminal, target, uid, prefix + name, submit, runner=run)
         finally:
             try:
                 if not ((attach or started) and alive()):

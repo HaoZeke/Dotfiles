@@ -40,7 +40,7 @@ def prepare(root, source, sshfs, primary, secondary):
     # The driver and job share a host. Hard-linking the private Unix sockets
     # replaces the SSH hop. The mount, sandbox and service remain real.
     executable(bin_dir / "ssh", """#!/usr/bin/python3
-import os, sys
+import os, select, socket, sys, time
 from pathlib import Path
 a = sys.argv[1:]
 assert "-a" in a and "-x" in a and "-T" in a
@@ -53,6 +53,30 @@ for i, flag in enumerate(a):
     if flag == "-R":
         dst, src = a[i+1].split(":")
         assert dst.startswith("/run/user/") and src.startswith(os.environ["XDG_RUNTIME_DIR"])
+        if os.getenv("INTERRUPT_FILES"):
+            project = Path(os.environ["INTERRUPT_FILES"])
+            cut = project / "cut"
+            if not cut.exists():
+                # Break just the file transport after the first write. Leave
+                # the terminal, file server and job running.
+                with socket.socket(socket.AF_UNIX) as listener, socket.socket(socket.AF_UNIX) as upstream:
+                    listener.bind(dst)
+                    listener.listen()
+                    print("connected", flush=True)
+                    client, _ = listener.accept()
+                    upstream.connect(src)
+                    until = time.monotonic() + 15
+                    while time.monotonic() < until:
+                        readable = select.select([client, upstream], [], [], 0.05)[0]
+                        if not readable and cut.exists():
+                            client.close()
+                            sys.exit(0)
+                        for reader in readable:
+                            data = reader.recv(65536)
+                            assert data
+                            (client if reader is upstream else upstream).sendall(data)
+                    sys.exit(1)
+            (project / "restored").write_text("new connection")
         os.link(src, dst)
 os.chdir(Path.home())
 os.execv("/bin/sh", ["sh", "-c", a[-1]])
@@ -294,6 +318,12 @@ curl --silent --show-error --max-time 5 --noproxy '' --proxy "$HTTP_PROXY" -o /d
         expect(not (project / "typescript").exists(), "terminal left a transcript")
         expect(not Path(staged.read_text()).exists(), "terminal left a mount")
         expect(len(started.read_text().splitlines()) == 7, "one interactive step")
+        result = run("--here", "-n", "restore", "--", "/bin/sh", "-ec",
+                     'printf first > ../cut; sleep 1; cat ../restored; cat ../cut',
+                     INTERRUPT_FILES=str(project))
+        expect(result.stdout == b"new connectionfirst", "second file connection and original write")
+        expect(result.stderr.count(b"restoring the live file connection") == 1, "one repair attempt")
+        expect(len(started.read_text().splitlines()) == 8, "repair did not resubmit")
         expect(not list((root / "runtime").rglob("live-*")), "no remaining session records or sockets")
         print(f"live workspace selftest OK ({checks} checks)")
 

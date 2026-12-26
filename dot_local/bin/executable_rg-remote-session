@@ -1109,7 +1109,7 @@ trap 'exit 143' TERM
 
 
 def launch_terminal(ssh: list[str], terminal: str, target: str, uid: str, session: str, submit: str,
-                    *, managed: bool = False) -> int:
+                    *, runner=None) -> int:
     # target attach accepts one executable path. Give a new PTY its own
     # private entry point so starting the program needs a single Hello.
     # A reconnect never has this path and cannot submit a second job.
@@ -1133,9 +1133,9 @@ def launch_terminal(ssh: list[str], terminal: str, target: str, uid: str, sessio
         result = subprocess.run([*ssh, stage], input=script, text=True, timeout=30, check=False)
         if result.returncode:
             raise BridgeError("cannot stage the terminal entry point")
-        if managed:
+        if runner is not None:
             # A live mount keeps its local file service in the foreground.
-            return subprocess.call([terminal, "target", "attach", "--name", session, "--shell", path, target])
+            return runner([terminal, "target", "attach", "--name", session, "--shell", path, target])
         os.execv("/bin/sh", ["sh", "-c", ATTACH_TERMINAL, "rg-remote",
                               terminal, session, path, target, cleanup, *ssh])
     finally:
