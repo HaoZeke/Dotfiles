@@ -4,6 +4,18 @@
 # `grok` and goes through rg-grok and the Houston door the same way.
 # Without rg-grok the launch is refused rather than run unwrapped.
 set -euo pipefail
+_shim_src="${BASH_SOURCE[0]}"
+if command -v readlink >/dev/null 2>&1; then
+    _shim_src="$(readlink -f "$_shim_src" 2>/dev/null || printf '%s' "$_shim_src")"
+fi
+_shim_dir="$(cd -- "$(dirname -- "$_shim_src")" && pwd)"
+if [ -r "$_shim_dir/env.sh" ]; then
+    # shellcheck source=./env.sh
+    source "$_shim_dir/env.sh"
+    rg_grok_normalize_env
+    rg_grok_configure_node_args client "$@"
+fi
+unset _shim_src _shim_dir
 # Check a start in the foreground on the managed desktop. An unattended
 # caller must see a refusal before starting another process.
 if [[ -f "$HOME/.config/systemd/user/agent.slice.d/50-efficiency-cores.conf" ]]; then

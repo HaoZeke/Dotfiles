@@ -6,12 +6,18 @@ set -euo pipefail
 
 # `rg-sessions cache on`: a session keeps what it has read of its history.
 # In one window only: RG_SESSIONS_CACHE=on grok
-cache="$HOME/.local/libexec/rg-grok-shim/history-cache.cjs"
-state=off
-[ ! -e "${XDG_CONFIG_HOME:-$HOME/.config}/rg-sessions/cache-on" ] || state=on
-if [ "${RG_SESSIONS_CACHE:-$state}" = on ] && [ -r "$cache" ] && [ -z "${GROK_AGENT_HOST_NODE_ARGS+set}" ]; then
-    export GROK_AGENT_HOST_NODE_ARGS="--max-semi-space-size=8 --heap-growing-percent=50 --require $cache"
+_shim_src="${BASH_SOURCE[0]}"
+if command -v readlink >/dev/null 2>&1; then
+    _shim_src="$(readlink -f "$_shim_src" 2>/dev/null || printf '%s' "$_shim_src")"
 fi
+_shim_dir="$(cd -- "$(dirname -- "$_shim_src")" && pwd)"
+if [ -r "$_shim_dir/env.sh" ]; then
+    # shellcheck source=./env.sh
+    source "$_shim_dir/env.sh"
+    rg_grok_normalize_env
+    rg_grok_configure_node_args client "$@"
+fi
+unset _shim_src _shim_dir
 
 # Check a start in the foreground on the managed desktop. An unattended
 # caller must see a refusal before starting another process.
