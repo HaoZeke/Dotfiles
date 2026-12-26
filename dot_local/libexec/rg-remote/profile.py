@@ -97,6 +97,14 @@ def application(api, args, profile, app):
         if not endpoint or int(endpoint[1]) > 65535 or not api.tcp_listening(int(endpoint[1])):
             raise ValueError("a required local route is down")
     runtime = {key: app[key] for key in ("program", "options", "bind", "writable", "path")}
+    history = app.get("history", {})
+    if not isinstance(history, dict) or any(
+            not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", name)
+            or not isinstance(path, str) or not path.startswith("~/")
+            or ".." in Path(path).parts or len(Path(path).parts) < 3
+            for name, path in history.items()):
+        raise ValueError("invalid application history directory")
+    runtime["history"] = history
     runtime["env"] = {**app["environment"], **guarded_environment(app)}
     runtime["files"] = {app["marker_path"]: "placeholder", **app.get("files", {})}
     public = {"ca.pem": ca, "placeholder": json.dumps(markers).encode()}

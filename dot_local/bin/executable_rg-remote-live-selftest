@@ -148,6 +148,8 @@ marker_path = "~/.example/marker"
 PUBLIC_FILE = "/run/rg-web/ca.pem"
 [profiles.sample.application.files]
 "/etc/geolocation" = "location"
+[profiles.sample.application.history]
+sessions = "~/.example/history"
 """)
     # Install the two command names and the helper directory as in the live tree.
     install = root / "install"
@@ -197,6 +199,7 @@ def check(root, source, sshfs):
         expect(details["root"] == str(project) and details["network"] == "none", "live root")
         run("--here", "--check")
         run("--here", "--check", "--", "protected")
+        expect(not (root / "state").exists(), "checks left no history")
         run("--here", "--check", "--", "protected", REFUSE="1", code=1)
         run("--here", "--check", EXTRA_FORWARD="1", code=1)
         run("--here", "--", "true", EXTRA_FORWARD="1", code=1)
@@ -257,9 +260,20 @@ grep -q placeholder "$HOME/.example/marker"
 test ! -e "$HOME/policy.json"
 test "$(wc -l </proc/net/route)" = 1
 test "$HTTPS_PROXY" = "$http_proxy"
+test ! -e "$HOME/.example/history/previous"
+printf '%s' saved > "$HOME/.example/history/previous"
 curl --silent --show-error --max-time 5 --noproxy '' --proxy "$HTTP_PROXY" -o /dev/null -w '%{http_code}' http://127.0.0.1/
 """)
         expect(result.stdout == b"403", "sandbox reached the private web socket")
+        expect(len(started.read_text().splitlines()) == 3, "exactly three admitted launches")
+        records = list((root / "state").glob("rg-remote-session/sample/*/sessions/previous"))
+        expect(len(records) == 1 and records[0].read_text() == "saved", "local history write")
+        expect(not (records[0].parent.stat().st_mode & 0o077), "private history directory")
+        result = run("--here", "--", "protected", 'cat "$HOME/.example/history/previous"')
+        expect(result.stdout == b"saved", "new launch reads its own local history")
+        run("--here", "--", "protected", 'test ! -e "$HOME/.example/history/previous"',
+            cwd=home / "projects/child")
+        run("--here", "--read-only", "--", "protected", 'test ! -e "$HOME/.example/history/previous"')
         config = home / ".config/rg-remote-session/sample.toml"
         before = config.read_text()
         config.write_text(before.replace("placeholder", "unexpected"))
@@ -267,7 +281,7 @@ curl --silent --show-error --max-time 5 --noproxy '' --proxy "$HTTP_PROXY" -o /d
         config.write_text(before)
         other.close()
         run("--here", "--", "protected", "true", code=1)
-        expect(len(started.read_text().splitlines()) == 3, "exactly three admitted launches")
+        expect(len(started.read_text().splitlines()) == 6, "one step per admitted launch")
         expect(not list((root / "runtime").rglob("live-*")), "no remaining session records or sockets")
         print(f"live workspace selftest OK ({checks} checks)")
 
