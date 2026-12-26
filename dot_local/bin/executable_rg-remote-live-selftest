@@ -26,6 +26,9 @@ def prepare(root, source, sshfs, primary, secondary):
         directory.mkdir(mode=0o700, parents=True)
     (project / "live").write_text("local data")
     (project / ".env").write_text("private")
+    (project / ".env.local").write_text("private")
+    (project / ".git-credentials").write_text("private")
+    (project / "example.key").write_text("private")
     (project / ".git/config").write_text("private")
     (home / "private").write_text("private")
     (project / "escape").symlink_to("../private")
@@ -195,8 +198,22 @@ def check(root, source, sshfs):
         run("--here", "--check")
         run("--here", "--check", "--", "protected")
         run("--here", "--check", "--", "protected", REFUSE="1", code=1)
+        run("--here", "--check", EXTRA_FORWARD="1", code=1)
         run("--here", "--", "true", EXTRA_FORWARD="1", code=1)
         run("--here", "--", "true", cwd=home, code=1)
+        run("--here", "--", "true", cwd=project / ".git", code=1)
+        run("--here", "--check", XDG_RUNTIME_DIR="/tmp", code=1)
+        for folder in ("projects", ".private/data", "Git/Private/data", "Mail/data"):
+            path = home / folder
+            if folder == "projects":
+                (path / "child/.git").mkdir(parents=True)
+            else:
+                (path / ".git").mkdir(parents=True)
+            run("--here", "--check", cwd=path, code=1)
+        linked = home / "linked"
+        linked.mkdir()
+        (linked / ".git").symlink_to(project / ".git")
+        run("--here", "--check", cwd=linked, code=1)
         for options in [
             ("--here", "--bridge"), ("--here", "--ssh"), ("--here", "--require-head"),
             ("--here", "--cwd", "/"), ("--here", "--resume", "unknown"),
@@ -211,6 +228,10 @@ test -n "$SLURM_JOB_ID"
 test -z "${TEST_PRIVATE_VALUE:-}${SSH_AUTH_SOCK:-}${HTTP_PROXY:-}"
 test "$(pwd)" = "$1"
 test ! -s ../.env && test ! -s ../.git/config && test ! -r ../escape
+test ! -s ../.env.local
+test ! -s ../example.key
+test ! -s ../.git-credentials
+if touch ../.git/forbidden; then exit 98; fi
 test "$(cat ../live)" = 'local data'
 test "$(wc -l </proc/net/route)" = 1
 printf '%s' "$2" > ../saved
