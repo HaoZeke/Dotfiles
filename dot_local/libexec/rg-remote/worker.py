@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import signal
 import socket
 import subprocess
@@ -46,15 +47,18 @@ def relay(source, destination):
 def filesystem_link():
     # SSHFS connects its transport over a socket pair. Its reconnect option
     # requests another stream when the sleeping laptop returns.
+    # The helper can be reparented while the mount is still alive. Watch
+    # the transport itself for closure, leaving its pending handshake intact.
+    transport = select.poll()
+    transport.register(0, 0)
     with socket.socket(socket.AF_UNIX) as connection:
         while True:
             try:
                 connection.connect(str(BASE / "files.sock"))
                 break
             except (FileNotFoundError, ConnectionRefusedError):
-                if os.getppid() == 1:
+                if transport.poll(500):
                     return 1
-                time.sleep(0.5)
         relay(0, connection)
     return 0
 
