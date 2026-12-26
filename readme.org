@@ -84,6 +84,56 @@ measure a first run. Each job can request up to 32 CPUs and 26 GiB.
 Slurm queues the job until resources are available. =--wait 300= limits
 that wait to five minutes and requests status 75 when the wait expires.
 
+** Work on files that stay on this machine
+
+From inside a trusted Git project under your home directory, use =--here=
+to run the program on the build host with the laptop's working tree at
+the same path. The program sees uncommitted edits. Writes change the
+laptop files immediately. There is no checkout to sync at the end.
+
+#+begin_src sh
+rg-remote --here --dry-run -- pwd
+rg-remote --here --check
+rg-remote --here --read-only -- git status --short
+rg-remote --here -n live -- vi README
+rg-remote --resume live
+#+end_src
+
+Check the root printed by =--dry-run=. The job can read the entire
+selected tree, including ignored files. The file server masks common
+top-level credential files and makes Git metadata read-only. A linked
+worktree's external Git directory stays outside the mount. Check for
+secrets elsewhere in the tree before sharing it. Use =--read-only=
+to prevent writes and keep any application history temporary.
+
+The file server runs in the foreground. Keep the laptop awake while
+the job needs its files. A dropped file connection can reconnect while
+the terminal stays open. After closing a named terminal, run =--resume=
+on the same laptop to restore the files and terminal. File operations
+may block while disconnected. Reopen files if a handle reports an I/O
+error. Commands and interrupted writes are never replayed.
+
+The job starts with an empty home and no external network interface.
+To use an application configured in the private workspace profile,
+pass its alias directly after =--=. For an alias called =client= use
+=rg-remote --here --check -- client= to check the local routes and
+remote installation, then =rg-remote --here -n work -- client=.
+The check makes no application request. The running job can use the
+authorized service and read its replies. The local proxy handles
+authentication for the configured hosts. The job gets a placeholder
+and a public certificate. It has no access to the laptop account store
+or other sessions. New history for configured paths stays under
+=$XDG_STATE_HOME/rg-remote-session=, separate for each checkout.
+
+Live mode requires compatible Linux hosts. The laptop supplies the
+OpenSSH file server, =systemd-socket-activate= and the SSHFS executable.
+Both hosts need =bwrap= and =rsync=. The build host needs FUSE 3,
+=script=, =uv=, Python, =rtrash= and =rg-job-peak=. The launcher stages
+the worker and SSHFS in a private runtime directory for each job.
+The SSH alias must allow Unix socket forwarding. Use the ordinary
+remote checkout for builds that produce many files or need full Git
+metadata.
+
 ** Configure a destination
 
 Put the machine settings in =~/.config/rg-remote-session/workspaces.toml=.
@@ -131,6 +181,15 @@ Run the full hermetic self-test, template-render, and ~shellcheck~ suite from
 any checkout:
 #+begin_src bash
 ./dot_local/bin/executable_rg-dotfiles-selftest
+#+end_src
+
+The live workspace check needs a scheduled allocation with FUSE and
+user namespaces. Pass the path to a compatible SSHFS binary when it
+is outside =/usr/bin=. The check uses disposable projects and local
+test services.
+
+#+begin_src sh
+srun -J remote-live -c 1 --mem=256M -t 00:03:00 rg-job-peak uv run --no-project --offline -- ./dot_local/bin/executable_rg-remote-live-selftest /path/to/sshfs
 #+end_src
 
 Inspect live thermal, power, PSI memory/CPU/IO pressure, storage, and daemon
