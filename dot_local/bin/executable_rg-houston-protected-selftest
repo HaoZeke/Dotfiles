@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# rg-houston-protected starts a command only while the kernel sends its traffic
+# into the tunnel, and ends it when that stops. Stand-ins answer for sudo and ip,
+# so nothing on this machine is asked or changed.
+set -euo pipefail
+
+repo=${1:-"$HOME/.local/share/chezmoi"}
+launcher="$repo/dot_local/bin/executable_rg-houston-protected"
+slice="$repo/dot_config/systemd/user/rg-houston-protected.slice"
+
+fail() {
+    printf 'FAIL: %s\n' "$*" >&2
+    exit 1
+}
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+grep -q -- 'systemd-run --user --scope' "$launcher" || fail "the command does not get a scope of its own"
+grep -q -- '--slice=rg-houston-protected\.slice' "$launcher" || fail "the command does not enter the protected slice"
+grep -qx 'Before=shutdown\.target' "$slice" || fail "the slice may end before what runs in it"
+
+# Root's helper registers exactly the process that becomes the command.
+cat >"$tmp/sudo" <<'STUB'
+#!/usr/bin/env bash
+[[ $# == 4 && $1 == -n && $2 == /usr/local/sbin/rg-us-egress-policy && $3 == register-pid && $4 == "$PPID" ]] \
+    && [[ $SCENARIO != unmarked ]]
+STUB
+cat >"$tmp/ip" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+    '-j -4 rule show' | '-j -6 rule show')
+        if [[ $SCENARIO == "missing$2" ]]; then echo '[]'; exit; fi
+        echo '[{"priority":5196,"src":"all","fwmark":"0x5252","fwmask":"0xffff","table":"51821"}]' ;;
+    '-j -4 route show table 51821' | '-j -6 route show table 51821')
+        flags='[]'
+        case "$SCENARIO" in
+            "error$2") exit 2 ;;
+            "empty$2") echo '[]'; exit ;;
+            "open$2") echo '[{"dst":"default","dev":"wlan0"}]'; exit ;;
+            lost) if [ -e "$LINK_DROP" ]; then echo '[]'; exit; fi ;;
+            unplugged) flags='["linkdown"]' ;;
+        esac
+        echo '['
+        if [[ $SCENARIO == "split$2" ]]; then echo '{"dst":"0.0.0.0/1","dev":"wlan0"},'; fi
+        if [[ $2 == -4 && $SCENARIO != down ]]; then
+            echo "{\"dst\":\"default\",\"dev\":\"rg-us-egress-wg\",\"metric\":10,\"flags\":$flags},"
+        fi
+        echo '{"type":"unreachable","dst":"default","metric":42760}]' ;;
+    *) exit 70 ;;
+esac
+STUB
+printf '#!/usr/bin/env bash\necho "$*" >>"%s/told"\n' "$tmp" >"$tmp/notify-send"
+chmod 755 "$tmp"/{sudo,ip,notify-send}
+
+# protected SCENARIO COMMAND...: that command, where the kernel looks like that
+protected() {
+    PATH="$tmp:$PATH" SCENARIO=$1 LINK_DROP="$tmp/link-down" "$launcher" --inside-scope "${@:2}"
+}
+
+# A default route that works and a tunnel that works are not enough: what is
+# marked needs its rule and its table in both families.
+for scenario in unmarked missing-4 missing-6 error-4 error-6 empty-4 empty-6 open-4 open-6 \
+    split-4 split-6 unplugged down; do
+    ! protected "$scenario" touch "$tmp/started" 2>"$tmp/refusal" || fail "it starts a command in spite of $scenario"
+    [ ! -e "$tmp/started" ] || fail "the command ran before $scenario was seen"
+    [ -s "$tmp/refusal" ] || fail "it refuses for $scenario and does not say so"
+done
+[ ! -e "$tmp/told" ] || fail "a command that never started is reported as stopped"
+
+[ "$(protected valid cat <<<'what it reads')" = 'what it reads' ] || fail "the command loses its input"
+result=0
+protected valid bash -c 'exit 37' || result=$?
+[ "$result" = 37 ] || fail "the command returned 37, and the launcher $result"
+
+result=0
+protected lost bash -c "touch '$tmp/link-down'; exec sleep 30" || result=$?
+[ "$result" = 1 ] || fail "a command goes on after its way into the tunnel is gone ($result)"
+grep -q 'Protected command stopped' "$tmp/told" || fail "nobody is told that the command was stopped"
+
+printf 'ok\n'

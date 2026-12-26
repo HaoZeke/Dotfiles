@@ -6,12 +6,10 @@
 #   rg-resume-observer --report   verdict from the resumes seen so far
 #   rg-resume-observer --stop     stop a detached watcher
 #
-# The failures this watches for used to need a reboot: a resolver blip during a
-# resume deleted the egress tunnel and no retry could rebuild it, and a guard
-# tick landing before the uplink settled tore down a tunnel nothing could
-# restore yet. Both are fixed, but only a real resume proves it, and a resume
-# cannot be simulated honestly -- the mocks in rg-us-egress-resume-selftest
-# prove the logic, this proves the machine.
+# The failures this watches for need a reboot to get out of: a resolver blip
+# during a resume that deletes the egress tunnel, or a repair that starts before
+# the uplink has settled. The tests of `rg-net watch` prove its logic; only a
+# real resume proves the machine.
 #
 # Samples every few seconds. A gap much larger than the interval means the host
 # was asleep, so the samples after it are the resume under test: did
@@ -105,27 +103,10 @@ watch_loop() {
             resuming=1
             resume_at=$now
             log "  route: $(ip -4 route show default | head -1 || echo none)"
-            # Record which fixes were actually live. Parts of the stack install
-            # under root and can lag the rest, so a verdict without this is
-            # ambiguous between "the fix does not work" and "the fix was not
-            # installed yet" -- the two readings call for opposite next steps.
-            log "  active fixes:"
-            [ -x /usr/lib/systemd/system-sleep/98-rg-resume-network ] \
-                && log "    resume-network hook: installed" \
-                || log "    resume-network hook: NOT installed (chezmoi apply)"
-            grep -q 'underlay_healthy' "$HOME/.local/bin/rg-us-egress-guard" 2>/dev/null \
-                && log "    guard defer/cooldown: present" \
-                || log "    guard defer/cooldown: MISSING"
-            [ -x "$HOME/.local/bin/rg-us-egress-endpoint-pin" ] \
-                && log "    endpoint pin helper: present" \
-                || log "    endpoint pin helper: MISSING"
-            if [ -r /etc/controld/ctrld.toml ]; then
-                grep -q 'bootstrap_ip' /etc/controld/ctrld.toml 2>/dev/null \
-                    && log "    ctrld bootstrap: present" \
-                    || log "    ctrld bootstrap: MISSING"
-            else
-                log "    ctrld bootstrap: not readable here (root-owned or absent)"
-            fi
+            # A verdict without this is ambiguous between "the repair does not
+            # work" and "nothing was there to repair": the two readings call for
+            # opposite next steps.
+            log "  watcher:  $(systemctl is-active rg-net-watch.service 2>/dev/null)"
         fi
 
         if net_ok; then
