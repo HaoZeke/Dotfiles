@@ -302,6 +302,22 @@ def serve(api, args, profile, workspace, job, terminal, name, prefix, record):
     app = workspace.get("application")
     use_app = saved["app"] if saved else bool(app and args.command and args.command[0] == app["alias"])
     app = app if use_app else None
+    scope = ""
+    if app:
+        commands = app.get("subcommands", {})
+        if not isinstance(commands, dict):
+            raise ValueError("invalid application subcommands")
+        if saved:
+            scope = saved["identity"].get("subcommand", "")
+        elif len(args.command) > 1 and args.command[1] in commands:
+            scope = args.command[1]
+        if scope:
+            service = commands[scope]
+            if (not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", scope)
+                    or not isinstance(service, dict) or set(service) != {"service", "hosts", "issuer"}):
+                raise ValueError("invalid subcommand service")
+            app = {**app, **service, "subcommand": scope}
+            readonly = True
     host = workspace.get("hostname")
     target = workspace.get("target", host)
     if not host or not isinstance(target, str) or not api.SLUG_RE.fullmatch(target) or target.startswith("-"):
@@ -334,6 +350,8 @@ def serve(api, args, profile, workspace, job, terminal, name, prefix, record):
         "profile": hashlib.sha256(json.dumps(workspace, sort_keys=True).encode()).hexdigest(),
     }
     identity.pop("application", None)
+    if scope:
+        identity["subcommand"] = scope
     if saved and saved["identity"] != identity:
         raise ValueError("the session belongs to a different machine, profile or directory")
     token = saved["id"] if saved else secrets.token_hex(12)
@@ -354,6 +372,8 @@ def serve(api, args, profile, workspace, job, terminal, name, prefix, record):
     if args.check:
         print(f"host {host}   live project {root}   Slurm allocated {allocated} of {total} MiB")
         print("network via local services" if app else "network off")
+        if app:
+            print("local account entry present for " + (scope or "default") + " (offline check)")
         return 0
     if attach and not alive():
         cleanup(api, ssh, remote)

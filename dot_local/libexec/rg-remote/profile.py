@@ -48,6 +48,28 @@ def guarded_environment(app):
     return env
 
 
+def account_source(source, entry, app):
+    # Bind a prefix rule to the client selected by the pinned marker. Never
+    # choose an account by iteration order or fall back to a second service.
+    path = private_file(source["path"], "account file")
+    keys = source.get("keys", [])
+    if "key_prefix" in source:
+        if (keys or source["key_prefix"] != app["issuer"] or source.get("subkeys") != ["key"]
+                or "subcommand" in app):
+            raise ValueError("unexpected local account selector")
+        keys = [entry, "key"]
+    elif keys != [entry, "key"] and not (keys == ["key"] and "subcommand" not in app):
+        raise ValueError("the local account selector differs from the placeholder")
+    # Only the selector goes into the local policy. No value or account
+    # identifier from the login file enters a plan, check result or log.
+    value = json.loads(path.read_bytes())
+    for key in keys:
+        value = value.get(key) if isinstance(value, dict) else None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("missing local account entry for the requested service")
+    return {"type": "json", "path": str(path), "keys": keys}
+
+
 def application(api, args, profile, app):
     # Deliberately exclude the rest of the forwarding profile. In particular
     # it can include additional services, programs and user files.
@@ -72,11 +94,8 @@ def application(api, args, profile, app):
     if (rule.get("strict_sentinel") is not True or rule.get("inject_if_missing") is not False
             or rule["token_source"]["type"] != "json" or not rule.get("require_sentinel")):
         raise ValueError("expected strict placeholder authentication")
-    # Check metadata only. The local service reads the account file when
-    # it receives an authorized request. No account data enters the plan.
-    private_file(rule["token_source"]["path"], "account file")
     hosts = app["hosts"]
-    if not hosts or any(not any(
+    if not isinstance(hosts, list) or app["service"] not in hosts or any(not any(
             host == pattern or (pattern.startswith("*.") and host.endswith(pattern[1:]))
             for pattern in rule["hosts"]) for host in hosts):
         raise ValueError("an application host falls outside the approved rule")
@@ -87,9 +106,11 @@ def application(api, args, profile, app):
     if hashlib.sha256(raw).hexdigest() != app["placeholder_sha256"]:
         raise ValueError("unrecognized placeholder file; refusing to stage it")
     markers = {key: value for key, value in json.loads(raw).items()
-               if key.startswith(app["issuer"]) and value.get("key") == rule["require_sentinel"]}
+               if (key == app["issuer"] if "subcommand" in app else key.startswith(app["issuer"]))
+               and value.get("key") == rule["require_sentinel"]}
     if len(markers) != 1:
         raise ValueError("the local service requires a matching placeholder")
+    account = account_source(rule["token_source"], next(iter(markers)), app)
     domains = sorted({line.strip().lower() for line in
                       Path(app["domains"]).expanduser().read_text().splitlines()
                       if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z][a-zA-Z0-9-]*", line.strip())})
@@ -99,8 +120,9 @@ def application(api, args, profile, app):
         "state_dir": str(cert.parent),
         "upstream": app["upstream"],
         "workspace": {"upstream": app["secondary"], "domains": domains, "pinned": app["pinned"]},
-        "rules": [{**{k: rule[k] for k in ("header", "prefix", "token_source", "strict_sentinel",
-                                         "require_sentinel", "inject_if_missing")}, "hosts": hosts}],
+        "rules": [{**{k: rule[k] for k in ("header", "prefix", "strict_sentinel",
+                                          "require_sentinel", "inject_if_missing")},
+                   "token_source": account, "hosts": hosts}],
     }
     for route in (app["upstream"], app["secondary"]):
         endpoint = re.fullmatch(r"socks5h://127\.0\.0\.1:([1-9][0-9]{0,4})", route)
