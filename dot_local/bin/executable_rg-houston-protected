@@ -6,29 +6,43 @@ die() {
     exit 1
 }
 
+protected_routes() {
+    local family rules routes
+    for family in -4 -6; do
+        rules=$(ip -j "$family" rule show) || return 1
+        routes=$(ip -j "$family" route show table 51821) || return 1
+        jq -en --arg family "$family" --argjson rules "$rules" --argjson routes "$routes" '
+          [$rules[] | select(.priority == 5196)] as $process |
+          ($process | length) == 1 and
+          ($process[0] | .src == "all" and .fwmark == "0x5252" and
+           .fwmask == "0xffff" and (.table | tostring) == "51821") and
+          any($routes[]; .dst == "default" and .type == "unreachable") and
+          all($routes[]; .type == "unreachable" or
+              (.dev == "rg-us-egress-wg" and ((.flags // []) | index("linkdown") == null))) and
+          ($family == "-6" or any($routes[]; .dst == "default" and
+              .dev == "rg-us-egress-wg" and (.type // "unicast") == "unicast"))
+        ' >/dev/null || return 1
+    done
+}
+
 supervise_houston() {
     local child status
-    ip link show rg-us-egress-wg >/dev/null 2>&1 \
-        || die "Houston interface is unavailable; command refused"
-    ip -4 route show table 51820 2>/dev/null | grep '^default' >/dev/null \
-        || die "Houston routing table has no default; command refused"
-    notify-send -u normal "Livingston protected fallback" \
-        "Kernel cgroup matching is unavailable; monitoring Houston for this browser" \
-        >/dev/null 2>&1 || true
+    # Admission precedes exec. Monitoring only shortens the lifetime of a
+    # command after the kernel policy stops carrying its traffic.
+    protected_routes || die "protected routing is incomplete, command refused"
     "$@" &
     child=$!
     trap 'kill -TERM "$child" 2>/dev/null || true' HUP INT TERM
     while kill -0 "$child" 2>/dev/null; do
-        if ! ip link show rg-us-egress-wg >/dev/null 2>&1 \
-            || ! ip -4 route show table 51820 2>/dev/null | grep '^default' >/dev/null; then
+        sleep 1
+        kill -0 "$child" 2>/dev/null || break
+        if ! protected_routes; then
             kill -TERM "$child" 2>/dev/null || true
-            notify-send -u critical "Livingston browser stopped" \
-                "Houston disappeared; local-egress fallback was refused" \
-                >/dev/null 2>&1 || true
+            notify-send -u critical "Protected command stopped" \
+                "The tunnel or its protected routes disappeared" >/dev/null 2>&1 || true
             wait "$child" 2>/dev/null || true
             return 1
         fi
-        sleep 1
     done
     if wait "$child"; then
         status=0
@@ -43,15 +57,14 @@ supervise_houston() {
 if [ "${1:-}" = --inside-scope ]; then
     shift
     [ "$#" -gt 0 ] || die "protected scope has no command"
-    if sudo -n /usr/local/sbin/rg-us-egress-policy register-pid "$$" 2>/dev/null; then
-        exec "$@"
-    fi
+    sudo -n /usr/local/sbin/rg-us-egress-policy register-pid "$$" 2>/dev/null \
+        || die "kernel protection could not be registered, command refused"
     supervise_houston "$@"
     exit $?
 fi
 
 command -v systemd-run >/dev/null 2>&1 || die "systemd-run is unavailable"
-exec systemd-run --user --scope --quiet --collect \
+exec systemd-run --user --scope --quiet --collect --expand-environment=no \
     --slice=rg-houston-protected.slice \
     --unit="rg-houston-protected-$$" \
-    "$0" --inside-scope "$@"
+    -- "$0" --inside-scope "$@"
