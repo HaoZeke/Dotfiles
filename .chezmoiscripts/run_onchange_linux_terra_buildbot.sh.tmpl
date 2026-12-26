@@ -2,28 +2,22 @@
 {{- if and (eq .chezmoi.os "linux") (eq .chezmoi.hostname "rgam5terra") }}
 # Terra buildbot profile + cgroup infra (slices, buildbot-run, sysctl, tmpfiles, oomd).
 # hash: {{ output "bash" "-lc" (printf "cat %q %q %q %q | sha256sum | cut -d' ' -f1" (printf "%s/dot_local/share/terra-buildbot/infra/buildbot.slice" .chezmoi.sourceDir) (printf "%s/dot_local/share/terra-buildbot/infra/buildbot-run" .chezmoi.sourceDir) (printf "%s/dot_local/share/terra-buildbot/hzlinux/buildbot-profile" .chezmoi.sourceDir) (printf "%s/dot_local/share/terra-buildbot/infra/99-buildbot-sysctl.conf" .chezmoi.sourceDir)) | trim }}
+{{- range $file := list "00-hardening.conf" "30-user-env.conf" "99-hardening.conf" }}
+# {{ $file }} {{ include (printf "dot_local/share/terra-buildbot/sshd_config.d/%s" $file) | sha256sum }}
+{{- end }}
 set -euo pipefail
 SHARE="${HOME}/.local/share/terra-buildbot"
 INFRA="${SHARE}/infra"
-install_as_root() {
-  local src=$1 dest=$2 mode=${3:-0644}
-  if command -v systemd-run >/dev/null 2>&1 && systemd-run --uid=0 --gid=0 --wait /bin/true >/dev/null 2>&1; then
-    systemd-run --uid=0 --gid=0 --wait /bin/install -m "$mode" "$src" "$dest"
-  elif sudo -n true 2>/dev/null; then
-    sudo install -m "$mode" "$src" "$dest"
+run_root() {
+  if (( EUID == 0 )); then
+    "$@"
   else
-    echo "chezmoi: terra-buildbot needs root for $dest" >&2
-    return 1
+    /usr/bin/sudo -n -- "$@"
   fi
 }
-run_root() {
-  if command -v systemd-run >/dev/null 2>&1 && systemd-run --uid=0 --gid=0 --wait /bin/true >/dev/null 2>&1; then
-    systemd-run --uid=0 --gid=0 --wait "$@"
-  elif sudo -n true 2>/dev/null; then
-    sudo "$@"
-  else
-    return 1
-  fi
+install_as_root() {
+  local src=$1 dest=$2 mode=${3:-0644}
+  run_root /usr/bin/install -o root -g root -m "$mode" -- "$src" "$dest"
 }
 if [[ ! -d "$SHARE/hzlinux" ]]; then
   echo "chezmoi: missing $SHARE (apply terra-buildbot share)" >&2
@@ -42,10 +36,21 @@ for f in sccache-buildbot.sh ccache-buildbot.sh 99-buildbot-env.sh 99-buildbot-o
 done
 # Prefer unified env from infra if present
 [[ -f "$INFRA/99-buildbot-env.sh" ]] && install_as_root "$INFRA/99-buildbot-env.sh" /etc/profile.d/99-buildbot-env.sh 0644
-for f in 00-hardening.conf 30-user-env.conf 99-hardening.conf; do
-  [[ -f "$SHARE/sshd_config.d/$f" ]] && install_as_root "$SHARE/sshd_config.d/$f" "/etc/ssh/sshd_config.d/$f" 0644
+# Validate the proposed settings before replacing anything. Also check the
+# actual configuration, including host keys, before asking the daemon to reload.
+ssh_profiles=(00-hardening.conf 30-user-env.conf 99-hardening.conf)
+{
+  for f in "${ssh_profiles[@]}"; do
+    cat "$SHARE/sshd_config.d/$f"
+    printf '\n'
+  done
+  printf 'Include /etc/ssh/sshd_config\n'
+} | /usr/bin/sshd -G -f /dev/stdin >/dev/null
+for f in "${ssh_profiles[@]}"; do
+  install_as_root "$SHARE/sshd_config.d/$f" "/etc/ssh/sshd_config.d/$f" 0644
 done
-run_root /bin/systemctl reload sshd || true
+run_root /usr/bin/sshd -t
+run_root /usr/bin/systemctl reload sshd.service
 if [[ -d "$SHARE/systemd" ]]; then
   for f in "$SHARE/systemd"/*; do
     [[ -f "$f" ]] || continue
