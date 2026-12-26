@@ -15,6 +15,11 @@
 #                    [--net isolated|door|none|share] [--no-seat-home]
 #                    [--workdir DIR] [--workdir-ro] [--hostname NAME]
 #                    [--cursor-config DIR] -- COMMAND [ARGS...]
+#   rg-agent-sandbox --remote [--workdir DIR] -- CLIENT SERVICE [ARGS...]
+#
+# --remote uses the scheduled sandbox for a configured service. It mounts
+# one Git project read-only. The local launcher checks the account and
+# routes. The remote process gets neither the account store nor the seat.
 #
 # The working directory is bound read-write (or read-only with --workdir-ro).
 # --ro binds extra paths read-only; --allow binds them read-write. Everything
@@ -82,9 +87,14 @@ else
     door_port="11081"
 fi
 seat_home=1
+remote=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
+        --remote)
+            remote=1
+            shift
+            ;;
         --allow)
             [ $# -ge 2 ] || die "--allow needs a path"
             allow_paths+=("$2")
@@ -236,6 +246,21 @@ if [ -n "$cursor_config_dir" ]; then
     [ -d "$cursor_config_dir" ] && [ ! -L "$cursor_config_dir" ] && [ -O "$cursor_config_dir" ] \
         || die "--cursor-config must be an owned non-symlink directory: $cursor_config_dir"
     cursor_config_dir="$(readlink -f -- "$cursor_config_dir")"
+fi
+
+if (( remote )); then
+    if [[ -n "$net_mode" || -n "${RG_AGENT_SANDBOX_DOOR_PORT:-}" ]] ||
+        (( !seat_home || ${#allow_paths[@]} || ${#extra_env[@]} )); then
+        die "--remote takes only --workdir and the configured service command"
+    fi
+    launcher="$home/.local/bin/rg-remote"
+    [ -x "$launcher" ] || die "--remote requires the installed workspace launcher"
+    cd -- "$workdir"
+    remote_args=(--service -J remote-client -c 1 --mem=256M -t 00:05:00)
+    if [ "${RG_AGENT_SANDBOX_DRY_RUN:-0}" = 1 ]; then
+        remote_args+=(--dry-run)
+    fi
+    exec "$launcher" "${remote_args[@]}" -- "$@"
 fi
 
 # Every direction is named, because pasta forwards by itself what is not: what

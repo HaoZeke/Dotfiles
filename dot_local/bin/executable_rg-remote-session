@@ -886,6 +886,8 @@ def add_run_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--ssh", action="store_true", help="use a non-resumable SSH terminal")
     parser.add_argument("--cwd", help="remote directory, absolute or relative to the remote home")
     parser.add_argument("--here", action="store_true", help="mount the local project inside the job")
+    parser.add_argument("--service", action="store_true",
+                        help="require a configured service subcommand with a read-only live project")
     parser.add_argument("--read-only", action="store_true", help="prevent writes to the --here project")
     parser.add_argument("--bridge", action="store_true", help="use this profile's active reverse tunnel")
     parser.add_argument("--require-head", action="store_true", help="require the same Git commit")
@@ -1155,6 +1157,14 @@ def cmd_run(args: argparse.Namespace) -> int:
     if not isinstance(app, dict):
         raise BridgeError("invalid application configuration")
     selected = bool(args.command and args.command[0] == app.get("alias"))
+    commands = app.get("subcommands", {})
+    if not isinstance(commands, dict):
+        raise BridgeError("invalid application subcommands")
+    scoped = selected and len(args.command) >= 2 and args.command[1] in commands
+    if args.service:
+        if not scoped:
+            raise BridgeError("--service requires a configured application and subcommand")
+        args.here = args.read_only = True
     if selected and not args.here:
         raise BridgeError("the configured application needs --here for its protected local services")
     if args.read_only and not args.here:
@@ -1163,7 +1173,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         raise BridgeError("--here uses its own directory, services and transport; resume by name alone")
     check_app = args.here and args.check and selected and (
         len(args.command) == 1 or
-        (len(args.command) == 2 and args.command[1] in app.get("subcommands", {}))
+        (len(args.command) == 2 and scoped)
     )
     if (admin or args.check) and ((args.command and not check_app) or args.name is not None or args.interactive or args.ssh):
         raise BridgeError("listing, resuming and checking do not take launch options or a command")
