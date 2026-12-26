@@ -83,29 +83,30 @@ def test_requests():
     )
     script = str(script)
     for args, want in (
-        (["-p", "cpu", "-c", "8", "--mem=4G", "-J", "x", "cargo", "test", "--mem=1"], ("x", 4096)),
-        (["-c8", "--mem", "12G", "-t", "30", "tool"], ("tool", 12288)),
-        (["-c", "4", "/some/where/tool"], ("tool", 4096)),
-        (["--mem-per-cpu=500", "-c", "2", "-n3", "tool"], ("tool", 3000)),
-        (["--pty", "--exclusive", "--mem=2048", "-Jshell", "bash"], ("shell", 2048)),
-        (["--wrap", "echo --mem=1", "--mem=2048K", "--job-name=w"], ("w", 2)),
-        (["-W", "--wrap=echo"], ("wrap", 1024)),
-        (["--nice", "--wait", "tool"], ("tool", 1024)),
-        (["--wait", "30", "tool"], ("tool", 1024)),
-        (["-W", "30", "-W", "tool"], ("tool", 1024)),
-        (["--mem=0", "tool"], ("tool", 0)),
-        (["--mem=much", "-c", "many", "tool"], ("tool", None)),
-        (["--", "tool", "-c9"], ("tool", 1024)),
-        ([], ("", None)),
-        (["-J", "x"], ("", None)),
-        ([script], ("fromfile", 3072)),
-        (["--mem=5G", "-J", "over", script, "--mem=1G"], ("over", 5120)),
+        (["-p", "cpu", "-c", "8", "--mem=4G", "-J", "x", "cargo", "test", "--mem=1"], ("x", 4096, 8)),
+        (["-c8", "--mem", "12G", "-t", "30", "tool"], ("tool", 12288, 8)),
+        (["-c", "4", "/some/where/tool"], ("tool", 4096, 4)),
+        (["--mem-per-cpu=500", "-c", "2", "-n3", "tool"], ("tool", 3000, 0)),
+        (["-n1", "-c", "2", "tool"], ("tool", 2048, 2)),
+        (["--pty", "--exclusive", "--mem=2048", "-Jshell", "bash"], ("shell", 2048, 0)),
+        (["--wrap", "echo --mem=1", "--mem=2048K", "--job-name=w"], ("w", 2, 1)),
+        (["-W", "--wrap=echo"], ("wrap", 1024, 1)),
+        (["--nice", "--wait", "tool"], ("tool", 1024, 1)),
+        (["--wait", "30", "tool"], ("tool", 1024, 1)),
+        (["-W", "30", "-W", "tool"], ("tool", 1024, 1)),
+        (["--mem=0", "tool"], ("tool", 0, 1)),
+        (["--mem=much", "-c", "many", "tool"], ("tool", None, 1)),
+        (["--", "tool", "-c9"], ("tool", 1024, 1)),
+        ([], ("", None, 0)),
+        (["-J", "x"], ("", None, 0)),
+        ([script], ("fromfile", 3072, 2)),
+        (["--mem=5G", "-J", "over", script, "--mem=1G"], ("over", 5120, 2)),
     ):
         same(tool.request(args), want, f"request of {args}")
     read, write = os.pipe()
     os.write(write, b"#SBATCH --mem=3G\n")
     os.close(write)
-    same(tool.request([f"/dev/fd/{read}"]), ("", None), "a script from a pipe is not judged")
+    same(tool.request([f"/dev/fd/{read}"]), ("", None, 0), "a script from a pipe is not judged")
     same(os.read(read, 99), b"#SBATCH --mem=3G\n", "a script from a pipe is left alone")
     os.close(read)
 
@@ -149,7 +150,7 @@ def test_advice():
     record("grown", 25, held=6000, peak=6000)
     record("grown", tool.RUNS, held=1000, peak=1200)
     same("--mem=1536M" in advised("--mem=8G", "-J", "grown", "tool"), True, "only the newest runs count")
-    same(said("grown")[1].splitlines()[-1], "ask for --mem=1536M", "in the listing of one kind as well")
+    same(said("grown")[1].splitlines()[-1], "ask for -c 1 --mem=1536M", "in the listing of one kind as well")
     record("image", 3, asked=4096, held=6000, peak=6400)
     same(
         advised("--mem=4G", "-J", "image", "tool"),
@@ -157,6 +158,34 @@ def test_advice():
         " Ask for --mem=8064M.\n",
         "a nix build that needed more than its job asked for",
     )
+
+
+def test_processor_advice():
+    fits = "-c4", "--mem=1536M", "tool"
+    for name, runs, few, what in (
+        ("idle", [(3, {"need": 2})], 2, "processors that nothing used"),
+        ("busy", [(3, {"need": 4})], 0, "processors that are all in use"),
+        ("twice", [(9, {"need": 0}), (2, {"need": 1})], 0, "two runs that tell are not enough"),
+        ("quick", [(5, {"need": 1, "wall": 20})], 0, "short runs do not tell"),
+        ("uneven", [(6, {"need": 1}), (1, {"need": 3})], 3, "the run that needed most decides"),
+        ("changed", [(1, {"need": 4}), (tool.RUNS, {"need": 1})], 1, "as long as it is one of the newest"),
+        ("crowded", [(3, {"need": 1}), (1, {"need": 1, "late": 40})], 2, "programs that waited would have used more"),
+        ("full", [(3, {"need": 2, "late": 40})], 0, "up to all that the job asked for"),
+    ):
+        for count, values in runs:
+            record(name, count, **values)
+        want = f"rg-jobs: {name}: {few} of the 4 processors you ask for were enough in its last runs."
+        want += f" With -c {few} --mem=1536M it starts sooner and takes at most a tenth longer.\n"
+        same(advised("-J", name, *fits), want if few else "", what)
+    same(advised("-J", "idle", "--exclusive", *fits), "", "a job that wants the whole machine")
+    same(advised("-J", "idle", "-n2", *fits), "", "a job of several tasks")
+    same(advised("-J", "idle", "-c2", "--mem=1536M", "tool"), "", "a job that asks for no more than it needs")
+    text = advised("-J", "idle", "-c4", "--mem=8G", "tool").splitlines()
+    same(
+        (len(text), "you ask for 8192." in text[0], "2 of the 4 processors" in text[1]), (2, True, True), "both at once"
+    )
+    same(said("idle")[1].splitlines()[-1], "ask for -c 2 --mem=1536M", "and in the listing of one kind")
+    same(said("twice")[1].splitlines()[-1], "ask for --mem=1536M", "which is silent when too few runs tell")
 
 
 def test_listing():
@@ -168,7 +197,7 @@ def test_listing():
         old = ["older", "older", "5", "1700000000", "600", "2", "60", "4000", "1000", "3000", "0"]
         handle.write(("\t".join(old) + "\n") * 2)
     code, text = said("fits")
-    same((code, text.count("\n"), text.splitlines()[-1]), (0, 6, "ask for --mem=1536M"), "the runs of one kind")
+    same((code, text.count("\n"), text.splitlines()[-1]), (0, 6, "ask for -c 1 --mem=1536M"), "the runs of one kind")
     same([(r["held"], r["need"]) for r in tool.rows("older")], [(1000, 0)] * 2, "rows from before the last two fields")
     same(said("nothing")[0], 1, "a kind without runs")
     code, text = said()
@@ -377,6 +406,7 @@ try:
         test_names,
         test_requests,
         test_advice,
+        test_processor_advice,
         test_listing,
         test_cut,
         test_builds,

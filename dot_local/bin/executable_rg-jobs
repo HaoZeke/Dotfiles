@@ -3,7 +3,7 @@
 
 usage: rg-jobs                 the running jobs, then every kind of job on record
        rg-jobs NAME            the last runs of one kind of job
-       rg-jobs advise ARG...   one line for a new job with these srun or sbatch
+       rg-jobs advise ARG...   what to change for a new job with these srun or sbatch
                                arguments; nothing when the request fits the record
        rg-jobs watch           keep the record; rg-jobs.service runs this
 
@@ -38,6 +38,7 @@ EVERY = float(os.environ.get("RG_JOBS_EVERY", "3"))
 # A kind of job is judged by its newest runs only: work changes.
 RUNS = 20
 SHORT = 30  # seconds
+KNOWN = 3  # runs that must tell how many processors they need before anybody is told to ask for fewer
 CPU_MIB = 1024  # DefMemPerCPU, what a job gets that does not ask
 # A job without a name is called after its program. These say nothing about the work.
 GENERIC = {"bash", "sh", "env", "cargo", "python", "python3", "uv", "make", "ninja", "cmake", "wrap", "timeout",
@@ -307,6 +308,15 @@ def advice(runs):
     return max(256, -(-int(enough(runs)) // 128) * 128)
 
 
+def processors(runs):
+    """How many processors would have been enough for the newest runs of one kind of job; 0 when too few of them tell."""
+    known = [r for r in runs[-RUNS:] if r["need"] and r["wall"] >= SHORT]
+    if len(known) < KNOWN:
+        return 0
+    # Programs that waited for a processor a third of the time or more would have used more of them.
+    return max(r["need"] * (2 if r["late"] > 33 else 1) for r in known)
+
+
 def mebibytes(text, default_unit="M"):
     m = re.fullmatch(r"(\d+)([KMGT]?)B?", text.strip().upper())
     if not m:
@@ -357,17 +367,21 @@ def script_options(path):
 
 
 def request(args):
-    """Name and memory in MiB of the job that these arguments ask for."""
+    """Name, memory in MiB and processors of the job that these arguments ask for.
+
+    No processors when -c is not what decides about them: the job wants the whole machine or has several tasks.
+    """
     found, command = options(args)
     program = "wrap" if "wrap" in found else command[0] if command else ""
     if not program or (os.path.exists(program) and not os.path.isfile(program)):
-        return "", None  # a script from a pipe has options of its own, and is read only once
+        return "", None, 0  # a script from a pipe has options of its own, and is read only once
     found = {**script_options(program), **found}
     name = found.get("job-name") or os.path.basename(program)
     try:
-        cpus = int(found.get("cpus-per-task") or 1) * int(found.get("ntasks") or 1)
+        tasks = int(found.get("ntasks") or 1)
+        cpus = tasks * int(found.get("cpus-per-task") or 1)
     except ValueError:
-        cpus = 1
+        tasks = cpus = 1
     if "mem" in found:
         asked = mebibytes(found["mem"])
     elif "mem-per-cpu" in found:
@@ -375,11 +389,11 @@ def request(args):
         asked = asked and asked * cpus
     else:
         asked = CPU_MIB * cpus
-    return name, asked
+    return name, asked, cpus if tasks == 1 and "exclusive" not in found else 0
 
 
 def advise(args):
-    name, asked = request(args)
+    name, asked, cpus = request(args)
     if not name or not asked or name in GENERIC:
         return
     runs = list(rows(kind_of(name)))[-RUNS:]
@@ -395,6 +409,11 @@ def advise(args):
         print(f"rg-jobs: {what}, and you ask for {asked}. With --mem={want}M it starts sooner.")
     elif asked < want and (killed or asked < held):
         print(f"rg-jobs: {what}, and you ask for only {asked}. Ask for --mem={want}M.")
+    few = processors(runs)
+    if 0 < few < cpus:
+        # What a job gets without --mem grows and shrinks with its processors.
+        print(f"rg-jobs: {name}: {few} of the {cpus} processors you ask for were enough in its last runs. With", end="")
+        print(f" -c {few} --mem={want}M it starts sooner and takes at most a tenth longer.")
 
 
 # --- what a person reads ----------------------------------------------------------
@@ -459,7 +478,8 @@ def show_one(name):
         print(f"{ended:16} {r['id']:>8} {r['wall']:7} {r['cpus']:>5} {busy:5.1f}", end="")
         print(f" {r['need'] or '?':>5} {r['late'] if r['need'] else '?':>6}", end="")
         print(f" {r['asked']:7} {r['held']:7} {r['peak']:10}{'  killed for memory' if r['kills'] else ''}")
-    print(f"\nask for --mem={advice(runs)}M")
+    few = processors(runs)
+    print(f"\nask for {f'-c {few} ' if few else ''}--mem={advice(runs)}M")
     return 0
 
 

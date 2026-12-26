@@ -15,11 +15,14 @@ Secrets: `~/.config/borgmatic/config.yaml` via **nimvault** (passphrase via `pas
   do. `srun -c 4 --mem=4G -t 30 rg-job-peak CMD` runs CMD and ends with the
   memory it held and the `--mem` to ask for next time. `rg-job-peak JOBID`
   reads a running job. Slurm keeps no accounting here, so `sacct` is empty.
-- `rg-jobs.service` keeps the record instead: what every job asked for and
-  what it held. `rg-jobs` shows the running jobs and all kinds of jobs,
-  `rg-jobs NAME` the last runs of one kind. `srun` and `sbatch` in
-  `~/.local/bin` look into it, print one line when a request is far from what
-  the job used before, and then run the real program.
+- `rg-jobs.service` keeps the record instead: what every job asked for, what
+  it held, and how many processors it needed. `rg-jobs` shows the running jobs
+  and all kinds of jobs, `rg-jobs NAME` the last runs of one kind. `srun` and
+  `sbatch` in `~/.local/bin` look into it, say so when a request is far from
+  what the job used before, and then run the real program.
+- "Needed" is the smallest number of processors with which a run would have
+  taken at most a tenth longer. Three runs of 30 seconds or more have to tell
+  before a job is asked to take fewer.
 - A job that calls `nix` only waits: the nix daemon builds outside of it, and
   no limit of the job holds there. The record adds what the daemon held for
   the job, so ask for that much to keep the memory free for it.
