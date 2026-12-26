@@ -26,15 +26,25 @@ protected_routes() {
 }
 
 supervise_houston() {
-    local child status
+    local child timer finished status
     # Admission precedes exec. Monitoring only shortens the lifetime of a
     # command after the kernel policy stops carrying its traffic.
     protected_routes || die "protected routing is incomplete, command refused"
-    "$@" &
+    "$@" <&0 &
     child=$!
     trap 'kill -TERM "$child" 2>/dev/null || true' HUP INT TERM
     while kill -0 "$child" 2>/dev/null; do
-        sleep 1
+        # A short command can finish before the next policy check.
+        sleep 1 &
+        timer=$!
+        status=0
+        wait -n -p finished "$child" "$timer" || status=$?
+        if [[ ${finished:-} != "$timer" ]]; then
+            kill "$timer" 2>/dev/null || true
+            wait "$timer" 2>/dev/null || true
+            [[ ${finished:-} == "$child" ]] && return "$status"
+            break
+        fi
         kill -0 "$child" 2>/dev/null || break
         if ! protected_routes; then
             kill -TERM "$child" 2>/dev/null || true
