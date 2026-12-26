@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the mail backup with disposable directories and offline commands."""
 
+import os
 import subprocess
 import tempfile
 import unittest
@@ -59,7 +60,7 @@ class BackupTest(unittest.TestCase):
             p.write_text(DRIVER)
             p.chmod(0o700)
 
-    def invoke(self, *args, **overrides):
+    def invoke(self, *args, script=SCRIPT, **overrides):
         env = {
             "PATH": f"{self.home}:/usr/bin:/bin",
             "HOME": str(self.home),
@@ -69,10 +70,14 @@ class BackupTest(unittest.TestCase):
             "RG_TTECH_REMOTE": str(self.remote),
             "RG_TTECH_STAMP": str(self.stamp),
             "RG_TTECH_LOCK": str(self.home / "run.lock"),
+            "RG_MAILBK_REPO": str(self.repo),
+            "RG_MAILBK_REMOTE": str(self.remote),
+            "RG_MAILBK_STAMP": str(self.stamp),
+            "RG_MAILBK_LOCK": str(self.home / "personal.lock"),
             **overrides,
         }
         proc = subprocess.run(
-            ["/bin/bash", str(SCRIPT), *args],
+            ["/bin/bash", str(script), *args],
             capture_output=True,
             text=True,
             env=env,
@@ -163,6 +168,49 @@ class BackupTest(unittest.TestCase):
     def test_unknown_option_does_not_start_backup(self):
         self.assertEqual(self.invoke("--unknown").returncode, 2)
         self.assertEqual(self.events.read_text(), "")
+
+    def personal(self):
+        # The source suite takes the rendered partner script. Installed tests use its sibling.
+        target = Path(
+            os.environ.get(
+                "RG_MAILBK_TEST_PROGRAM", SCRIPT.with_name("rg-mail-pcloud-backup")
+            )
+        )
+        if not target.is_file():
+            raise FileNotFoundError(
+                "Set RG_MAILBK_TEST_PROGRAM to the rendered personal backup"
+            )
+        return target
+
+    def test_personal_metadata_error_leaves_previous_success(self):
+        self.stamp.touch()
+        last = self.stamp.stat().st_mtime_ns
+        result = self.invoke(script=self.personal(), STALE_COPY="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(last, self.stamp.stat().st_mtime_ns)
+        self.assertIn("rclone check", self.events.read_text())
+
+    def test_personal_verify_does_not_archive_or_upload(self):
+        script = self.personal()
+        self.assertNotEqual(
+            self.invoke("--verify-metadata", script=script).returncode, 0
+        )
+        self.assertEqual(self.events.read_text().splitlines(), ["rclone check"])
+        self.assertFalse(self.stamp.exists())
+        self.assertEqual(self.invoke("--no-such-option", script=script).returncode, 2)
+        self.assertEqual(self.events.read_text().splitlines(), ["rclone check"])
+
+    def test_personal_backup_records_a_verified_copy(self):
+        self.assertEqual(self.invoke(script=self.personal()).returncode, 0)
+        self.assertEqual(
+            self.events.read_text().splitlines(),
+            [
+                "borgmatic --verbosity",
+                "rclone sync",
+                "rclone check",
+            ],
+        )
+        self.assertTrue(self.stamp.exists())
 
 
 if __name__ == "__main__":
