@@ -28,6 +28,7 @@ cleanup() {
 trap cleanup EXIT
 
 python3 - "$tool" "$tmp" <<'PY'
+import hashlib
 import json
 import os
 import stat
@@ -338,6 +339,15 @@ r = run_cli("status", "work", "--json")
 eq(r.returncode, 0, f"status exits 0 while healthy: {r.stderr}")
 st = json.loads(r.stdout)
 eq((st["healthy"], st["control_alive"], st["proxy_ok"]), (True, True, True), "status reports healthy")
+changed = tmp / "changed.toml"
+changed.write_text(profile_path.read_text().replace("11081", "11082"))
+r = run_cli("status", "work", "--config", str(changed), "--json")
+ok(r.returncode and not json.loads(r.stdout)["profile_matches"], "changed forwards make the bridge stale")
+r = run_cli("up", "work", "--config", str(changed))
+ok(r.returncode and "profile changed" in r.stderr, "never reuse stale forwarding options")
+changed.write_text('[remote]\nssh_target = "elsewhere"\nslug = "work"\n')
+r = run_cli("down", "work", "--config", str(changed))
+ok(r.returncode and "another host" in r.stderr and rdir.is_dir(), "do not clean up on a different host")
 
 # 5. exec sources env.sh and preserves quoting & exit code.
 r = run_cli("exec", "work", "--", "sh", "-c", 'printf "%s|%s" "$HTTPS_PROXY" "$CUSTOM_LABEL"')
@@ -584,15 +594,32 @@ bridge_dir.mkdir(parents=True, exist_ok=True)
 runtime = fake_remote_run / "rg-remote-session-work"
 runtime.mkdir(mode=0o700)
 (runtime / "env.sh").write_text('export RG_REMOTE_SESSION_DIR=inside-job\n', encoding="utf-8")
-state = dict(remote_runtime_dir=str(runtime), ssh_target="buildhost", remote_tmpfs=True)
+state = dict(remote_runtime_dir=str(runtime), ssh_target="buildhost", remote_tmpfs=True,
+             profile_sha256=hashlib.sha256(profile_path.read_bytes()).hexdigest())
 (bridge_dir / "state.json").write_text(json.dumps(state))
 r = workspace("--bridge", "--", "sh", "-c", 'printf "%s/%s" "$SLURM_JOB_ID" "$RG_REMOTE_SESSION_DIR"')
 eq((r.returncode, r.stdout), (0, "512/inside-job"), f"explicit bridge in allocation: {r.stderr}")
 ok("ProxyCommand=false" in rows(calls_log)[-1], "bridge refuses a second SSH connection")
+before_refusal = rows(jobs_log)
+state["remote_tmpfs"] = False
+(bridge_dir / "state.json").write_text(json.dumps(state))
+r = workspace("--bridge", "--", "true")
+ok(r.returncode and "private remote runtime" in r.stderr, "no bridge with a disk-backed environment")
+state["remote_tmpfs"] = True
 state["ssh_target"] = "other"
 (bridge_dir / "state.json").write_text(json.dumps(state))
 r = workspace("--bridge", "--", "true")
 ok(r.returncode != 0 and "another host" in r.stderr, "refuse stale bridge from a different host")
+state["ssh_target"] = "buildhost"
+(bridge_dir / "state.json").write_text(json.dumps(state))
+profile_path.write_text(profile_path.read_text() + 'ssh_options = ["-A", "-o", "SetEnv=EXTRA=value"]\n')
+r = workspace("--bridge", "--", "true")
+ok(r.returncode and "changed" in r.stderr, "refuse an edited profile with an old master")
+eq(rows(jobs_log), before_refusal, "bridge refusals launch no jobs")
+r = workspace("--config", str(profile_path), "--cwd", "~", "--", "true")
+eq(r.returncode, 0, f"plain SSH with an optional bridge profile: {r.stderr}")
+ok("-A" not in rows(calls_log)[-1] and "SetEnv=EXTRA=value" not in rows(calls_log)[-1],
+   "plain launches never inherit forwarding options from a bridge")
 
 print(f"rg-remote-session selftest OK ({checks} checks)")
 PY

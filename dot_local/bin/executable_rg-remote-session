@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import re
@@ -62,8 +63,9 @@ def load_profile(profile_name: str, config_override: str | None = None) -> dict:
     if not path.is_file():
         raise BridgeError(f"profile not found: {path}")
     try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as err:
+        raw = path.read_bytes()
+        data = tomllib.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as err:
         raise BridgeError(f"cannot parse profile {path}: {err}") from err
     if not isinstance(data, dict):
         raise BridgeError(f"invalid profile format: {path}")
@@ -76,6 +78,7 @@ def load_profile(profile_name: str, config_override: str | None = None) -> dict:
         raise BridgeError(f"invalid slug {slug!r}: must match {SLUG_RE.pattern}")
     validate_target(remote["ssh_target"])
     data["_profile_path"] = str(path)
+    data["_profile_sha256"] = hashlib.sha256(raw).hexdigest()
     data["_slug"] = slug
     return data
 
@@ -519,10 +522,20 @@ def stage_remote_files(
     return staged_paths
 
 
+def same_bridge(profile: dict, state: dict) -> bool:
+    # A control socket identifies a master by path, even if a new profile
+    # with the same slug asks for a different host or set of forwards.
+    return (state.get("ssh_target") == profile["remote"]["ssh_target"]
+            and state.get("profile_sha256") == profile["_profile_sha256"])
+
+
 def do_up(profile: dict) -> dict:
     slug = profile["_slug"]
     ssh_target = profile["remote"]["ssh_target"]
     opts = ssh_base_options(profile)
+    previous = read_state(slug)
+    if (previous or control_alive(profile, slug)) and not same_bridge(profile, previous):
+        raise BridgeError("bridge profile changed; close the original bridge with down before opening it")
 
     # Validate CA certificate before starting tunnel so bad configs fail fast.
     proxy_cfg = profile.get("proxy") if isinstance(profile.get("proxy"), dict) else {}
@@ -590,6 +603,7 @@ def do_up(profile: dict) -> dict:
         state = {
             "slug": slug,
             "ssh_target": ssh_target,
+            "profile_sha256": profile["_profile_sha256"],
             "control_path": str(ctrl),
             "remote_uid": remote_uid,
             "remote_runtime_dir": remote_runtime_dir,
@@ -628,9 +642,11 @@ def do_status(profile: dict) -> tuple[bool, dict]:
         proxy_ok = True
 
     ssh_ok = control_alive(profile, slug)
-    healthy = proxy_ok and ssh_ok and bool(state.get("remote_runtime_dir"))
+    matches = same_bridge(profile, state)
+    healthy = matches and proxy_ok and ssh_ok and bool(state.get("remote_runtime_dir"))
     report = {
         "healthy": healthy,
+        "profile_matches": matches,
         "slug": slug,
         "ssh_target": profile["remote"]["ssh_target"],
         "control_alive": ssh_ok,
@@ -653,6 +669,8 @@ def do_down(profile: dict) -> dict:
     ctrl = control_socket(slug)
     ssh_target = profile["remote"]["ssh_target"]
     opts = ssh_base_options(profile)
+    if state and state.get("ssh_target") != ssh_target:
+        raise BridgeError("bridge belongs to another host; use its original profile to close it")
 
     remote_cleaned = False
     ssh_closed = False
@@ -735,6 +753,8 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(json.dumps(report, indent=2))
     else:
         word = "healthy" if healthy else "down"
+        if report["control_alive"] and not report["profile_matches"]:
+            word = "profile changed; use down with the original destination, then up"
         print(
             f"{report['slug']}: {word} "
             f"(ssh={'up' if report['control_alive'] else 'down'}, "
@@ -976,15 +996,18 @@ def workspace_ssh(profile: dict, tty: bool, bridge: bool) -> tuple[list[str], st
     remote = profile["remote"]
     env_file = ""
     if bridge:
-        state = read_state(profile["_slug"])
-        if state.get("ssh_target") != remote["ssh_target"] or not do_status(profile)[0]:
-            raise BridgeError("bridge is down or belongs to another host; open it with rg-remote-session up first")
-        if not state.get("remote_tmpfs"):
+        healthy, report = do_status(profile)
+        if not healthy:
+            raise BridgeError("bridge is down, changed or belongs to another host; check rg-remote-session status")
+        if not report["remote_tmpfs"]:
             raise BridgeError("bridge requires a private remote runtime directory")
         # A dead socket must never become a second, unforwarded SSH connection.
-        argv += ["-S", str(control_socket(profile["_slug"])), "-o", "ProxyCommand=false"]
-        env_file = state["remote_runtime_dir"] + "/env.sh"
-    return [*argv, *ssh_base_options(profile), "--", remote["ssh_target"]], env_file
+        argv += ["-S", report["control_path"], "-o", "ProxyCommand=false"]
+        env_file = report["remote_runtime_dir"] + "/env.sh"
+    # Use the configured SSH alias. Never inherit extra proxy, forwarding
+    # or environment options from a legacy bridge command line.
+    return [*argv, "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+            "--", remote["ssh_target"]], env_file
 
 
 def terminal_list(terminal: str, target: str, prefix: str) -> list[str]:
