@@ -141,6 +141,10 @@ test -z "$(git config --get credential.helper || true)"
 test -z "$(git status --porcelain)"
 test ! -w .git/config && test ! -w .
 test ! -e "$HOME/trust.toml"
+test -r "$HOME/.example/folder.toml" && test ! -w "$HOME/.example/folder.toml"
+grep -q 'decided_at = 1700000000' "$HOME/.example/folder.toml"
+test "$(grep -c 'trusted = true' "$HOME/.example/folder.toml")" = 1
+! grep -q 'other' "$HOME/.example/folder.toml"
 echo verified
 """)
     executable(bin_dir / "git", """#!/bin/sh
@@ -229,6 +233,7 @@ issuer = "projects:session"
 action = "send"
 reads = ["list", "get"]
 trust_file = "~/trust.toml"
+trust_target = "~/.example/folder.toml"
 origins = ["code.test"]
 """)
     # Install the two command names and the helper directory as in the live tree.
@@ -327,11 +332,13 @@ def check(root, source, sshfs):
         check_project = ("--service", "--check", "--", "protected", "projects", "send")
         send = ("--service", "--", "protected", "projects", "send")
         flags = ("--model", "selected", "--message", "literal $message")
-        trust.write_text(f'[folders."{repository}"]\ntrusted = false\n')
+        trust.write_text(f'[folders."{repository}"]\ntrusted = false\ndecided_at = 1700000000\n'
+                         '[folders."/other"]\ntrusted = true\ndecided_at = 1600000000\n')
         trust.chmod(0o600)
         run(*check_project, cwd=repository, code=1)
         trust.write_text(trust.read_text().replace("false", "true"))
         run(*check_project, cwd=repository)
+        run(*check_project, cwd=repository / ".git", code=1)
         run(*check_project, cwd=repository, NOT_PUSHED="1", code=1)
         for more in ([], ["--message", "only"], [*flags, "--push"], [*flags, "--session", "other"],
                      [*flags, "--model", "other"]):
