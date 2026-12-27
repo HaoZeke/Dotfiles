@@ -11,10 +11,14 @@
 # list of things bound back in, so anything not named below is not merely
 # unreadable, it does not exist.
 #
-#   rg-agent-sandbox [--allow PATH]... [--env NAME]... [--net isolated|door|none|share]
-#                    [--no-seat-home] [--workdir DIR] -- COMMAND [ARGS...]
+#   rg-agent-sandbox [--allow PATH]... [--ro PATH]... [--env NAME]...
+#                    [--net isolated|door|none|share] [--no-seat-home]
+#                    [--workdir DIR] [--workdir-ro] [--hostname NAME]
+#                    [--cursor-config DIR] -- COMMAND [ARGS...]
 #
-# The working directory is bound read-write. Everything else defaults to out.
+# The working directory is bound read-write (or read-only with --workdir-ro).
+# --ro binds extra paths read-only; --allow binds them read-write. Everything
+# else defaults to out.
 #
 # --net isolated (the default) gives the sandbox its own network namespace
 # through pasta: outbound connections work, but the host's loopback services,
@@ -62,9 +66,13 @@ command -v bwrap >/dev/null 2>&1 || die "bubblewrap (bwrap) is not installed"
 
 home="$HOME"
 allow_paths=()
+ro_paths=()
 extra_env=()
 net_mode=""
 workdir="$PWD"
+workdir_ro=0
+sandbox_hostname=""
+cursor_config_dir=""
 if [ -n "${RG_AGENT_SANDBOX_DOOR_PORT:-}" ]; then
     door_port="$RG_AGENT_SANDBOX_DOOR_PORT"
 elif [ "${RG_CURSOR_ACTIVE:-0}" = "1" ] \
@@ -80,6 +88,11 @@ while [ $# -gt 0 ]; do
         --allow)
             [ $# -ge 2 ] || die "--allow needs a path"
             allow_paths+=("$2")
+            shift 2
+            ;;
+        --ro)
+            [ $# -ge 2 ] || die "--ro needs a path"
+            ro_paths+=("$2")
             shift 2
             ;;
         --env)
@@ -105,6 +118,21 @@ while [ $# -gt 0 ]; do
             workdir="$2"
             shift 2
             ;;
+        --workdir-ro)
+            workdir_ro=1
+            shift
+            ;;
+        --hostname)
+            [ $# -ge 2 ] || die "--hostname needs a name"
+            [[ "$2" =~ ^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$ ]] || die "--hostname takes a valid hostname, not $2"
+            sandbox_hostname="$2"
+            shift 2
+            ;;
+        --cursor-config)
+            [ $# -ge 2 ] || die "--cursor-config needs a directory"
+            cursor_config_dir="$2"
+            shift 2
+            ;;
         --)
             shift
             break
@@ -119,21 +147,28 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+_is_cursor_cmd=0
 _needs_cursor_gw=0
+if [ "$door_port" = "11082" ] || [ "${RG_CURSOR_ACTIVE:-0}" = "1" ] || [ -n "$cursor_config_dir" ]; then
+    _is_cursor_cmd=1
+fi
 if [ $# -gt 0 ]; then
-    case "$(basename -- "$1")" in
-        rg-cursor|rg-*-cursor|rg-cursor-gateway|cursor-agent|cursor-code|cursor-spend|omp)
-            if [ -z "${RG_AGENT_SANDBOX_DOOR_PORT:-}" ] && [ "$door_port" = "11081" ]; then
-                door_port="11082"
-            fi
+    _cmd_base="$(basename -- "$1")"
+    _cmd_base="${_cmd_base#executable_}"
+    case "$_cmd_base" in
+        rg-cursor|rg-cursor-worker|rg-*-cursor|rg-cursor-gateway|cursor-agent|cursor-code|cursor-spend|omp)
+            _is_cursor_cmd=1
             ;;
     esac
-    case "$(basename -- "$1")" in
-        rg-omp-cursor|rg-opencode-cursor|rg-hermes-cursor|rg-pi-cursor|rg-cursor|cursor-agent|cursor-code|cursor-spend|omp) ;;
+    case "$_cmd_base" in
+        rg-omp-cursor|rg-opencode-cursor|rg-hermes-cursor|rg-pi-cursor|rg-cursor|rg-cursor-worker|cursor-agent|cursor-code|cursor-spend|omp) ;;
         rg-cursor-gateway|rg-*-cursor)
             _needs_cursor_gw=1
             ;;
     esac
+fi
+if [ "$_is_cursor_cmd" -eq 1 ] && [ -z "${RG_AGENT_SANDBOX_DOOR_PORT:-}" ] && [ "$door_port" = "11081" ]; then
+    door_port="11082"
 fi
 
 [ $# -gt 0 ] || die "no command given (use -- COMMAND ...)"
@@ -182,11 +217,26 @@ resolved_allow=()
 for extra in ${allow_paths+"${allow_paths[@]}"}; do
     resolved_allow+=("$(checked_path "--allow path" "$extra")")
 done
+resolved_ro=()
+for extra in ${ro_paths+"${ro_paths[@]}"}; do
+    resolved_ro+=("$(checked_path "--ro path" "$extra")")
+done
 
 runtime="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 case "$workdir/" in
     "$runtime"/*) die "working directory $workdir is under $runtime, which the sandbox replaces" ;;
 esac
+for extra in ${resolved_allow+"${resolved_allow[@]}"} ${resolved_ro+"${resolved_ro[@]}"}; do
+    case "$extra/" in
+        "$runtime"/*) die "bound path $extra is under $runtime, which the sandbox replaces" ;;
+    esac
+done
+
+if [ -n "$cursor_config_dir" ]; then
+    [ -d "$cursor_config_dir" ] && [ ! -L "$cursor_config_dir" ] && [ -O "$cursor_config_dir" ] \
+        || die "--cursor-config must be an owned non-symlink directory: $cursor_config_dir"
+    cursor_config_dir="$(readlink -f -- "$cursor_config_dir")"
+fi
 
 # Every direction is named, because pasta forwards by itself what is not: what
 # listens inside would be open at the host's addresses, and the host's UDP
@@ -307,12 +357,20 @@ if [ "$net_mode" = "door" ] \
     done
     args+=(--setenv NODE_USE_ENV_PROXY 1)
 fi
+_env_re='^(LC_[A-Z_]+|GROK_[A-Z0-9_]+|RG_GROK_[A-Z0-9_]+)$'
+if [ "$seat_home" = 0 ] && [ "$_is_cursor_cmd" -eq 1 ]; then
+    _env_re='^LC_[A-Z_]+$'
+fi
 while IFS= read -r name; do
     pass_env "$name"
-done < <(compgen -e | grep -E '^(LC_[A-Z_]+|GROK_[A-Z0-9_]+|RG_GROK_[A-Z0-9_]+)$' || true)
+done < <(compgen -e | grep -E "$_env_re" || true)
 for name in ${extra_env+"${extra_env[@]}"}; do
     pass_env "$name"
 done
+
+if [ -n "$sandbox_hostname" ]; then
+    args+=(--unshare-uts --hostname "$sandbox_hostname")
+fi
 
 if [ "$net_mode" = "share" ]; then
     echo "rg-agent-sandbox: --net share joins the host network: its loopback services and X server are reachable" >&2
@@ -323,7 +381,11 @@ elif [ "$net_mode" = "isolated" ]; then
 fi
 
 # The work itself.
-args+=(--bind "$workdir" "$workdir")
+if [ "$workdir_ro" = 1 ]; then
+    args+=(--ro-bind "$workdir" "$workdir")
+else
+    args+=(--bind "$workdir" "$workdir")
+fi
 
 ro_if_present() {
     [ -e "$1" ] && args+=(--ro-bind "$1" "$1")
@@ -381,8 +443,10 @@ tool_bind_ok() {
         "$home/.npm-global" | "$home/.npm-global"/*) return 0 ;;
         "$home/.nvm" | "$home/.nvm"/*) return 0 ;;
         "$home/.cache" | "$home/.cache"/*) return 0 ;;
-        "$home/.grok/downloads" | "$home/.grok/downloads"/*) return 0 ;;
-        "$home/.grok/bin" | "$home/.grok/bin"/*) return 0 ;;
+        "$home/.grok/downloads" | "$home/.grok/downloads"/* | "$home/.grok/bin" | "$home/.grok/bin"/*)
+            [ "$seat_home" = 0 ] && [ "$_is_cursor_cmd" -eq 1 ] && return 1
+            return 0
+            ;;
     esac
     [ "$seat_home" = 1 ] || return 1
     case "$1" in
@@ -479,26 +543,37 @@ if [ "$seat_home" = 1 ]; then
     done
 else
     grok_home="${GROK_HOME:-}"
-    case "$grok_home" in
-        "" | "$home/.grok" | "$home/.grok/")
-            die "--no-seat-home requires GROK_HOME set to a dedicated tree, not ~/.grok"
-            ;;
-    esac
-    # ~/.local/bin/grok -> ~/.grok/bin/grok -> ~/.grok/downloads/<build>
-    # Bind only that chain, never worktrees or sessions.
-    ro_if_present "$home/.grok/bin"
-    ro_if_present "$home/.grok/downloads"
+    if [ "$_is_cursor_cmd" -eq 1 ]; then
+        case "$grok_home" in
+            "$home/.grok" | "$home/.grok/")
+                die "--no-seat-home refuses GROK_HOME pointing at ~/.grok"
+                ;;
+        esac
+    else
+        case "$grok_home" in
+            "" | "$home/.grok" | "$home/.grok/")
+                die "--no-seat-home requires GROK_HOME set to a dedicated tree, not ~/.grok"
+                ;;
+        esac
+        # ~/.local/bin/grok -> ~/.grok/bin/grok -> ~/.grok/downloads/<build>
+        # Bind only that chain, never worktrees or sessions.
+        ro_if_present "$home/.grok/bin"
+        ro_if_present "$home/.grok/downloads"
+    fi
 fi
 
 for extra in ${resolved_allow+"${resolved_allow[@]}"}; do
     args+=(--bind "$extra" "$extra")
+done
+for extra in ${resolved_ro+"${resolved_ro[@]}"}; do
+    args+=(--ro-bind "$extra" "$extra")
 done
 
 # A dedicated GROK_HOME may borrow the seat's login and nothing else of
 # ~/.grok: RG_AGENT_SANDBOX_GROK_AUTH=1 binds auth.json and its locks into it,
 # read-write, so a token refresh lands in the one real file instead of
 # forking the session. The tree itself must be an --allow path.
-if [ "$seat_home" = 0 ] && [ "${RG_AGENT_SANDBOX_GROK_AUTH:-0}" = 1 ]; then
+if [ "$seat_home" = 0 ] && [ "$_is_cursor_cmd" -ne 1 ] && [ "${RG_AGENT_SANDBOX_GROK_AUTH:-0}" = 1 ]; then
     for p in auth.json auth.json.lock auth.json.commit.lock; do
         [ -e "$home/.grok/$p" ] || continue
         [ -e "$grok_home/$p" ] || : >"$grok_home/$p"
@@ -599,14 +674,37 @@ PY
     return 1
 }
 
-if [ "$door_port" = "11082" ]; then
-    ro_if_present /etc/rg-location-lock.persona
+if [ "$_is_cursor_cmd" -eq 1 ]; then
+    for p in \
+        /etc/rg-location-lock.persona \
+        /etc/geolocation \
+        /etc/geoclue/conf.d/90-rg-location-lock.conf \
+        /etc/systemd/system/geoclue.service.d/10-rg-location-lock.conf \
+        /etc/firefox/policies/policies.json \
+        "$home/.config/gitguard"; do
+        ro_if_present "$p"
+    done
+    if [ -f /usr/share/zoneinfo/America/Chicago ]; then
+        args+=(--ro-bind /usr/share/zoneinfo/America/Chicago /etc/localtime)
+    fi
     if [ "$net_mode" = "door" ] || [ "$net_mode" = "isolated" ]; then
         _sbx_grund_ip="$(_sbx_resolve_grund_ip || true)"
         if [ -n "$_sbx_grund_ip" ]; then
             args+=(--setenv RG_CURSOR_EXPECTED_IP "$_sbx_grund_ip")
+        elif [ -d "${RG_CURSOR_EGRESS_DIR:-$home/.config/rg-us-egress}" ]; then
+            args+=(--setenv RG_CURSOR_REQUIRE_EXPECTED_IP 1)
         fi
     fi
+fi
+
+if [ -n "$cursor_config_dir" ]; then
+    args+=(--dir "$home/.cursor")
+    for _cc_name in hooks.json mcp.json cli-config.json; do
+        _cc_src="$cursor_config_dir/$_cc_name"
+        if [ -f "$_cc_src" ] && [ ! -L "$_cc_src" ] && [ -O "$_cc_src" ]; then
+            args+=(--ro-bind "$_cc_src" "$home/.cursor/$_cc_name")
+        fi
+    done
 fi
 
 # Bridge the host warm rg-cursor-gateway daemon (loopback port + secret-free
@@ -721,12 +819,14 @@ fi
 # agent.slice (throttle, never kill) before bwrap, because bwrap hides D-Bus
 # and /sys/fs/cgroup from the child.
 if [ "$seat_home" = 0 ]; then
-    systemctl --user start campaign.slice >/dev/null 2>&1 \
-        || die "cannot start campaign.slice"
-    cg="$(systemctl --user show -p ControlGroup --value campaign.slice)"
-    [ -n "$cg" ] || die "campaign.slice has no cgroup"
-    echo "$BASHPID" >"/sys/fs/cgroup${cg}/cgroup.procs" \
-        || die "cannot enter campaign.slice"
+    if [ "${RG_CURSOR_NO_SLICE:-0}" != "1" ]; then
+        systemctl --user start campaign.slice >/dev/null 2>&1 \
+            || die "cannot start campaign.slice"
+        cg="$(systemctl --user show -p ControlGroup --value campaign.slice)"
+        [ -n "$cg" ] || die "campaign.slice has no cgroup"
+        echo "$BASHPID" >"/sys/fs/cgroup${cg}/cgroup.procs" \
+            || die "cannot enter campaign.slice"
+    fi
 elif [ "${RG_CURSOR_NO_SLICE:-0}" != "1" ] \
     && ! { [ -r /proc/self/cgroup ] && [[ "$(< /proc/self/cgroup)" =~ /(agent|campaign)\.slice(/|$) ]]; }; then
     _sbx_uid="${EUID:-$(id -u)}"
@@ -830,11 +930,11 @@ else:
         return u
     serve(l, to_host, sys.argv[4])
 PY
-    python3 -I "$bridge/pump.py" host "$bridge/door.sock" "$door_port" &
+    env -i PATH="/usr/bin:/bin" python3 -I "$bridge/pump.py" host "$bridge/door.sock" "$door_port" &
     host_pump=$!
     gw_host_pump=""
     if [ -n "$gw_bridge_dir" ] && [ -n "$gw_bridge_port" ]; then
-        python3 -I "$bridge/pump.py" host "$bridge/gw.sock" "$gw_bridge_port" &
+        env -i PATH="/usr/bin:/bin" python3 -I "$bridge/pump.py" host "$bridge/gw.sock" "$gw_bridge_port" &
         gw_host_pump=$!
     fi
     trap 'kill "$host_pump" ${gw_host_pump:+"$gw_host_pump"} 2>/dev/null || true; rm -rf -- "$bridge" ${gw_bridge_dir:+"$gw_bridge_dir"}' EXIT
@@ -849,10 +949,10 @@ PY
     # Only the shell inside the namespace may expand these arguments.
     door_script=$(cat <<'DOOR_SCRIPT'
 door_p="$1"; gw_p="$2"; shift 2
-python3 -I /run/rg-sandbox-door/pump.py inner /run/rg-sandbox-door/door.sock "$door_p" /tmp/.rg-door-ready &
+env -i PATH="/usr/bin:/bin" python3 -I /run/rg-sandbox-door/pump.py inner /run/rg-sandbox-door/door.sock "$door_p" /tmp/.rg-door-ready &
 i=0; while [ ! -e /tmp/.rg-door-ready ] && [ "$i" -lt 100 ]; do sleep 0.02; i=$((i + 1)); done
 if [ -n "$gw_p" ] && [ -S /run/rg-sandbox-door/gw.sock ]; then
-    python3 -I /run/rg-sandbox-door/pump.py inner /run/rg-sandbox-door/gw.sock "$gw_p" /tmp/.rg-gw-ready &
+    env -i PATH="/usr/bin:/bin" python3 -I /run/rg-sandbox-door/pump.py inner /run/rg-sandbox-door/gw.sock "$gw_p" /tmp/.rg-gw-ready &
     i=0; while [ ! -e /tmp/.rg-gw-ready ] && [ "$i" -lt 100 ]; do sleep 0.02; i=$((i + 1)); done
 fi
 exec "$@"

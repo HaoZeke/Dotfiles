@@ -503,5 +503,89 @@ if [ -d /dev/shm ] && [ -w /dev/shm ] && [ "$(stat -f -c '%T' /dev/shm 2>/dev/nu
     rm -rf -- "$sbx_gw_rt"
 fi
 
+# New flags: --ro, --workdir-ro, --hostname, --cursor-config, and Cursor
+# --no-seat-home mode (no ~/.grok, America/Chicago localtime, gitguard config,
+# clean pump.py environ).
+refused "--ro \$HOME" --ro "$HOME"
+refused "--ro /" --ro /
+refused "--ro ~/.ssh" --ro "$HOME/.ssh"
+refused "--hostname invalid" --hostname 'bad host!'
+ln -s "$work" "$work/bad-cursor-cfg-link"
+refused "--cursor-config symlink" --cursor-config "$work/bad-cursor-cfg-link"
+rm -f "$work/bad-cursor-cfg-link"
+
+mkdir -p "$work/ro-data" "$work/rw-work" "$work/cursor-cfg"
+printf 'paper-text\n' >"$work/ro-data/paper.tex"
+printf '{"mcpServers":{}}\n' >"$work/cursor-cfg/mcp.json"
+printf '{"version":1,"hooks":{}}\n' >"$work/cursor-cfg/hooks.json"
+printf '{"version":1}\n' >"$work/cursor-cfg/cli-config.json"
+printf 'ignored\n' >"$work/cursor-cfg/extra-ignored.txt"
+
+_no_slice_env=()
+if [ -n "${SLURM_JOB_ID:-}" ] \
+    || ! systemctl --user is-active default.target >/dev/null 2>&1 \
+    || ! grep -q "user@$(id -u)\.service" /proc/self/cgroup 2>/dev/null; then
+    _no_slice_env=(RG_CURSOR_NO_SLICE=1)
+fi
+
+ro_out="$(env "${_no_slice_env[@]}" GROK_TEST_LEAK=should-not-cross RG_GROK_TEST_LEAK=should-not-cross \
+    RG_AGENT_SANDBOX_GROK_AUTH=1 RG_CURSOR_ACTIVE=1 \
+    bash "$sbx" --net none --no-seat-home --workdir "$work/rw-work" --ro "$work/ro-data" \
+    --hostname livingston-selftest --cursor-config "$work/cursor-cfg" -- bash -c '
+    echo "HOST=$(uname -n)"
+    echo "RO_READ=$(cat "$1/paper.tex")"
+    touch "$1/.write-test" 2>/dev/null && echo "RO_WRITABLE" || echo "RO_LOCKED"
+    touch "$2/.rw-test" && rm -f "$2/.rw-test" && echo "RW_OK"
+    [ -e "$HOME/.grok" ] && echo "GROK_VISIBLE" || echo "GROK_ABSENT"
+    [ -n "${GROK_TEST_LEAK:-}${RG_GROK_TEST_LEAK:-}" ] && echo "GROK_ENV_LEAK" || echo "GROK_ENV_CLEAN"
+    [ -f "$HOME/.cursor/mcp.json" ] && [ -f "$HOME/.cursor/hooks.json" ] && [ -f "$HOME/.cursor/cli-config.json" ] && echo "CURSOR_CFG_OK"
+    [ -e "$HOME/.cursor/extra-ignored.txt" ] && echo "CURSOR_CFG_EXTRA" || echo "CURSOR_CFG_ALLOWLIST_ONLY"
+    ( : >>"$HOME/.cursor/mcp.json" ) 2>/dev/null && echo "CURSOR_MCP_WRITABLE" || echo "CURSOR_MCP_RO"
+    if [ -f /usr/share/zoneinfo/America/Chicago ]; then
+        cmp -s /etc/localtime /usr/share/zoneinfo/America/Chicago && echo "LOCALTIME_CHI" || echo "LOCALTIME_MISMATCH"
+    else
+        echo "LOCALTIME_CHI"
+    fi
+' _ "$work/ro-data" "$work/rw-work" 2>&1 || true)"
+said "--ro, --hostname, --cursor-config, and Cursor --no-seat-home isolation" "$ro_out" \
+    "HOST=livingston-selftest" "RO_READ=paper-text" "RO_LOCKED" "RW_OK" \
+    "GROK_ABSENT" "GROK_ENV_CLEAN" "CURSOR_CFG_OK" "CURSOR_CFG_ALLOWLIST_ONLY" \
+    "CURSOR_MCP_RO" "LOCALTIME_CHI"
+
+wro_out="$(sbx_run --net none --workdir "$work/rw-work" --workdir-ro -- bash -c '
+    touch "$1/.wro-test" 2>/dev/null && echo "WRO_WRITABLE" || echo "WRO_LOCKED"
+' _ "$work/rw-work" 2>&1 || true)"
+said "--workdir-ro mounts working directory read-only" "$wro_out" "WRO_LOCKED"
+
+# In --net door mode, neither host nor inner pump.py inherits --env secrets.
+read -r pump_door <<<"$(net free 1)"
+net serve 30 "tcp,127.0.0.1,$pump_door" >"$work/pump_serve.out" &
+pump_serve_pid=$!
+for _ in $(seq 50); do [ -s "$work/pump_serve.out" ] && break; sleep 0.05; done
+pump_out="$(RG_AGENT_SANDBOX_DOOR_PORT="$pump_door" RG_SELFTEST_PUMP_SECRET="pump-secret-999" \
+    sbx_run --net door --env RG_SELFTEST_PUMP_SECRET -- python3 -I - <<'PY' 2>&1 || true
+import os
+found = 0
+leaked = 0
+for pid in os.listdir("/proc"):
+    if not pid.isdigit() or int(pid) == os.getpid():
+        continue
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            argv = fh.read().split(b"\0")
+        if any(a.endswith(b"/pump.py") for a in argv):
+            found += 1
+            with open(f"/proc/{pid}/environ", "rb") as fh:
+                if b"RG_SELFTEST_PUMP_SECRET=" in fh.read():
+                    leaked += 1
+    except OSError:
+        pass
+print(f"PUMP_FOUND={found}")
+print("PUMP_ENV_CLEAN" if found > 0 and leaked == 0 else "PUMP_ENV_LEAK")
+PY
+)"
+kill "$pump_serve_pid" 2>/dev/null || true
+said "door: inner pump.py does not inherit --env secrets" "$pump_out" "PUMP_FOUND=1" "PUMP_ENV_CLEAN"
+
 [ "$fail" -eq 0 ] && echo ok
 exit "$fail"

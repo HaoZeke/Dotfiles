@@ -1,0 +1,707 @@
+#!/usr/bin/env bash
+# Managed by dotfiles (dot_local/bin/executable_rg-cursor-worker).
+#
+# Run a Cursor My Machines self-hosted Cloud Agent worker inside a hardened
+# bubblewrap jail pinned to the grund-only US door (:11082) and the Carrollton
+# location/timezone profile.
+#
+#   rg-cursor-worker [options] start|debug [-- extra-worker-args...]
+#
+# Options:
+#   --workdir DIR          Primary workspace root (default: $PWD)
+#   --workdir-ro           Mount primary workspace root read-only
+#   --ro PATH              Bind an extra path read-only (repeatable)
+#   --allow PATH           Bind an extra path read-write (repeatable)
+#   --expose-extra-roots   Also pass --ro / --allow directories as extra
+#                          --worker-dir roots (off by default so workerCwd
+#                          stays on --workdir)
+#   --name NAME            Worker display name and sandbox UTS hostname
+#                          (default: livingston-<workdir-basename>)
+#   --label KEY=VALUE      Add an explicit worker label (repeatable;
+#                          repo=<owner>/<repo> is auto-derived from --workdir)
+#   --idle-timeout SECS    Idle release timeout in seconds (default: 3600)
+#   --pass-entry ENTRY     Pass entry for personal Cursor API key
+#                          (default: api/cursor/grokauto)
+#   --json                 With debug: pass --json to worker debug
+#   --verbose              With start: pass --verbose to worker start
+#   --dry-run              Print the sandbox and worker command without running
+#   -h, --help             Show this help
+#
+# Isolation guarantees:
+#   - Network: rg-agent-sandbox --net door (loopback-only namespace bridged
+#     strictly to 127.0.0.1:11082 -> rg-cursor-door.service -> us-grund).
+#     No LAN, Wi-Fi, Tailscale, host loopback services, or direct internet.
+#   - Location: requires host rg-location-lock persona=us state=active; binds
+#     /etc/localtime -> America/Chicago and static location-lock files; runs
+#     rg-cursor's live US + grund IPv4 check and Livingston locale env; hides
+#     host hostname behind an isolated UTS namespace (--hostname).
+#   - Filesystem & MCP: --no-seat-home (campaign.slice 8G cap, zero seat
+#     homes), empty tmpfs $HOME and $XDG_RUNTIME_DIR, no SSH/GPG/pass/vault/
+#     config/other repos, read-only empty mcp.json, read-only fail-closed
+#     gitguard hooks.json, and read-only build-deny cli-config.json.
+#   - Hard-locked worker flags: --no-computer-use, --no-share-desktop,
+#     --no-connect-workspace, ephemeral tmpfs --data-dir; pool, credential
+#     sync, MCP egress, desktop/workspace sharing, and key-on-argv flags are
+#     refused.
+
+set -euo pipefail
+
+die() {
+    printf 'rg-cursor-worker: %s\n' "$*" >&2
+    exit 2
+}
+
+usage() {
+    awk 'NR > 1 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "$0"
+}
+
+home="$HOME"
+here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+_resolve_helper() {
+    local override="$1" name="$2"
+    if [ -n "$override" ]; then
+        printf '%s' "$override"
+        return 0
+    fi
+    local cand
+    for cand in "$here/$name" "$here/executable_$name" "$home/.local/bin/$name"; do
+        if [ -f "$cand" ]; then
+            printf '%s' "$cand"
+            return 0
+        fi
+    done
+    printf '%s' "$home/.local/bin/$name"
+}
+
+_resolve_exec_helper() {
+    local override="$1" name="$2"
+    if [ -n "$override" ]; then
+        printf '%s' "$override"
+        return 0
+    fi
+    local cand
+    for cand in "$here/$name" "$here/executable_$name" "$home/.local/bin/$name"; do
+        if [ -x "$cand" ]; then
+            printf '%s' "$cand"
+            return 0
+        fi
+    done
+    _resolve_helper "" "$name"
+}
+
+sandbox_bin="$(_resolve_helper "${RG_CURSOR_WORKER_SANDBOX:-}" rg-agent-sandbox)"
+rg_cursor_bin="$(_resolve_exec_helper "${RG_CURSOR_WORKER_LAUNCHER:-}" rg-cursor)"
+lock_bin="$(_resolve_helper "${RG_CURSOR_WORKER_LOCK_BIN:-${RG_LOCATION_LOCK:-}}" rg-location-lock)"
+sessions_bin="${RG_CURSOR_WORKER_SESSIONS_BIN:-$home/.local/bin/rg-sessions}"
+gitguard_bin="${RG_CURSOR_WORKER_GITGUARD_BIN:-$home/.local/bin/gitguard}"
+pass_bin="${RG_CURSOR_WORKER_PASS_BIN:-pass}"
+pass_entry="${RG_CURSOR_WORKER_PASS_ENTRY:-api/cursor/grokauto}"
+systemctl_bin="${RG_CURSOR_WORKER_SYSTEMCTL:-systemctl}"
+git_bin="${RG_CURSOR_WORKER_GIT_BIN:-}"
+if [ -z "$git_bin" ]; then
+    if [ -x /usr/bin/git ]; then
+        git_bin=/usr/bin/git
+    else
+        git_bin="$(command -v git 2>/dev/null || true)"
+    fi
+fi
+
+workdir="$PWD"
+workdir_ro=0
+ro_paths=()
+allow_paths=()
+expose_extra_roots=0
+worker_name=""
+labels=()
+idle_timeout="3600"
+want_json=0
+want_verbose=0
+dry_run="${RG_CURSOR_WORKER_DRY_RUN:-0}"
+subcmd=""
+extra_args=()
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --workdir)
+            [ $# -ge 2 ] || die "--workdir needs a path"
+            workdir="$2"
+            shift 2
+            ;;
+        --workdir-ro)
+            workdir_ro=1
+            shift
+            ;;
+        --ro)
+            [ $# -ge 2 ] || die "--ro needs a path"
+            ro_paths+=("$2")
+            shift 2
+            ;;
+        --allow)
+            [ $# -ge 2 ] || die "--allow needs a path"
+            allow_paths+=("$2")
+            shift 2
+            ;;
+        --expose-extra-roots)
+            expose_extra_roots=1
+            shift
+            ;;
+        --name)
+            [ $# -ge 2 ] || die "--name needs a value"
+            worker_name="$2"
+            shift 2
+            ;;
+        --label)
+            [ $# -ge 2 ] || die "--label needs KEY=VALUE"
+            [[ "$2" =~ ^[A-Za-z0-9_.-]+=[A-Za-z0-9_./:-]+$ ]] \
+                || die "--label takes KEY=VALUE with safe characters, not: $2"
+            labels+=("$2")
+            shift 2
+            ;;
+        --idle-timeout)
+            [ $# -ge 2 ] || die "--idle-timeout needs an integer number of seconds"
+            [[ "$2" =~ ^[0-9]+$ ]] || die "--idle-timeout must be a non-negative integer, not: $2"
+            idle_timeout="$2"
+            shift 2
+            ;;
+        --pass-entry)
+            [ $# -ge 2 ] || die "--pass-entry needs a pass path"
+            pass_entry="$2"
+            shift 2
+            ;;
+        --json)
+            want_json=1
+            shift
+            ;;
+        --verbose)
+            want_verbose=1
+            shift
+            ;;
+        --dry-run)
+            dry_run=1
+            shift
+            ;;
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        --)
+            shift
+            while [ $# -gt 0 ]; do
+                extra_args+=("$1")
+                shift
+            done
+            break
+            ;;
+        start | debug)
+            [ -z "$subcmd" ] || die "unexpected extra subcommand: $1"
+            subcmd="$1"
+            shift
+            ;;
+        controller)
+            die "controller mode is refused; only personal My Machines start or debug is permitted"
+            ;;
+        -*)
+            die "unknown option: $1 (pass extra worker flags after --)"
+            ;;
+        *)
+            die "unknown subcommand or argument: $1 (expected start or debug)"
+            ;;
+    esac
+done
+
+[ -n "$subcmd" ] || die "subcommand required: start or debug (see --help)"
+if [ "$want_json" -eq 1 ] && [ "$subcmd" != "debug" ]; then
+    die "--json is only valid with debug"
+fi
+if [ "$want_verbose" -eq 1 ] && [ "$subcmd" != "start" ]; then
+    die "--verbose is only valid with start"
+fi
+
+# Refuse dangerous worker capabilities even when passed after --.
+for arg in ${extra_args+"${extra_args[@]}"}; do
+    case "$arg" in
+        controller)
+            die "refused worker argument: $arg"
+            ;;
+        --computer-use | --computer-use=* | --display | --display=* \
+            | --share-desktop | --share-desktop=* \
+            | --connect-workspace | --connect-workspace=* \
+            | --allow-mcp-egress | --allow-mcp-egress=* \
+            | --mcp-egress-allow | --mcp-egress-allow=* \
+            | --pool | --pool=* | --pool-name | --pool-name=* \
+            | --single-use | --single-use=* \
+            | --mint-scm-token | --mint-scm-token=* \
+            | --clone-git-repos | --clone-git-repos=* \
+            | --sync-dashboard-secrets | --sync-dashboard-secrets=* \
+            | --identity-socket | --identity-socket=* \
+            | --api-key | --api-key=* | --api-key-file | --api-key-file=* \
+            | --auth-token | --auth-token=* | --auth-token-file | --auth-token-file=* \
+            | --management-addr | --management-addr=* \
+            | --data-dir | --data-dir=* \
+            | --on-session-start | --on-session-start=* \
+            | --on-session-end | --on-session-end=* \
+            | --endpoint | --endpoint=* \
+            | --labels-file | --labels-file=* \
+            | --worker-dir | --worker-dir=*)
+            die "refused worker flag: $arg"
+            ;;
+    esac
+done
+
+# Protected paths: defense-in-depth beyond rg-agent-sandbox, including all
+# local agent seat homes, ~/.local, and notes/secret vaults.
+protected=(
+    "$home/.ssh"
+    "$home/.gnupg"
+    "$home/.password-store"
+    "$home/.local"
+    "$home/Git/Private"
+    "$home/.config"
+    "$home/Mail"
+    "$home/.mail"
+    "$home/.mozilla"
+    "$home/.cache"
+    "$home/.grok"
+    "$home/.pi"
+    "$home/.hermes"
+    "$home/.cursor"
+    "$home/.clau""de"
+    "$home/.cod""ex"
+    "$home/.agents"
+)
+if [ -n "${RG_CURSOR_WORKER_DENY_PATHS:-}" ]; then
+    IFS=':' read -ra _extra_deny <<<"$RG_CURSOR_WORKER_DENY_PATHS"
+    for _dp in "${_extra_deny[@]}"; do
+        [ -n "$_dp" ] && protected+=("$_dp")
+    done
+fi
+
+runtime="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+
+_contains_vault_marker() {
+    local path="$1" cur="$1" child
+    while [ -n "$cur" ] && [ "$cur" != "/" ] && [ "$cur" != "$home" ]; do
+        if [ -d "$cur/.obsidian" ] || [ -f "$cur/.vault/manifest.gpg" ]; then
+            return 0
+        fi
+        cur="${cur%/*}"
+    done
+    if [ -d "$path" ]; then
+        for child in "$path"/*; do
+            [ -d "$child" ] || continue
+            if [ -d "$child/.obsidian" ] || [ -f "$child/.vault/manifest.gpg" ]; then
+                return 0
+            fi
+        done
+    fi
+    return 1
+}
+
+checked_path() {
+    local what="$1" raw="$2" path p
+    [ -e "$raw" ] || die "$what does not exist: $raw"
+    path="$(readlink -f -- "$raw")"
+    case "$path" in
+        / | "$home") die "$what $raw is $path; bind the project, not the home directory or /" ;;
+    esac
+    case "$home/" in
+        "$path"/*) die "$what $raw ($path) contains the home directory" ;;
+    esac
+    case "$path/" in
+        "$runtime"/*) die "$what $raw ($path) is under $runtime, which the sandbox replaces" ;;
+    esac
+    for p in "${protected[@]}"; do
+        case "$path/" in
+            "$p"/*) die "$what $raw ($path) is inside protected path $p" ;;
+        esac
+        case "$p/" in
+            "$path"/*) die "$what $raw ($path) contains protected path $p" ;;
+        esac
+    done
+    if _contains_vault_marker "$path"; then
+        die "$what $raw ($path) is inside or contains a private notes or secret vault"
+    fi
+    printf '%s' "$path"
+}
+
+[ -d "$workdir" ] || die "working directory does not exist: $workdir"
+workdir="$(checked_path "working directory" "$workdir")"
+
+resolved_ro=()
+for extra in ${ro_paths+"${ro_paths[@]}"}; do
+    resolved_ro+=("$(checked_path "--ro path" "$extra")")
+done
+resolved_allow=()
+for extra in ${allow_paths+"${allow_paths[@]}"}; do
+    resolved_allow+=("$(checked_path "--allow path" "$extra")")
+done
+
+# Derive a safe display name and UTS hostname that never expose the host name.
+if [ -z "$worker_name" ]; then
+    base_name="$(basename -- "$workdir")"
+    slug="$(printf '%s' "$base_name" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9-]+/-/g; s/-+/-/g; s/^-+//; s/-+$//')"
+    [ -n "$slug" ] || slug="work"
+    worker_name="livingston-${slug}"
+    worker_name="${worker_name:0:63}"
+    worker_name="${worker_name%-}"
+fi
+[[ "$worker_name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ ]] \
+    || die "--name must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$, got: $worker_name"
+
+sandbox_hostname="$(printf '%s' "$worker_name" | tr '_' '-' | sed -E 's/[^A-Za-z0-9.-]+/-/g; s/^-+//; s/-+$//')"
+sandbox_hostname="${sandbox_hostname:0:63}"
+[ -n "$sandbox_hostname" ] || sandbox_hostname="livingston-worker"
+
+# Auto-derive repo=<owner>/<repo> on the host so rg-git-shim refusing
+# core.hooksPath=/dev/null inside the sandbox does not break repo matching.
+_derive_repo_label() {
+    local dir="$1" url="" rest=""
+    [ -n "$git_bin" ] && [ -x "$git_bin" ] || return 0
+    url="$(env -u GIT_CONFIG_PARAMETERS "$git_bin" -C "$dir" config --get remote.origin.url 2>/dev/null || true)"
+    url="${url#"${url%%[![:space:]]*}"}"
+    url="${url%"${url##*[![:space:]]}"}"
+    [ -n "$url" ] || return 0
+    case "$url" in
+        *://*)
+            rest="${url#*://}"
+            case "$rest" in
+                */*) rest="${rest#*/}" ;;
+                *) return 0 ;;
+            esac
+            ;;
+        *@*:*)
+            rest="${url#*:}"
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+    while [[ "$rest" == /* ]]; do rest="${rest#/}"; done
+    while [[ "$rest" == */ ]]; do rest="${rest%/}"; done
+    rest="${rest%.git}"
+    case "$rest" in
+        */*) ;;
+        *) return 0 ;;
+    esac
+    case "$rest" in
+        *..* | *[[:space:]]*) return 0 ;;
+    esac
+    if [[ "$rest" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+$ ]]; then
+        printf '%s' "$rest"
+    fi
+}
+
+has_repo_label=0
+for lbl in ${labels+"${labels[@]}"}; do
+    case "$lbl" in
+        repo=*) has_repo_label=1 ;;
+    esac
+done
+if [ "$has_repo_label" -eq 0 ]; then
+    derived_repo="$(_derive_repo_label "$workdir" || true)"
+    if [ -n "$derived_repo" ]; then
+        labels+=("repo=$derived_repo")
+    fi
+fi
+
+# Enforce host location lock (US / Carrollton) unless explicitly skipped for
+# isolated offline selftests.
+if [ "${RG_CURSOR_SKIP_LOCATION_LOCK:-0}" != "1" ]; then
+    [ -f "$lock_bin" ] || die "rg-location-lock not found at $lock_bin"
+    _loc_status="$(bash "$lock_bin" status 2>/dev/null || true)"
+    case "$_loc_status" in
+        *"persona=us"*"state=active"* | *"state=active"*"persona=us"*) ;;
+        *)
+            die "host location lock is not active for US (${_loc_status:-unavailable}); run: sudo rg-location-lock set us"
+            ;;
+    esac
+fi
+
+# Pin the worker unconditionally to the grund-only door (:11082). Never allow
+# fallback to non-grund US exits or inherited proxy/sandbox overrides.
+unset RG_CURSOR_ALLOW_ANY_US RG_AGENT_SANDBOX_DRY_RUN RG_AGENT_SANDBOX_GROK_AUTH GROK_HOME \
+    HTTPS_PROXY HTTP_PROXY ALL_PROXY NO_PROXY https_proxy http_proxy all_proxy no_proxy \
+    CURSOR_CURL_PROXY RG_CURSOR_ACTIVE RG_CURSOR_GRUND_PINNED || true
+export RG_AGENT_SANDBOX_BRIDGE_GATEWAY=0
+if [ "${RG_CURSOR_ALLOW_TEST_LOOPBACK_PORT:-0}" = "1" ] && [ -n "${RG_CURSOR_DOOR:-}" ]; then
+    door_url="$RG_CURSOR_DOOR"
+    export RG_AGENT_SANDBOX_DOOR_PORT="${door_url##*:}"
+else
+    door_url="socks5h://127.0.0.1:11082"
+    export RG_AGENT_SANDBOX_DOOR_PORT="11082"
+fi
+export RG_CURSOR_DOOR="$door_url"
+
+[ -f "$sandbox_bin" ] || die "rg-agent-sandbox not found at $sandbox_bin"
+[ -f "$rg_cursor_bin" ] || die "rg-cursor not found at $rg_cursor_bin"
+
+_json_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    printf '%s' "$s"
+}
+
+_is_tmpfs() {
+    local p="$1" fstype=""
+    [ -d "$p" ] && [ ! -L "$p" ] && [ -w "$p" ] || return 1
+    fstype="$(stat -f -c '%T' -- "$p" 2>/dev/null || true)"
+    [ "$fstype" = "tmpfs" ]
+}
+
+_make_cursor_config_dir() {
+    local base="${TMPDIR:-/tmp}" d gg_esc
+    if _is_tmpfs "$runtime"; then
+        base="$runtime"
+    elif _is_tmpfs /dev/shm; then
+        base="/dev/shm"
+    fi
+    d="$(mktemp -d "$base/rg-cursor-worker-cfg.XXXXXX")"
+    chmod 700 "$d"
+    (
+        umask 077
+        printf '{\n  "mcpServers": {}\n}\n' >"$d/mcp.json"
+        if [ -x "$gitguard_bin" ]; then
+            gg_esc="$(_json_escape "$gitguard_bin")"
+            cat >"$d/hooks.json" <<EOF
+{
+  "version": 1,
+  "hooks": {
+    "beforeShellExecution": [
+      {
+        "command": "${gg_esc} hook cursor-shell",
+        "timeout": 5,
+        "failClosed": true
+      },
+      {
+        "command": "${gg_esc} hook publish",
+        "timeout": 5,
+        "failClosed": true
+      }
+    ],
+    "beforeMCPExecution": [
+      {
+        "command": "${gg_esc} hook publish",
+        "timeout": 5,
+        "failClosed": true
+      }
+    ]
+  }
+}
+EOF
+        else
+            printf '{\n  "version": 1,\n  "hooks": {}\n}\n' >"$d/hooks.json"
+        fi
+        cat >"$d/cli-config.json" <<'EOF'
+{
+  "version": 1,
+  "permissions": {
+    "allow": [],
+    "deny": [
+      "Shell(cargo build*)",
+      "Shell(cargo test*)",
+      "Shell(cargo check*)",
+      "Shell(cargo clippy*)",
+      "Shell(cargo install*)",
+      "Shell(cargo bench*)",
+      "Shell(cargo rustc*)",
+      "Shell(make*)",
+      "Shell(gmake*)",
+      "Shell(ninja*)",
+      "Shell(cmake*)",
+      "Shell(meson*)",
+      "Shell(rustc*)",
+      "Shell(gcc*)",
+      "Shell(g++*)",
+      "Shell(clang*)",
+      "Shell(makepkg*)",
+      "Shell(gradle*)",
+      "Shell(npm run build*)",
+      "Shell(npm install*)",
+      "Shell(pnpm run build*)",
+      "Shell(pnpm build*)",
+      "Shell(pnpm install*)",
+      "Shell(yarn build*)",
+      "Shell(go build*)",
+      "Shell(go test*)",
+      "Shell(zig build*)",
+      "Shell(pytest*)",
+      "Shell(pip install*)",
+      "Shell(pipx install*)",
+      "Shell(uv sync*)",
+      "Shell(uv pip install*)",
+      "Shell(pixi install*)",
+      "Shell(pixi run*)",
+      "Shell(conda install*)",
+      "Shell(nix build*)"
+    ]
+  },
+  "autoAcceptWebSearch": false,
+  "sandbox": {
+    "mode": "disabled",
+    "networkAccess": "user_config_with_defaults"
+  },
+  "attribution": {
+    "attributeCommitsToAgent": false,
+    "attributePRsToAgent": false
+  }
+}
+EOF
+    )
+    chmod 444 "$d/mcp.json" "$d/hooks.json" "$d/cli-config.json"
+    printf '%s' "$d"
+}
+
+worker_cmd=(
+    "$rg_cursor_bin"
+    worker
+    --no-computer-use
+    --no-share-desktop
+    --no-connect-workspace
+    --data-dir /tmp/cursor-worker-data
+    --name "$worker_name"
+    --idle-release-timeout "$idle_timeout"
+    --worker-dir "$workdir"
+)
+if [ "$expose_extra_roots" -eq 1 ]; then
+    for extra in ${resolved_ro+"${resolved_ro[@]}"} ${resolved_allow+"${resolved_allow[@]}"}; do
+        [ -d "$extra" ] && worker_cmd+=(--worker-dir "$extra")
+    done
+fi
+for lbl in ${labels+"${labels[@]}"}; do
+    worker_cmd+=(--label "$lbl")
+done
+worker_cmd+=("$subcmd")
+if [ "$want_json" -eq 1 ]; then
+    worker_cmd+=(--json)
+fi
+if [ "$want_verbose" -eq 1 ]; then
+    worker_cmd+=(--verbose)
+fi
+for arg in ${extra_args+"${extra_args[@]}"}; do
+    worker_cmd+=("$arg")
+done
+
+build_sandbox_args() {
+    local cfg_path="$1"
+    sbx_args=(
+        --net door
+        --no-seat-home
+        --hostname "$sandbox_hostname"
+        --cursor-config "$cfg_path"
+        --workdir "$workdir"
+    )
+    if [ "$workdir_ro" -eq 1 ]; then
+        sbx_args+=(--workdir-ro)
+    fi
+    for extra in ${resolved_ro+"${resolved_ro[@]}"}; do
+        sbx_args+=(--ro "$extra")
+    done
+    for extra in ${resolved_allow+"${resolved_allow[@]}"}; do
+        sbx_args+=(--allow "$extra")
+    done
+    sbx_args+=(
+        --env AGENT_CLI_CREDENTIAL_STORE
+        --env RG_CURSOR_DOOR
+    )
+    if [ "$dry_run" != "1" ]; then
+        sbx_args+=(--env CURSOR_API_KEY)
+    fi
+    if [ "${RG_CURSOR_ALLOW_TEST_LOOPBACK_PORT:-0}" = "1" ]; then
+        sbx_args+=(--env RG_CURSOR_ALLOW_TEST_LOOPBACK_PORT)
+    fi
+    if [ "${RG_CURSOR_SKIP_LOCATION_LOCK:-0}" = "1" ]; then
+        sbx_args+=(--env RG_CURSOR_SKIP_LOCATION_LOCK)
+    fi
+    if [ -n "${RG_EGRESS_GEO:-}" ]; then
+        sbx_args+=(--env RG_EGRESS_GEO)
+    fi
+    if [ -n "${RG_CURSOR_BIN:-}" ]; then
+        sbx_args+=(--env RG_CURSOR_BIN)
+    fi
+    if [ -n "${RG_CURSOR_PROFILE:-}" ]; then
+        sbx_args+=(--env RG_CURSOR_PROFILE)
+    fi
+    if [ -n "${RG_CURSOR_SHIM:-}" ]; then
+        sbx_args+=(--env RG_CURSOR_SHIM)
+    fi
+    if [ -n "${RG_CURSOR_PROXYCHAINS:-}" ]; then
+        sbx_args+=(--env RG_CURSOR_PROXYCHAINS)
+    fi
+    if [ -n "${RG_CURSOR_NO_SLICE:-}" ]; then
+        sbx_args+=(--env RG_CURSOR_NO_SLICE)
+    fi
+}
+
+sbx_args=()
+if [ "$dry_run" = "1" ]; then
+    build_sandbox_args "/tmp/rg-cursor-worker-cfg"
+    printf '%q ' "$sandbox_bin" "${sbx_args[@]}" -- "${worker_cmd[@]}"
+    printf '\n'
+    exit 0
+fi
+
+# Bring up the fenced grund-only door on the host before entering bwrap
+# (where D-Bus is absent).
+if [ "$door_url" = "socks5h://127.0.0.1:11082" ] \
+    && [ "${RG_CURSOR_WORKER_SKIP_DOOR_START:-0}" != "1" ] \
+    && command -v "$systemctl_bin" >/dev/null 2>&1; then
+    if ! "$systemctl_bin" --user is-active --quiet rg-cursor-door.service 2>/dev/null; then
+        "$systemctl_bin" --user start rg-cursor-door.service >/dev/null 2>&1 || true
+        for _ in 1 2 3 4 5; do
+            "$systemctl_bin" --user is-active --quiet rg-cursor-door.service 2>/dev/null && break
+            sleep 0.2
+        done
+    fi
+    if ! "$systemctl_bin" --user is-active --quiet rg-cursor-door.service 2>/dev/null; then
+        die "rg-cursor-door.service is not active; check: systemctl --user status rg-cursor-door.service rg-singbox.service"
+    fi
+fi
+
+# Respect local session admission on live worker starts.
+if [ "$subcmd" = "start" ] \
+    && [ "${RG_CURSOR_WORKER_SKIP_SESSION_CHECK:-0}" != "1" ] \
+    && [ -x "$sessions_bin" ]; then
+    "$sessions_bin" admit || exit "$?"
+fi
+
+# Load the personal Cursor API key strictly into memory (never written to disk,
+# never placed on argv, never printed).
+command -v "$pass_bin" >/dev/null 2>&1 || die "pass is not installed"
+cursor_key="$(env -u LD_PRELOAD -u LD_AUDIT -u PROXYCHAINS_CONF_FILE -u PROXYCHAINS_QUIET_MODE "$pass_bin" show "$pass_entry" 2>/dev/null | head -n 1 || true)"
+[ -n "$cursor_key" ] || die "pass entry $pass_entry is empty or unreadable"
+
+cfg_dir="$(_make_cursor_config_dir)"
+child_pid=""
+_cleanup() {
+    if [ -n "$cfg_dir" ] && [ -d "$cfg_dir" ]; then
+        chmod -R u+w "$cfg_dir" 2>/dev/null || true
+        rm -rf -- "$cfg_dir"
+    fi
+}
+_forward_sig() {
+    local sig="$1"
+    if [ -n "$child_pid" ]; then
+        kill "-$sig" "$child_pid" 2>/dev/null || true
+    fi
+}
+trap '_cleanup' EXIT
+trap '_forward_sig INT' INT
+trap '_forward_sig TERM' TERM
+trap '_forward_sig HUP' HUP
+
+export AGENT_CLI_CREDENTIAL_STORE="file"
+
+build_sandbox_args "$cfg_dir"
+
+status=0
+if [ -x "$sandbox_bin" ]; then
+    CURSOR_API_KEY="$cursor_key" "$sandbox_bin" "${sbx_args[@]}" -- "${worker_cmd[@]}" &
+else
+    CURSOR_API_KEY="$cursor_key" bash "$sandbox_bin" "${sbx_args[@]}" -- "${worker_cmd[@]}" &
+fi
+child_pid=$!
+unset cursor_key
+wait "$child_pid" || status=$?
+exit "$status"
