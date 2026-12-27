@@ -128,6 +128,31 @@ echo TZ=UTC
 echo RG_LOCATION_NAME=sample
 echo BAD_LOCAL_VALUE=private
 """)
+    executable(home / "client", """#!/bin/sh
+set -eu
+if [ "$1" != projects ]; then
+    exec /usr/bin/bash --noprofile --norc -ec "$@"
+fi
+test "$2" = send && test "$3" = --model && test "$4" = selected
+test "$5" = --message && test "$6" = 'literal $message'
+test "$(git remote get-url origin)" = https://code.test/owner/example.git
+test "$(git config branch.main.merge)" = refs/heads/main
+test -z "$(git config --get credential.helper || true)"
+test -z "$(git status --porcelain)"
+test ! -w .git/config && test ! -w .
+test ! -e "$HOME/trust.toml"
+echo verified
+""")
+    executable(bin_dir / "git", """#!/bin/sh
+set -eu
+if [ "$1" = ls-remote ]; then
+    test "$2" = --exit-code && test "$3" = --refs && test "$4" = origin
+    test "$5" = refs/heads/main
+    if [ -n "${NOT_PUSHED:-}" ]; then exit 2; fi
+    exec /usr/bin/git ls-remote --exit-code --refs . "$5"
+fi
+exec /usr/bin/git "$@"
+""")
     marker = json.dumps({"service:one": {"key": "placeholder"}, "unrelated": {"key": "different"},
                          "projects:session": {"key": "projects-only"}})
     (config / "sample.toml").write_text(f"""[remote]
@@ -164,9 +189,9 @@ terminal = "terminal"
 sshfs = "{sshfs}"
 [profiles.sample.application]
 alias = "protected"
-program = "/usr/bin/bash"
-options = ["--noprofile", "--norc", "-ec"]
-bind = []
+program = "~/client"
+options = []
+bind = ["~/client"]
 path = []
 writable = []
 guard = "~/guard"
@@ -196,6 +221,15 @@ sessions = "~/.example/history"
 service = "projects.test"
 hosts = ["projects.test"]
 issuer = "projects:session"
+[profiles.sample.application.subcommands.projects]
+service = "projects.test"
+hosts = ["projects.test"]
+issuer = "projects:session"
+[profiles.sample.application.subcommands.projects.project]
+action = "send"
+reads = ["list", "get"]
+trust_file = "~/trust.toml"
+origins = ["code.test"]
 """)
     # Install the two command names and the helper directory as in the live tree.
     install = root / "install"
@@ -276,6 +310,46 @@ def check(root, source, sshfs):
         policy.write_text(original_policy.replace("projects:session", "service:one"))
         run("--here", "--check", "--", "protected", "pwd", code=1)
         policy.write_text(original_policy)
+        repository = home / "example"
+        repository.mkdir()
+
+        def git(*args):
+            return subprocess.run(["git", *args], cwd=repository, env=env, check=True,
+                                  capture_output=True, text=True).stdout.strip()
+
+        git("init", "-q", "-b", "main")
+        git("remote", "add", "origin", "git@code.test:owner/example.git")
+        git("config", "credential.helper", "never-forward-this")
+        git("-c", "user.name=Sample", "-c", "user.email=sample@example.test",
+            "commit", "--allow-empty", "-m", "test: sample project")
+        git("update-ref", "refs/remotes/origin/main", "HEAD")
+        trust = home / "trust.toml"
+        check_project = ("--service", "--check", "--", "protected", "projects", "send")
+        send = ("--service", "--", "protected", "projects", "send")
+        flags = ("--model", "selected", "--message", "literal $message")
+        trust.write_text(f'[folders."{repository}"]\ntrusted = false\n')
+        trust.chmod(0o600)
+        run(*check_project, cwd=repository, code=1)
+        trust.write_text(trust.read_text().replace("false", "true"))
+        run(*check_project, cwd=repository)
+        run(*check_project, cwd=repository, NOT_PUSHED="1", code=1)
+        for more in ([], ["--message", "only"], [*flags, "--push"], [*flags, "--session", "other"],
+                     [*flags, "--model", "other"]):
+            run(*send, *more, cwd=repository, code=1)
+        run("--service", "--", "protected", "projects", "--debug", "send", *flags,
+            cwd=repository, code=1)
+        for url in ["https://user@code.test/owner/example", "https://other.test/owner/repo",
+                    "https://code.test/owner/repo?key=private", "file:///private"]:
+            git("remote", "set-url", "origin", url)
+            run(*check_project, cwd=repository, code=1)
+        git("remote", "set-url", "origin", "git@code.test:owner/example.git")
+        new = repository / "unknown"
+        new.write_text("unpublished")
+        run(*send, *flags, cwd=repository, code=1)
+        git("add", "--", new.name)
+        run(*check_project, cwd=repository, code=1)
+        git("restore", "--staged", new.name)
+        new.unlink()
         expect(not (root / "state").exists(), "checks left no history")
         for secret in (home / "account", home / "service/ca.key.pem"):
             alternate = secret.with_suffix(".missing")
@@ -375,9 +449,11 @@ curl --silent --show-error --max-time 5 --noproxy '' --proxy "$HTTP_PROXY" -o /d
                                capture_output=True, timeout=60)
         expect(boxed.returncode == 0 and boxed.stdout == result.stdout,
                f"remote sandbox selected the service and kept the directory: {boxed.stderr!r}")
+        result = run(*send, *flags, cwd=repository, EXPECT_ENTRY="projects:session")
+        expect(result.stdout == b"verified\n", "only validated project metadata reaches the client")
         other.close()
         run("--here", "--", "protected", "true", code=1)
-        expect(len(started.read_text().splitlines()) == 8, "one step per admitted launch")
+        expect(len(started.read_text().splitlines()) == 9, "one step per admitted launch")
         argv = [str(tool), "--here", "-n", "interactive", "--", "/bin/sh", "-ec",
                 'test -t 0; test -t 1; printf "%s" "$1" >/dev/tty; exit 23', "test", "literal ' $HOME *"]
         terminal = subprocess.run(
@@ -388,13 +464,13 @@ curl --silent --show-error --max-time 5 --noproxy '' --proxy "$HTTP_PROXY" -o /d
                f"missing controlling terminal or altered argv: {terminal!r}")
         expect(not (project / "typescript").exists(), "terminal left a transcript")
         expect(not Path(staged.read_text()).exists(), "terminal left a mount")
-        expect(len(started.read_text().splitlines()) == 9, "one interactive step")
+        expect(len(started.read_text().splitlines()) == 10, "one interactive step")
         result = run("--here", "-n", "restore", "--", "/bin/sh", "-ec",
                      'printf first > ../cut; sleep 1; cat ../restored; cat ../cut',
                      INTERRUPT_FILES=str(project))
         expect(result.stdout == b"new connectionfirst", "second file connection and original write")
         expect(result.stderr.count(b"restoring the live file connection") == 1, "one repair attempt")
-        expect(len(started.read_text().splitlines()) == 10, "repair did not resubmit")
+        expect(len(started.read_text().splitlines()) == 11, "repair did not resubmit")
         expect(not list((root / "runtime").rglob("live-*")), "no remaining session records or sockets")
         print(f"live workspace selftest OK ({checks} checks)")
 
