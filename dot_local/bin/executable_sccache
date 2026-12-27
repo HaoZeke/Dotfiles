@@ -1,0 +1,53 @@
+#!/bin/bash
+# sccache with one store for every Slurm job on this host.
+#
+# As ~/.local/bin/sccache this file is what cargo, cmake and build scripts find under the name
+# `sccache`. In a job it gives the real program the shared store and a server address that
+# belongs to the job. The first call starts that server inside the job, so compilers stay within
+# the memory and the cores of the job. The server ends with the job, or after ten minutes without
+# work. The next job finds the results on disk. Outside a job, and when a script names a cache
+# folder of its own, the real program runs unchanged.
+real=${RG_SCCACHE_BIN:-/usr/bin/sccache}
+store=${RG_SCCACHE_STORE:-$HOME/.cache/sccache-shared}
+
+# A container may show this folder and hold no sccache: the compiler then runs directly.
+if [ ! -x "$real" ]; then
+    case ${1-} in
+    -* | '') echo "sccache: $real is not here" >&2; exit 127 ;;
+    *) exec "$@" ;;
+    esac
+fi
+
+[ -n "${SLURM_JOB_ID-}" ] || exec "$real" "$@"
+case ${SCCACHE_DIR:-/var/cache/sccache} in
+/var/cache/sccache | "$HOME/.cache/sccache" | "$store") ;;
+*) exec "$real" "$@" ;;
+esac
+
+# The leading \x00 makes it an abstract socket, which leaves no file behind.
+export SCCACHE_SERVER_UDS="\\x00sccache-job-$SLURM_JOB_ID"
+export SCCACHE_DIR=$store SCCACHE_CACHE_SIZE=30G SCCACHE_IDLE_TIMEOUT=600
+# In this mode every call would hash the compiler again.
+unset SCCACHE_CLIENT_SIDE
+
+case ${1-} in -* | '') exec "$real" "$@" ;; esac
+
+# Every CARGO_ variable is part of the key. For a crate from the registry or from git these change
+# nothing in the result, because profile and flags reach the compiler as arguments. Without them
+# two jobs share a crate although one of them sets its own target folder or colour.
+case ${CARGO_MANIFEST_DIR-} in
+*/registry/src/* | */git/checkouts/*)
+    unset CARGO_TARGET_DIR CARGO_HOME CARGO_INCREMENTAL CARGO_LOG \
+        ${!CARGO_BUILD_@} ${!CARGO_NET_@} ${!CARGO_TERM_@} ${!CARGO_HTTP_@} ${!CARGO_PROFILE_@}
+    ;;
+esac
+
+"$real" "$@"
+code=$?
+# Compilers fail with 1. sccache answers 2 when it lost its server or the compiler was killed;
+# the build then goes on without it.
+if [ "$code" -eq 2 ]; then
+    echo "sccache: compiling once more without the store" >&2
+    exec "$@"
+fi
+exit "$code"

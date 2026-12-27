@@ -1,0 +1,580 @@
+#!/usr/bin/env python3
+"""rg-build-sweep: remove idle build output from this build host's home folder.
+
+Build folders are found by what they contain, wherever they are:
+  Cargo   .rustc_info.json             each profile folder is judged alone
+  CMake   CMakeCache.txt               the whole build folder
+  Meson   meson-private/coredata.dat   the whole build folder
+  nox and tox environments, Zig caches
+
+One goes when nothing in it has changed for this long:
+                       normally    below 250 GiB free
+  Cargo debug, doc     48 h        12 h
+  everything else      168 h       72 h
+
+A Cargo folder that is still in use keeps every part that a later build has
+replaced. Those parts go after 12 hours, or after 3 below 250 GiB free, unless
+a part that stays was built from them.
+
+What always stays:
+  - anything a process has open or was started with
+  - anything a queued or running Slurm job, a service, a container, or a script
+    or link in ~/.local/bin points to
+  - anything another build or a Python environment points to
+  - files Cargo did not make, such as saved results or criterion data
+  - CMake and Meson folders without their source folder, or holding tracked
+    files, a checkout, files from before or after the build, or data files that
+    are not copies from the source
+  - Cargo folders under 100 MiB, other folders under 1 GiB
+  - what ~/.config/rg-build-sweep/keep lists, one pattern per line, relative to
+    the home folder, such as wt/*/target
+
+  rg-build-sweep --dry-run   show what would go, and what stays and why
+"""
+
+import argparse
+import bisect
+import contextlib
+import fcntl
+import filecmp
+import fnmatch
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+
+HOME = os.path.realpath(os.environ["HOME"])
+STATE = f"{HOME}/.local/state/rg-build-sweep"
+TRASH = f"{STATE}/trash"
+KEEP = f"{HOME}/.config/rg-build-sweep/keep"
+RTRASH = shutil.which("rtrash") or f"{HOME}/.local/bin/rtrash"
+GIB = 2**30
+NOW = time.time()
+
+LIMITS = (48, 168, 12)
+LOW_LIMITS = (12, 72, 3)
+ROUND = 3  # hours; lints and tests of one round keep variants of a crate side by side
+LOW_FREE = 250 * GIB
+CARGO_FLOOR, OTHER_FLOOR = GIB // 10, GIB
+SLACK = 60  # seconds between a build and files that are not part of it
+QUICK = ("cargo debug", "cargo doc")
+
+SKIP_PATHS = [
+    ".mail",
+    "Backups",
+    ".rustup",
+    ".elan",
+    ".cache/uv",
+    ".cache/rattler",
+    ".cache/sccache",
+    ".cache/huggingface",
+    ".local/share/containers",
+    ".local/share/Trash",
+    ".local/state/rg-build-sweep",
+]
+SKIP_NAMES = [".git", "node_modules"]
+# Folders that hold everything. A job that works in one says nothing about one build.
+BROAD = re.compile(re.escape(HOME) + r"(/(\.\w+|jobs|scratch|src|work|wt|Git(/[^/]+)?|var(/scratch(/[^/]+)?)?))?")
+
+CARGO_LOCKS = (".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock")
+CARGO_PARTS = {"build", "deps", "examples", "incremental", ".fingerprint", *CARGO_LOCKS}
+CARGO_FILES = (".d", ".rlib", ".rmeta", ".so", ".a", ".dwp", ".wasm")
+BUILD_FILES = (".o", ".a", ".so", ".d", ".mod", ".smod", ".ninja", ".cmake", ".pcm", ".gch", ".rsp", ".pc")
+BUILD_NAMES = {".ninja_log", ".ninja_deps", "Makefile", "CMakeCache.txt", "install_manifest.txt", "compile_commands.json"}
+BUILD_LOGS = {"meson-logs", "meson-private", "meson-info", "CMakeFiles", "Testing", "__pycache__"}
+DATA_FILE = re.compile(r"\.(dat|csv|tsv|npy|npz|h5|hdf5|nc|parquet|arrow|con|xyz|extxyz|cif|pdb|cube|traj|pkl|sqlite|db|png|svg|pdf|out)$")
+
+
+def run(*command):
+    """Output of a command, or None when it fails or is missing."""
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=120, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return done.stdout if done.returncode == 0 else None
+
+
+def listing(folder):
+    try:
+        with os.scandir(folder) as entries:
+            return list(entries)
+    except OSError:
+        return []
+
+
+def holder(path, folders):
+    """The one of these folders that a path is or lies in, or None."""
+    while len(path) > len(HOME):
+        if path in folders:
+            return path
+        path = os.path.dirname(path)
+    return None
+
+
+class Paths:
+    """Paths that something uses."""
+
+    def __init__(self, paths):
+        self.all = {os.path.normpath(p) for p in paths}
+        self.sorted = sorted(self.all)
+
+    def inside(self, folder):
+        """One of the paths is this folder or lies in it."""
+        at = bisect.bisect_left(self.sorted, folder + "/")
+        return folder in self.all or (at < len(self.sorted) and self.sorted[at].startswith(folder + "/"))
+
+
+# What is in use
+
+
+def paths_in(text):
+    """Every path below the home folder that a text mentions."""
+    text = re.sub(r"%h|\$\{?HOME\}?|(?<![\w/.~])~(?=/)", HOME, text)
+    return {p.rstrip("/.") for p in re.findall(re.escape(HOME) + r"/[^\s\"'`;:,|&<>(){}\[\]$*]+", text)}
+
+
+def small_text(path, limit=500_000):
+    try:
+        if not os.path.isfile(path) or os.path.getsize(path) > limit:
+            return ""
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return ""
+    return "" if b"\0" in data else data.decode(errors="surrogateescape")
+
+
+def follow(texts):
+    """Paths mentioned in the texts and in the scripts those texts name."""
+    found = set().union(*map(paths_in, texts))
+    return found.union(*(paths_in(small_text(path)) for path in found))
+
+
+def open_paths():
+    """What other processes run, hold open, work in, or were started with."""
+    found = set()
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        if int(pid) == os.getpid():
+            continue
+        base = f"/proc/{pid}"
+        for link in (f"{base}/exe", f"{base}/cwd", *(e.path for e in listing(f"{base}/fd"))):
+            with contextlib.suppress(OSError):
+                found.add(os.readlink(link).removesuffix(" (deleted)"))
+        with contextlib.suppress(OSError), open(f"{base}/maps", errors="surrogateescape") as maps:
+            found.update(line[line.find("/") :].rstrip("\n").removesuffix(" (deleted)") for line in maps if "/" in line)
+        with contextlib.suppress(OSError), open(f"{base}/cmdline", errors="surrogateescape") as words:
+            found |= paths_in(words.read().replace("\0", " "))
+    return Paths(p for p in found if p.startswith(HOME + "/"))
+
+
+def job_paths():
+    """What queued and running Slurm jobs use, or None if Slurm does not answer."""
+    ids = run("squeue", "-h", "-u", str(os.getuid()), "-o", "%A")
+    if ids is None:
+        return None
+    texts, found = [], set()
+    for job in set(ids.split()):
+        info = run("scontrol", "show", "job", job) or ""
+        for key, value in re.findall(r"^\s*(WorkDir|Command)=(/\S+)", info, re.M):
+            found.add(value if key == "WorkDir" else os.path.dirname(value))
+            texts.append(value)
+        texts.append(run("scontrol", "write", "batch_script", job, "-") or "")
+    return Paths(found | follow(texts))
+
+
+def standing_paths():
+    """What services, containers, and commands on PATH point to."""
+    texts, found = [run("crontab", "-l") or ""], set()
+    for top in (".config/systemd/user", ".local/share/systemd/user", ".local/share/terra-slurm", ".local/share/terra-fireworks"):
+        for folder, _, names in os.walk(f"{HOME}/{top}"):
+            texts += [small_text(f"{folder}/{name}") for name in names]
+    texts += [small_text(e.path) for e in listing("/etc/systemd/system") if e.name.endswith(".service")]
+    for top in (".local/bin", "bin", ".cargo/bin", ".local/libexec", ".local/lib"):
+        for entry in listing(f"{HOME}/{top}"):
+            if entry.is_symlink():
+                found.add(os.path.realpath(entry.path))
+            else:
+                texts.append(small_text(entry.path))
+    for tool in ("podman", "docker"):
+        ids = (run(tool, "ps", "-q") or "").split()
+        if ids:
+            texts.append(run(tool, "inspect", "--format", "{{range .Mounts}}{{println .Source}}{{end}}", *ids) or "")
+    return Paths(found | follow(texts))
+
+
+# What is there
+
+
+def either(tests):
+    """A find expression that matches when one of the tests does."""
+    words = ["-false"]
+    for test in tests:
+        words += ["-o", *test]
+    return ["(", *words, ")"]
+
+
+def discover():
+    """The outermost build folders as {folder: (kind, project)}, and what builds and Python environments load from elsewhere."""
+    skip = [["-path", f"{HOME}/{path}"] for path in SKIP_PATHS] + [["-name", name] for name in SKIP_NAMES]
+    want = [["-name", ".rustc_info.json"], ["-name", "CMakeCache.txt"], ["-path", "*/meson-private/coredata.dat"]]
+    want += [["-type", "d", "-name", name] for name in (".nox", ".tox", ".zig-cache", "zig-cache")]
+    want += [["-path", "*/build/*/run/stdout"], ["-path", "*/build/*/output"]]
+    package = ["-path", "*/site-packages/*"]
+    loader = either([["-name", "*editable*.py"], ["-name", "*.pth"]])
+    command = ["find", HOME, "-xdev", *either(skip), "-prune", "-o", *package, *loader, "-print0", "-prune"]
+    command += ["-o", *package, "-prune", "-o", *either(want), "-print0"]
+    done = subprocess.run(command, capture_output=True, check=False)
+
+    found, settings = {}, []
+    for path in filter(None, done.stdout.decode(errors="surrogateescape").split("\0")):
+        folder, name = os.path.split(path)
+        above = os.path.dirname(folder)
+        match name:
+            case ".rustc_info.json":
+                found[folder] = ("cargo", above if os.path.exists(f"{above}/Cargo.toml") else folder)
+            case "CMakeCache.txt":
+                settings.append(path)
+                if source := source_of(folder, "cmake"):
+                    found[folder] = ("cmake", source)
+            case "coredata.dat":
+                settings += [f"{above}/meson-info/intro-{part}.json" for part in ("dependencies", "buildoptions")]
+                if source := source_of(above, "meson"):
+                    found[above] = ("meson", source)
+            case ".nox" | ".tox":
+                if any(os.path.exists(f"{e.path}/{mark}") for e in listing(path) for mark in ("pyvenv.cfg", "conda-meta")):
+                    found[path] = ("nox or tox", folder)
+            case ".zig-cache" | "zig-cache":
+                if {e.name for e in listing(path)} & {"o", "h", "z"}:
+                    found[path] = ("zig cache", folder)
+            case _:
+                settings.append(path)
+
+    trees, last = {}, "/"
+    for folder in sorted(found, key=lambda p: p.split("/")):
+        if not folder.startswith(last + "/"):
+            trees[folder], last = found[folder], folder
+    links = set()
+    for path in settings:
+        own = holder(path, trees)
+        links |= {p for p in paths_in(small_text(path, 5_000_000)) if not own or not f"{p}/".startswith(f"{own}/")}
+    return trees, Paths(links)
+
+
+def source_of(folder, kind):
+    """The source folder this build folder was made from, or None."""
+    try:
+        if kind == "meson":
+            with open(f"{folder}/meson-info/meson-info.json") as f:
+                where = json.load(f)["directories"]
+            source, build = where["source"], where["build"]
+        else:
+            with open(f"{folder}/CMakeCache.txt", errors="replace") as f:
+                cache = dict(re.findall(r"^(CMAKE_HOME_DIRECTORY|CMAKE_CACHEFILE_DIR):INTERNAL=(.*)$", f.read(), re.M))
+            source, build = cache["CMAKE_HOME_DIRECTORY"], cache["CMAKE_CACHEFILE_DIR"]
+    except (OSError, KeyError, ValueError):
+        return None
+    source, build = os.path.realpath(source), os.path.realpath(build)
+    if build != os.path.realpath(folder) or BROAD.fullmatch(build):
+        return None
+    if not os.path.isdir(source) or f"{source}/".startswith(f"{build}/"):
+        return None
+    return source
+
+
+def walk(top):
+    """Every entry below top as (path, stat)."""
+    stack = [top]
+    while stack:
+        for entry in listing(stack.pop()):
+            with contextlib.suppress(OSError):
+                info = entry.stat(follow_symlinks=False)
+                yield entry.path, info
+                if stat.S_ISDIR(info.st_mode):
+                    stack.append(entry.path)
+
+
+def measure(top):
+    """Hours since the last change below top, and the space it takes."""
+    newest, size, seen = os.lstat(top).st_ctime, 0, set()
+    for _, info in walk(top):
+        newest = max(newest, info.st_ctime)
+        if info.st_ino not in seen:
+            size += info.st_blocks * 512
+        if info.st_nlink > 1:
+            seen.add(info.st_ino)
+    return (NOW - newest) / 3600, size
+
+
+def originals(source):
+    """Files of a source folder by name, without the builds inside it."""
+    found = {}
+    for folder, folders, names in os.walk(source):
+        if "CMakeCache.txt" in names or "meson-private" in folders:
+            folders.clear()
+            continue
+        for name in names:
+            found.setdefault(name, []).append(f"{folder}/{name}")
+    return found
+
+
+def more_than_output(folder, source):
+    """Why a CMake or Meson folder may hold more than build output, or None."""
+    if (run("git", "-C", folder, "ls-files", "--", ".") or "").strip():
+        return "holds tracked files"
+    started, built, others = NOW, 0, []
+    for path, info in walk(folder):
+        name = os.path.basename(path)
+        below = path[len(folder) + 1 :].split("/")
+        if name == ".git" and "_deps" not in below:
+            return "holds a checkout"
+        if not stat.S_ISREG(info.st_mode):
+            continue
+        log = BUILD_LOGS & set(below[:-1])
+        if log or name in BUILD_NAMES or name.endswith(BUILD_FILES) or ".so." in name or info.st_mode & 0o111:
+            started = min(started, info.st_ctime)
+            built = built if log else max(built, info.st_mtime)
+        else:
+            others.append((path, info))
+    foreign = {path for path, info in others if info.st_ctime < started - SLACK or info.st_mtime > built + SLACK}
+    # Fetched sources and Meson's folder for each target have data files of their own.
+    data = [path for path, _ in others if DATA_FILE.search(path) and not re.search(r"/_deps/|\.p/", path[len(folder) :])]
+    copies = originals(source) if data else {}
+    for path in data:
+        if not any(filecmp.cmp(path, other, shallow=False) for other in copies.get(os.path.basename(path), [])):
+            foreign.add(path)
+    if foreign:
+        return f"{len(foreign)} files the build did not make, such as {min(foreign)[len(folder) + 1 :]}"
+    return None
+
+
+def made_by_cargo(profile):
+    """Names in a profile folder that Cargo made, and how many others there are."""
+    names = {e.name: e for e in listing(profile)}
+    # Cargo links finished programs here from the folder it built them in.
+    linked = {n for n, e in names.items() if e.is_file(follow_symlinks=False) and e.stat().st_nlink > 1}
+    made = {n for n in names if n in CARGO_PARTS or n in linked or n.endswith(CARGO_FILES) or f"{n}.d" in names}
+    return made, len(names) - len(made)
+
+
+def replaced(profile, limit, used):
+    """What later builds replaced in a profile folder and nothing uses, as {folder: (hours since it was built, size)}."""
+    same, needs, made, built = {}, {}, {}, {}
+    for package in listing(f"{profile}/build"):
+        for unit in listing(package.path):
+            records = [e for e in listing(f"{unit.path}/fingerprint") if e.name.endswith(".json")]
+            if len(records) != 1:
+                continue
+            try:
+                record = json.loads(small_text(records[0].path))
+                needs[unit.path] = {need[3] for need in record.pop("deps")}
+                # Its own hash, by which other records name it, is in the file beside it.
+                own = bytes.fromhex(small_text(records[0].path.removesuffix(".json")))
+                # The record is as old as the unit. The hash changes once more when a later run finds the unit stale.
+                built[unit.path] = (NOW - records[0].stat(follow_symlinks=False).st_ctime) / 3600
+            except (OSError, ValueError, LookupError, TypeError, AttributeError):
+                continue
+            made[int.from_bytes(own, "little")] = unit.path
+            # Units that are equal in the rest differ only in what they were built from.
+            for part in ("local", "declared_features"):
+                record.pop(part, None)
+            linked = any(not e.name.endswith((".d", ".rmeta")) for e in listing(f"{unit.path}/out"))
+            key = (package.name, records[0].name, linked, json.dumps(record, sort_keys=True))
+            same.setdefault(key, []).append(unit.path)
+    if made.keys().isdisjoint(set().union(*needs.values())):
+        return {}  # not the kind of record this was written for
+
+    old = {}
+    for paths in same.values():
+        newest = min(map(built.get, paths))
+        for path in paths:
+            if built[path] >= limit and built[path] - newest >= ROUND and not used(path):
+                old[path] = built[path], measure(path)[1]
+    # What a unit that stays was built from stays too.
+    stays = [path for path in needs if path not in old]
+    while stays:
+        for path in map(made.get, needs[stays.pop()]):
+            if old.pop(path, None):
+                stays.append(path)
+    return old
+
+
+# What goes
+
+
+@contextlib.contextmanager
+def locked(profile):
+    """Hold Cargo's own locks, so that no build runs while files move. Yields False if one does."""
+    held, free = [], True
+    try:
+        for name in CARGO_LOCKS:
+            with contextlib.suppress(FileNotFoundError):
+                held.append(open(f"{profile}/{name}"))
+                try:
+                    fcntl.flock(held[-1], fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    free = False
+        yield free
+    finally:
+        for lock in held:
+            lock.close()
+
+
+class Sweep:
+    def __init__(self, dry_run, jobs):
+        self.dry_run = dry_run
+        self.count, self.size = 0, 0
+        self.limits = LOW_LIMITS if shutil.disk_usage(HOME).free < LOW_FREE else LIMITS
+        self.open, self.jobs, self.standing = open_paths(), jobs, standing_paths()
+        self.working = {p for p in jobs.all if not BROAD.fullmatch(p)}
+        self.trees, self.links = discover()
+        lines = (line.split("#")[0].strip().strip("/") for line in small_text(KEEP).splitlines())
+        self.keep = [f"{HOME}/{line}".split("/") for line in lines if line]
+
+    def kept(self, folder):
+        """A pattern counts when it names the folder, one above it or something in it."""
+        parts = folder.split("/")
+        return any(all(map(fnmatch.fnmatchcase, parts, pattern)) for pattern in self.keep)
+
+    def in_use(self, folder, project, programs):
+        """Why a folder must stay, or None. programs: it holds what people run."""
+        if self.kept(folder):
+            return "on the keep list"
+        if self.open.inside(folder):
+            return "in use by a process"
+        if self.jobs.inside(project) or self.jobs.inside(folder) or holder(folder, self.working):
+            return "used by a queued or running job"
+        if self.standing.inside(folder) or (programs and self.standing.inside(project)):
+            return "used by a service, container or command"
+        if self.links.inside(folder):
+            return "another build or a Python environment points to it"
+        return None
+
+    def report(self, word, folder, kind, idle, size, note=""):
+        name = folder.replace(HOME, "~", 1)
+        print(f"{word:8} {size / GIB:6.1f} GiB  unchanged {idle:5.0f} h  {kind:14} {name}{note and f'  ({note})'}")
+
+    def judge(self, folder, project, kind):
+        """Remove a build folder unless something speaks against it. True when it is gone."""
+        cargo, quick = kind.startswith("cargo"), kind in QUICK
+        idle, size = measure(folder)
+        if size < (CARGO_FLOOR if cargo else OTHER_FLOOR):
+            return False
+        limit = self.limits[0 if quick else 1]
+        programs = not quick and kind != "zig cache"
+        why = f"changed within {limit} h" if idle < limit else self.in_use(folder, project, programs)
+        if why is None and kind in ("cmake", "meson"):
+            why = more_than_output(folder, project)
+        paths, note = [folder], ""
+        if why is None and cargo and kind != "cargo doc":
+            made, others = made_by_cargo(folder)
+            if others:
+                paths = [f"{folder}/{name}" for name in made.difference(CARGO_LOCKS)]
+                note = f"except {others} files Cargo did not make"
+                why = None if paths else "only files Cargo did not make"
+        return self.take(folder, paths, paths, kind, idle, size, why, note)
+
+    def trim(self, profile, project, kind):
+        """Remove what later builds replaced from a profile folder that stays."""
+
+        def used(path):
+            return any(paths.inside(path) for paths in (self.jobs, self.standing, self.links))
+
+        old = replaced(profile, self.limits[2], used)
+        size = sum(size for _, size in old.values())
+        if size < CARGO_FLOOR:
+            return
+        why = "on the keep list" if self.kept(profile) else None
+        if self.open.inside(project) or self.open.inside(profile):
+            why = "in use by a process"
+        idle = min(idle for idle, _ in old.values())
+        self.take(profile, list(old), [project, profile], kind, idle, size, why, f"{len(old)} parts that later builds replaced")
+
+    def take(self, folder, paths, busy, kind, idle, size, why, note):
+        """Remove these paths below a folder, unless why says no or something works in the busy ones."""
+        if why is None:
+            with locked(folder) as free:
+                if free and (self.dry_run or not any(map(open_paths().inside, busy))):
+                    word = self.remove(paths)
+                    self.report(word, folder, kind, idle, size, note)
+                    if word != "failed":
+                        self.count += 1
+                        self.size += size
+                    return word != "failed"
+            why = "in use by a build"
+        if self.dry_run:
+            self.report("kept", folder, kind, idle, size, f"{why}; {note}" if note else why)
+        return False
+
+    def remove(self, paths):
+        """Move paths to this tool's own trash, which is emptied at the end."""
+        if self.dry_run:
+            return "would go"
+        put = [RTRASH, "put", "--trash-dir", TRASH, "--json", "-rf", "--", *paths]
+        return "failed" if subprocess.run(put, stdout=subprocess.DEVNULL, check=False).returncode else "removed"
+
+    def cargo(self, root, project):
+        for entry in listing(root):
+            if entry.name == "package" or not entry.is_dir(follow_symlinks=False):
+                continue
+            if entry.name == "doc":
+                self.judge(entry.path, project, "cargo doc")
+            else:
+                # A profile folder, or a folder of profiles for one platform.
+                for profile in (entry, *(e for e in listing(entry.path) if e.is_dir(follow_symlinks=False))):
+                    if any(os.path.exists(f"{profile.path}/{name}") for name in (*CARGO_LOCKS, ".fingerprint")):
+                        if not self.judge(profile.path, project, f"cargo {profile.name}"):
+                            self.trim(profile.path, project, f"cargo {profile.name}")
+
+    def sweep(self):
+        for folder, (kind, project) in self.trees.items():
+            try:
+                if kind == "cargo":
+                    self.cargo(folder, project)
+                else:
+                    self.judge(folder, project, kind)
+            except OSError as problem:  # such as a folder that vanished
+                print(f"skipped {folder}: {problem.strerror}")
+
+
+def empty_trash():
+    if os.path.isdir(f"{TRASH}/files"):
+        subprocess.run([RTRASH, "empty", "--plain", "--trash-dir", TRASH, "--json"], stdout=subprocess.DEVNULL, check=False)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--dry-run", action="store_true", help="remove nothing, and show what stays and why")
+    dry_run = parser.parse_args().dry_run
+    sys.stdout.reconfigure(errors="backslashreplace")
+    if not os.access(RTRASH, os.X_OK):
+        sys.exit("rtrash is missing, so nothing was removed")
+
+    os.makedirs(TRASH, exist_ok=True)
+    with open(f"{STATE}/lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit("another rg-build-sweep is running")
+        jobs = job_paths()
+        if jobs is None:
+            sys.exit("Slurm did not answer, so nothing was removed")
+        if not dry_run:
+            empty_trash()  # what an interrupted run left
+        sweep = Sweep(dry_run, jobs)
+        try:
+            sweep.sweep()
+        finally:
+            if not dry_run:
+                empty_trash()
+        print(
+            f"{'would remove' if dry_run else 'removed'} {sweep.count} folders, {sweep.size / GIB:.1f} GiB before compression;"
+            f" {shutil.disk_usage(HOME).free / GIB:.0f} GiB free; limits {sweep.limits[0]} h and {sweep.limits[1]} h"
+        )
+
+
+if __name__ == "__main__":
+    main()

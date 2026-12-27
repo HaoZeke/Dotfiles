@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# Managed by dotfiles (dot_local/bin/executable_sccache-selftest).
+# Check the Slurm-aware sccache wrapper without touching real sccache or caches.
+set -euo pipefail
+
+resolve_tool() {
+  local arg=${1:-}
+  if [[ -n $arg ]]; then
+    if [[ -f $arg ]]; then
+      printf '%s\n' "$arg"
+      return 0
+    fi
+    local rel
+    for rel in dot_local/bin/executable_sccache executable_sccache sccache; do
+      if [[ -f $arg/$rel ]]; then
+        printf '%s\n' "$arg/$rel"
+        return 0
+      fi
+    done
+  fi
+  local here
+  here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+  local cand
+  for cand in "$here/executable_sccache" "$here/sccache" "$HOME/.local/bin/sccache"; do
+    if [[ -f $cand ]]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+tool=$(resolve_tool "${1:-}") || { echo "FAIL: missing sccache wrapper" >&2; exit 1; }
+work=$(mktemp -d "${TMPDIR:-/tmp}/sccache-selftest.XXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+
+fake_sccache=$work/fake-sccache
+cat >"$fake_sccache" <<'SH'
+#!/usr/bin/env bash
+printf 'MODE=sccache\n'
+printf 'ARGS=%s\n' "$*"
+printf 'UDS=%s\n' "${SCCACHE_SERVER_UDS-<unset>}"
+printf 'DIR=%s\n' "${SCCACHE_DIR-<unset>}"
+printf 'SIZE=%s\n' "${SCCACHE_CACHE_SIZE-<unset>}"
+printf 'IDLE=%s\n' "${SCCACHE_IDLE_TIMEOUT-<unset>}"
+printf 'CLIENT_SIDE=%s\n' "${SCCACHE_CLIENT_SIDE-<unset>}"
+printf 'CARGO_TARGET_DIR=%s\n' "${CARGO_TARGET_DIR-<unset>}"
+printf 'CARGO_HOME=%s\n' "${CARGO_HOME-<unset>}"
+printf 'CARGO_INCREMENTAL=%s\n' "${CARGO_INCREMENTAL-<unset>}"
+printf 'CARGO_LOG=%s\n' "${CARGO_LOG-<unset>}"
+printf 'CARGO_BUILD_JOBS=%s\n' "${CARGO_BUILD_JOBS-<unset>}"
+printf 'CARGO_NET_OFFLINE=%s\n' "${CARGO_NET_OFFLINE-<unset>}"
+printf 'CARGO_TERM_COLOR=%s\n' "${CARGO_TERM_COLOR-<unset>}"
+printf 'CARGO_HTTP_TIMEOUT=%s\n' "${CARGO_HTTP_TIMEOUT-<unset>}"
+printf 'CARGO_PROFILE_DEV_DEBUG=%s\n' "${CARGO_PROFILE_DEV_DEBUG-<unset>}"
+printf 'CARGO_PKG_NAME=%s\n' "${CARGO_PKG_NAME-<unset>}"
+exit "${FAKE_SCCACHE_RC:-0}"
+SH
+chmod 755 "$fake_sccache"
+
+fake_cc=$work/fake-cc
+cat >"$fake_cc" <<'SH'
+#!/usr/bin/env bash
+printf 'MODE=compiler\n'
+printf 'ARGS=%s\n' "$*"
+exit "${FAKE_CC_RC:-0}"
+SH
+chmod 755 "$fake_cc"
+
+store=$work/shared-store
+bad=0
+ok() {
+  local msg=$1 rc=$2
+  if [[ $rc == 0 ]]; then
+    echo "ok    $msg"
+  else
+    echo "FAIL  $msg"
+    bad=1
+  fi
+}
+
+# 1. Outside a Slurm job: passes through unchanged
+out=$(env -i PATH="$PATH" HOME="$work/home" RG_SCCACHE_BIN="$fake_sccache" RG_SCCACHE_STORE="$store" \
+  SCCACHE_DIR=/var/cache/sccache SCCACHE_CLIENT_SIDE=1 \
+  bash "$tool" --show-stats)
+([[ $out == *"MODE=sccache"* && $out == *"UDS=<unset>"* && $out == *"DIR=/var/cache/sccache"* && $out == *"CLIENT_SIDE=1"* ]])
+ok "outside Slurm passes through unchanged" $?
+
+# 2. Inside a Slurm job with default/standard SCCACHE_DIR: sets job socket, shared store, clears client-side
+for d in "" "/var/cache/sccache" "$work/home/.cache/sccache" "$store"; do
+  out=$(env -i PATH="$PATH" HOME="$work/home" RG_SCCACHE_BIN="$fake_sccache" RG_SCCACHE_STORE="$store" \
+    SLURM_JOB_ID=4242 SCCACHE_DIR="$d" SCCACHE_CLIENT_SIDE=1 \
+    bash "$tool" --show-stats)
+  ([[ $out == *"UDS=\\x00sccache-job-4242"* && $out == *"DIR=$store"* && $out == *"SIZE=30G"* && $out == *"IDLE=600"* && $out == *"CLIENT_SIDE=<unset>"* ]])
+  ok "in Slurm normalizes SCCACHE_DIR='${d:-<empty>}'" $?
+done
+
+# 3. Inside a Slurm job with custom SCCACHE_DIR: passes through unchanged
+out=$(env -i PATH="$PATH" HOME="$work/home" RG_SCCACHE_BIN="$fake_sccache" RG_SCCACHE_STORE="$store" \
+  SLURM_JOB_ID=4242 SCCACHE_DIR="$work/custom" \
+  bash "$tool" "$fake_cc" -c foo.c)
+([[ $out == *"MODE=sccache"* && $out == *"UDS=<unset>"* && $out == *"DIR=$work/custom"* ]])
+ok "custom SCCACHE_DIR is respected in Slurm" $?
+
+# 4. Registry and git checkout crates strip non-semantic CARGO_* keys, keep CARGO_PKG_NAME
+for manifest in "/tmp/cargo/registry/src/index/serde-1.0" "/tmp/cargo/git/checkouts/foo-abc/123"; do
+  out=$(env -i PATH="$PATH" HOME="$work/home" RG_SCCACHE_BIN="$fake_sccache" RG_SCCACHE_STORE="$store" \
+    SLURM_JOB_ID=4242 CARGO_MANIFEST_DIR="$manifest" \
+    CARGO_TARGET_DIR=/tmp/t CARGO_HOME=/tmp/h CARGO_INCREMENTAL=1 CARGO_LOG=debug \
+    CARGO_BUILD_JOBS=8 CARGO_NET_OFFLINE=true CARGO_TERM_COLOR=always \
+    CARGO_HTTP_TIMEOUT=30 CARGO_PROFILE_DEV_DEBUG=true CARGO_PKG_NAME=serde \
+    bash "$tool" "$fake_cc" --crate-name serde)
+  ([[ $out == *"CARGO_TARGET_DIR=<unset>"* && $out == *"CARGO_HOME=<unset>"* && \
+     $out == *"CARGO_INCREMENTAL=<unset>"* && $out == *"CARGO_LOG=<unset>"* && \
+     $out == *"CARGO_BUILD_JOBS=<unset>"* && $out == *"CARGO_NET_OFFLINE=<unset>"* && \
+     $out == *"CARGO_TERM_COLOR=<unset>"* && $out == *"CARGO_HTTP_TIMEOUT=<unset>"* && \
+     $out == *"CARGO_PROFILE_DEV_DEBUG=<unset>"* && $out == *"CARGO_PKG_NAME=serde"* ]])
+  ok "strips CARGO_* noise for $manifest" $?
+done
+
+# 5. Workspace crate keeps CARGO_* keys
+out=$(env -i PATH="$PATH" HOME="$work/home" RG_SCCACHE_BIN="$fake_sccache" RG_SCCACHE_STORE="$store" \
+  SLURM_JOB_ID=4242 CARGO_MANIFEST_DIR="/tmp/work/my-app" \
+  CARGO_TARGET_DIR=/tmp/t CARGO_BUILD_JOBS=8 CARGO_PROFILE_DEV_DEBUG=true \
+  bash "$tool" "$fake_cc" --crate-name app)
+([[ $out == *"CARGO_TARGET_DIR=/tmp/t"* && $out == *"CARGO_BUILD_JOBS=8"* && $out == *"CARGO_PROFILE_DEV_DEBUG=true"* ]])
+ok "keeps CARGO_* for workspace crates" $?
+
+# 6. Exit code 2 falls back to direct compiler invocation
+err=$work/err
+out=$(env -i PATH="$PATH" HOME="$work/home" RG_SCCACHE_BIN="$fake_sccache" RG_SCCACHE_STORE="$store" \
+  SLURM_JOB_ID=4242 FAKE_SCCACHE_RC=2 FAKE_CC_RC=0 \
+  bash "$tool" "$fake_cc" -O2 main.c 2>"$err")
+([[ $out == *"MODE=compiler"* && $out == *"ARGS=-O2 main.c"* && "$(cat "$err")" == *"compiling once more without the store"* ]])
+ok "exit 2 falls back to compiler directly" $?
+
+# 7. Exit code 1 does not fall back
+set +e
+out=$(env -i PATH="$PATH" HOME="$work/home" RG_SCCACHE_BIN="$fake_sccache" RG_SCCACHE_STORE="$store" \
+  SLURM_JOB_ID=4242 FAKE_SCCACHE_RC=1 \
+  bash "$tool" "$fake_cc" -O2 main.c 2>"$err")
+rc=$?
+set -e
+([[ $rc == 1 && $out != *"MODE=compiler"* && ! -s $err ]])
+ok "exit 1 propagates compiler error without fallback" $?
+
+# 8. Missing real binary: flag/empty exits 127, compiler call runs directly
+set +e
+env -i PATH="$PATH" HOME="$work/home" RG_SCCACHE_BIN="$work/no-such-sccache" \
+  bash "$tool" --show-stats >/dev/null 2>"$err"
+rc=$?
+set -e
+([[ $rc == 127 && "$(cat "$err")" == *"is not here"* ]])
+ok "missing real sccache exits 127 on flag" $?
+
+out=$(env -i PATH="$PATH" HOME="$work/home" RG_SCCACHE_BIN="$work/no-such-sccache" \
+  bash "$tool" "$fake_cc" -c container.c)
+([[ $out == *"MODE=compiler"* && $out == *"ARGS=-c container.c"* ]])
+ok "missing real sccache runs compiler directly in container" $?
+
+((bad == 0)) && echo "all passed" || echo "NOT PASSED"
+exit "$bad"

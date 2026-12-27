@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# Delete build output that has been in the trash for some hours.
+#
+#   rg-trash-sweep list  [HOURS]    show what a sweep would delete, change nothing
+#   rg-trash-sweep sweep [HOURS]    delete it for good
+#
+# HOURS is the least age of a trash entry, counted from its deletion (default 6).
+#
+# Build output is what a tool makes again from the sources:
+#   cargo   one profile of a Cargo target folder, in the old and the new layout
+#           (.cargo-lock beside build or deps)
+#   node    node_modules
+#   venv    a Python environment (pyvenv.cfg beside lib)
+#   pixi    the environments below .pixi
+# Everything else in an entry stays until the trash itself is emptied: sources,
+# logs, results, benchmark records below target/criterion. Links are not followed.
+#
+# RG_TRASH_DIRS   trash folders, separated by colons
+set -uo pipefail
+
+usage() { sed -n '2,/^set /{/^#/s/^# \{0,1\}//p}' "$0"; exit 2; }
+
+mode=${1:-}
+hours=${2:-6}
+case $mode in list | sweep) ;; *) usage ;; esac
+[[ $hours =~ ^[1-9][0-9]*$ ]] || usage
+
+IFS=: read -r -a trashes <<<"${RG_TRASH_DIRS:-$HOME/.local/share/Trash:/var/lib/builds/.Trash-$(id -u)}"
+
+exec 9>"${XDG_RUNTIME_DIR:-/tmp}/rg-trash-sweep.$(id -u).lock"
+flock -n 9 || { echo "rg-trash-sweep: another run is active"; exit 0; }
+
+# Build folders inside one entry, as KIND PATH, separated by NUL.
+candidates() {
+  local entry=$1 original=$2
+  case ${original##*/} in
+    node_modules) printf 'node %s\0' "$entry"; return ;;
+  esac
+  find "$entry" -xdev \
+    \( -type d -name node_modules -prune -printf 'node %p\0' \) -o \
+    \( -type f \( -name .cargo-lock -o -name .cargo-build-lock \) -printf 'cargo %h\0' \) -o \
+    \( -type d -name envs -path '*/.pixi/envs' -prune -printf 'pixi %p\0' \) -o \
+    \( -type f -name pyvenv.cfg -printf 'venv %h\0' \) 2>/dev/null
+}
+
+# Sort so that everything below a folder directly follows it: "/" has to come
+# before every other character, or "debug-x" lands between "debug" and "debug/y".
+by_path() { tr '/' '\001' | LC_ALL=C sort -z -t ' ' -k2 | tr '\001' '/'; }
+
+is_build_output() {
+  case $1 in
+    cargo) [[ (-d $2/build || -d $2/deps) && ! -e $2/Cargo.toml && ! -e $2/.git ]] ;;
+    venv) [[ -d $2/lib && ! -L $2/lib ]] ;;
+    *) true ;;
+  esac
+}
+
+declare -A folders bytes
+total_folders=0 total_bytes=0 failed=0 entries=0
+
+for trash in "${trashes[@]}"; do
+  [[ -d $trash/files && -d $trash/info && ! -L $trash ]] || continue
+  while IFS= read -r -d '' info; do
+    name=${info##*/}
+    entry=$trash/files/${name%.trashinfo}
+    [[ -d $entry && ! -L $entry ]] || continue
+    entries=$((entries + 1))
+    original=$(sed -n 's/^Path=//p;T;q' "$info" 2>/dev/null)
+    outer=
+    while IFS= read -r -d '' line; do
+      kind=${line%% *}
+      dir=${line#* }
+      # Sorted by path: what lies inside a folder that is already taken follows it.
+      [[ -n $outer && ($dir == "$outer" || $dir == "$outer"/*) ]] && continue
+      is_build_output "$kind" "$dir" || continue
+      # What a container left behind belongs to another user and cannot be deleted.
+      [[ -O $dir ]] || continue
+      outer=$dir
+      size=0
+      # Only the first line counts: a name can hold a line break.
+      read -r size _ < <(du -s --block-size=1 -- "$dir" 2>/dev/null)
+      [[ $size =~ ^[0-9]+$ ]] || size=0
+      if [[ $mode == sweep ]]; then
+        rm -rf --one-file-system -- "$dir" 2>/dev/null || {
+          chmod -R u+rwX -- "$dir" 2>/dev/null
+          rm -rf --one-file-system -- "$dir" 2>/dev/null
+        }
+        if [[ -e $dir ]]; then
+          failed=$((failed + 1))
+          continue
+        fi
+        [[ $dir == "$entry" ]] && rm -f -- "$info"
+      fi
+      folders[$kind]=$((${folders[$kind]:-0} + 1))
+      bytes[$kind]=$((${bytes[$kind]:-0} + size))
+      total_folders=$((total_folders + 1))
+      total_bytes=$((total_bytes + size))
+    done < <(candidates "$entry" "$original" | by_path)
+  done < <(find "$trash/info" -maxdepth 1 -type f -name '*.trashinfo' -mmin +$((hours * 60)) -print0)
+done
+
+gib() { awk -v b="$1" 'BEGIN { printf "%.1f", b / 1073741824 }'; }
+word="would delete"
+[[ $mode == sweep ]] && word=deleted
+detail=
+for kind in cargo node venv pixi; do
+  [[ -n ${folders[$kind]:-} ]] && detail+=" $kind ${folders[$kind]}/$(gib "${bytes[$kind]}")"
+done
+echo "rg-trash-sweep: $word $total_folders folders, $(gib "$total_bytes") GiB before compression, from $entries entries older than $hours h$detail"
+((failed == 0)) || { echo "rg-trash-sweep: $failed folders could not be deleted"; exit 1; }
