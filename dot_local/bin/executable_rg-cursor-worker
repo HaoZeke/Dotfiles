@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Managed by dotfiles (dot_local/bin/executable_rg-cursor-worker).
 #
-# Run a Cursor My Machines self-hosted Cloud Agent worker inside a hardened
-# bubblewrap jail pinned to the grund-only US door (:11082) and the Carrollton
-# location/timezone profile.
+# Run a Cursor My Machines self-hosted Cloud Agent worker inside a strict
+# minimal bubblewrap jail pinned to the grund-only US door (:11082) and the
+# Carrollton location/timezone profile.
 #
 #   rg-cursor-worker [options] start|debug [-- extra-worker-args...]
 #
@@ -28,19 +28,26 @@
 #   -h, --help             Show this help
 #
 # Isolation guarantees:
+#   - Host preflight: strips inherited loader/proxy hooks, enforces host
+#     rg-location-lock persona=us state=active, reads only locale/timezone vars
+#     from rg-livingston-profile env on the host, starts rg-cursor-door.service
+#     on the host, and verifies live IPv4 egress through 127.0.0.1:11082 exits
+#     in the US on the exact expected grund IPv4 before entering the jail.
 #   - Network: rg-agent-sandbox --net door (loopback-only namespace bridged
-#     strictly to 127.0.0.1:11082 -> rg-cursor-door.service -> us-grund).
+#     over a read-only mount to 127.0.0.1:11082 -> rg-cursor-door.service ->
+#     us-grund) plus proxychains4 pinned to a read-only ephemeral config.
 #     No LAN, Wi-Fi, Tailscale, host loopback services, or direct internet.
-#   - Location: requires host rg-location-lock persona=us state=active; binds
-#     /etc/localtime -> America/Chicago and static location-lock files; runs
-#     rg-cursor's live US + grund IPv4 check and Livingston locale env; hides
-#     host hostname behind an isolated UTS namespace (--hostname).
-#   - Filesystem & MCP: --no-seat-home (campaign.slice 8G cap, zero seat
-#     homes), empty tmpfs $HOME and $XDG_RUNTIME_DIR, no SSH/GPG/pass/vault/
-#     config/other repos, read-only empty mcp.json, read-only fail-closed
-#     gitguard hooks.json, and read-only build-deny cli-config.json.
+#   - Minimal root & seccomp: rg-agent-sandbox --minimal --seccomp drops all
+#     capabilities, enables a classic BPF seccomp filter (x86_64), replaces
+#     /etc/{hosts,resolv.conf,nsswitch.conf,passwd,group} and ~/.gitconfig with
+#     synthetic read-only files, sets a clean fixed PATH, hides the host
+#     hostname behind --hostname, binds /etc/localtime -> America/Chicago,
+#     places the jail in campaign.slice (8G cap, zero seat homes), and never
+#     binds ~/.local/bin, ~/.local/libexec, unrelated tool trees, or host
+#     guard/location configs.
 #   - Hard-locked worker flags: --no-computer-use, --no-share-desktop,
-#     --no-connect-workspace, ephemeral tmpfs --data-dir; pool, credential
+#     --no-connect-workspace, ephemeral tmpfs --data-dir, fail-closed gitguard
+#     hooks.json, empty read-only mcp.json, and telemetry off; pool, credential
 #     sync, MCP egress, desktop/workspace sharing, and key-on-argv flags are
 #     refused.
 
@@ -54,6 +61,34 @@ die() {
 usage() {
     awk 'NR > 1 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "$0"
 }
+
+# Strip inherited loader hooks and every proxy-case variant before host
+# preflight so caller env cannot launder the geo probe or hook pass.
+_strip_inherited_net_hooks() {
+    local name lower i
+    local -a names=()
+    unset LD_PRELOAD LD_AUDIT || true
+    unset GLOBAL_AGENT_HTTP_PROXY GLOBAL_AGENT_HTTPS_PROXY GLOBAL_AGENT_NO_PROXY || true
+    unset RG_CURSOR_ALLOW_ANY_US RG_AGENT_SANDBOX_DRY_RUN RG_AGENT_SANDBOX_GROK_AUTH \
+        GROK_HOME CURSOR_CURL_PROXY RG_CURSOR_ACTIVE RG_CURSOR_GRUND_PINNED || true
+    while IFS= read -r name; do
+        [ -n "$name" ] || continue
+        names+=("$name")
+    done < <(compgen -e || true)
+    for i in "${!names[@]}"; do
+        name="${names[$i]}"
+        case "$name" in
+            PROXYCHAINS_*) unset "$name" || true ;;
+        esac
+        lower="${name,,}"
+        case "$lower" in
+            http_proxy|https_proxy|all_proxy|no_proxy|ftp_proxy|socks_proxy|rsync_proxy)
+                unset "$name" || true
+                ;;
+        esac
+    done
+}
+_strip_inherited_net_hooks
 
 home="$HOME"
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -90,14 +125,88 @@ _resolve_exec_helper() {
     _resolve_helper "" "$name"
 }
 
+_is_ipv4() {
+    [[ "${1:-}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]
+}
+
+_resolve_expected_grund_ip() {
+    if [ -n "${RG_CURSOR_EXPECTED_IP:-}" ]; then
+        printf '%s' "$RG_CURSOR_EXPECTED_IP"
+        return 0
+    fi
+    local eg_dir="${RG_CURSOR_EGRESS_DIR:-$home/.config/rg-us-egress}"
+    local conf line ep host tls_conf
+    for conf in \
+        "${RG_CURSOR_GRUND_CONF:-$eg_dir/grund-livingston.conf}" \
+        "$eg_dir/grund-houston.conf"; do
+        [ -r "$conf" ] || continue
+        while IFS= read -r line; do
+            [[ "$line" =~ ^[[:space:]]*Endpoint[[:space:]]*= ]] || continue
+            ep="${line#*=}"
+            ep="${ep//[[:space:]]/}"
+            host="${ep%:*}"
+            if _is_ipv4 "$host"; then
+                printf '%s' "$host"
+                return 0
+            fi
+            break
+        done <"$conf"
+    done
+    tls_conf="${RG_CURSOR_GRUND_TLS_CONF:-$eg_dir/grund-tls443.json}"
+    if [ -r "$tls_conf" ]; then
+        host="$(python3 -I - "$tls_conf" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if isinstance(data, dict):
+        print(str(data.get("server_ip") or "").strip())
+except Exception:
+    pass
+PY
+)"
+        if _is_ipv4 "$host"; then
+            printf '%s' "$host"
+            return 0
+        fi
+    fi
+    return 0
+}
+
+_resolve_cursor_bin() {
+    local cand="${RG_CURSOR_BIN:-}" install_root="$home/.local/share/cursor-agent" newest=""
+    if [ -n "$cand" ]; then
+        printf '%s' "$cand"
+        return 0
+    fi
+    if [ -x /opt/cursor-agent/cursor-agent ]; then
+        printf '%s' /opt/cursor-agent/cursor-agent
+        return 0
+    fi
+    newest="$(ls -1 "$install_root/versions" 2>/dev/null | sort -V | tail -n 1 || true)"
+    if [ -n "$newest" ] && [ -x "$install_root/versions/$newest/cursor-agent" ]; then
+        printf '%s' "$install_root/versions/$newest/cursor-agent"
+        return 0
+    fi
+    if [ -x "$install_root/current/cursor-agent" ]; then
+        printf '%s' "$install_root/current/cursor-agent"
+        return 0
+    fi
+    printf '%s' /opt/cursor-agent/cursor-agent
+}
+
 sandbox_bin="$(_resolve_helper "${RG_CURSOR_WORKER_SANDBOX:-}" rg-agent-sandbox)"
-rg_cursor_bin="$(_resolve_exec_helper "${RG_CURSOR_WORKER_LAUNCHER:-}" rg-cursor)"
 lock_bin="$(_resolve_helper "${RG_CURSOR_WORKER_LOCK_BIN:-${RG_LOCATION_LOCK:-}}" rg-location-lock)"
+profile_bin="$(_resolve_exec_helper "${RG_CURSOR_WORKER_PROFILE:-${RG_CURSOR_PROFILE:-}}" rg-livingston-profile)"
+geo_bin="$(_resolve_helper "${RG_CURSOR_WORKER_GEO_BIN:-${RG_EGRESS_GEO:-}}" rg-egress-geo)"
 sessions_bin="${RG_CURSOR_WORKER_SESSIONS_BIN:-$home/.local/bin/rg-sessions}"
 gitguard_bin="${RG_CURSOR_WORKER_GITGUARD_BIN:-$home/.local/bin/gitguard}"
 pass_bin="${RG_CURSOR_WORKER_PASS_BIN:-pass}"
 pass_entry="${RG_CURSOR_WORKER_PASS_ENTRY:-api/cursor/grokauto}"
 systemctl_bin="${RG_CURSOR_WORKER_SYSTEMCTL:-systemctl}"
+proxychains_bin="${RG_CURSOR_PROXYCHAINS:-proxychains4}"
+launcher_override="${RG_CURSOR_WORKER_LAUNCHER:-}"
+cursor_bin="$(_resolve_cursor_bin)"
 git_bin="${RG_CURSOR_WORKER_GIT_BIN:-}"
 if [ -z "$git_bin" ]; then
     if [ -x /usr/bin/git ]; then
@@ -420,21 +529,29 @@ fi
 
 # Pin the worker unconditionally to the grund-only door (:11082). Never allow
 # fallback to non-grund US exits or inherited proxy/sandbox overrides.
-unset RG_CURSOR_ALLOW_ANY_US RG_AGENT_SANDBOX_DRY_RUN RG_AGENT_SANDBOX_GROK_AUTH GROK_HOME \
-    HTTPS_PROXY HTTP_PROXY ALL_PROXY NO_PROXY https_proxy http_proxy all_proxy no_proxy \
-    CURSOR_CURL_PROXY RG_CURSOR_ACTIVE RG_CURSOR_GRUND_PINNED || true
 export RG_AGENT_SANDBOX_BRIDGE_GATEWAY=0
+door_host="127.0.0.1"
+door_port="11082"
 if [ "${RG_CURSOR_ALLOW_TEST_LOOPBACK_PORT:-0}" = "1" ] && [ -n "${RG_CURSOR_DOOR:-}" ]; then
-    door_url="$RG_CURSOR_DOOR"
-    export RG_AGENT_SANDBOX_DOOR_PORT="${door_url##*:}"
-else
-    door_url="socks5h://127.0.0.1:11082"
-    export RG_AGENT_SANDBOX_DOOR_PORT="11082"
+    case "$RG_CURSOR_DOOR" in
+        socks5h://127.0.0.1:*)
+            door_port="${RG_CURSOR_DOOR#socks5h://127.0.0.1:}"
+            ;;
+        *)
+            die "test door must be socks5h://127.0.0.1:PORT, got: $RG_CURSOR_DOOR"
+            ;;
+    esac
+    case "$door_port" in
+        '' | *[!0-9]* | 0*) die "invalid test door port: $door_port" ;;
+    esac
+    [ "$door_port" -le 65535 ] || die "invalid test door port: $door_port"
 fi
+door_url="socks5h://${door_host}:${door_port}"
+door_http_proxy="http://${door_host}:${door_port}"
+export RG_AGENT_SANDBOX_DOOR_PORT="$door_port"
 export RG_CURSOR_DOOR="$door_url"
 
 [ -f "$sandbox_bin" ] || die "rg-agent-sandbox not found at $sandbox_bin"
-[ -f "$rg_cursor_bin" ] || die "rg-cursor not found at $rg_cursor_bin"
 
 _json_escape() {
     local s="$1"
@@ -451,7 +568,12 @@ _is_tmpfs() {
 }
 
 _make_cursor_config_dir() {
-    local base="${TMPDIR:-/tmp}" d gg_esc
+    local base="${TMPDIR:-/tmp}" d gg_esc gg_sbx
+    [ -x "$gitguard_bin" ] || die "gitguard is required at $gitguard_bin; refusing to run worker without fail-closed hooks"
+    gg_sbx="$gitguard_bin"
+    if [ -x "$home/.local/bin/gitguard" ]; then
+        gg_sbx="$home/.local/bin/gitguard"
+    fi
     if _is_tmpfs "$runtime"; then
         base="$runtime"
     elif _is_tmpfs /dev/shm; then
@@ -462,9 +584,8 @@ _make_cursor_config_dir() {
     (
         umask 077
         printf '{\n  "mcpServers": {}\n}\n' >"$d/mcp.json"
-        if [ -x "$gitguard_bin" ]; then
-            gg_esc="$(_json_escape "$gitguard_bin")"
-            cat >"$d/hooks.json" <<EOF
+        gg_esc="$(_json_escape "$gg_sbx")"
+        cat >"$d/hooks.json" <<EOF
 {
   "version": 1,
   "hooks": {
@@ -490,9 +611,6 @@ _make_cursor_config_dir() {
   }
 }
 EOF
-        else
-            printf '{\n  "version": 1,\n  "hooks": {}\n}\n' >"$d/hooks.json"
-        fi
         cat >"$d/cli-config.json" <<'EOF'
 {
   "version": 1,
@@ -548,14 +666,33 @@ EOF
   }
 }
 EOF
+        cat >"$d/proxychains.conf" <<EOF
+strict_chain
+proxy_dns
+localnet 127.0.0.0/255.0.0.0
+localnet ::1/128
+tcp_read_time_out 20000
+tcp_connect_time_out 8000
+[ProxyList]
+socks5 ${door_host} ${door_port}
+EOF
     )
-    chmod 444 "$d/mcp.json" "$d/hooks.json" "$d/cli-config.json"
+    chmod 444 "$d/mcp.json" "$d/hooks.json" "$d/cli-config.json" "$d/proxychains.conf"
     printf '%s' "$d"
 }
 
-worker_cmd=(
-    "$rg_cursor_bin"
-    worker
+if [ -n "$launcher_override" ]; then
+    worker_cmd=("$launcher_override" worker)
+else
+    worker_cmd=(
+        "$proxychains_bin"
+        -q
+        -f "$home/.cursor/proxychains.conf"
+        "$cursor_bin"
+        worker
+    )
+fi
+worker_cmd+=(
     --no-computer-use
     --no-share-desktop
     --no-connect-workspace
@@ -587,7 +724,8 @@ build_sandbox_args() {
     local cfg_path="$1"
     sbx_args=(
         --net door
-        --no-seat-home
+        --minimal
+        --seccomp
         --hostname "$sandbox_hostname"
         --cursor-config "$cfg_path"
         --workdir "$workdir"
@@ -608,30 +746,6 @@ build_sandbox_args() {
     if [ "$dry_run" != "1" ]; then
         sbx_args+=(--env CURSOR_API_KEY)
     fi
-    if [ "${RG_CURSOR_ALLOW_TEST_LOOPBACK_PORT:-0}" = "1" ]; then
-        sbx_args+=(--env RG_CURSOR_ALLOW_TEST_LOOPBACK_PORT)
-    fi
-    if [ "${RG_CURSOR_SKIP_LOCATION_LOCK:-0}" = "1" ]; then
-        sbx_args+=(--env RG_CURSOR_SKIP_LOCATION_LOCK)
-    fi
-    if [ -n "${RG_EGRESS_GEO:-}" ]; then
-        sbx_args+=(--env RG_EGRESS_GEO)
-    fi
-    if [ -n "${RG_CURSOR_BIN:-}" ]; then
-        sbx_args+=(--env RG_CURSOR_BIN)
-    fi
-    if [ -n "${RG_CURSOR_PROFILE:-}" ]; then
-        sbx_args+=(--env RG_CURSOR_PROFILE)
-    fi
-    if [ -n "${RG_CURSOR_SHIM:-}" ]; then
-        sbx_args+=(--env RG_CURSOR_SHIM)
-    fi
-    if [ -n "${RG_CURSOR_PROXYCHAINS:-}" ]; then
-        sbx_args+=(--env RG_CURSOR_PROXYCHAINS)
-    fi
-    if [ -n "${RG_CURSOR_NO_SLICE:-}" ]; then
-        sbx_args+=(--env RG_CURSOR_NO_SLICE)
-    fi
 }
 
 sbx_args=()
@@ -641,6 +755,33 @@ if [ "$dry_run" = "1" ]; then
     printf '\n'
     exit 0
 fi
+
+if [ -n "$launcher_override" ]; then
+    [ -x "$launcher_override" ] || die "launcher override is not executable: $launcher_override"
+else
+    [ -x "$cursor_bin" ] || die "Cursor CLI not installed at $cursor_bin"
+    command -v "$proxychains_bin" >/dev/null 2>&1 || die "proxychains4 is not installed ($proxychains_bin)"
+fi
+
+# Host preflight: extract only safe timezone and locale vars from the
+# Livingston profile so the script itself never enters the sandbox.
+[ -x "$profile_bin" ] || die "rg-livingston-profile is not executable at $profile_bin"
+if ! _profile_env="$(RG_LOCATION_LOCK="$lock_bin" "$profile_bin" env 2>/dev/null)"; then
+    die "rg-livingston-profile env failed; refusing to launch on the host timezone and locale"
+fi
+_tz_set=0
+while IFS= read -r _pline; do
+    [ -n "$_pline" ] || continue
+    _pkey="${_pline%%=*}"
+    [ "$_pkey" = "$_pline" ] && continue
+    case "$_pkey" in
+        TZ | LANG | LANGUAGE | LC_ALL | LC_TIME | LC_MONETARY | LC_CTYPE | LC_NUMERIC | LC_COLLATE | LC_MESSAGES)
+            export "${_pkey}=${_pline#*=}"
+            [ "$_pkey" = "TZ" ] && _tz_set=1
+            ;;
+    esac
+done <<<"$_profile_env"
+[ "$_tz_set" -eq 1 ] || die "rg-livingston-profile env did not set TZ; refusing to launch on the host timezone"
 
 # Bring up the fenced grund-only door on the host before entering bwrap
 # (where D-Bus is absent).
@@ -656,6 +797,45 @@ if [ "$door_url" = "socks5h://127.0.0.1:11082" ] \
     fi
     if ! "$systemctl_bin" --user is-active --quiet rg-cursor-door.service 2>/dev/null; then
         die "rg-cursor-door.service is not active; check: systemctl --user status rg-cursor-door.service rg-singbox.service"
+    fi
+fi
+
+# Host preflight: verify live IPv4 egress through the grund door exits in the
+# US and on the exact expected grund IPv4 before launching inside the jail.
+if [ "${RG_CURSOR_WORKER_SKIP_EGRESS_CHECK:-0}" != "1" ]; then
+    _expected_ip="$(_resolve_expected_grund_ip)"
+    _eg_dir="${RG_CURSOR_EGRESS_DIR:-$home/.config/rg-us-egress}"
+    if [ -z "$_expected_ip" ] \
+        && { [ "${RG_CURSOR_REQUIRE_EXPECTED_IP:-0}" = "1" ] || [ -d "$_eg_dir" ]; }; then
+        die "cannot resolve expected grund exit IP from $_eg_dir (refusing to launch unpinned)"
+    fi
+    [ -f "$geo_bin" ] || die "rg-egress-geo is missing at $geo_bin"
+    _geo_json="$(python3 -I "$geo_bin" -4 --proxy "$door_http_proxy" json 2>/dev/null || true)"
+    _egress_country=""
+    _egress_ip=""
+    if [ -n "$_geo_json" ]; then
+        IFS=$'\t' read -r _egress_country _egress_ip <<<"$(python3 -I - "$_geo_json" <<'PY' 2>/dev/null || true
+import json, sys
+raw = sys.argv[1].strip()
+try:
+    d = json.loads(raw)
+    if isinstance(d, dict):
+        print(f"{(d.get('country') or '').strip().upper()}\t{(d.get('ip') or '').strip()}")
+    else:
+        print("\t")
+except Exception:
+    if len(raw) == 2 and raw.isalpha():
+        print(f"{raw.upper()}\t")
+    else:
+        print("\t")
+PY
+)"
+    fi
+    [ "$_egress_country" = "US" ] \
+        || die "egress through $door_http_proxy is not a US exit (got '${_egress_country:-none}'); raise it with: rg-net livingston up"
+    if [ -n "$_expected_ip" ]; then
+        [ "$_egress_ip" = "$_expected_ip" ] \
+            || die "egress through $door_http_proxy exited via '${_egress_ip:-unknown}', expected grund '${_expected_ip}'; check rg-singbox.service and rg-cursor-door.service"
     fi
 fi
 
@@ -691,7 +871,25 @@ trap '_forward_sig INT' INT
 trap '_forward_sig TERM' TERM
 trap '_forward_sig HUP' HUP
 
+# Export clean proxy, pin, and telemetry-off settings to pass through
+# rg-agent-sandbox's allowlist into the minimal jail.
 export AGENT_CLI_CREDENTIAL_STORE="file"
+export RG_CURSOR_ACTIVE=1
+export RG_CURSOR_GRUND_PINNED=1
+export PI_CURSOR_PI_TOOL_BRIDGE=0
+export NODE_USE_ENV_PROXY=1
+export DISABLE_TELEMETRY=1
+export DISABLE_ERROR_REPORTING=1
+export CURSOR_CURL_PROXY="$door_http_proxy"
+for _k in HTTPS_PROXY HTTP_PROXY https_proxy http_proxy; do
+    export "$_k=$door_http_proxy"
+done
+for _k in ALL_PROXY all_proxy; do
+    export "$_k=$door_url"
+done
+for _k in NO_PROXY no_proxy; do
+    export "$_k=localhost,127.0.0.1,::1"
+done
 
 build_sandbox_args "$cfg_dir"
 

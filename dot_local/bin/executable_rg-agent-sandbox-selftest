@@ -587,5 +587,176 @@ PY
 kill "$pump_serve_pid" 2>/dev/null || true
 said "door: inner pump.py does not inherit --env secrets" "$pump_out" "PUMP_FOUND=1" "PUMP_ENV_CLEAN"
 
+# --remote refuses --minimal and --seccomp so local hardening flags are never
+# silently dropped.
+refused "--remote with --minimal" --remote --minimal
+refused "--remote with --seccomp" --remote --seccomp
+
+# Strict minimal jail (--minimal --seccomp): synthetic /etc and ~/.gitconfig,
+# clean PATH, no ~/.local/bin or host guard configs, read-only door bridge,
+# synthetic build/browser shims, CapEff=0, and x86_64 seccomp BPF.
+min_home="$(mktemp -d "${TMPDIR:-/tmp}/rg-agent-sandbox-minhome.XXXXXX")"
+mkdir -p "$min_home/.local/bin" "$min_home/.config/git/hooks" \
+    "$min_home/.config/leakguard" "$min_home/.config/gitguard" \
+    "$min_home/.bun/bin"
+printf 'street-secret-nl-is\n' >"$min_home/.local/bin/rg-location-lock"
+printf 'control-d-secret\n' >"$min_home/.local/bin/rg-livingston-profile"
+printf 'starfleet-secret\n' >"$min_home/.config/leakguard/config.toml"
+printf 'gitguard-cfg-secret\n' >"$min_home/.config/gitguard/config.toml"
+cat >"$min_home/.gitconfig" <<'EOF'
+[user]
+	name = Test User
+	email = test@example.org
+[url "ssh://git@gitea.private.example:3000/"]
+	insteadOf = https://gitea.private.example/
+EOF
+cat >"$min_home/.local/bin/gitguard" <<'SH'
+#!/usr/bin/env bash
+if [ "${1:-}" = "hook" ] && [ "${2:-}" = "argv" ]; then
+    if [ "${3:-}" = "cargo" ] && [ "${4:-}" = "build" ]; then
+        echo "refused cargo build" >&2
+        exit 2
+    fi
+    exit 0
+fi
+echo "gitguard-stub:$*"
+SH
+cat >"$min_home/.local/bin/leakguard" <<'SH'
+#!/usr/bin/env bash
+exit 0
+SH
+cat >"$min_home/.local/bin/rg-git-shim" <<EOF
+#!/bin/sh
+exec $(printf '%q' "$real_git") "\$@"
+EOF
+chmod 755 "$min_home/.local/bin/gitguard" "$min_home/.local/bin/leakguard" \
+    "$min_home/.local/bin/rg-git-shim"
+
+read -r min_door <<<"$(net free 1)"
+net serve 30 "tcp,127.0.0.1,$min_door" >"$work/min_serve.out" &
+min_serve_pid=$!
+for _ in $(seq 50); do [ -s "$work/min_serve.out" ] && break; sleep 0.05; done
+
+min_out="$(env "${_no_slice_env[@]}" HOME="$min_home" TMPDIR="$work" \
+    PATH="$min_home/.pixi/bin:$min_home/.grok/runtime/host-dist/bin:/usr/bin:/bin" \
+    RG_AGENT_SANDBOX_DOOR_PORT="$min_door" \
+    bash "$sbx" --net door --minimal --seccomp --hostname livingston-min-test \
+    --workdir "$work" -- python3 -I - "$min_door" <<'PY' 2>&1 || true
+import ctypes, errno, fcntl, os, platform, socket, subprocess, sys
+
+door_port = int(sys.argv[1])
+home = os.environ["HOME"]
+
+hosts = open("/etc/hosts").read()
+print("HOSTS_OK=" + ("yes" if hosts.strip() == "127.0.0.1 localhost livingston-min-test\n::1 localhost" else f"bad:{hosts!r}"))
+resolv = open("/etc/resolv.conf").read()
+print("RESOLV_OK=" + ("yes" if "nameserver 127.0.0.1" in resolv and len(resolv.splitlines()) <= 3 else "no"))
+passwd_lines = open("/etc/passwd").read().splitlines()
+group_lines = open("/etc/group").read().splitlines()
+print("PASSWD_MIN=" + ("yes" if len(passwd_lines) <= 3 else f"no:{len(passwd_lines)}"))
+print("GROUP_MIN=" + ("yes" if len(group_lines) <= 3 else f"no:{len(group_lines)}"))
+gc = open(os.path.join(home, ".gitconfig")).read()
+print("GITCFG_USER=" + ("yes" if "Test User" in gc and "test@example.org" in gc else "no"))
+print("GITCFG_CLEAN=" + ("yes" if "gitea.private.example" not in gc else "no"))
+print("GROKOS_UNSET=" + ("yes" if "GROKOS_SANDBOX" not in os.environ else "no"))
+print("PATH_CLEAN=" + ("yes" if ".pixi" not in os.environ.get("PATH", "") and "host-dist" not in os.environ.get("PATH", "") else "no"))
+
+absent_all = True
+for p in (
+    os.path.join(home, ".local/bin/rg-location-lock"),
+    os.path.join(home, ".local/bin/rg-livingston-profile"),
+    os.path.join(home, ".config/leakguard"),
+    os.path.join(home, ".config/gitguard"),
+    os.path.join(home, ".bun"),
+    "/opt/grok-build",
+):
+    if os.path.exists(p):
+        print("UNEXPECTED_VISIBLE=" + p)
+        absent_all = False
+print("MIN_ABSENT=" + ("yes" if absent_all else "no"))
+
+# Door bridge directory must be read-only while TCP forwarding still works.
+try:
+    open("/run/rg-sandbox-door/.tamper", "w").close()
+    print("DOOR_DIR_RO=no")
+except OSError as e:
+    print("DOOR_DIR_RO=" + ("yes" if e.errno == errno.EROFS else f"errno:{e.errno}"))
+s = socket.create_connection(("127.0.0.1", door_port), timeout=3)
+s.sendall(b"ping")
+print("DOOR_IO=" + s.recv(10).decode("ascii", "replace"))
+s.close()
+
+# Synthetic shims: build shim refuses cargo build, browser shim refuses xdg-open,
+# git resolves to rg-cursor-shim/git, gh resolves to gitguard.
+rc_build = subprocess.run(["cargo", "build"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+rc_xdg = subprocess.run(["xdg-open", "https://example.org"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+git_which = subprocess.check_output(["sh", "-c", "command -v git"]).decode().strip()
+gh_which = subprocess.check_output(["sh", "-c", "command -v gh"]).decode().strip()
+print(f"BUILD_SHIM_RC={rc_build}")
+print(f"XDG_SHIM_RC={rc_xdg}")
+print("GIT_SHIM=" + ("yes" if git_which.endswith("/rg-cursor-shim/git") else git_which))
+print("GH_SHIM=" + ("yes" if gh_which.endswith("/.local/bin/gh") else gh_which))
+
+# No unexpected open FD (e.g. seccomp FD 4) leaked into the sandboxed child.
+extra_fds = [int(f) for f in os.listdir("/proc/self/fd") if f.isdigit() and int(f) > 2]
+# os.listdir itself holds one temporary directory fd while iterating.
+print("FD_CLEAN=" + ("yes" if len(extra_fds) <= 1 else f"no:{extra_fds}"))
+
+status = {}
+for line in open("/proc/self/status"):
+    if ":" in line:
+        k, v = line.split(":", 1)
+        status[k.strip()] = v.strip()
+print("CAP_EFF=" + status.get("CapEff", ""))
+print("CAP_BND=" + status.get("CapBnd", ""))
+print("NNP=" + status.get("NoNewPrivs", ""))
+print("SECCOMP=" + status.get("Seccomp", ""))
+
+if platform.machine() == "x86_64":
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    syscall = libc.syscall
+    syscall.restype = ctypes.c_long
+    def check_eperm(name, nr, *a):
+        ctypes.set_errno(0)
+        rc = syscall(ctypes.c_long(nr), *(ctypes.c_long(x) for x in a))
+        err = ctypes.get_errno()
+        ok = (rc == -1 and err == errno.EPERM)
+        print(f"SC_{name}=" + ("EPERM" if ok else f"rc={rc},err={err}"))
+    check_eperm("PTRACE", 101, 0, 1, 0, 0)
+    check_eperm("KEYCTL", 250, 0, 0, 0, 0, 0)
+    check_eperm("BPF", 321, 0, 0, 0)
+    check_eperm("USERFAULTFD", 323, 0)
+    check_eperm("IO_URING", 425, 1, 0)
+    check_eperm("PROC_VM_READV", 310, 1, 0, 0, 0, 0, 0)
+    check_eperm("X32_GETPID", 0x40000000 | 39)
+    check_eperm("TIOCSTI", 16, 0, 0x5412, 0)
+    for af_name, af in (("AF_PACKET", 17), ("AF_BLUETOOTH", 31), ("AF_ALG", 38), ("AF_VSOCK", 40)):
+        check_eperm(af_name, 41, af, 1, 0)
+    print("IFACES=" + ",".join(sorted(n for _, n in socket.if_nameindex())))
+PY
+)"
+kill "$min_serve_pid" 2>/dev/null || true
+rm -rf -- "$min_home"
+
+said "minimal jail: synthetic /etc, gitconfig, clean PATH, RO door, shims, zero caps" "$min_out" \
+    "HOSTS_OK=yes" "RESOLV_OK=yes" "PASSWD_MIN=yes" "GROUP_MIN=yes" \
+    "GITCFG_USER=yes" "GITCFG_CLEAN=yes" "GROKOS_UNSET=yes" "PATH_CLEAN=yes" \
+    "MIN_ABSENT=yes" "DOOR_DIR_RO=yes" "DOOR_IO=Eping" \
+    "BUILD_SHIM_RC=126" "XDG_SHIM_RC=2" "GIT_SHIM=yes" "GH_SHIM=yes" \
+    "FD_CLEAN=yes" "CAP_EFF=0000000000000000" "CAP_BND=0000000000000000" "NNP=1"
+
+if [ "$(uname -m)" = "x86_64" ]; then
+    said "minimal jail: x86_64 seccomp BPF enforces EPERM on blocked syscalls/x32/ioctl/AF" "$min_out" \
+        "SECCOMP=2" "SC_PTRACE=EPERM" "SC_KEYCTL=EPERM" "SC_BPF=EPERM" \
+        "SC_USERFAULTFD=EPERM" "SC_IO_URING=EPERM" "SC_PROC_VM_READV=EPERM" \
+        "SC_X32_GETPID=EPERM" "SC_TIOCSTI=EPERM" \
+        "SC_AF_PACKET=EPERM" "SC_AF_BLUETOOTH=EPERM" "SC_AF_ALG=EPERM" "SC_AF_VSOCK=EPERM" \
+        "IFACES=lo"
+fi
+
+leftover_min="$(find "$work" /dev/shm "${XDG_RUNTIME_DIR:-$work}" -maxdepth 1 -user "$(id -u)" -name 'rg-sbx-min.*' 2>/dev/null | wc -l | tr -d ' ')"
+[ "$leftover_min" = "0" ] && pass "minimal jail: synthetic temp directory cleaned up on exit" \
+    || bad "minimal jail: $leftover_min leftover rg-sbx-min directories"
+
 [ "$fail" -eq 0 ] && echo ok
 exit "$fail"

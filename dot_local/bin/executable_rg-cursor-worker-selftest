@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Managed by dotfiles (dot_local/bin/executable_rg-cursor-worker-selftest).
 #
-# Behaviour, refusal, location-lock, git repo-label, and real bubblewrap
-# --net door isolation checks for rg-cursor-worker. All external dependencies
-# (pass, rg-location-lock, rg-cursor, door port) are offline stand-ins; nothing
-# leaves the machine.
+# Behaviour, refusal, host preflight (location-lock, Livingston locale profile,
+# live grund IPv4 egress check), git repo-label, and real bubblewrap minimal
+# jail (--net door --minimal --seccomp) checks for rg-cursor-worker. All
+# external dependencies (pass, rg-location-lock, rg-livingston-profile,
+# rg-egress-geo, cursor-agent, door port) are offline stand-ins; nothing leaves
+# the machine.
 set -euo pipefail
 
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -34,7 +36,8 @@ rw_extra="$tmp/work/extra-rw"
 vault_obs="$tmp/work/notes-vault"
 vault_gpg="$tmp/work/secret-vault"
 mkdir -p "$fake_home/.ssh" "$fake_home/.gnupg" "$fake_home/.password-store" \
-    "$fake_home/.local/bin" "$fake_home/.config/gitguard" "$fake_home/.grok" \
+    "$fake_home/.local/bin" "$fake_home/.config/git/hooks" \
+    "$fake_home/.config/gitguard" "$fake_home/.config/leakguard" "$fake_home/.grok" \
     "$fake_home/.cursor" "$fake_home/Git/Private" "$fake_rt" \
     "$proj" "$ro_dir" "$rw_extra" \
     "$vault_obs/.obsidian" "$vault_obs/sub" \
@@ -43,6 +46,18 @@ mkdir -p "$fake_home/.ssh" "$fake_home/.gnupg" "$fake_home/.password-store" \
 printf 'paper-source\n' >"$ro_dir/manuscript.tex"
 printf 'secret-ssh\n' >"$fake_home/.ssh/id_test"
 printf 'secret-pass\n' >"$fake_home/.password-store/test.gpg"
+printf 'leakguard-secret-rules\n' >"$fake_home/.config/leakguard/config.toml"
+printf 'gitguard-secret-rules\n' >"$fake_home/.config/gitguard/config.toml"
+printf 'coords-nl-is-secret\n' >"$fake_home/.local/bin/rg-location-lock"
+printf 'profile-secret-domains\n' >"$fake_home/.local/bin/rg-livingston-profile"
+
+cat >"$fake_home/.gitconfig" <<'EOF'
+[user]
+	name = Worker Test
+	email = worker@example.org
+[url "ssh://git@gitea.private.example:3000/"]
+	insteadOf = https://gitea.private.example/
+EOF
 
 cat >"$tmp/fake-lock" <<'SH'
 #!/usr/bin/env bash
@@ -56,6 +71,34 @@ case "${1:-status}" in
         ;;
 esac
 SH
+cat >"$tmp/fake-profile" <<'SH'
+#!/usr/bin/env bash
+if [ "${1:-}" = "env" ]; then
+    if [ "${FAKE_PROFILE_FAIL:-0}" = "1" ]; then
+        exit 2
+    fi
+    if [ "${FAKE_PROFILE_NO_TZ:-0}" != "1" ]; then
+        printf 'TZ=America/Chicago\n'
+    fi
+    printf 'LANG=en_US.UTF-8\n'
+    printf 'LC_ALL=en_US.UTF-8\n'
+    printf 'LC_TIME=en_US.UTF-8\n'
+    printf 'LC_MONETARY=en_US.UTF-8\n'
+    printf 'LANGUAGE=en_US:en\n'
+    printf 'RG_LOCATION_NAME=Carrollton, Texas\n'
+    printf 'RG_LOCATION_LAT=32.984786\n'
+    printf 'LIBVA_DRIVER_NAME=iHD\n'
+    exit 0
+fi
+exit 2
+SH
+cat >"$tmp/fake-geo" <<'PY'
+import os, sys
+raw = os.environ.get("FAKE_GEO_JSON", '{"country":"US","ip":"203.0.113.42"}')
+if raw == "__FAIL__":
+    sys.exit(2)
+print(raw)
+PY
 cat >"$tmp/fake-pass" <<'SH'
 #!/usr/bin/env bash
 if [ "${1:-}" = "show" ]; then
@@ -66,11 +109,29 @@ exit 1
 SH
 cat >"$fake_home/.local/bin/gitguard" <<'SH'
 #!/usr/bin/env bash
+if [ "${1:-}" = "hook" ] && [ "${2:-}" = "argv" ]; then
+    if [ "${3:-}" = "cargo" ] && [ "${4:-}" = "build" ]; then
+        echo "refused cargo build" >&2
+        exit 2
+    fi
+    exit 0
+fi
 printf '{"permission":"allow"}\n'
 SH
-chmod 755 "$tmp/fake-lock" "$tmp/fake-pass" "$fake_home/.local/bin/gitguard"
+cat >"$fake_home/.local/bin/leakguard" <<'SH'
+#!/usr/bin/env bash
+exit 0
+SH
 
 git_bin="$(command -v git)"
+cat >"$fake_home/.local/bin/rg-git-shim" <<EOF
+#!/bin/sh
+exec $(printf '%q' "$git_bin") "\$@"
+EOF
+chmod 755 "$tmp/fake-lock" "$tmp/fake-profile" "$tmp/fake-pass" \
+    "$fake_home/.local/bin/gitguard" "$fake_home/.local/bin/leakguard" \
+    "$fake_home/.local/bin/rg-git-shim"
+
 env -u GIT_CONFIG_PARAMETERS "$git_bin" -C "$proj" init -q
 env -u GIT_CONFIG_PARAMETERS "$git_bin" -C "$proj" remote add origin "https://github.com/lode-org/amsel.git"
 
@@ -84,11 +145,14 @@ run_worker_args() {
     [ "${1:-}" = "--" ] && shift
     env -i \
         HOME="$fake_home" \
-        PATH="$fake_home/.local/bin:/usr/bin:/bin" \
+        PATH="$fake_home/.pixi/bin:$fake_home/.local/bin:/usr/bin:/bin" \
         XDG_RUNTIME_DIR="$fake_rt" \
         TMPDIR="$tmp" \
         RG_CURSOR_WORKER_SANDBOX="$sbx" \
         RG_CURSOR_WORKER_LOCK_BIN="$tmp/fake-lock" \
+        RG_CURSOR_WORKER_PROFILE="$tmp/fake-profile" \
+        RG_CURSOR_WORKER_GEO_BIN="$tmp/fake-geo" \
+        RG_CURSOR_EXPECTED_IP="203.0.113.42" \
         RG_CURSOR_WORKER_PASS_BIN="$tmp/fake-pass" \
         RG_CURSOR_WORKER_GITGUARD_BIN="$fake_home/.local/bin/gitguard" \
         RG_CURSOR_WORKER_SKIP_DOOR_START=1 \
@@ -163,45 +227,66 @@ refused "--ro parent of vault" -- --workdir "$proj" --ro "$tmp/work" debug
 refused "--allow custom RG_CURSOR_WORKER_DENY_PATHS" \
     "RG_CURSOR_WORKER_DENY_PATHS=$rw_extra" -- --workdir "$proj" --allow "$rw_extra" debug
 
-# 3. Host location-lock enforcement.
+# 3. Host preflight enforcement (location-lock, profile env, live grund IPv4
+#    egress, and fail-closed gitguard requirement).
 refused "non-US persona (nl)" "FAKE_LOCK_STATUS=persona=nl state=active" -- --workdir "$proj" --dry-run debug
 refused "stale US location lock" "FAKE_LOCK_STATUS=persona=us state=stale" -- --workdir "$proj" --dry-run debug
 refused "missing location lock" "FAKE_LOCK_STATUS=persona=us state=missing" -- --workdir "$proj" --dry-run debug
 
-# 4. Dry-run assembly: repo auto-derivation, hostname sanitization, hard flags,
-#    and default single --worker-dir vs --expose-extra-roots.
-cat >"$tmp/stub-rg-cursor" <<'SH'
+cat >"$tmp/stub-launcher" <<'SH'
 #!/usr/bin/env bash
 exit 0
 SH
-chmod 755 "$tmp/stub-rg-cursor"
+chmod 755 "$tmp/stub-launcher"
 
-dry="$(run_worker_args \
-    "RG_CURSOR_WORKER_LAUNCHER=$tmp/stub-rg-cursor" \
+refused "failing rg-livingston-profile env" \
+    "RG_CURSOR_WORKER_LAUNCHER=$tmp/stub-launcher" \
+    "FAKE_PROFILE_FAIL=1" -- --workdir "$proj" debug
+refused "rg-livingston-profile env missing TZ" \
+    "RG_CURSOR_WORKER_LAUNCHER=$tmp/stub-launcher" \
+    "FAKE_PROFILE_NO_TZ=1" -- --workdir "$proj" debug
+refused "non-US egress country (NL)" \
+    "RG_CURSOR_WORKER_LAUNCHER=$tmp/stub-launcher" \
+    'FAKE_GEO_JSON={"country":"NL","ip":"198.51.100.1"}' -- --workdir "$proj" debug
+refused "US egress with non-grund IP" \
+    "RG_CURSOR_WORKER_LAUNCHER=$tmp/stub-launcher" \
+    'FAKE_GEO_JSON={"country":"US","ip":"198.51.100.99"}' -- --workdir "$proj" debug
+refused "unavailable egress probe" \
+    "RG_CURSOR_WORKER_LAUNCHER=$tmp/stub-launcher" \
+    "FAKE_GEO_JSON=__FAIL__" -- --workdir "$proj" debug
+refused "missing gitguard binary (fail closed)" \
+    "RG_CURSOR_WORKER_LAUNCHER=$tmp/stub-launcher" \
+    "RG_CURSOR_WORKER_GITGUARD_BIN=$tmp/nonexistent-gitguard" -- --workdir "$proj" debug
+
+# 4. Dry-run assembly: strict minimal + seccomp flags, proxychains4 direct
+#    launch, repo auto-derivation, hostname sanitization, hard flags, and
+#    default single --worker-dir vs --expose-extra-roots.
+dry_default="$(run_worker_args \
     "RG_CURSOR_ALLOW_ANY_US=1" \
     "RG_AGENT_SANDBOX_DOOR_PORT=11081" \
     "GROK_HOME=$fake_home/.grok" \
     -- --workdir "$proj" --ro "$ro_dir" --dry-run debug 2>&1)"
-said "dry-run locks sandbox, hostname, repo label, and worker flags" "$dry" \
-    "--net door" "--no-seat-home" "--hostname livingston-my-repo-2026" \
+said "default dry-run uses minimal jail, seccomp, proxychains4, and hard worker flags" "$dry_default" \
+    "--net door" "--minimal" "--seccomp" "--hostname livingston-my-repo-2026" \
     "--cursor-config" "--ro" \
+    "proxychains4 -q -f" "/.cursor/proxychains.conf" "cursor-agent worker" \
     "--no-computer-use" "--no-share-desktop" "--no-connect-workspace" \
     "--data-dir /tmp/cursor-worker-data" \
     "--name livingston-my-repo-2026" "--label repo=lode-org/amsel"
-case "$dry" in
-    *"--worker-dir"*"paper-ro"*) bad "default mode unexpectedly passed --ro dir as --worker-dir: $dry" ;;
+case "$dry_default" in
+    *"--worker-dir"*"paper-ro"*) bad "default mode unexpectedly passed --ro dir as --worker-dir: $dry_default" ;;
     *) pass "default mode keeps --worker-dir strictly on --workdir" ;;
 esac
 
 dry_extra="$(run_worker_args \
-    "RG_CURSOR_WORKER_LAUNCHER=$tmp/stub-rg-cursor" \
+    "RG_CURSOR_WORKER_LAUNCHER=$tmp/stub-launcher" \
     -- --workdir "$proj" --ro "$ro_dir" --expose-extra-roots --dry-run debug 2>&1)"
 said "--expose-extra-roots adds extra directory as --worker-dir" "$dry_extra" \
     "--worker-dir" "paper-ro"
 
 # Explicit --label repo=... suppresses duplicate auto-derivation.
 dry_override="$(run_worker_args \
-    "RG_CURSOR_WORKER_LAUNCHER=$tmp/stub-rg-cursor" \
+    "RG_CURSOR_WORKER_LAUNCHER=$tmp/stub-launcher" \
     -- --workdir "$proj" --label repo=custom/override --dry-run debug 2>&1)"
 case "$dry_override" in
     *"repo=custom/override"*)
@@ -219,11 +304,11 @@ mkdir -p "$ssh_proj"
 env -u GIT_CONFIG_PARAMETERS "$git_bin" -C "$ssh_proj" init -q
 env -u GIT_CONFIG_PARAMETERS "$git_bin" -C "$ssh_proj" remote add origin "git@github.com:example-org/sub-repo.git"
 dry_ssh="$(run_worker_args \
-    "RG_CURSOR_WORKER_LAUNCHER=$tmp/stub-rg-cursor" \
+    "RG_CURSOR_WORKER_LAUNCHER=$tmp/stub-launcher" \
     -- --workdir "$ssh_proj" --dry-run debug 2>&1)"
 said "SSH origin URL derives repo=example-org/sub-repo" "$dry_ssh" "--label repo=example-org/sub-repo"
 
-# 5. Live real-bwrap --net door end-to-end isolation test.
+# 5. Live real-bwrap --net door --minimal --seccomp end-to-end isolation test.
 if command -v bwrap >/dev/null 2>&1; then
     read -r door_port blocked_port <<<"$(python3 -I - <<'PY'
 import random, socket
@@ -266,20 +351,38 @@ PY
     serve_pid=$!
     for _ in $(seq 50); do [ -e "$tmp/serve.ready" ] && break; sleep 0.05; done
 
+    # Self-contained probe script placed inside $fake_home/.local/bin so
+    # rg-agent-sandbox binds only this single file (never ~/.local/bin whole).
     probe_launcher="$fake_home/.local/bin/probe-rg-cursor"
-    cat >"$probe_launcher" <<'SH'
+    cat >"$probe_launcher" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
+RO_TEST_DIR=$(printf '%q' "$ro_dir")
+RW_TEST_DIR=$(printf '%q' "$rw_extra")
+TEST_DOOR_PORT=$(printf '%q' "$door_port")
+TEST_BLOCKED_PORT=$(printf '%q' "$blocked_port")
+EOF
+    cat >>"$probe_launcher" <<'SH'
 echo "ARGS=$*"
 echo "HOST=$(uname -n)"
 echo "PWD=$(pwd)"
 echo "CRED_STORE=${AGENT_CLI_CREDENTIAL_STORE:-}"
 echo "DOOR_ENV=${RG_CURSOR_DOOR:-}"
+echo "TZ_ENV=${TZ:-}"
+echo "LANG_ENV=${LANG:-}"
+echo "LC_ALL_ENV=${LC_ALL:-}"
+echo "TELEM_OFF=${DISABLE_TELEMETRY:-}:${DISABLE_ERROR_REPORTING:-}"
+echo "PROXY_ENV=${HTTPS_PROXY:-}|${ALL_PROXY:-}"
 echo "HAS_KEY=$([ "${CURSOR_API_KEY:-}" = "key_selftest_secret_value_12345" ] && echo yes || echo no)"
 echo "ALLOW_ANY_US=${RG_CURSOR_ALLOW_ANY_US:-unset}"
 echo "GROK_HOME_ENV=${GROK_HOME:-unset}"
+echo "GROKOS_ENV=${GROKOS_SANDBOX:-unset}"
+echo "LOC_LAT_ENV=${RG_LOCATION_LAT:-unset}"
+echo "LIBVA_ENV=${LIBVA_DRIVER_NAME:-unset}"
 
-for p in "$HOME/.ssh" "$HOME/.gnupg" "$HOME/.password-store" "$HOME/.grok" "$HOME/Git/Private"; do
+for p in "$HOME/.ssh" "$HOME/.gnupg" "$HOME/.password-store" "$HOME/.grok" "$HOME/Git/Private" \
+    "$HOME/.local/bin/rg-location-lock" "$HOME/.local/bin/rg-livingston-profile" \
+    "$HOME/.config/leakguard" "$HOME/.config/gitguard" /opt/grok-build; do
     [ -e "$p" ] && echo "LEAK=$p" || echo "ABSENT=$(basename "$p")"
 done
 
@@ -288,10 +391,22 @@ echo "RO_CONTENT=$(cat "$RO_TEST_DIR/manuscript.tex")"
 ( : >"$RW_TEST_DIR/.write-ok" ) && rm -f "$RW_TEST_DIR/.write-ok" && echo "RW_EXTRA_OK"
 ( : >"$PWD/.wd-write-ok" ) && rm -f "$PWD/.wd-write-ok" && echo "WD_WRITE_OK"
 
+cargo build >/dev/null 2>&1 && echo "CARGO_BUILD_ALLOWED" || echo "CARGO_BUILD_REFUSED"
+xdg-open https://example.org >/dev/null 2>&1 && echo "XDG_OPEN_ALLOWED" || echo "XDG_OPEN_REFUSED"
+
 python3 -I - "$TEST_DOOR_PORT" "$TEST_BLOCKED_PORT" <<'PY'
-import json, os, socket, sys
+import ctypes, errno, json, os, platform, socket, sys
 d_port, b_port = int(sys.argv[1]), int(sys.argv[2])
 home = os.environ["HOME"]
+
+hosts = open("/etc/hosts").read().strip()
+print("HOSTS_SYN=" + ("yes" if hosts == "127.0.0.1 localhost livingston-test\n::1 localhost" else f"no:{hosts!r}"))
+resolv = open("/etc/resolv.conf").read()
+print("RESOLV_SYN=" + ("yes" if "nameserver 127.0.0.1" in resolv and len(resolv.splitlines()) <= 3 else "no"))
+print("PASSWD_MIN=" + ("yes" if len(open("/etc/passwd").read().splitlines()) <= 3 else "no"))
+gc = open(os.path.join(home, ".gitconfig")).read()
+print("GITCFG_CLEAN=" + ("yes" if "Worker Test" in gc and "gitea.private.example" not in gc else "no"))
+print("PATH_CLEAN=" + ("yes" if ".pixi" not in os.environ.get("PATH", "") else "no"))
 
 with open(os.path.join(home, ".cursor", "mcp.json")) as fh:
     mcp = json.load(fh)
@@ -309,12 +424,21 @@ with open(os.path.join(home, ".cursor", "cli-config.json")) as fh:
 denies = cfg.get("permissions", {}).get("deny", [])
 print("DENY_BUILD=" + ("yes" if "Shell(cargo build*)" in denies and "Shell(make*)" in denies else "no"))
 
-for rel in ("mcp.json", "hooks.json", "cli-config.json"):
+pc = open(os.path.join(home, ".cursor", "proxychains.conf")).read()
+print("PC_CONF=" + ("yes" if f"socks5 127.0.0.1 {d_port}" in pc and "proxy_dns" in pc else "no"))
+
+for rel in ("mcp.json", "hooks.json", "cli-config.json", "proxychains.conf"):
     try:
         with open(os.path.join(home, ".cursor", rel), "a"):
             print(f"CFG_RO_{rel}=no")
     except OSError:
         print(f"CFG_RO_{rel}=yes")
+
+try:
+    open("/run/rg-sandbox-door/.tamper", "w").close()
+    print("DOOR_DIR_RO=no")
+except OSError as e:
+    print("DOOR_DIR_RO=" + ("yes" if e.errno == errno.EROFS else f"errno:{e.errno}"))
 
 print("IFACES=" + ",".join(sorted(n for _, n in socket.if_nameindex())))
 
@@ -330,6 +454,28 @@ def probe(host, port):
 print("DOOR_PROBE=" + probe("127.0.0.1", d_port))
 print("BLOCKED_PROBE=" + probe("127.0.0.1", b_port))
 print("DIRECT_PROBE=" + probe("192.0.2.1", 80))
+
+status = {}
+for line in open("/proc/self/status"):
+    if ":" in line:
+        k, v = line.split(":", 1)
+        status[k.strip()] = v.strip()
+print("CAP_EFF=" + status.get("CapEff", ""))
+print("NNP=" + status.get("NoNewPrivs", ""))
+print("SECCOMP=" + status.get("Seccomp", ""))
+if platform.machine() == "x86_64":
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    syscall = libc.syscall
+    syscall.restype = ctypes.c_long
+    def is_eperm(nr, *a):
+        ctypes.set_errno(0)
+        rc = syscall(ctypes.c_long(nr), *(ctypes.c_long(x) for x in a))
+        return rc == -1 and ctypes.get_errno() == errno.EPERM
+    print("SC_BLOCKED=" + ("yes" if (
+        is_eperm(101, 0, 1, 0, 0)
+        and is_eperm(250, 0, 0, 0, 0, 0)
+        and is_eperm(41, 17, 1, 0)
+    ) else "no"))
 
 secret = "key_selftest_secret_value_12345"
 cmdline_leak = False
@@ -364,39 +510,40 @@ fi
 SH
     chmod 755 "$probe_launcher"
 
-    # Pass test paths via a tiny wrapper inside $fake_home/.local/bin so
-    # probe_launcher knows where ro/rw/ports are without leaking host env.
-    cat >"$fake_home/.local/bin/probe-wrap" <<EOF
-#!/usr/bin/env bash
-export RO_TEST_DIR=$(printf '%q' "$ro_dir")
-export RW_TEST_DIR=$(printf '%q' "$rw_extra")
-export TEST_DOOR_PORT=$(printf '%q' "$door_port")
-export TEST_BLOCKED_PORT=$(printf '%q' "$blocked_port")
-exec $(printf '%q' "$probe_launcher") "\$@"
-EOF
-    chmod 755 "$fake_home/.local/bin/probe-wrap"
-
     live_out="$(run_worker_args \
-        "RG_CURSOR_WORKER_LAUNCHER=$fake_home/.local/bin/probe-wrap" \
+        "RG_CURSOR_WORKER_LAUNCHER=$probe_launcher" \
         "RG_CURSOR_ALLOW_TEST_LOOPBACK_PORT=1" \
         "RG_CURSOR_DOOR=socks5h://127.0.0.1:$door_port" \
         "RG_CURSOR_ALLOW_ANY_US=1" \
         "GROK_HOME=$fake_home/.grok" \
         -- --workdir "$proj" --ro "$ro_dir" --allow "$rw_extra" \
         --name livingston-test debug 2>&1 || true)"
-    said "live bwrap --net door worker isolation" "$live_out" \
+    said "live bwrap --net door --minimal --seccomp worker isolation" "$live_out" \
         "HOST=livingston-test" \
         "CRED_STORE=file" \
         "DOOR_ENV=socks5h://127.0.0.1:$door_port" \
+        "TZ_ENV=America/Chicago" "LANG_ENV=en_US.UTF-8" "LC_ALL_ENV=en_US.UTF-8" \
+        "TELEM_OFF=1:1" \
+        "PROXY_ENV=http://127.0.0.1:$door_port|socks5h://127.0.0.1:$door_port" \
         "HAS_KEY=yes" \
-        "ALLOW_ANY_US=unset" \
-        "GROK_HOME_ENV=unset" \
+        "ALLOW_ANY_US=unset" "GROK_HOME_ENV=unset" "GROKOS_ENV=unset" \
+        "LOC_LAT_ENV=unset" "LIBVA_ENV=unset" \
         "ABSENT=.ssh" "ABSENT=.gnupg" "ABSENT=.password-store" "ABSENT=.grok" "ABSENT=Private" \
+        "ABSENT=rg-location-lock" "ABSENT=rg-livingston-profile" \
+        "ABSENT=leakguard" "ABSENT=gitguard" "ABSENT=grok-build" \
         "RO_CONTENT=paper-source" "RO_ENFORCED" "RW_EXTRA_OK" "WD_WRITE_OK" \
-        "MCP_EMPTY=yes" "HOOK_SHELL=yes" "HOOK_MCP=yes" "DENY_BUILD=yes" \
-        "CFG_RO_mcp.json=yes" "CFG_RO_hooks.json=yes" "CFG_RO_cli-config.json=yes" \
-        "IFACES=lo" "DOOR_PROBE=DOOR-OK" "BLOCKED_PROBE=CLOSED" "DIRECT_PROBE=CLOSED" \
+        "CARGO_BUILD_REFUSED" "XDG_OPEN_REFUSED" \
+        "HOSTS_SYN=yes" "RESOLV_SYN=yes" "PASSWD_MIN=yes" "GITCFG_CLEAN=yes" "PATH_CLEAN=yes" \
+        "MCP_EMPTY=yes" "HOOK_SHELL=yes" "HOOK_MCP=yes" "DENY_BUILD=yes" "PC_CONF=yes" \
+        "CFG_RO_mcp.json=yes" "CFG_RO_hooks.json=yes" "CFG_RO_cli-config.json=yes" "CFG_RO_proxychains.conf=yes" \
+        "DOOR_DIR_RO=yes" "IFACES=lo" \
+        "DOOR_PROBE=DOOR-OK" "BLOCKED_PROBE=CLOSED" "DIRECT_PROBE=CLOSED" \
+        "CAP_EFF=0000000000000000" "NNP=1" \
         "CMDLINE_CLEAN=yes" "PUMP_FOUND=1" "PUMP_ENV_CLEAN=yes" "LOCALTIME=America/Chicago"
+
+    if [ "$(uname -m)" = "x86_64" ]; then
+        said "live worker enforces x86_64 seccomp BPF" "$live_out" "SECCOMP=2" "SC_BLOCKED=yes"
+    fi
 
     # Verify --workdir-ro prevents writes to workdir too.
     cat >"$fake_home/.local/bin/probe-wro" <<'SH'
@@ -411,10 +558,10 @@ SH
         -- --workdir "$proj" --workdir-ro debug 2>&1 || true)"
     said "--workdir-ro enforces read-only primary workspace" "$wro_out" "WD_RO_ENFORCED"
 
-    # Verify ephemeral tmpfs config directory was cleaned up after exit.
-    leftover="$(find "$fake_rt" "$tmp" /dev/shm -maxdepth 1 -user "$(id -u)" -name 'rg-cursor-worker-cfg.*' 2>/dev/null | wc -l | tr -d ' ')"
-    [ "$leftover" = "0" ] && pass "ephemeral cursor config directory cleaned up on exit" \
-        || bad "leftover cursor config directories: $leftover"
+    # Verify ephemeral tmpfs config and synthetic minimal directories were cleaned up.
+    leftover="$(find "$fake_rt" "$tmp" /dev/shm -maxdepth 1 -user "$(id -u)" \( -name 'rg-cursor-worker-cfg.*' -o -name 'rg-sbx-min.*' \) 2>/dev/null | wc -l | tr -d ' ')"
+    [ "$leftover" = "0" ] && pass "ephemeral cursor config and minimal sandbox dirs cleaned up on exit" \
+        || bad "leftover ephemeral directories: $leftover"
 else
     echo "skip live bwrap checks: bubblewrap not installed"
 fi
