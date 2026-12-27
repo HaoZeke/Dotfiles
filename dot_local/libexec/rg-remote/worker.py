@@ -88,6 +88,19 @@ def child_status(code):
 
 
 def run_application(command):
+    # The checkout may have changed while the scheduler waited. Check what
+    # the application will actually see before enabling the web connection.
+    revision = NETWORK / "revision.json"
+    if revision.is_file():
+        ref, tip = json.loads(revision.read_text())
+        for args, expected in [
+            (["symbolic-ref", "HEAD"], ref), (["rev-parse", "HEAD"], tip),
+            (["status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"], ""),
+        ]:
+            check = subprocess.run(["git", *args], stdin=subprocess.DEVNULL,
+                                   capture_output=True, timeout=60)
+            if check.returncode or check.stdout.rstrip(b"\n") != expected.encode():
+                raise RuntimeError("the mounted project differs from its checked revision")
     # This process lives inside the isolated network. Resolve names at the
     # other end of the forwarded socket. A missing socket closes the request.
     with socket.socket() as listener:

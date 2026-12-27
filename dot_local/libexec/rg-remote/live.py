@@ -21,7 +21,8 @@ import time
 
 LIB = Path(__file__).resolve().parent
 SFTP = Path("/usr/lib/ssh/sftp-server")
-APPLY_PROFILE = runpy.run_path(str(LIB / "profile.py"))["application"]
+PROFILE = runpy.run_path(str(LIB / "profile.py"))
+PROJECT = runpy.run_path(str(LIB / "project.py"))
 
 
 def project_root(cwd):
@@ -303,6 +304,7 @@ def serve(api, args, profile, workspace, job, terminal, name, prefix, record):
     use_app = saved["app"] if saved else bool(app and args.command and args.command[0] == app["alias"])
     app = app if use_app else None
     scope = ""
+    project = None
     if app:
         commands = app.get("subcommands", {})
         if not isinstance(commands, dict):
@@ -312,10 +314,15 @@ def serve(api, args, profile, workspace, job, terminal, name, prefix, record):
         elif len(args.command) > 1 and args.command[1] in commands:
             scope = args.command[1]
         if scope:
-            service = commands[scope]
+            service = dict(commands[scope])
+            project = service.pop("project", None)
             if (not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", scope)
-                    or not isinstance(service, dict) or set(service) != {"service", "hosts", "issuer"}):
+                    or set(service) != {"service", "hosts", "issuer"}):
                 raise ValueError("invalid subcommand service")
+            required = ("revision" in saved["identity"] if saved else
+                        PROJECT["needs_project"](project, args.command[2:], args.check))
+            if not required:
+                project = None
             app = {**app, **service, "subcommand": scope}
             readonly = True
     host = workspace.get("hostname")
@@ -327,6 +334,12 @@ def serve(api, args, profile, workspace, job, terminal, name, prefix, record):
                           "network": "local service" if app else "none", "terminal": name,
                           "submit": [] if attach or args.check else job}))
         return 0
+    def project_files():
+        if not project:
+            return {}
+        return PROJECT["published_project"](root, project, PROFILE["private_file"])
+
+    checked = project_files()
     sshfs = Path(workspace.get("sshfs", "/usr/bin/sshfs")).expanduser()
     if not sshfs.is_absolute() or sshfs.name != "sshfs" or not all(
             shutil.which(p) for p in ("systemd-socket-activate", "/usr/bin/bwrap", str(SFTP),
@@ -341,7 +354,10 @@ def serve(api, args, profile, workspace, job, terminal, name, prefix, record):
         if not all(shutil.which(path) for path in
                    ("node", "openssl", str(LIB.parent.parent / "bin/rg-auth-inject-proxy"))):
             raise ValueError("missing local application service or its runtime")
-        settings["application"], public, policy = APPLY_PROFILE(api, args, profile, app)
+        settings["application"], public, policy = PROFILE["application"](api, args, profile, app)
+        if checked:
+            public.update(checked)
+            settings["application"]["files"][str(root / ".git/config")] = "project.config"
         if readonly:
             settings["application"]["history"] = {}
     identity = {
@@ -352,6 +368,8 @@ def serve(api, args, profile, workspace, job, terminal, name, prefix, record):
     identity.pop("application", None)
     if scope:
         identity["subcommand"] = scope
+    if checked:
+        identity["revision"] = hashlib.sha256(checked["revision.json"] + checked["project.config"]).hexdigest()
     if saved and saved["identity"] != identity:
         raise ValueError("the session belongs to a different machine, profile or directory")
     token = saved["id"] if saved else secrets.token_hex(12)
@@ -365,8 +383,10 @@ def serve(api, args, profile, workspace, job, terminal, name, prefix, record):
     def restore():
         if runtime_checks(api, ssh, host, app)[1] != uid or not os.path.samestat(root.stat(), directory):
             raise ValueError("the account or local directory changed")
-        if app and APPLY_PROFILE(api, args, profile, app)[1:] != (public, policy):
-            raise ValueError("the application service settings changed")
+        if app:
+            _, material, rules = PROFILE["application"](api, args, profile, app)
+            if ({**material, **project_files()}, rules) != (public, policy):
+                raise ValueError("the application or project settings changed")
         existing(api, ssh, remote)
 
     if args.check:
@@ -374,6 +394,8 @@ def serve(api, args, profile, workspace, job, terminal, name, prefix, record):
         print("network via local services" if app else "network off")
         if app:
             print("local account entry present for " + (scope or "default") + " (offline check)")
+        if checked:
+            print("trusted clean project matches its published branch")
         return 0
     if attach and not alive():
         cleanup(api, ssh, remote)

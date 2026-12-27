@@ -1171,9 +1171,12 @@ def cmd_run(args: argparse.Namespace) -> int:
         raise BridgeError("--read-only requires --here")
     if args.here and (admin or args.bridge or args.ssh or args.require_head or args.cwd is not None):
         raise BridgeError("--here uses its own directory, services and transport; resume by name alone")
+    service = commands.get(args.command[1]) if scoped else {}
+    if not isinstance(service, dict) or not isinstance(service.get("project", {}), dict):
+        raise BridgeError("invalid service configuration")
     check_app = args.here and args.check and selected and (
-        len(args.command) == 1 or
-        (len(args.command) == 2 and scoped)
+        len(args.command) == 1 or (len(args.command) == 2 and scoped)
+        or (len(args.command) == 3 and scoped and args.command[2] == service.get("project", {}).get("action"))
     )
     if (admin or args.check) and ((args.command and not check_app) or args.name is not None or args.interactive or args.ssh):
         raise BridgeError("listing, resuming and checking do not take launch options or a command")
