@@ -41,11 +41,17 @@ def needs_project(policy, argv, checking):
 def published_project(root, policy, private_file):
     trust = private_file(policy["trust_file"], "project trust file")
     decision = tomllib.loads(trust.read_text()).get("folders", {}).get(str(root), {})
-    if decision.get("trusted") is not True:
+    if decision.get("trusted") is not True or type(decision.get("decided_at")) is not int:
         raise ValueError("no existing trust decision for this checkout")
+    # Only the existing decision for this exact path crosses the mount.
+    # The original file and all other folder decisions stay on the laptop.
+    folder = (f'[folders.{json.dumps(str(root), ensure_ascii=False)}]\n'
+              f'trusted = {json.dumps(decision["trusted"])}\ndecided_at = {decision["decided_at"]}\n')
     meta = root / ".git"
     if not meta.is_dir() or not (meta / "config").is_file() or (meta / "config").is_symlink():
         raise ValueError("the project service requires a standalone checkout")
+    if any((meta / name).is_symlink() for name in ("refs", "objects", "index", "HEAD", "packed-refs", "shallow")):
+        raise ValueError("the project metadata must stay in the checkout")
     if any((meta / op).exists() for op in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD",
                                            "rebase-merge", "rebase-apply", "sequencer", "BISECT_START")):
         raise ValueError("finish the current Git operation before sharing a project")
@@ -83,4 +89,5 @@ def published_project(root, policy, private_file):
     # Never forward credential helpers, headers, include paths or push URLs.
     config = (f'[remote "origin"]\n\turl = {url}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n'
               f'[branch "{branch}"]\n\tremote = origin\n\tmerge = {ref}\n')
-    return {"project.config": config.encode(), "revision.json": json.dumps([ref, tip]).encode()}
+    return {"project.config": config.encode(), "folder.toml": folder.encode(),
+            "revision.json": json.dumps([ref, tip]).encode()}

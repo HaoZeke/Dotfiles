@@ -357,7 +357,9 @@ def serve(api, args, profile, workspace, job, terminal, name, prefix, record):
         settings["application"], public, policy = PROFILE["application"](api, args, profile, app)
         if checked:
             public.update(checked)
+            settings["cwd"] = str(root)
             settings["application"]["files"][str(root / ".git/config")] = "project.config"
+            settings["application"]["files"][project["trust_target"]] = "folder.toml"
         if readonly:
             settings["application"]["history"] = {}
     identity = {
@@ -369,7 +371,7 @@ def serve(api, args, profile, workspace, job, terminal, name, prefix, record):
     if scope:
         identity["subcommand"] = scope
     if checked:
-        identity["revision"] = hashlib.sha256(checked["revision.json"] + checked["project.config"]).hexdigest()
+        identity["revision"] = hashlib.sha256(b"\0".join(checked.values())).hexdigest()
     if saved and saved["identity"] != identity:
         raise ValueError("the session belongs to a different machine, profile or directory")
     token = saved["id"] if saved else secrets.token_hex(12)

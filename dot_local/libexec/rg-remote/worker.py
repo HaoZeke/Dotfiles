@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import select
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -93,6 +94,17 @@ def run_application(command):
     revision = NETWORK / "revision.json"
     if revision.is_file():
         ref, tip = json.loads(revision.read_text())
+        # The working directory is the verified root. New objects and
+        # FETCH_HEAD live only in the private metadata mount.
+        info = Path(".git/objects/info")
+        info.mkdir(parents=True)
+        (info / "alternates").write_text("/run/rg-objects\n")
+        # Some clients restore the index timestamp after checking for
+        # changes. Preserve the staged state without allowing a write back.
+        index = Path("/run/rg-index")
+        if index.is_file():
+            shutil.copyfile(index, ".git/index")
+        os.environ["GIT_TERMINAL_PROMPT"] = "0"
         for args, expected in [
             (["symbolic-ref", "HEAD"], ref), (["rev-parse", "HEAD"], tip),
             (["status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"], ""),
@@ -208,6 +220,18 @@ def sandbox(settings, mount, command):
             args += ["--bind", str(mount / ("history-" + name)), expand(path)]
         args += ["--ro-bind", str(BASE / "net"), str(NETWORK),
                  "--ro-bind", str(BASE / "worker.py"), "/run/worker.py"]
+        if (BASE / "net/revision.json").is_file():
+            if not settings["readonly"] or root != cwd:
+                raise RuntimeError("a published project needs a read-only root")
+            # A fetch needs scratch space even when the tip is up to date.
+            # Attach only the source objects and immutable reference files.
+            git = mount / "work/.git"
+            args += ["--tmpfs", str(root / ".git"),
+                     "--ro-bind", str(git / "objects"), "/run/rg-objects",
+                     "--ro-bind-try", str(git / "index"), "/run/rg-index"]
+            for item in ("HEAD", "refs", "packed-refs", "shallow"):
+                flag = "--ro-bind" if item in ("HEAD", "refs") else "--ro-bind-try"
+                args += [flag, str(git / item), str(root / ".git" / item)]
         for path, name in app["files"].items():
             args += ["--ro-bind", str(BASE / "net" / name), expand(path)]
         env.update({k: expand(v) if v.startswith("~/") else v for k, v in app["env"].items()})
