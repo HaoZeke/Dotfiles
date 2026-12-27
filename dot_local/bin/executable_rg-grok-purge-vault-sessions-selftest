@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Managed by chezmoi (dot_local/bin/executable_rg-grok-purge-vault-sessions-selftest).
 #
-# Behaviour checks for rg-grok-purge-vault-sessions in a throwaway home: which
-# session directories it matches, what it keeps when a remote delete fails,
-# and its exit status. rg-grok is a stand-in; nothing leaves the machine.
+# Behaviour checks for rg-grok-purge-vault-sessions in a throwaway home: CLI
+# options (--help, -h, --dry-run, --yes, unknown arguments), interactive
+# confirmation, which session directories it matches, what it keeps when a
+# remote delete fails, and its exit status. rg-grok is a stand-in; nothing
+# leaves the machine.
 set -euo pipefail
 
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -15,24 +17,8 @@ fi
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/rg-grok-purge-selftest.XXXXXX")"
 trap 'rm -rf -- "$tmp"' EXIT
-mkdir -p "$tmp/home/.config/ttech" "$tmp/home/.grok/sessions" "$tmp/bin"
-printf '%s\n' "$tmp/repos/notes" >"$tmp/home/.config/ttech/sync-repos"
 
 enc() { python3 -I -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$1"; }
-sessions="$tmp/home/.grok/sessions"
-repo_dir="$sessions/$(enc "$tmp/repos/notes")"
-sub_dir="$sessions/$(enc "$tmp/repos/notes/sub")"
-lookalike_a="$sessions/$(enc "$tmp/repos/othernotes")"
-lookalike_b="$sessions/$(enc "$tmp/work/notes-archive")"
-mkdir -p "$repo_dir/s-ok" "$repo_dir/s-fail" "$sub_dir/s-sub" "$lookalike_a/s-a" "$lookalike_b/s-b"
-touch "$repo_dir/prompt_history.jsonl" "$sub_dir/prompt_history.jsonl"
-
-cat >"$tmp/bin/rg-grok" <<'SH'
-#!/bin/sh
-[ "$3" = s-fail ] && { echo "remote refused"; exit 1; }
-echo "deleted $3"
-SH
-chmod 755 "$tmp/bin/rg-grok"
 
 fail=0
 check() {
@@ -41,11 +27,242 @@ check() {
     if "$@"; then printf 'ok   %s\n' "$label"; else printf 'FAIL %s\n' "$label" >&2; fail=1; fi
 }
 
+# Sets up a fresh throwaway fixture under $tmp/$name and exports paths:
+#   case_home, case_bin, calls_log, repo_dir, sub_dir, lookalike_a, lookalike_b
+setup_case() {
+    local name=$1
+    local mode=${2:-with-fail}
+    local root="$tmp/$name"
+    case_home="$root/home"
+    case_bin="$root/bin"
+    calls_log="$root/calls.log"
+    mkdir -p "$case_home/.config/ttech" "$case_home/.grok/sessions" "$case_bin"
+    : >"$calls_log"
+    printf '%s\n' "$root/repos/notes" >"$case_home/.config/ttech/sync-repos"
+
+    local sessions="$case_home/.grok/sessions"
+    repo_dir="$sessions/$(enc "$root/repos/notes")"
+    sub_dir="$sessions/$(enc "$root/repos/notes/sub")"
+    lookalike_a="$sessions/$(enc "$root/repos/othernotes")"
+    lookalike_b="$sessions/$(enc "$root/work/notes-archive")"
+    mkdir -p "$repo_dir/s-ok" "$sub_dir/s-sub" "$lookalike_a/s-a" "$lookalike_b/s-b"
+    if [ "$mode" = with-fail ]; then
+        mkdir -p "$repo_dir/s-fail"
+    fi
+    touch "$repo_dir/prompt_history.jsonl" "$sub_dir/prompt_history.jsonl"
+
+    cat >"$case_bin/rg-grok" <<SH
+#!/bin/sh
+printf '%s\n' "\$*" >>"$calls_log"
+[ "\$3" = s-fail ] && { echo "remote refused"; exit 1; }
+echo "deleted \$3"
+SH
+    chmod 755 "$case_bin/rg-grok"
+}
+
+check_untouched() {
+    local prefix=$1
+    check "$prefix: rg-grok was not called" test ! -s "$calls_log"
+    check "$prefix: s-ok kept" test -d "$repo_dir/s-ok"
+    check "$prefix: s-fail kept" test -d "$repo_dir/s-fail"
+    check "$prefix: sub_dir kept" test -d "$sub_dir/s-sub"
+    check "$prefix: prompt_history kept" test -e "$repo_dir/prompt_history.jsonl"
+    check "$prefix: lookalike_a kept" test -d "$lookalike_a/s-a"
+    check "$prefix: lookalike_b kept" test -d "$lookalike_b/s-b"
+}
+
+run_pty() {
+    local home_dir=$1 bin_dir=$2 answer=$3 out_file=$4
+    shift 4
+    python3 -I - "$home_dir" "$bin_dir" "$answer" "$out_file" "$@" <<'PY'
+import os
+import pty
+import select
+import subprocess
+import sys
+import time
+
+home_dir, bin_dir, answer, out_file = sys.argv[1:5]
+cmd = sys.argv[5:]
+env = os.environ.copy()
+env["HOME"] = home_dir
+env["PATH"] = f"{bin_dir}:/usr/bin:/bin"
+
+master, slave = pty.openpty()
+proc = subprocess.Popen(
+    cmd,
+    stdin=slave,
+    stdout=slave,
+    stderr=slave,
+    env=env,
+    close_fds=True,
+)
+os.close(slave)
+
+chunks = []
+sent = False
+deadline = time.monotonic() + 15.0
+while time.monotonic() < deadline:
+    r, _, _ = select.select([master], [], [], 0.2)
+    if r:
+        try:
+            data = os.read(master, 4096)
+        except OSError:
+            break
+        if not data:
+            break
+        chunks.append(data)
+        text = b"".join(chunks).decode("utf-8", "replace")
+        if not sent and "[y/N]" in text:
+            os.write(master, answer.encode("utf-8"))
+            sent = True
+    elif proc.poll() is not None:
+        break
+
+while True:
+    r, _, _ = select.select([master], [], [], 0.1)
+    if not r:
+        break
+    try:
+        data = os.read(master, 4096)
+    except OSError:
+        break
+    if not data:
+        break
+    chunks.append(data)
+
+os.close(master)
+rc = proc.wait(timeout=5)
+with open(out_file, "wb") as f:
+    f.write(b"".join(chunks))
+sys.exit(rc)
+PY
+}
+
+# 1. --help
+setup_case help-long
 set +e
-out="$(HOME="$tmp/home" PATH="$tmp/bin:/usr/bin:/bin" bash "$script" 2>&1)"
+out="$(HOME="$case_home" PATH="$case_bin:/usr/bin:/bin" bash "$script" --help </dev/null 2>&1)"
 code=$?
 set -e
+check "--help exits 0" test "$code" -eq 0
+check "--help prints usage and flags" grep -q -- '--dry-run' <<<"$out"
+check "--help mentions --yes" grep -q -- '--yes' <<<"$out"
+check_untouched "--help"
 
+# 2. -h
+setup_case help-short
+set +e
+out="$(HOME="$case_home" PATH="$case_bin:/usr/bin:/bin" bash "$script" -h </dev/null 2>&1)"
+code=$?
+set -e
+check "-h exits 0" test "$code" -eq 0
+check "-h prints usage and flags" grep -q -- '--dry-run' <<<"$out"
+check_untouched "-h"
+
+# 3. Unknown arguments (option, positional, mixed with --help)
+setup_case unknown-opt
+set +e
+out="$(HOME="$case_home" PATH="$case_bin:/usr/bin:/bin" bash "$script" --bogus </dev/null 2>&1)"
+code=$?
+set -e
+check "unknown option exits non-zero" test "$code" -ne 0
+check "unknown option names the argument" grep -q -- '--bogus' <<<"$out"
+check_untouched "unknown option"
+
+setup_case unknown-pos
+set +e
+out="$(HOME="$case_home" PATH="$case_bin:/usr/bin:/bin" bash "$script" extra-arg </dev/null 2>&1)"
+code=$?
+set -e
+check "unknown positional exits non-zero" test "$code" -ne 0
+check "unknown positional names the argument" grep -q -- 'extra-arg' <<<"$out"
+check_untouched "unknown positional"
+
+setup_case unknown-with-help
+set +e
+out="$(HOME="$case_home" PATH="$case_bin:/usr/bin:/bin" bash "$script" --help --bogus </dev/null 2>&1)"
+code=$?
+set -e
+check "--help with unknown option exits non-zero" test "$code" -ne 0
+check_untouched "--help with unknown option"
+
+# 4. --dry-run
+setup_case dry-run
+set +e
+out="$(HOME="$case_home" PATH="$case_bin:/usr/bin:/bin" bash "$script" --dry-run </dev/null 2>&1)"
+code=$?
+set -e
+check "--dry-run exits 0" test "$code" -eq 0
+check "--dry-run lists s-ok" grep -q 's-ok' <<<"$out"
+check "--dry-run lists s-fail" grep -q 's-fail' <<<"$out"
+check "--dry-run lists s-sub" grep -q 's-sub' <<<"$out"
+check "--dry-run lists prompt_history.jsonl" grep -q 'prompt_history\.jsonl' <<<"$out"
+check "--dry-run omits lookalike s-a" test "$(grep -c 's-a' <<<"$out")" -eq 0
+check "--dry-run omits lookalike s-b" test "$(grep -c 's-b' <<<"$out")" -eq 0
+check_untouched "--dry-run"
+
+# 4b. --dry-run with --yes still never deletes
+setup_case dry-run-yes
+set +e
+out="$(HOME="$case_home" PATH="$case_bin:/usr/bin:/bin" bash "$script" --dry-run --yes </dev/null 2>&1)"
+code=$?
+set -e
+check "--dry-run --yes exits 0" test "$code" -eq 0
+check_untouched "--dry-run --yes"
+
+# 5. No arguments on non-interactive stdin refuses to delete
+setup_case no-tty
+set +e
+out="$(HOME="$case_home" PATH="$case_bin:/usr/bin:/bin" bash "$script" </dev/null 2>&1)"
+code=$?
+set -e
+check "non-interactive without --yes exits non-zero" test "$code" -ne 0
+check "non-interactive error mentions --yes" grep -q -- '--yes' <<<"$out"
+check_untouched "non-interactive"
+
+# 6. Interactive PTY decline ('n' and empty default)
+setup_case pty-no
+set +e
+run_pty "$case_home" "$case_bin" $'n\n' "$tmp/pty-no.out" bash "$script"
+code=$?
+set -e
+out="$(cat "$tmp/pty-no.out")"
+check "interactive 'n' exits non-zero" test "$code" -ne 0
+check "interactive 'n' printed confirmation prompt" grep -q '\[y/N\]' <<<"$out"
+check_untouched "interactive 'n'"
+
+setup_case pty-empty
+set +e
+run_pty "$case_home" "$case_bin" $'\n' "$tmp/pty-empty.out" bash "$script"
+code=$?
+set -e
+out="$(cat "$tmp/pty-empty.out")"
+check "interactive empty answer exits non-zero" test "$code" -ne 0
+check "interactive empty answer printed prompt" grep -q '\[y/N\]' <<<"$out"
+check_untouched "interactive empty"
+
+# 7. Interactive PTY confirm ('y')
+setup_case pty-yes
+set +e
+run_pty "$case_home" "$case_bin" $'y\n' "$tmp/pty-yes.out" bash "$script"
+code=$?
+set -e
+out="$(cat "$tmp/pty-yes.out")"
+check "interactive 'y' printed confirmation prompt" grep -q '\[y/N\]' <<<"$out"
+check "interactive 'y' exits non-zero when s-fail stays" test "$code" -ne 0
+check "interactive 'y' purged sub_dir" test ! -e "$sub_dir"
+check "interactive 'y' purged s-ok" test ! -e "$repo_dir/s-ok"
+check "interactive 'y' kept s-fail" test -d "$repo_dir/s-fail"
+check "interactive 'y' kept lookalike_a" test -d "$lookalike_a/s-a"
+check "interactive 'y' kept lookalike_b" test -d "$lookalike_b/s-b"
+
+# 8. Explicit --yes (with one remote delete failure)
+setup_case explicit-yes
+set +e
+out="$(HOME="$case_home" PATH="$case_bin:/usr/bin:/bin" bash "$script" --yes </dev/null 2>&1)"
+code=$?
+set -e
 check "exits non-zero when a remote delete failed" test "$code" -ne 0
 if [[ "$out" == *"1 session(s) could not be deleted remotely"* ]]; then
     check "names the count of kept sessions" true
@@ -58,6 +275,18 @@ check "a session inside the configured repository is purged" test ! -e "$sub_dir
 check "a session whose remote delete succeeded is removed" test ! -e "$repo_dir/s-ok"
 check "a session whose remote delete failed is kept" test -d "$repo_dir/s-fail"
 check "prompt history is kept while a session remains" test -e "$repo_dir/prompt_history.jsonl"
+
+# 9. Explicit --yes when all remote deletes succeed
+setup_case explicit-yes-clean clean
+set +e
+out="$(HOME="$case_home" PATH="$case_bin:/usr/bin:/bin" bash "$script" --yes </dev/null 2>&1)"
+code=$?
+set -e
+check "--yes clean run exits 0" test "$code" -eq 0
+check "--yes clean run removes repo_dir" test ! -e "$repo_dir"
+check "--yes clean run removes sub_dir" test ! -e "$sub_dir"
+check "--yes clean run keeps lookalike_a" test -d "$lookalike_a/s-a"
+check "--yes clean run keeps lookalike_b" test -d "$lookalike_b/s-b"
 
 [ "$fail" -eq 0 ] && echo ok
 exit "$fail"

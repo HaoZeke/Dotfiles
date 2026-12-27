@@ -10,14 +10,60 @@
 # that path is a configured repository or lies inside one, never by substring.
 # A session whose remote delete fails is kept locally, so the purge can be run
 # again, and the script exits non-zero naming how many remain.
+#
+# CLI: accepts only -h/--help, --dry-run, and --yes; unknown arguments are
+# refused. Deletion requires --yes or an affirmative answer on an interactive
+# terminal.
 set -euo pipefail
 
-python3 -I - <<'EOF'
+IFS= read -r -d '' py <<'EOF' || true
 import os
 import shutil
 import subprocess
 import sys
 import urllib.parse
+
+USAGE = """\
+Usage: rg-grok-purge-vault-sessions [OPTIONS]
+
+Purge stored sessions and prompt histories for repositories listed in
+~/.config/ttech/sync-repos.
+
+Options:
+  -h, --help     Show this help text and exit without deleting anything.
+  --dry-run      List the sessions and prompt histories that would be purged.
+  --yes          Delete without prompting for confirmation.
+
+Without --dry-run or --yes, confirmation is requested on an interactive
+terminal; non-interactive runs refuse to delete unless --yes is given.
+"""
+
+show_help = False
+dry_run = False
+assume_yes = False
+unknown = []
+
+for arg in sys.argv[1:]:
+    if arg in ("-h", "--help"):
+        show_help = True
+    elif arg == "--dry-run":
+        dry_run = True
+    elif arg == "--yes":
+        assume_yes = True
+    else:
+        unknown.append(arg)
+
+if unknown:
+    print(
+        f"rg-grok-purge-vault-sessions: unknown argument(s): {' '.join(unknown)}",
+        file=sys.stderr,
+    )
+    print("Run with --help for usage.", file=sys.stderr)
+    sys.exit(2)
+
+if show_help:
+    print(USAGE, end="")
+    sys.exit(0)
 
 base = os.path.expanduser("~/.grok/sessions")
 if not os.path.isdir(base):
@@ -43,27 +89,79 @@ def in_target(encoded):
     return any(path == t or path.startswith(t + os.sep) for t in targets)
 
 
-dirs = [
+dirs = sorted(
     d for d in os.listdir(base)
     if in_target(d) and os.path.isdir(os.path.join(base, d))
-]
+)
 
 if not dirs:
     print("No matching vault session directories found in ~/.grok/sessions/.")
     sys.exit(0)
 
-print(f"Found {len(dirs)} target vault directories in ~/.grok/sessions/.")
-failed = []
-
+plan = []
+total_sessions = 0
+total_histories = 0
 for d in dirs:
     full_path = os.path.join(base, d)
     real_cwd = urllib.parse.unquote(d)
-    effective_cwd = real_cwd if os.path.isdir(real_cwd) else os.path.expanduser("~")
-    
-    sessions = [
+    sessions = sorted(
         s for s in os.listdir(full_path)
         if os.path.isdir(os.path.join(full_path, s))
-    ]
+    )
+    has_history = os.path.exists(os.path.join(full_path, "prompt_history.jsonl"))
+    plan.append((d, full_path, real_cwd, sessions, has_history))
+    total_sessions += len(sessions)
+    total_histories += int(has_history)
+
+if dry_run:
+    print(f"Dry run: found {len(plan)} target vault directories in ~/.grok/sessions/.")
+    for d, _full_path, real_cwd, sessions, has_history in plan:
+        print(f"\n  {real_cwd} ({len(sessions)} sessions)")
+        for s in sessions:
+            print(f"    session: {s}")
+        if has_history:
+            print("    file: prompt_history.jsonl")
+    print(
+        f"\nDry run complete: would purge {total_sessions} session(s) and "
+        f"{total_histories} prompt_history.jsonl file(s) across {len(plan)} "
+        "directory(ies); nothing deleted."
+    )
+    sys.exit(0)
+
+if not assume_yes:
+    if not sys.stdin.isatty():
+        print(
+            "Refusing to purge without --yes when stdin is not a terminal. "
+            "Use --dry-run to preview or --yes to confirm.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    print(
+        f"About to purge {total_sessions} session(s) and "
+        f"{total_histories} prompt_history.jsonl file(s) across {len(plan)} "
+        "directory(ies):"
+    )
+    for _d, _full_path, real_cwd, sessions, has_history in plan:
+        extra = " + prompt_history.jsonl" if has_history else ""
+        print(f"  {real_cwd} ({len(sessions)} sessions{extra})")
+    try:
+        sys.stdout.write(
+            f"Purge {total_sessions} session(s) across {len(plan)} directory(ies)? [y/N] "
+        )
+        sys.stdout.flush()
+        answer = sys.stdin.readline()
+    except (EOFError, KeyboardInterrupt):
+        print("\nAborted. Nothing deleted.")
+        sys.exit(1)
+    if answer.strip().lower() not in ("y", "yes"):
+        print("Aborted. Nothing deleted.")
+        sys.exit(1)
+
+print(f"Found {len(plan)} target vault directories in ~/.grok/sessions/.")
+failed = []
+
+for d, full_path, real_cwd, sessions, _has_history in plan:
+    effective_cwd = real_cwd if os.path.isdir(real_cwd) else os.path.expanduser("~")
     print(f"\nProcessing {d} ({len(sessions)} sessions)...")
 
     for s in sessions:
@@ -74,7 +172,7 @@ for d in dirs:
                 cwd=effective_cwd,
                 capture_output=True,
                 text=True,
-                timeout=12
+                timeout=12,
             )
             out = (res.stdout + res.stderr).strip()
             deleted = res.returncode == 0
@@ -106,7 +204,11 @@ for d in dirs:
         print(f"  Remaining in {d}: {remaining}")
 
 if failed:
-    print(f"\n{len(failed)} session(s) could not be deleted remotely and were kept: {' '.join(failed)}")
+    print(
+        f"\n{len(failed)} session(s) could not be deleted remotely and were kept: "
+        f"{' '.join(failed)}"
+    )
     sys.exit(1)
 print("\nVault session purge completed.")
 EOF
+exec python3 -I -c "$py" "$@"
