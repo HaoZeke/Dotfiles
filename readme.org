@@ -51,16 +51,36 @@ host; shared role capabilities list every host in that role.
 * Scheduled workspaces
 
 The standalone =rg-remote= repository supplies the launcher and the job
-worker. From that checkout install a tagged release into =~/.local=.
+worker. Install both from the same revision. Version 0.2.0 supports the
+single upstream and read-only mounts in the application profiles.
+Run the installation from that repository.
 
-#+begin_src sh
-git archive v0.1.0 bin/rg-remote bin/rg-remote-session libexec | tar -x -C "$HOME/.local"
-rg-remote --version
+#+begin_src bash
+(
+    set -euo pipefail
+    revision=$(git rev-parse --verify 'v0.2.0^{commit}')
+    test "$revision" = 2894b9ab6e37164dfb194ef9a3781d8b9009b680
+    mkdir -p "$HOME/.local"
+    git archive "$revision" bin/rg-remote bin/rg-remote-session libexec |
+        tar -x -C "$HOME/.local"
+    "$HOME/.local/bin/rg-remote" --version
+)
 #+end_src
 
 Machine settings stay in =~/.config/rg-remote-session/workspaces.toml=.
 The sandbox calls =~/.local/bin/rg-remote --service= for a configured
 subcommand. The local proxy keeps the account on this machine.
+
+From a project with a matching remote checkout, open a named terminal.
+The worker checks the commit again when the allocation starts.
+Uncommitted changes stay in their respective checkouts.
+
+#+begin_src sh
+rg-remote --require-head -n project -J project-shell -c 1 --mem=2G -t 120
+#+end_src
+
+After a disconnect, use =rg-remote --resume project= while the allocation
+is active. A reconnect keeps the running program and its original time limit.
 
 Use =rg-remote --check= for the remote checkout, =rg-remote --here --check=
 for live edits or =rg-remote --stage --check= for a snapshot. The standalone
