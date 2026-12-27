@@ -1,0 +1,238 @@
+#!/usr/bin/env bash
+# Managed by dotfiles (dot_local/bin/executable_rg-session-pack).
+# Stores closed chats packed and brings them back.
+#
+#   rg-session-pack list [DAYS [RUN_DAYS]]   what can be packed: closed, not used for DAYS days (3)
+#   rg-session-pack pack [DAYS [RUN_DAYS]]   pack these, the largest first
+#   rg-session-pack packed                   what is packed; chats with a title come last
+#   rg-session-pack unpack ID...             bring chats back; the first letters of an id are enough
+#   rg-session-pack unpack all               bring every one back
+#   rg-session-pack -h | --help              show this help text and exit
+#
+# RUN_DAYS holds for runs, the chats without a title that another chat has started.
+# They end with their task, so a shorter time is enough. Without RUN_DAYS, DAYS holds
+# for them as well.
+#
+# Every step of a chat stores the list of all its messages again. File system
+# compression looks at 128 KiB at a time and cannot see that; zstd with a long
+# window can, and makes a chat about ten to forty times smaller.
+#
+# pack writes session.sqlite.zst next to session.sqlite, unpacks it once to compare
+# it with the original, and removes the original only if both are equal. The program
+# refuses to open a chat without its store and leaves it out of its list; after
+# unpack the chat is there again as before.
+#
+# A chat whose process ended without closing it has its last changes in a write-ahead
+# log. SQLite puts them into the store first, as it does when the program opens the chat.
+#
+# Left alone: a chat that a process has open or locked, and one that was used within
+# its days.
+#
+# A snapshot keeps the original until it expires, so the space comes back then.
+set -u
+export LC_ALL=C
+
+case "${1:-}" in
+  -h | --help)
+    sed -n '3,10s/^# \{0,1\}//p' "$0"
+    exit 0 ;;
+esac
+
+DIR=${DIR:-$HOME/.grok/agent-host/sessions}
+PROC=${PROC:-/proc}
+KEEP_FREE_MIB=${KEEP_FREE_MIB:-15360}
+STORE=session.sqlite
+
+say() { printf '%s\n' "$*"; }
+stop() { printf 'stopped: %s\n' "$*" >&2; exit 1; }
+free_mib() { df -B1M --output=avail -- "$DIR" | tail -n 1 | tr -d ' '; }
+mib() { awk -v b="$1" 'BEGIN { printf "%.1f", b / 1048576 }'; }
+
+# The files of this folder that some process has open, one name per line.
+open_files() {
+  find "$PROC"/[0-9]*/fd -maxdepth 1 -lname "$DIR/*" -printf '%l\n' 2>/dev/null | sort -u
+}
+
+# Whether some process has locked one of these files. That also shows a process whose
+# list of open files cannot be read.
+locked() {
+  local inodes
+  inodes=$(stat -c %i -- "$@" 2>/dev/null | paste -sd '|')
+  [ -n "$inodes" ] && grep -qE " [0-9a-f]+:[0-9a-f]+:($inodes) " "$PROC/locks"
+}
+
+# Whether another chat has started this one: it has no title. A folder whose
+# description is missing or cannot be read counts as a chat of its own.
+is_run() { jq -e '(.title // "") == ""' "$1/meta.json" > /dev/null 2>&1; }
+
+# SIZE FOLDER of every chat that can be packed, the largest first.
+candidates() {
+  local days=$1 run_days=$2 least now busy size used late dir need
+  least=$((days < run_days ? days : run_days))
+  now=$(date +%s)
+  busy=$(open_files | sed -E 's|/[^/]*$||' | sort -u)
+  find "$DIR" -mindepth 2 -maxdepth 2 -name "$STORE" -type f -mmin +"$((least * 1440))" -printf '%s %Ts %h\n' |
+    sort -rn |
+    while read -r size used dir; do
+      grep -qxF -- "$dir" <<< "$busy" && continue
+      if [ -s "$dir/$STORE-wal" ]; then
+        late=$(stat -c %Y -- "$dir/$STORE-wal") || continue
+        [ "$late" -le "$used" ] || used=$late
+      fi
+      need=$days
+      [ "$days" = "$run_days" ] || ! is_run "$dir" || need=$run_days
+      [ $((now - used)) -gt $((need * 86400)) ] || continue
+      locked "$dir/$STORE" "$dir/$STORE-wal" "$dir/$STORE-shm" && continue
+      printf '%s %s\n' "$size" "$dir" 2> /dev/null || break  # nobody reads on
+    done
+}
+
+# One run at a time. What a run that was cut off has left is put right: the
+# original goes back to its place, half-written files go.
+begin() {
+  local held new
+  exec 9< "$DIR"
+  flock -n 9 || stop "another run is at work"
+  for held in "$DIR"/*/"$STORE.packing"; do
+    [ -f "$held" ] && [ ! -e "${held%.packing}" ] || continue
+    mv -n -- "$held" "${held%.packing}" && rm -f -- "${held%.packing}.zst"
+  done
+  for new in "$DIR"/*/"$STORE.zst.new" "$DIR"/*/"$STORE.new"; do
+    [ ! -f "$new" ] || rm -f -- "$new"
+  done
+}
+
+# Removes a file for good, by way of the trash.
+drop() { rtrash -- "$1" > /dev/null 2>&1 && rtrash rm --home-only "$1" > /dev/null 2>&1; }
+
+# Puts the changes of a write-ahead log that is left into the store. The time of the
+# last use stays.
+settle() {
+  local store=$1 used out
+  [ -s "$store-wal" ] || return 0
+  used=$(stat -c %Y -- "$store" "$store-wal" | sort -n | tail -n 1)
+  out=$(sqlite3 -batch -init /dev/null "$store" 'pragma wal_checkpoint(truncate);' 2>/dev/null) || return 1
+  [[ $out == '0|'* ]] && [ ! -s "$store-wal" ] || return 1
+  touch -d "@$used" -- "$store"
+}
+
+# 0: packed. 1: failed, the chat is as before. 2: somebody opened it, as before.
+pack_one() {
+  local dir=$1 store=$1/$STORE held=$1/$STORE.packing before
+  settle "$store" || return 1
+  before=$(stat -c '%s %Y %i' -- "$store") || return 1
+  zstd -q -f -3 --long=27 -T4 -o "$store.zst.new" -- "$store" || { rm -f -- "$store.zst.new"; return 1; }
+  if ! zstd -q -d -c --long=27 -- "$store.zst.new" | cmp -s - "$store"; then
+    rm -f -- "$store.zst.new"
+    return 1
+  fi
+  # From the rename on nobody can open the chat, and who had opened it before shows up
+  # in the second look.
+  mv -n -- "$store" "$held"
+  if [ -e "$store" ] || [ -s "$store-wal" ] || [ "$(stat -c '%s %Y %i' -- "$held")" != "$before" ] ||
+     grep -qF -- "$dir/$STORE" <<< "$(open_files)" || locked "$held" "$store-shm"; then
+    [ -e "$store" ] || mv -n -- "$held" "$store"
+    rm -f -- "$store.zst.new"
+    return 2
+  fi
+  touch -r "$held" -- "$store.zst.new"
+  chmod --reference="$held" -- "$store.zst.new"
+  mv -- "$store.zst.new" "$store.zst"
+  sync -f "$store.zst"
+  drop "$held" && return 0
+  [ -e "$held" ] || { say "  ${dir##*/}: packed, but the original is still in the trash"; return 0; }
+  mv -n -- "$held" "$store" && rm -f -- "$store.zst"
+  return 1
+}
+
+pack() {
+  local size dir n=0 from=0 to=0 skipped=0 now rc
+  begin
+  while read -r size dir; do
+    if [ "$(free_mib)" -lt $((KEEP_FREE_MIB + size / 1048576 / 2)) ]; then say "stopped: less than $((KEEP_FREE_MIB / 1024)) GiB free"; break; fi
+    pack_one "$dir"; rc=$?
+    if [ "$rc" = 0 ]; then
+      now=$(stat -c %s -- "$dir/$STORE.zst")
+      n=$((n + 1)); from=$((from + size)); to=$((to + now))
+      [ $((n % 50)) != 0 ] || say "  $n chats, $(mib "$from") to $(mib "$to") MiB"
+    else
+      skipped=$((skipped + 1))
+      [ "$rc" = 2 ] && say "  opened meanwhile, left alone: ${dir##*/}" || say "  failed, left alone: ${dir##*/}"
+    fi
+  done < <(candidates "$@")
+  say "packed $n chats, $(mib "$from") to $(mib "$to") MiB, $skipped left alone"
+}
+
+unpack_one() {
+  local dir=$1 store=$1/$STORE need
+  [ ! -e "$store" ] || { say "  ${dir##*/}: has a store already, nothing done"; return 1; }
+  need=$(zstd -l -v -- "$store.zst" 2>/dev/null | sed -nE 's/^Decompressed Size:.*\(([0-9]+) B\).*/\1/p')
+  if [ "$(free_mib)" -lt $((${need:-0} / 1048576 + 2048)) ]; then say "  ${dir##*/}: not enough room"; return 1; fi
+  if ! zstd -q -d -f --long=27 -o "$store.new" -- "$store.zst" 2> /dev/null; then
+    rm -f -- "$store.new"
+    say "  ${dir##*/}: the packed file is damaged, nothing done"
+    return 1
+  fi
+  touch -r "$store.zst" -- "$store.new"
+  chmod --reference="$store.zst" -- "$store.new"
+  mv -n -- "$store.new" "$store"
+  [ ! -e "$store.new" ] || { rm -f -- "$store.new"; say "  ${dir##*/}: has a store already, nothing done"; return 1; }
+  sync -f "$store"
+  drop "$store.zst"
+  say "  ${dir##*/}: back, $(mib "$(stat -c %s -- "$store")") MiB"
+}
+
+unpack() {
+  local id found f failed=0
+  for id in "$@"; do
+    case $id in all) ;; '' | *[!0-9a-f-]*) stop "$id is not the id of a chat" ;; esac
+  done
+  begin
+  for id in "$@"; do
+    [ "$id" = all ] && id=
+    found=0
+    for f in "$DIR/$id"*/"$STORE.zst"; do
+      [ -f "$f" ] || continue
+      found=1
+      unpack_one "${f%/*}" || failed=1
+    done
+    [ "$found" = 1 ] || { say "  ${id:-all}: nothing packed under this id"; failed=1; }
+  done
+  return "$failed"
+}
+
+# ID, day of the last use, packed size, folder and title. Runs without a title are
+# those that another chat has started.
+packed() {
+  local size day dir folder title mark tenth n=0 sum=0 home='~' rows=()
+  while read -r size day dir; do
+    [ ! -e "$dir/$STORE" ] || continue
+    IFS=$'\x1f' read -r folder title < <(jq -r '[.workspacePaths[0] // "?", (.title // "" | gsub("[[:cntrl:]]"; " "))] | join("\u001f")' "$dir/meta.json" 2>/dev/null)
+    mark=0; [ -z "$title" ] || { mark=1; title="\"$title\""; }
+    dir=${dir##*/}; tenth=$((size * 10 / 1048576))
+    rows+=("$(printf '%s\t%s  %s  %5d.%d MiB  %s  %s' "$mark" "${dir:0:8}" "$day" $((tenth / 10)) $((tenth % 10)) "${folder/#"$HOME"/$home}" "$title")")
+    n=$((n + 1)); sum=$((sum + size))
+  done < <(find "$DIR" -mindepth 2 -maxdepth 2 -name "$STORE.zst" -type f -printf '%s %TY-%Tm-%Td %h\n' | sort -k2,3)
+  [ "$n" = 0 ] || printf '%s\n' "${rows[@]}" | sort -s -t $'\t' -k1,1 | cut -f2-
+  say "$n packed chats, $(mib "$sum") MiB"
+}
+
+list() {
+  candidates "$@" | awk '{ n++; s += $1; if ($1 > 104857600) { b++; t += $1 } }
+    END { printf "%d chats can be packed, %.1f GiB; %d of them are larger than 100 MiB, %.1f GiB\n", n, s / 2^30, b, t / 2^30 }'
+}
+
+[ -d "$DIR" ] || stop "$DIR does not exist"
+DIR=$(readlink -f -- "$DIR")
+what=${1:-list}
+[ $# = 0 ] || shift
+case $what in
+  list | pack)
+    days=${1:-3}
+    run_days=${2:-$days}
+    [[ $days$run_days =~ ^[0-9]+$ ]] || stop "DAYS and RUN_DAYS are numbers"
+    "$what" $((10#$days)) $((10#$run_days)) ;;
+  packed) packed ;;
+  unpack) [ $# -gt 0 ] || stop "which chats? give ids, or all"; unpack "$@" ;;
+  *) stop "unknown word $what; use list, pack, packed or unpack" ;;
+esac

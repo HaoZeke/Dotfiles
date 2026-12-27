@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+{{- if and (eq .chezmoi.os "linux") (has .chezmoi.hostname (list "rgx1gen11" "rglat5340")) }}
+# Arm the nightly timer that packs closed chats when its script or units change.
+# script: {{ include "dot_local/bin/executable_rg-session-pack" | sha256sum }}
+# service: {{ include "dot_config/systemd/user/rg-session-pack.service" | sha256sum }}
+# timer: {{ include "dot_config/systemd/user/rg-session-pack.timer" | sha256sum }}
+
+set -euo pipefail
+
+if ! command -v systemctl >/dev/null 2>&1; then
+    exit 0
+fi
+
+if ! systemctl --user show-environment >/dev/null 2>&1; then
+    echo "dotfiles: no user systemd manager; skipping rg-session-pack.timer." >&2
+    exit 0
+fi
+
+systemctl --user daemon-reload
+for tool in zstd sqlite3 jq rtrash; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "dotfiles: $tool is missing; rg-session-pack.timer not armed." >&2
+        exit 0
+    fi
+done
+if [ ! -x "$HOME/.local/bin/rg-session-pack" ]; then
+    echo "dotfiles: rg-session-pack is missing; timer not armed." >&2
+    exit 0
+fi
+systemctl --user enable --now rg-session-pack.timer
+{{- end }}

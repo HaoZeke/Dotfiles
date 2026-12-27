@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+# Managed by dotfiles (dot_local/bin/executable_rg-session-pack-selftest).
+# Tries rg-session-pack on made-up chats in a folder of its own.
+# shellcheck disable=SC2034  # helper ok() evaluates assertions referencing local vars
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+REPO=""
+if [ $# -gt 1 ]; then
+  printf 'usage: rg-session-pack-selftest [source-dir]\n' >&2
+  exit 2
+fi
+if [ $# -eq 1 ]; then
+  REPO="$1"
+  tool="$REPO/dot_local/bin/executable_rg-session-pack"
+else
+  tool=$here/executable_rg-session-pack
+  [ -f "$tool" ] || tool=$here/rg-session-pack
+  if [ -r "$here/../../.chezmoiignore" ]; then
+    REPO=$(cd "$here/../.." && pwd)
+  fi
+fi
+[ -f "$tool" ] || { echo "FAIL: missing rg-session-pack" >&2; exit 1; }
+mkdir -p "${XDG_CACHE_HOME:-$HOME/.cache}"
+T=$(mktemp -d "${XDG_CACHE_HOME:-$HOME/.cache}/rg-session-pack-selftest.XXXXXX")
+cleanup() {
+  local pids
+  pids=$(jobs -p)
+  if [ -n "$pids" ]; then
+    # shellcheck disable=SC2086
+    kill $pids 2>/dev/null || true
+  fi
+  rtrash -r -- "$T" >/dev/null 2>&1 && rtrash rm --home-only "$T" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+export DIR=$T/sessions
+fails=0
+ok() { if eval "$2"; then echo "ok    $1"; else echo "FAIL  $1"; fails=$((fails + 1)); fi; }
+# A chat whose every step stores the list of all messages so far.
+chat() {
+  local d=$DIR/$1 steps=$2
+  mkdir -p "$d"
+  sqlite3 "$d/session.sqlite" "create table kv(k text primary key, v blob);
+    with recursive n(i) as (select 1 union all select i+1 from n where i < $steps)
+    insert into kv select 'list' || i, zeroblob(1) from n;" >/dev/null
+  perl -e 'srand(7); my $l=""; for my $i (1..$ARGV[0]) { $l .= pack("N8", map { int rand 4294967296 } 1..8); print "update kv set v=x\x27", unpack("H*", $l), "\x27 where k=\x27list$i\x27;\n" }' "$steps" |
+    sqlite3 "$d/session.sqlite" >/dev/null
+  jq -cn --arg f "$HOME/work/one" --arg t "${3:-}" '{workspacePaths: [$f]} + (if $t == "" then {} else {title: $t} end)' > "$d/meta.json"
+  touch -d '5 days ago' "$d/session.sqlite" "$d/meta.json"
+}
+C="bash $tool"
+
+# --help / -h must print usage and exit 0 even when DIR does not exist.
+rc=0; out=$(DIR="$T/missing-sessions" $C --help 2>&1) || rc=$?
+ok "--help exits 0 without touching DIR" '[ "$rc" = 0 ] && [[ $out == *"rg-session-pack list"* && $out == *"rg-session-pack unpack"* ]] && [ ! -e "$T/missing-sessions" ]'
+rc=0; out=$(DIR="$T/missing-sessions" $C -h 2>&1) || rc=$?
+ok "-h exits 0 without touching DIR" '[ "$rc" = 0 ] && [[ $out == *"rg-session-pack pack"* ]]'
+
+A=11111111-1111-4111-8111-111111111111; B=22222222-2222-4222-8222-222222222222
+N=33333333-3333-4333-8333-333333333333; W=44444444-4444-4444-8444-444444444444
+R=55555555-5555-4555-8555-555555555555; Q=66666666-6666-4666-8666-666666666666
+L=77777777-7777-4777-8777-777777777777
+chat $A 900 'the first "chat"'; chat $B 700; chat $N 300; chat $W 300; chat $Q 300
+touch -d '2 days ago' "$DIR/$N/session.sqlite"
+echo x > "$DIR/$W/session.sqlite-wal"
+sleep 600 9< "$DIR/$B/session.sqlite" &
+sumA=$(sha256sum < "$DIR/$A/session.sqlite"); timeA=$(stat -c %Y "$DIR/$A/session.sqlite"); modeA=$(stat -c %a "$DIR/$A/session.sqlite"); sizeA=$(stat -c %s "$DIR/$A/session.sqlite")
+
+out=$($C list); echo "      $out"
+ok "list counts the two closed old chats" '[[ $out == "2 chats can be packed"* ]]'
+ok "list changes nothing" '[ "$(find "$DIR" -name "*.zst*" | wc -l)" = 0 ]'
+out=$($C pack); echo "      $out"
+ok "packs these two" '[[ $out == *"packed 2 chats"* ]] && [ -f "$DIR/$A/session.sqlite.zst" ] && [ -f "$DIR/$Q/session.sqlite.zst" ]'
+ok "the originals are gone" '[ ! -e "$DIR/$A/session.sqlite" ] && [ ! -e "$DIR/$A/session.sqlite.packing" ]'
+ok "not in the trash either" '! rtrash list --home-only 2>/dev/null | grep -qF "$DIR/$A"'
+ok "at least five times smaller" '[ $(( $(stat -c %s "$DIR/$A/session.sqlite.zst") * 5 )) -lt $sizeA ]'
+ok "the open chat stays" '[ -f "$DIR/$B/session.sqlite" ] && [ ! -e "$DIR/$B/session.sqlite.zst" ]'
+ok "the chat used two days ago stays" '[ -f "$DIR/$N/session.sqlite" ] && [ ! -e "$DIR/$N/session.sqlite.zst" ]'
+ok "the chat with a log of today stays" '[ -f "$DIR/$W/session.sqlite" ] && [ ! -e "$DIR/$W/session.sqlite.zst" ]'
+$C packed > "$T/out"
+ok "packed counts them" '[[ $(tail -n 1 "$T/out") == "2 packed chats"* ]]'
+ok "and shows the title last, with the folder" '[[ $(tail -n 2 "$T/out" | head -n 1) == 11111111*"~/work/one"*"the first \"chat\""* ]]'
+ok "a run without a title has its folder" '[[ $(head -n 1 "$T/out") == 66666666*"~/work/one"* ]]'
+out=$($C unpack 1111); echo "    $out"
+ok "comes back with the same bytes" '[ "$(sha256sum < "$DIR/$A/session.sqlite")" = "$sumA" ]'
+ok "with the same time and mode" '[ "$(stat -c %Y "$DIR/$A/session.sqlite") $(stat -c %a "$DIR/$A/session.sqlite")" = "$timeA $modeA" ]'
+ok "and the packed file is gone" '[ ! -e "$DIR/$A/session.sqlite.zst" ]'
+ok "the database is sound" '[ "$(sqlite3 "file:$DIR/$A/session.sqlite?mode=ro" "pragma integrity_check")" = ok ]'
+
+# Damage in the packed file.
+cp -p "$DIR/$Q/session.sqlite.zst" "$T/good.zst"
+printf '\0\0\0\0\0\0\0\0' | dd of="$DIR/$Q/session.sqlite.zst" bs=1 seek=2000 conv=notrunc 2>/dev/null
+$C unpack 6666 > "$T/out"; ok "a damaged file is refused" '[ $? != 0 ] && grep -q damaged "$T/out" && [ ! -e "$DIR/$Q/session.sqlite" ] && [ -e "$DIR/$Q/session.sqlite.zst" ]'
+cp -p "$T/good.zst" "$DIR/$Q/session.sqlite.zst"
+# The program has made a new store in the meantime.
+echo new > "$DIR/$Q/session.sqlite"
+$C unpack 6666 > "$T/out"; ok "a store that exists is not replaced" 'grep -q "has a store already" "$T/out" && [ "$(cat "$DIR/$Q/session.sqlite")" = new ] && [ -e "$DIR/$Q/session.sqlite.zst" ]'
+rm "$DIR/$Q/session.sqlite"
+$C unpack all > "$T/out"; ok "all brings back the rest" '[ -f "$DIR/$Q/session.sqlite" ] && [ "$(find "$DIR" -name "*.zst*" | wc -l)" = 0 ]'
+$C unpack 9999 > "$T/out"; ok "an unknown id is an error" '[ $? != 0 ] && grep -q "nothing packed" "$T/out"'
+$C unpack '../x' > "$T/out" 2>&1; ok "a path is not an id" 'grep -q "not the id" "$T/out"'
+$C unpack '' > "$T/out" 2>&1; ok "an empty id is not all" 'grep -q "not the id" "$T/out"'
+
+# A run was cut off after the rename, with and without a finished packed file.
+chat $L 300; sumL=$(sha256sum < "$DIR/$L/session.sqlite")
+mv "$DIR/$L/session.sqlite" "$DIR/$L/session.sqlite.packing"; echo half > "$DIR/$L/session.sqlite.zst.new"
+$C unpack 9999 > /dev/null; ok "the original of a run that was cut off comes back" '[ "$(sha256sum < "$DIR/$L/session.sqlite")" = "$sumL" ] && [ "$(ls "$DIR/$L" | tr "\n" " ")" = "meta.json session.sqlite " ]'
+mv "$DIR/$L/session.sqlite" "$DIR/$L/session.sqlite.packing"; echo whole > "$DIR/$L/session.sqlite.zst"
+$C unpack 9999 > /dev/null; ok "also when the packed file was finished" '[ "$(sha256sum < "$DIR/$L/session.sqlite")" = "$sumL" ] && [ "$(ls "$DIR/$L" | tr "\n" " ")" = "meta.json session.sqlite " ]'
+( exec 9< "$DIR"; flock 9; sleep 5 ) & sleep 1
+$C pack > "$T/out" 2>&1; ok "two runs do not work side by side" '[ $? != 0 ] && grep -q "another run" "$T/out"'
+wait $!
+
+# Somebody opens the chat while it is being packed.
+chat $R 2500
+( until [ -e "$DIR/$R/session.sqlite.zst.new" ]; do sleep 0.01; done; exec 8< "$DIR/$R/session.sqlite"; sleep 30 ) &
+sumR=$(sha256sum < "$DIR/$R/session.sqlite")
+out=$($C pack); echo "    $out"
+ok "a chat opened meanwhile is left alone" '[[ $out == *"opened meanwhile"* ]] && [ "$(sha256sum < "$DIR/$R/session.sqlite")" = "$sumR" ] && [ "$(ls "$DIR/$R" | tr "\n" " ")" = "meta.json session.sqlite " ]'
+# No room.
+$C unpack all > /dev/null; out=$(KEEP_FREE_MIB=99999999 $C pack 2>&1); ok "stops when the disk is short of room, without a complaint" '[[ $out == "stopped: less than"*"packed 0 chats"* && $out != *rror* ]]'
+
+# Runs, the chats without a title, can have a time of their own.
+DIR=$T/ages
+chat $A 300 'a chat'; chat $B 300 'an old chat'; chat $N 300; chat $Q 300; chat $W 300; chat $L 300
+touch -d '2 days ago' "$DIR/$A/session.sqlite" "$DIR/$N/session.sqlite" "$DIR/$W/session.sqlite" "$DIR/$L/session.sqlite"
+touch -d '12 hours ago' "$DIR/$Q/session.sqlite"
+rm "$DIR/$W/meta.json"; echo '{"title": ' > "$DIR/$L/meta.json"
+out=$($C list 3); echo "      $out"
+ok "one time holds for both kinds" '[[ $out == "1 chats can be packed"* ]]'
+out=$($C list 1 3); echo "      $out"
+ok "the longer time can be that of the runs" '[[ $out == "4 chats can be packed"* ]]'
+out=$($C pack 3 1); echo "      $out"
+ok "packs the old chat and the run of two days" '[[ $out == *"packed 2 chats"* ]] && [ ! -e "$DIR/$B/session.sqlite" ] && [ -f "$DIR/$B/session.sqlite.zst" ] && [ ! -e "$DIR/$N/session.sqlite" ] && [ -f "$DIR/$N/session.sqlite.zst" ]'
+ok "a chat with a title keeps the longer time" '[ -f "$DIR/$A/session.sqlite" ] && [ ! -e "$DIR/$A/session.sqlite.zst" ]'
+ok "a run of this day stays" '[ -f "$DIR/$Q/session.sqlite" ] && [ ! -e "$DIR/$Q/session.sqlite.zst" ]'
+ok "without a description it counts as a chat" '[ -f "$DIR/$W/session.sqlite" ] && [ ! -e "$DIR/$W/session.sqlite.zst" ]'
+ok "with a damaged one too" '[ -f "$DIR/$L/session.sqlite" ] && [ ! -e "$DIR/$L/session.sqlite.zst" ]'
+for days in '3 x' 'x 1' '3 -1' '3 1.5'; do
+  # shellcheck disable=SC2086
+  $C pack $days > "$T/out" 2>&1; ok "\"$days\" is refused" '[ $? != 0 ] && grep -q "are numbers" "$T/out"'
+done
+out=$($C pack 08 01); ok "a zero in front is no other number" '[[ $out == "packed 0 chats"* ]]'
+
+# A process ended without closing its chat: the last change is in the log only.
+DIR=$T/logs
+left() {
+  printf '%s\n' '.dbconfig no_ckpt_on_close on' 'pragma journal_mode=wal;' 'pragma wal_autocheckpoint=0;' \
+    "insert into kv values('the last one', randomblob(9000));" | sqlite3 "$DIR/$1/session.sqlite" > /dev/null
+}
+for id in $A $B $N $L; do chat "$id" 300; left "$id"; done
+head -c 8192 /dev/urandom > "$DIR/$L/session.sqlite"
+touch -d '5 days ago' "$DIR/$A/session.sqlite" "$DIR/$A/session.sqlite-wal" \
+  "$DIR/$B/session.sqlite" "$DIR/$B/session.sqlite-wal" \
+  "$DIR/$N/session.sqlite" "$DIR/$N/session.sqlite-wal" \
+  "$DIR/$L/session.sqlite" "$DIR/$L/session.sqlite-wal"
+touch -d '12 hours ago' "$DIR/$N/session.sqlite-wal"
+query="select count(*), sum(length(v)), hex(substr((select v from kv where k = 'the last one'), 1, 16)) from kv"
+cp -a "$DIR/$A" "$T/whole"; want=$(sqlite3 "$T/whole/session.sqlite" "$query")
+cp "$DIR/$A/session.sqlite" "$T/alone.sqlite"; without=$(sqlite3 "$T/alone.sqlite" "$query")
+ok "the last change is in the log only" '[ -s "$DIR/$A/session.sqlite-wal" ] && [[ $want == 301* ]] && [[ $without == 300* ]]'
+exec 7> >(exec sqlite3 "$DIR/$B/session.sqlite" > /dev/null); holder=$!
+echo 'select count(*) from kv;' >&7; sleep 1
+mkdir "$T/proc"; cp /proc/locks "$T/proc/locks"
+out=$(PROC=$T/proc $C list 3); echo "      $out"
+ok "leaves out the locked chat and the one with a log of today" '[[ $out == "2 chats can be packed"* ]]'
+sumL=$(cat "$DIR/$L/session.sqlite" "$DIR/$L/session.sqlite-wal" | sha256sum)
+out=$($C pack 3); echo "      $out"
+ok "packs the chat with a log, not the damaged one" '[[ $out == *"failed, left alone: $L"*"packed 1 chats"*"1 left alone" ]]'
+ok "store and log are gone" '[ "$(ls "$DIR/$A" | tr "\n" " ")" = "meta.json session.sqlite.zst " ]'
+ok "the open one and the one of today have their logs" '[ -s "$DIR/$B/session.sqlite-wal" ] && [ -s "$DIR/$N/session.sqlite-wal" ] && [ -s "$DIR/$B/session.sqlite" ] && [ -s "$DIR/$N/session.sqlite" ]'
+ok "the damaged one is as before" '[ "$(cat "$DIR/$L/session.sqlite" "$DIR/$L/session.sqlite-wal" | sha256sum)" = "$sumL" ]'
+$C unpack $A > /dev/null
+ok "the time of the last use stays" '[ "$(stat -c %Y "$DIR/$A/session.sqlite")" = "$(stat -c %Y "$DIR/$B/session.sqlite")" ]'
+ok "the last change is there again" '[ "$(sqlite3 "$DIR/$A/session.sqlite" "$query")" = "$want" ]'
+ok "and the database is sound" '[ "$(sqlite3 "$DIR/$A/session.sqlite" "pragma integrity_check")" = ok ]'
+exec 7>&-; wait $holder
+
+# Static repository invariants when invoked against the dotfiles source tree.
+if [ -n "$REPO" ] && [ -r "$REPO/.chezmoiignore" ]; then
+  svc="$REPO/dot_config/systemd/user/rg-session-pack.service"
+  tmr="$REPO/dot_config/systemd/user/rg-session-pack.timer"
+  scr="$REPO/.chezmoiscripts/run_onchange_after_linux_rg_session_pack.sh.tmpl"
+  ign="$REPO/.chezmoiignore"
+  ok "user service runs rg-session-pack pack 3 1 at idle priority" \
+    'grep -qxF "ExecStart=%h/.local/bin/rg-session-pack pack 3 1" "$svc" && grep -qxF "Nice=19" "$svc" && grep -qxF "IOSchedulingClass=idle" "$svc"'
+  ok "user timer schedules nightly 22:40 persistent runs" \
+    'grep -qxF "OnCalendar=*-*-* 22:40:00" "$tmr" && grep -qxF "Persistent=true" "$tmr" && grep -qxF "WantedBy=timers.target" "$tmr"'
+  ok "onchange script hashes script, service, and timer and enables timer on laptops" \
+    'grep -q "executable_rg-session-pack" "$scr" && grep -q "rg-session-pack.service" "$scr" && grep -q "rg-session-pack.timer" "$scr" && grep -q "systemctl --user enable --now rg-session-pack.timer" "$scr"'
+  ok "ignore rules scope rg-session-pack to personal laptops and off work restores" \
+    '[ "$(grep -cxF ".local/bin/rg-session-pack" "$ign")" -ge 2 ] && [ "$(grep -cxF ".config/systemd/user/rg-session-pack.timer" "$ign")" -ge 2 ]'
+fi
+
+echo "$fails failed"
+[ "$fails" = 0 ]
