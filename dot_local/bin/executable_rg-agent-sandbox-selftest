@@ -519,6 +519,9 @@ printf 'paper-text\n' >"$work/ro-data/paper.tex"
 printf '{"mcpServers":{}}\n' >"$work/cursor-cfg/mcp.json"
 printf '{"version":1,"hooks":{}}\n' >"$work/cursor-cfg/hooks.json"
 printf '{"version":1}\n' >"$work/cursor-cfg/cli-config.json"
+printf 'sentinel-tok\n' >"$work/cursor-cfg/auth-token"
+printf 'cert-pem\n' >"$work/cursor-cfg/ca.pem"
+printf 'roots-pem\n' >"$work/cursor-cfg/roots.pem"
 printf 'ignored\n' >"$work/cursor-cfg/extra-ignored.txt"
 
 _no_slice_env=()
@@ -538,9 +541,12 @@ ro_out="$(env "${_no_slice_env[@]}" GROK_TEST_LEAK=should-not-cross RG_GROK_TEST
     touch "$2/.rw-test" && rm -f "$2/.rw-test" && echo "RW_OK"
     [ -e "$HOME/.grok" ] && echo "GROK_VISIBLE" || echo "GROK_ABSENT"
     [ -n "${GROK_TEST_LEAK:-}${RG_GROK_TEST_LEAK:-}" ] && echo "GROK_ENV_LEAK" || echo "GROK_ENV_CLEAN"
-    [ -f "$HOME/.cursor/mcp.json" ] && [ -f "$HOME/.cursor/hooks.json" ] && [ -f "$HOME/.cursor/cli-config.json" ] && echo "CURSOR_CFG_OK"
+    [ -f "$HOME/.cursor/mcp.json" ] && [ -f "$HOME/.cursor/hooks.json" ] && [ -f "$HOME/.cursor/cli-config.json" ] \
+        && [ -f "$HOME/.cursor/auth-token" ] && [ -f "$HOME/.cursor/ca.pem" ] && [ -f "$HOME/.cursor/roots.pem" ] \
+        && echo "CURSOR_CFG_OK"
     [ -e "$HOME/.cursor/extra-ignored.txt" ] && echo "CURSOR_CFG_EXTRA" || echo "CURSOR_CFG_ALLOWLIST_ONLY"
     ( : >>"$HOME/.cursor/mcp.json" ) 2>/dev/null && echo "CURSOR_MCP_WRITABLE" || echo "CURSOR_MCP_RO"
+    ( : >>"$HOME/.cursor/auth-token" ) 2>/dev/null && echo "CURSOR_TOK_WRITABLE" || echo "CURSOR_TOK_RO"
     if [ -f /usr/share/zoneinfo/America/Chicago ]; then
         cmp -s /etc/localtime /usr/share/zoneinfo/America/Chicago && echo "LOCALTIME_CHI" || echo "LOCALTIME_MISMATCH"
     else
@@ -550,7 +556,7 @@ ro_out="$(env "${_no_slice_env[@]}" GROK_TEST_LEAK=should-not-cross RG_GROK_TEST
 said "--ro, --hostname, --cursor-config, and Cursor --no-seat-home isolation" "$ro_out" \
     "HOST=livingston-selftest" "RO_READ=paper-text" "RO_LOCKED" "RW_OK" \
     "GROK_ABSENT" "GROK_ENV_CLEAN" "CURSOR_CFG_OK" "CURSOR_CFG_ALLOWLIST_ONLY" \
-    "CURSOR_MCP_RO" "LOCALTIME_CHI"
+    "CURSOR_MCP_RO" "CURSOR_TOK_RO" "LOCALTIME_CHI"
 
 wro_out="$(sbx_run --net none --workdir "$work/rw-work" --workdir-ro -- bash -c '
     touch "$1/.wro-test" 2>/dev/null && echo "WRO_WRITABLE" || echo "WRO_LOCKED"
@@ -587,10 +593,53 @@ PY
 kill "$pump_serve_pid" 2>/dev/null || true
 said "door: inner pump.py does not inherit --env secrets" "$pump_out" "PUMP_FOUND=1" "PUMP_ENV_CLEAN"
 
-# --remote refuses --minimal and --seccomp so local hardening flags are never
-# silently dropped.
+# --remote refuses --minimal, --seccomp, and --door-socket so local hardening
+# flags are never silently dropped.
 refused "--remote with --minimal" --remote --minimal
 refused "--remote with --seccomp" --remote --seccomp
+refused "--remote with --door-socket" --remote --door-socket "$work/missing.sock"
+refused "--door-socket with --net none" --net none --door-socket "$work/missing.sock"
+refused "--door-socket on regular file" --net door --door-socket "$work/cursor-cfg/mcp.json"
+
+# --net door --door-socket bridges 127.0.0.1:<port> inside the namespace to an
+# owned host Unix socket.
+read -r unix_door_port <<<"$(net free 1)"
+unix_sock="$work/host-door.sock"
+python3 -I - "$unix_sock" "$work/unix-door.ready" <<'PY' >/dev/null 2>&1 &
+import os, socket, sys, time
+sock_path, ready = sys.argv[1], sys.argv[2]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(sock_path)
+os.chmod(sock_path, 0o600)
+s.listen(8)
+open(ready, "w").close()
+end = time.monotonic() + 30
+s.settimeout(1.0)
+while time.monotonic() < end:
+    try:
+        c, _ = s.accept()
+    except socket.timeout:
+        continue
+    data = c.recv(1024)
+    c.sendall(b"UNIX:" + data)
+    c.close()
+PY
+unix_srv_pid=$!
+for _ in $(seq 50); do [ -e "$work/unix-door.ready" ] && break; sleep 0.05; done
+ln -s "$unix_sock" "$work/host-door.link"
+refused "--door-socket symlink" --net door --door-socket "$work/host-door.link"
+rm -f "$work/host-door.link"
+unix_out="$(RG_AGENT_SANDBOX_DOOR_PORT="$unix_door_port" \
+    sbx_run --net door --door-socket "$unix_sock" -- python3 -I - "$unix_door_port" <<'PY' 2>&1 || true
+import socket, sys
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=5)
+s.sendall(b"hello-proxy")
+print("REPLY=" + s.recv(64).decode("ascii", "replace"))
+s.close()
+PY
+)"
+kill "$unix_srv_pid" 2>/dev/null || true
+said "door: --door-socket forwards loopback port to host Unix socket" "$unix_out" "REPLY=UNIX:hello-proxy"
 
 # Strict minimal jail (--minimal --seccomp): synthetic /etc and ~/.gitconfig,
 # clean PATH, no ~/.local/bin or host guard configs, read-only door bridge,

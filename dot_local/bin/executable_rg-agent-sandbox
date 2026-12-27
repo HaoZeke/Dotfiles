@@ -12,8 +12,9 @@
 # unreadable, it does not exist.
 #
 #   rg-agent-sandbox [--allow PATH]... [--ro PATH]... [--env NAME]...
-#                    [--net isolated|door|none|share] [--no-seat-home]
-#                    [--minimal] [--seccomp] [--workdir DIR] [--workdir-ro]
+#                    [--net isolated|door|none|share] [--door-socket PATH]
+#                    [--no-seat-home] [--minimal] [--seccomp]
+#                    [--workdir DIR] [--workdir-ro]
 #                    [--hostname NAME] [--cursor-config DIR]
 #                    -- COMMAND [ARGS...]
 #   rg-agent-sandbox --remote [--workdir DIR] -- CLIENT SERVICE [ARGS...]
@@ -85,6 +86,7 @@ workdir="$PWD"
 workdir_ro=0
 sandbox_hostname=""
 cursor_config_dir=""
+door_socket=""
 minimal=0
 use_seccomp=0
 if [ -n "${RG_AGENT_SANDBOX_DOOR_PORT:-}" ]; then
@@ -167,6 +169,11 @@ while [ $# -gt 0 ]; do
         --cursor-config)
             [ $# -ge 2 ] || die "--cursor-config needs a directory"
             cursor_config_dir="$2"
+            shift 2
+            ;;
+        --door-socket)
+            [ $# -ge 2 ] || die "--door-socket needs a socket path"
+            door_socket="$2"
             shift 2
             ;;
         --)
@@ -323,6 +330,19 @@ if [ -z "$net_mode" ] || [ "$net_mode" = "isolated" ]; then
     else
         echo "rg-agent-sandbox: $trouble. The egress door is the only way out of the sandbox, as with --net door" >&2
         net_mode="door"
+    fi
+fi
+
+if [ -n "$door_socket" ]; then
+    [ "$net_mode" = "door" ] || die "--door-socket requires --net door"
+    if [ "${RG_AGENT_SANDBOX_DRY_RUN:-0}" != "1" ]; then
+        [ -S "$door_socket" ] && [ ! -L "$door_socket" ] && [ -O "$door_socket" ] \
+            || die "--door-socket must be an owned non-symlink Unix socket: $door_socket"
+        door_socket="$(readlink -f -- "$door_socket")"
+        [ -S "$door_socket" ] && [ -O "$door_socket" ] \
+            || die "--door-socket must resolve to an owned Unix socket: $door_socket"
+        [ "${#door_socket}" -lt 104 ] \
+            || die "--door-socket path too long (${#door_socket} >= 104): $door_socket"
     fi
 fi
 
@@ -1122,7 +1142,7 @@ fi
 
 if [ -n "$cursor_config_dir" ]; then
     args+=(--dir "$home/.cursor")
-    for _cc_name in hooks.json mcp.json cli-config.json proxychains.conf; do
+    for _cc_name in hooks.json mcp.json cli-config.json proxychains.conf auth-token ca.pem roots.pem; do
         _cc_src="$cursor_config_dir/$_cc_name"
         if [ -f "$_cc_src" ] && [ ! -L "$_cc_src" ] && [ -O "$_cc_src" ]; then
             args+=(--ro-bind "$_cc_src" "$home/.cursor/$_cc_name")
@@ -1335,20 +1355,33 @@ def serve(listener, connect, ready=None):
             threading.Thread(target=pump, args=ends, daemon=True).start()
 
 
-mode, sock_path, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
+mode, sock_path, target = sys.argv[1], sys.argv[2], sys.argv[3]
 if mode == "host":
     # The address of a socket has room for 107 bytes, and TMPDIR can be longer.
     os.chdir(os.path.dirname(sock_path))
     l = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     l.bind(os.path.basename(sock_path))
 
-    def to_door():
-        u = socket.create_connection(("127.0.0.1", port), timeout=15)
-        # The limit is for the connecting only: an answer may take its time.
-        u.settimeout(None)
-        return u
+    if target.startswith("unix:"):
+        unix_target = target[5:]
+
+        def to_door():
+            u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            u.settimeout(15)
+            u.connect(unix_target)
+            u.settimeout(None)
+            return u
+    else:
+        port = int(target)
+
+        def to_door():
+            u = socket.create_connection(("127.0.0.1", port), timeout=15)
+            # The limit is for the connecting only: an answer may take its time.
+            u.settimeout(None)
+            return u
     serve(l, to_door)
 else:
+    port = int(target)
     l = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     l.bind(("127.0.0.1", port))
 
@@ -1359,7 +1392,11 @@ else:
     serve(l, to_host, sys.argv[4])
 PY
     chmod 444 "$bridge/pump.py"
-    env -i PATH="/usr/bin:/bin" python3 -I "$bridge/pump.py" host "$bridge/door.sock" "$door_port" &
+    door_target="$door_port"
+    if [ -n "$door_socket" ]; then
+        door_target="unix:$door_socket"
+    fi
+    env -i PATH="/usr/bin:/bin" python3 -I "$bridge/pump.py" host "$bridge/door.sock" "$door_target" &
     host_pump=$!
     gw_host_pump=""
     if [ -n "$gw_bridge_dir" ] && [ -n "$gw_bridge_port" ]; then
