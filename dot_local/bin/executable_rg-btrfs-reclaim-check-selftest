@@ -243,10 +243,14 @@ RG_TEST_SYSTEMCTL_DENIED=1 PATH="$bin:$PATH" bash "$check_script" --check --root
     fail "bus-denied check with wants symlink should pass"
 }
 
-# Missing After=swap.target fails.
+# Missing After=swap.target fails; non-enforcing run reports issue count instead of ok.
 sed -i 's/^After=.*$/After=local-fs.target/' "$root/etc/systemd/system/rg-btrfs-reclaim.service"
 if PATH="$bin:$PATH" bash "$check_script" --check --root "$root" --uuid "$uuid" >"$tmpdir/check-after.out" 2>&1; then
     fail "unit without After=swap.target must fail --check"
 fi
+PATH="$bin:$PATH" bash "$check_script" --root "$root" --uuid "$uuid" >"$tmpdir/check-after-soft.out" 2>&1 \
+    || fail "non-enforcing check should exit 0 even when issues exist"
+rg -q 'btrfs reclaim policy: 1 issue\(s\)' "$tmpdir/check-after-soft.out" \
+    || fail "non-enforcing check must report issue count, not ok"
 
 printf 'ok\n'
