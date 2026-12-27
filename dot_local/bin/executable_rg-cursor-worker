@@ -1,42 +1,73 @@
 #!/usr/bin/env bash
 # Managed by dotfiles (dot_local/bin/executable_rg-cursor-worker).
 #
-# Run a Cursor My Machines self-hosted Cloud Agent worker inside a strict
-# minimal bubblewrap jail pinned to the grund-only US door (:11082) and the
-# Carrollton location/timezone profile.
+# Run a Cursor My Machines self-hosted Cloud Agent worker either:
+#   1. Locally inside a strict minimal bubblewrap jail pinned to the
+#      grund-only US door (:11082) via a host-side rg-auth-inject-proxy (no
+#      CURSOR_API_KEY or live JWT ever enters the jail), or
+#   2. Remotely on a scheduled Slurm host via rg-remote (--remote), with zero
+#      secrets staged remotely and all egress returning over the laptop's host
+#      auth-inject proxy through the grund-only US door (:11082).
 #
 #   rg-cursor-worker [options] start|debug [-- extra-worker-args...]
+#   rg-cursor-worker --remote [remote-options] [options] start|debug [-- extra-worker-args...]
+#   rg-cursor-worker --remote [remote-options] --check
+#   rg-cursor-worker --remote [--remote-profile NAME] --resume NAME
 #
-# Options:
+# Common options:
 #   --workdir DIR          Primary workspace root (default: $PWD)
 #   --workdir-ro           Mount primary workspace root read-only
+#   --name NAME            Worker display name and local sandbox UTS hostname
+#                          (default: livingston-<slug>, or livingston-terra-<slug>)
+#   --label KEY=VALUE      Add an explicit worker label (repeatable;
+#                          repo=<owner>/<repo> is auto-derived from --workdir)
+#   --idle-timeout SECS    Idle release timeout in seconds (default: 3600)
+#   --json                 With debug: pass --json to worker debug
+#   --verbose              With start: pass --verbose to worker start
+#   --dry-run              Print the sandbox or rg-remote command without running
+#   -h, --help             Show this help
+#
+# Local-only options:
 #   --ro PATH              Bind an extra path read-only (repeatable)
 #   --allow PATH           Bind an extra path read-write (repeatable)
 #   --expose-extra-roots   Also pass --ro / --allow directories as extra
 #                          --worker-dir roots (off by default so workerCwd
 #                          stays on --workdir)
-#   --name NAME            Worker display name and sandbox UTS hostname
-#                          (default: livingston-<workdir-basename>)
-#   --label KEY=VALUE      Add an explicit worker label (repeatable;
-#                          repo=<owner>/<repo> is auto-derived from --workdir)
-#   --idle-timeout SECS    Idle release timeout in seconds (default: 3600)
 #   --pass-entry ENTRY     Pass entry for personal Cursor API key
 #                          (default: api/cursor/grokauto)
-#   --json                 With debug: pass --json to worker debug
-#   --verbose              With start: pass --verbose to worker start
-#   --dry-run              Print the sandbox and worker command without running
-#   -h, --help             Show this help
 #
-# Isolation guarantees:
-#   - Host preflight: strips inherited loader/proxy hooks, enforces host
-#     rg-location-lock persona=us state=active, reads only locale/timezone vars
-#     from rg-livingston-profile env on the host, starts rg-cursor-door.service
-#     on the host, and verifies live IPv4 egress through 127.0.0.1:11082 exits
-#     in the US on the exact expected grund IPv4 before entering the jail.
-#   - Network: rg-agent-sandbox --net door (loopback-only namespace bridged
-#     over a read-only mount to 127.0.0.1:11082 -> rg-cursor-door.service ->
-#     us-grund) plus proxychains4 pinned to a read-only ephemeral config.
-#     No LAN, Wi-Fi, Tailscale, host loopback services, or direct internet.
+# Remote options (--remote; delegates to rg-remote on Slurm):
+#   --remote               Run the worker remotely via rg-remote
+#   --remote-profile NAME  rg-remote workspace profile (default: terra-cursor)
+#   --here                 Live SSHFS project mount (default with --remote)
+#   --stage                Disk-backed delta snapshot stage
+#   -c, --cpus N           Slurm CPU count
+#   --mem SPEC             Slurm memory limit (e.g. 4G, 4096M)
+#   -t, --time LIMIT       Slurm walltime (minutes or HH:MM:SS)
+#   -J, --job-name NAME    Slurm job name
+#   -i, --interactive      Keep a persistent interactive remote terminal
+#   --terminal-name NAME   Named remote terminal (passed as -n NAME)
+#   --write-back PATH      With --stage: pull back a path on exit (repeatable)
+#   --write-back-tracked   With --stage: pull back modified tracked files
+#   --include PATH         With --stage: include extra untracked path (repeatable)
+#   --reuse                With --stage: reuse cached delta snapshot basis
+#   --check                Run remote preflight check without submitting a job
+#   --resume NAME          Reconnect to an existing named remote worker terminal
+#
+# Isolation guarantees (local mode):
+#   - Host preflight: strips inherited loader/proxy hooks and CURSOR_API_KEY,
+#     enforces host rg-location-lock persona=us state=active, reads only
+#     locale/timezone vars from rg-livingston-profile env on the host, starts
+#     rg-cursor-door.service on the host, and verifies live IPv4 egress through
+#     127.0.0.1:11082 exits in the US on the exact expected grund IPv4.
+#   - Zero in-jail credentials: a per-run host rg-auth-inject-proxy holds the
+#     pass entry, exchanges the personal Cursor API key over 127.0.0.1:11082,
+#     caches the short-lived JWT in host RAM, and swaps a per-run unsigned-JWT
+#     sentinel mounted read-only at ~/.cursor/auth-token. Neither CURSOR_API_KEY
+#     nor the exchanged JWT ever enters the bubblewrap jail.
+#   - Network: rg-agent-sandbox --net door --door-socket bridges 127.0.0.1:11082
+#     inside the loopback-only namespace directly to the host proxy socket,
+#     with proxychains4 pinned to http 127.0.0.1:11082.
 #   - Minimal root & seccomp: rg-agent-sandbox --minimal --seccomp drops all
 #     capabilities, enables a classic BPF seccomp filter (x86_64), replaces
 #     /etc/{hosts,resolv.conf,nsswitch.conf,passwd,group} and ~/.gitconfig with
@@ -45,11 +76,11 @@
 #     places the jail in campaign.slice (8G cap, zero seat homes), and never
 #     binds ~/.local/bin, ~/.local/libexec, unrelated tool trees, or host
 #     guard/location configs.
-#   - Hard-locked worker flags: --no-computer-use, --no-share-desktop,
-#     --no-connect-workspace, ephemeral tmpfs --data-dir, fail-closed gitguard
-#     hooks.json, empty read-only mcp.json, and telemetry off; pool, credential
-#     sync, MCP egress, desktop/workspace sharing, and key-on-argv flags are
-#     refused.
+#   - Hard-locked worker flags: --auth-token-file, --no-computer-use,
+#     --no-share-desktop, --no-connect-workspace, ephemeral tmpfs --data-dir,
+#     fail-closed gitguard hooks.json, empty read-only mcp.json, and telemetry
+#     off; pool, credential sync, MCP egress, desktop/workspace sharing, and
+#     key/endpoint override flags are refused.
 
 set -euo pipefail
 
@@ -62,12 +93,12 @@ usage() {
     awk 'NR > 1 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "$0"
 }
 
-# Strip inherited loader hooks and every proxy-case variant before host
-# preflight so caller env cannot launder the geo probe or hook pass.
+# Strip inherited loader hooks, proxy variants, and any inherited API key before
+# host preflight so caller env cannot launder geo checks or leak credentials.
 _strip_inherited_net_hooks() {
     local name lower i
     local -a names=()
-    unset LD_PRELOAD LD_AUDIT || true
+    unset LD_PRELOAD LD_AUDIT CURSOR_API_KEY || true
     unset GLOBAL_AGENT_HTTP_PROXY GLOBAL_AGENT_HTTPS_PROXY GLOBAL_AGENT_NO_PROXY || true
     unset RG_CURSOR_ALLOW_ANY_US RG_AGENT_SANDBOX_DRY_RUN RG_AGENT_SANDBOX_GROK_AUTH \
         GROK_HOME CURSOR_CURL_PROXY RG_CURSOR_ACTIVE RG_CURSOR_GRUND_PINNED || true
@@ -127,6 +158,14 @@ _resolve_exec_helper() {
 
 _is_ipv4() {
     [[ "${1:-}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]
+}
+
+_valid_pass_entry() {
+    local e="${1:-}"
+    [ -n "$e" ] && [ "${#e}" -le 256 ] \
+        && [[ "$e" =~ ^[A-Za-z0-9._/-]+$ ]] \
+        && [[ "$e" != /* ]] && [[ "$e" != */ ]] && [[ "$e" != -* ]] \
+        && [[ "$e" != *..* ]] && [[ "$e" != *//* ]]
 }
 
 _resolve_expected_grund_ip() {
@@ -196,13 +235,16 @@ _resolve_cursor_bin() {
 }
 
 sandbox_bin="$(_resolve_helper "${RG_CURSOR_WORKER_SANDBOX:-}" rg-agent-sandbox)"
+proxy_bin="$(_resolve_helper "${RG_CURSOR_WORKER_PROXY_BIN:-}" rg-auth-inject-proxy)"
 lock_bin="$(_resolve_helper "${RG_CURSOR_WORKER_LOCK_BIN:-${RG_LOCATION_LOCK:-}}" rg-location-lock)"
 profile_bin="$(_resolve_exec_helper "${RG_CURSOR_WORKER_PROFILE:-${RG_CURSOR_PROFILE:-}}" rg-livingston-profile)"
 geo_bin="$(_resolve_helper "${RG_CURSOR_WORKER_GEO_BIN:-${RG_EGRESS_GEO:-}}" rg-egress-geo)"
 sessions_bin="${RG_CURSOR_WORKER_SESSIONS_BIN:-$home/.local/bin/rg-sessions}"
 gitguard_bin="${RG_CURSOR_WORKER_GITGUARD_BIN:-$home/.local/bin/gitguard}"
+rg_remote_bin="${RG_CURSOR_WORKER_RG_REMOTE_BIN:-$home/.local/bin/rg-remote}"
 pass_bin="${RG_CURSOR_WORKER_PASS_BIN:-pass}"
 pass_entry="${RG_CURSOR_WORKER_PASS_ENTRY:-api/cursor/grokauto}"
+pass_entry_explicit=0
 systemctl_bin="${RG_CURSOR_WORKER_SYSTEMCTL:-systemctl}"
 proxychains_bin="${RG_CURSOR_PROXYCHAINS:-proxychains4}"
 launcher_override="${RG_CURSOR_WORKER_LAUNCHER:-}"
@@ -217,6 +259,7 @@ if [ -z "$git_bin" ]; then
 fi
 
 workdir="$PWD"
+workdir_explicit=0
 workdir_ro=0
 ro_paths=()
 allow_paths=()
@@ -224,17 +267,38 @@ expose_extra_roots=0
 worker_name=""
 labels=()
 idle_timeout="3600"
+idle_timeout_explicit=0
 want_json=0
 want_verbose=0
 dry_run="${RG_CURSOR_WORKER_DRY_RUN:-0}"
 subcmd=""
 extra_args=()
 
+# Remote mode options (--remote).
+remote_mode=0
+remote_profile="terra-cursor"
+remote_profile_explicit=0
+remote_here=0
+remote_stage=0
+remote_cpus=""
+remote_mem=""
+remote_time=""
+remote_job_name=""
+remote_interactive=0
+remote_terminal_name=""
+remote_write_back=()
+remote_write_back_tracked=0
+remote_include=()
+remote_reuse=0
+remote_check=0
+remote_resume=""
+
 while [ $# -gt 0 ]; do
     case "$1" in
         --workdir)
             [ $# -ge 2 ] || die "--workdir needs a path"
             workdir="$2"
+            workdir_explicit=1
             shift 2
             ;;
         --workdir-ro)
@@ -271,11 +335,13 @@ while [ $# -gt 0 ]; do
             [ $# -ge 2 ] || die "--idle-timeout needs an integer number of seconds"
             [[ "$2" =~ ^[0-9]+$ ]] || die "--idle-timeout must be a non-negative integer, not: $2"
             idle_timeout="$2"
+            idle_timeout_explicit=1
             shift 2
             ;;
         --pass-entry)
             [ $# -ge 2 ] || die "--pass-entry needs a pass path"
             pass_entry="$2"
+            pass_entry_explicit=1
             shift 2
             ;;
         --json)
@@ -289,6 +355,92 @@ while [ $# -gt 0 ]; do
         --dry-run)
             dry_run=1
             shift
+            ;;
+        --remote)
+            remote_mode=1
+            shift
+            ;;
+        --remote-profile)
+            [ $# -ge 2 ] || die "--remote-profile needs a profile name"
+            [[ "$2" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] \
+                || die "--remote-profile takes a valid profile slug, not: $2"
+            remote_profile="$2"
+            remote_profile_explicit=1
+            shift 2
+            ;;
+        --here)
+            remote_here=1
+            shift
+            ;;
+        --stage)
+            remote_stage=1
+            shift
+            ;;
+        -c | --cpus)
+            [ $# -ge 2 ] || die "$1 needs a positive integer"
+            [[ "$2" =~ ^[1-9][0-9]*$ ]] || die "$1 must be a positive integer, not: $2"
+            remote_cpus="$2"
+            shift 2
+            ;;
+        --mem)
+            [ $# -ge 2 ] || die "--mem needs a memory size (e.g. 4G, 4096M)"
+            [[ "$2" =~ ^[1-9][0-9]*[MGTmgt]?$ ]] || die "--mem takes a valid Slurm memory size, not: $2"
+            remote_mem="$2"
+            shift 2
+            ;;
+        -t | --time)
+            [ $# -ge 2 ] || die "$1 needs a walltime (minutes or HH:MM:SS)"
+            [[ "$2" =~ ^[0-9]{1,5}(:[0-5][0-9]:[0-5][0-9])?$ ]] \
+                || die "$1 must be minutes or HH:MM:SS, not: $2"
+            remote_time="$2"
+            shift 2
+            ;;
+        -J | --job-name)
+            [ $# -ge 2 ] || die "$1 needs a job name"
+            [[ "$2" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$ ]] \
+                || die "$1 takes a valid job name, not: $2"
+            remote_job_name="$2"
+            shift 2
+            ;;
+        -i | --interactive)
+            remote_interactive=1
+            shift
+            ;;
+        --terminal-name)
+            [ $# -ge 2 ] || die "--terminal-name needs a terminal name"
+            [[ "$2" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$ ]] \
+                || die "--terminal-name takes a valid terminal name, not: $2"
+            remote_terminal_name="$2"
+            shift 2
+            ;;
+        --write-back)
+            [ $# -ge 2 ] || die "--write-back needs a relative path"
+            remote_write_back+=("$2")
+            shift 2
+            ;;
+        --write-back-tracked)
+            remote_write_back_tracked=1
+            shift
+            ;;
+        --include)
+            [ $# -ge 2 ] || die "--include needs a relative path"
+            remote_include+=("$2")
+            shift 2
+            ;;
+        --reuse)
+            remote_reuse=1
+            shift
+            ;;
+        --check)
+            remote_check=1
+            shift
+            ;;
+        --resume)
+            [ $# -ge 2 ] || die "--resume needs a terminal name"
+            [[ "$2" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$ ]] \
+                || die "--resume takes a valid terminal name, not: $2"
+            remote_resume="$2"
+            shift 2
             ;;
         -h | --help)
             usage
@@ -319,12 +471,66 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-[ -n "$subcmd" ] || die "subcommand required: start or debug (see --help)"
-if [ "$want_json" -eq 1 ] && [ "$subcmd" != "debug" ]; then
-    die "--json is only valid with debug"
+# Validate remote-only vs local-only option combinations.
+has_remote_only=0
+if [ "$remote_profile_explicit" -eq 1 ] || [ "$remote_here" -eq 1 ] || [ "$remote_stage" -eq 1 ] \
+    || [ -n "$remote_cpus" ] || [ -n "$remote_mem" ] || [ -n "$remote_time" ] \
+    || [ -n "$remote_job_name" ] || [ "$remote_interactive" -eq 1 ] \
+    || [ -n "$remote_terminal_name" ] || [ "${#remote_write_back[@]}" -gt 0 ] \
+    || [ "$remote_write_back_tracked" -eq 1 ] || [ "${#remote_include[@]}" -gt 0 ] \
+    || [ "$remote_reuse" -eq 1 ] || [ "$remote_check" -eq 1 ] || [ -n "$remote_resume" ]; then
+    has_remote_only=1
 fi
-if [ "$want_verbose" -eq 1 ] && [ "$subcmd" != "start" ]; then
-    die "--verbose is only valid with start"
+
+if [ "$remote_mode" -eq 0 ] && [ "$has_remote_only" -eq 1 ]; then
+    die "remote Slurm/stage/check/resume options require --remote"
+fi
+
+if [ "$remote_mode" -eq 1 ]; then
+    if [ "${#ro_paths[@]}" -gt 0 ] || [ "${#allow_paths[@]}" -gt 0 ] \
+        || [ "$expose_extra_roots" -eq 1 ] || [ "$pass_entry_explicit" -eq 1 ]; then
+        die "--ro, --allow, --expose-extra-roots, and --pass-entry are local-only and not supported with --remote"
+    fi
+    if [ "$remote_here" -eq 1 ] && [ "$remote_stage" -eq 1 ]; then
+        die "--here and --stage cannot be used together"
+    fi
+    if [ "$remote_check" -eq 1 ] && [ -n "$remote_resume" ]; then
+        die "--check and --resume cannot be used together"
+    fi
+    if [ "$remote_stage" -eq 0 ] && { [ "${#remote_write_back[@]}" -gt 0 ] \
+        || [ "$remote_write_back_tracked" -eq 1 ] || [ "${#remote_include[@]}" -gt 0 ] \
+        || [ "$remote_reuse" -eq 1 ]; }; then
+        die "--write-back, --write-back-tracked, --include, and --reuse require --stage"
+    fi
+    if [ -n "$remote_resume" ]; then
+        if [ -n "$subcmd" ] || [ "${#extra_args[@]}" -gt 0 ] || [ "$workdir_explicit" -eq 1 ] \
+            || [ "$workdir_ro" -eq 1 ] || [ -n "$worker_name" ] || [ "${#labels[@]}" -gt 0 ] \
+            || [ "$idle_timeout_explicit" -eq 1 ] || [ "$want_json" -eq 1 ] \
+            || [ "$want_verbose" -eq 1 ] || [ "$remote_here" -eq 1 ] || [ "$remote_stage" -eq 1 ] \
+            || [ -n "$remote_cpus" ] || [ -n "$remote_mem" ] || [ -n "$remote_time" ] \
+            || [ -n "$remote_job_name" ] || [ "$remote_interactive" -eq 1 ] \
+            || [ -n "$remote_terminal_name" ] || [ "${#remote_write_back[@]}" -gt 0 ] \
+            || [ "$remote_write_back_tracked" -eq 1 ] || [ "${#remote_include[@]}" -gt 0 ] \
+            || [ "$remote_reuse" -eq 1 ]; then
+            die "--resume takes only --remote [--remote-profile NAME] [--dry-run] --resume NAME"
+        fi
+    elif [ "$remote_check" -eq 1 ]; then
+        if [ -n "$subcmd" ] || [ "${#extra_args[@]}" -gt 0 ] \
+            || [ "$want_json" -eq 1 ] || [ "$want_verbose" -eq 1 ] \
+            || [ "$remote_interactive" -eq 1 ] || [ -n "$remote_terminal_name" ]; then
+            die "--check does not take start/debug, worker args, or interactive terminal options"
+        fi
+    fi
+fi
+
+if [ "$remote_mode" -eq 0 ] || { [ "$remote_check" -eq 0 ] && [ -z "$remote_resume" ]; }; then
+    [ -n "$subcmd" ] || die "subcommand required: start or debug (see --help)"
+    if [ "$want_json" -eq 1 ] && [ "$subcmd" != "debug" ]; then
+        die "--json is only valid with debug"
+    fi
+    if [ "$want_verbose" -eq 1 ] && [ "$subcmd" != "start" ]; then
+        die "--verbose is only valid with start"
+    fi
 fi
 
 # Refuse dangerous worker capabilities even when passed after --.
@@ -339,11 +545,23 @@ for arg in ${extra_args+"${extra_args[@]}"}; do
             | --allow-mcp-egress | --allow-mcp-egress=* \
             | --mcp-egress-allow | --mcp-egress-allow=* \
             | --pool | --pool=* | --pool-name | --pool-name=* \
+            | --all-pools | --all-pools=* \
+            | --warm-idle | --warm-idle=* \
+            | --grok-bot | --grok-bot=* \
+            | --state-dir | --state-dir=* \
+            | --hook-concurrency | --hook-concurrency=* \
+            | --repository | --repository=* \
+            | --spawn | --spawn=* \
             | --single-use | --single-use=* \
             | --mint-scm-token | --mint-scm-token=* \
             | --clone-git-repos | --clone-git-repos=* \
             | --sync-dashboard-secrets | --sync-dashboard-secrets=* \
             | --identity-socket | --identity-socket=* \
+            | --identity-audience | --identity-audience=* \
+            | --identity-token-file | --identity-token-file=* \
+            | --team-id | --team-id=* \
+            | --session-token | --session-token=* \
+            | --session-token-file | --session-token-file=* \
             | --api-key | --api-key=* | --api-key-file | --api-key-file=* \
             | --auth-token | --auth-token=* | --auth-token-file | --auth-token-file=* \
             | --management-addr | --management-addr=* \
@@ -351,12 +569,25 @@ for arg in ${extra_args+"${extra_args[@]}"}; do
             | --on-session-start | --on-session-start=* \
             | --on-session-end | --on-session-end=* \
             | --endpoint | --endpoint=* \
+            | --worker-endpoint | --worker-endpoint=* \
             | --labels-file | --labels-file=* \
             | --worker-dir | --worker-dir=*)
             die "refused worker flag: $arg"
             ;;
     esac
 done
+
+# Remote --resume needs no local workdir validation; delegate straight to rg-remote.
+if [ "$remote_mode" -eq 1 ] && [ -n "$remote_resume" ]; then
+    remote_cmd=("$rg_remote_bin" "$remote_profile" --resume "$remote_resume")
+    if [ "$dry_run" = "1" ]; then
+        printf '%q ' "${remote_cmd[@]}"
+        printf '\n'
+        exit 0
+    fi
+    [ -x "$rg_remote_bin" ] || die "rg-remote not found at $rg_remote_bin"
+    exec "${remote_cmd[@]}"
+fi
 
 # Protected paths: defense-in-depth beyond rg-agent-sandbox, including all
 # local agent seat homes, ~/.local, and notes/secret vaults.
@@ -437,33 +668,24 @@ checked_path() {
 [ -d "$workdir" ] || die "working directory does not exist: $workdir"
 workdir="$(checked_path "working directory" "$workdir")"
 
-resolved_ro=()
-for extra in ${ro_paths+"${ro_paths[@]}"}; do
-    resolved_ro+=("$(checked_path "--ro path" "$extra")")
-done
-resolved_allow=()
-for extra in ${allow_paths+"${allow_paths[@]}"}; do
-    resolved_allow+=("$(checked_path "--allow path" "$extra")")
-done
-
 # Derive a safe display name and UTS hostname that never expose the host name.
 if [ -z "$worker_name" ]; then
     base_name="$(basename -- "$workdir")"
     slug="$(printf '%s' "$base_name" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9-]+/-/g; s/-+/-/g; s/^-+//; s/-+$//')"
     [ -n "$slug" ] || slug="work"
-    worker_name="livingston-${slug}"
+    if [ "$remote_mode" -eq 1 ]; then
+        worker_name="livingston-terra-${slug}"
+    else
+        worker_name="livingston-${slug}"
+    fi
     worker_name="${worker_name:0:63}"
     worker_name="${worker_name%-}"
 fi
 [[ "$worker_name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ ]] \
     || die "--name must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$, got: $worker_name"
 
-sandbox_hostname="$(printf '%s' "$worker_name" | tr '_' '-' | sed -E 's/[^A-Za-z0-9.-]+/-/g; s/^-+//; s/-+$//')"
-sandbox_hostname="${sandbox_hostname:0:63}"
-[ -n "$sandbox_hostname" ] || sandbox_hostname="livingston-worker"
-
 # Auto-derive repo=<owner>/<repo> on the host so rg-git-shim refusing
-# core.hooksPath=/dev/null inside the sandbox does not break repo matching.
+# core.hooksPath=/dev/null inside a sandbox does not break repo matching.
 _derive_repo_label() {
     local dir="$1" url="" rest=""
     [ -n "$git_bin" ] && [ -x "$git_bin" ] || return 0
@@ -514,6 +736,83 @@ if [ "$has_repo_label" -eq 0 ]; then
     fi
 fi
 
+# Remote mode: delegate to rg-remote on the scheduled Slurm host.
+if [ "$remote_mode" -eq 1 ]; then
+    remote_cmd=("$rg_remote_bin" "$remote_profile")
+    if [ "$remote_stage" -eq 1 ]; then
+        remote_cmd+=(--stage)
+    else
+        remote_cmd+=(--here)
+    fi
+    if [ "$workdir_ro" -eq 1 ]; then
+        remote_cmd+=(--read-only)
+    fi
+    if [ "$remote_check" -eq 1 ]; then
+        remote_cmd+=(--check)
+    fi
+    [ -n "$remote_cpus" ] && remote_cmd+=(-c "$remote_cpus")
+    [ -n "$remote_mem" ] && remote_cmd+=(--mem "$remote_mem")
+    [ -n "$remote_time" ] && remote_cmd+=(-t "$remote_time")
+    [ -n "$remote_job_name" ] && remote_cmd+=(-J "$remote_job_name")
+    [ "$remote_interactive" -eq 1 ] && remote_cmd+=(-i)
+    [ -n "$remote_terminal_name" ] && remote_cmd+=(-n "$remote_terminal_name")
+    for p in ${remote_include+"${remote_include[@]}"}; do
+        remote_cmd+=(--include "$p")
+    done
+    for p in ${remote_write_back+"${remote_write_back[@]}"}; do
+        remote_cmd+=(--write-back "$p")
+    done
+    [ "$remote_write_back_tracked" -eq 1 ] && remote_cmd+=(--write-back-tracked)
+    [ "$remote_reuse" -eq 1 ] && remote_cmd+=(--reuse)
+
+    remote_cmd+=(-- rg-cursor-worker)
+    if [ "$remote_check" -eq 0 ]; then
+        remote_cmd+=(
+            --name "$worker_name"
+            --idle-release-timeout "$idle_timeout"
+            --worker-dir "$workdir"
+        )
+        for lbl in ${labels+"${labels[@]}"}; do
+            remote_cmd+=(--label "$lbl")
+        done
+        remote_cmd+=("$subcmd")
+        if [ "$want_json" -eq 1 ]; then
+            remote_cmd+=(--json)
+        fi
+        if [ "$want_verbose" -eq 1 ]; then
+            remote_cmd+=(--verbose)
+        fi
+        for arg in ${extra_args+"${extra_args[@]}"}; do
+            remote_cmd+=("$arg")
+        done
+    fi
+
+    if [ "$dry_run" = "1" ]; then
+        printf '%q ' "${remote_cmd[@]}"
+        printf '\n'
+        exit 0
+    fi
+    [ -x "$rg_remote_bin" ] || die "rg-remote not found at $rg_remote_bin"
+    cd -- "$workdir"
+    exec "${remote_cmd[@]}"
+fi
+
+# Local mode below.
+_valid_pass_entry "$pass_entry" || die "invalid --pass-entry: $pass_entry"
+
+resolved_ro=()
+for extra in ${ro_paths+"${ro_paths[@]}"}; do
+    resolved_ro+=("$(checked_path "--ro path" "$extra")")
+done
+resolved_allow=()
+for extra in ${allow_paths+"${allow_paths[@]}"}; do
+    resolved_allow+=("$(checked_path "--allow path" "$extra")")
+done
+
+sandbox_hostname="$(printf '%s' "$worker_name" | tr '_' '-' | sed -E 's/[^A-Za-z0-9.-]+/-/g; s/^-+//; s/-+$//')"
+sandbox_hostname="${sandbox_hostname:0:63}"
+[ -n "$sandbox_hostname" ] || sandbox_hostname="livingston-worker"
+
 # Enforce host location lock (US / Carrollton) unless explicitly skipped for
 # isolated offline selftests.
 if [ "${RG_CURSOR_SKIP_LOCATION_LOCK:-0}" != "1" ]; then
@@ -527,8 +826,8 @@ if [ "${RG_CURSOR_SKIP_LOCATION_LOCK:-0}" != "1" ]; then
     esac
 fi
 
-# Pin the worker unconditionally to the grund-only door (:11082). Never allow
-# fallback to non-grund US exits or inherited proxy/sandbox overrides.
+# Pin the host proxy upstream unconditionally to the grund-only door (:11082).
+# Never allow fallback to non-grund US exits or inherited proxy overrides.
 export RG_AGENT_SANDBOX_BRIDGE_GATEWAY=0
 door_host="127.0.0.1"
 door_port="11082"
@@ -549,7 +848,6 @@ fi
 door_url="socks5h://${door_host}:${door_port}"
 door_http_proxy="http://${door_host}:${door_port}"
 export RG_AGENT_SANDBOX_DOOR_PORT="$door_port"
-export RG_CURSOR_DOOR="$door_url"
 
 [ -f "$sandbox_bin" ] || die "rg-agent-sandbox not found at $sandbox_bin"
 
@@ -567,18 +865,36 @@ _is_tmpfs() {
     [ "$fstype" = "tmpfs" ]
 }
 
+_pick_tmpfs_base() {
+    local max_len="${1:-0}" cand
+    for cand in "$runtime" /dev/shm "${TMPDIR:-/tmp}" /tmp; do
+        [ -n "$cand" ] && [ -d "$cand" ] && [ ! -L "$cand" ] && [ -w "$cand" ] || continue
+        if [ "$max_len" -gt 0 ] && [ "${#cand}" -gt "$max_len" ]; then
+            continue
+        fi
+        if _is_tmpfs "$cand" || [ "$cand" = "/tmp" ] || [ "$cand" = "${TMPDIR:-/tmp}" ]; then
+            printf '%s' "$cand"
+            return 0
+        fi
+    done
+    printf '%s' "/tmp"
+}
+
 _make_cursor_config_dir() {
-    local base="${TMPDIR:-/tmp}" d gg_esc gg_sbx
+    local sentinel="$1" ca_cert="$2"
+    local base d gg_esc gg_sbx sys_roots="/etc/ssl/certs/ca-certificates.crt"
     [ -x "$gitguard_bin" ] || die "gitguard is required at $gitguard_bin; refusing to run worker without fail-closed hooks"
+    [ -f "$ca_cert" ] && [ ! -L "$ca_cert" ] && [ -r "$ca_cert" ] \
+        || die "proxy public CA cert is missing or invalid: $ca_cert"
+    grep -q -- 'BEGIN CERTIFICATE' "$ca_cert" || die "proxy CA cert does not contain a certificate: $ca_cert"
+    if grep -q -- 'PRIVATE KEY' "$ca_cert"; then
+        die "refusing to stage CA file containing a private key: $ca_cert"
+    fi
     gg_sbx="$gitguard_bin"
     if [ -x "$home/.local/bin/gitguard" ]; then
         gg_sbx="$home/.local/bin/gitguard"
     fi
-    if _is_tmpfs "$runtime"; then
-        base="$runtime"
-    elif _is_tmpfs /dev/shm; then
-        base="/dev/shm"
-    fi
+    base="$(_pick_tmpfs_base 0)"
     d="$(mktemp -d "$base/rg-cursor-worker-cfg.XXXXXX")"
     chmod 700 "$d"
     (
@@ -674,10 +990,18 @@ localnet ::1/128
 tcp_read_time_out 20000
 tcp_connect_time_out 8000
 [ProxyList]
-socks5 ${door_host} ${door_port}
+http ${door_host} ${door_port}
 EOF
+        printf '%s\n' "$sentinel" >"$d/auth-token"
+        cp -- "$ca_cert" "$d/ca.pem"
+        if [ -r "$sys_roots" ]; then
+            { cat -- "$sys_roots"; printf '\n'; cat -- "$ca_cert"; } >"$d/roots.pem"
+        else
+            cp -- "$ca_cert" "$d/roots.pem"
+        fi
     )
-    chmod 444 "$d/mcp.json" "$d/hooks.json" "$d/cli-config.json" "$d/proxychains.conf"
+    chmod 444 "$d/mcp.json" "$d/hooks.json" "$d/cli-config.json" "$d/proxychains.conf" \
+        "$d/auth-token" "$d/ca.pem" "$d/roots.pem"
     printf '%s' "$d"
 }
 
@@ -693,6 +1017,7 @@ else
     )
 fi
 worker_cmd+=(
+    --auth-token-file "$home/.cursor/auth-token"
     --no-computer-use
     --no-share-desktop
     --no-connect-workspace
@@ -721,9 +1046,10 @@ for arg in ${extra_args+"${extra_args[@]}"}; do
 done
 
 build_sandbox_args() {
-    local cfg_path="$1"
+    local cfg_path="$1" sock_path="$2"
     sbx_args=(
         --net door
+        --door-socket "$sock_path"
         --minimal
         --seccomp
         --hostname "$sandbox_hostname"
@@ -742,15 +1068,15 @@ build_sandbox_args() {
     sbx_args+=(
         --env AGENT_CLI_CREDENTIAL_STORE
         --env RG_CURSOR_DOOR
+        --env NODE_EXTRA_CA_CERTS
+        --env SSL_CERT_FILE
+        --env CURL_CA_BUNDLE
     )
-    if [ "$dry_run" != "1" ]; then
-        sbx_args+=(--env CURSOR_API_KEY)
-    fi
 }
 
 sbx_args=()
 if [ "$dry_run" = "1" ]; then
-    build_sandbox_args "/tmp/rg-cursor-worker-cfg"
+    build_sandbox_args "/tmp/rg-cursor-worker-cfg" "/tmp/rg-cursor-worker-proxy/proxy.sock"
     printf '%q ' "$sandbox_bin" "${sbx_args[@]}" -- "${worker_cmd[@]}"
     printf '\n'
     exit 0
@@ -762,6 +1088,9 @@ else
     [ -x "$cursor_bin" ] || die "Cursor CLI not installed at $cursor_bin"
     command -v "$proxychains_bin" >/dev/null 2>&1 || die "proxychains4 is not installed ($proxychains_bin)"
 fi
+[ -f "$proxy_bin" ] || die "rg-auth-inject-proxy not found at $proxy_bin"
+command -v node >/dev/null 2>&1 || die "node is required for rg-auth-inject-proxy"
+command -v openssl >/dev/null 2>&1 || die "openssl is required for rg-auth-inject-proxy"
 
 # Host preflight: extract only safe timezone and locale vars from the
 # Livingston profile so the script itself never enters the sandbox.
@@ -846,15 +1175,41 @@ if [ "$subcmd" = "start" ] \
     "$sessions_bin" admit || exit "$?"
 fi
 
-# Load the personal Cursor API key strictly into memory (never written to disk,
-# never placed on argv, never printed).
+# Fail-fast verify the pass entry on the host and discard the value right away;
+# the host rg-auth-inject-proxy reads it on demand so no key enters the jail.
 command -v "$pass_bin" >/dev/null 2>&1 || die "pass is not installed"
-cursor_key="$(env -u LD_PRELOAD -u LD_AUDIT -u PROXYCHAINS_CONF_FILE -u PROXYCHAINS_QUIET_MODE "$pass_bin" show "$pass_entry" 2>/dev/null | head -n 1 || true)"
-[ -n "$cursor_key" ] || die "pass entry $pass_entry is empty or unreadable"
+_probe_key="$(env -u LD_PRELOAD -u LD_AUDIT -u PROXYCHAINS_CONF_FILE -u PROXYCHAINS_QUIET_MODE "$pass_bin" show "$pass_entry" 2>/dev/null | head -n 1 || true)"
+[ -n "$_probe_key" ] || die "pass entry $pass_entry is empty or unreadable"
+unset _probe_key
 
-cfg_dir="$(_make_cursor_config_dir)"
+proxy_state_dir="${RG_CURSOR_WORKER_PROXY_STATE_DIR:-${XDG_STATE_HOME:-$home/.local/state}/rg-auth-inject-proxy}"
+ca_cert_path="$(node "$proxy_bin" init-ca --state-dir "$proxy_state_dir")"
+[ -n "$ca_cert_path" ] && [ -f "$ca_cert_path" ] || die "failed to initialize proxy CA under $proxy_state_dir"
+
+proxy_base="$(_pick_tmpfs_base 64)"
+proxy_dir="$(mktemp -d "$proxy_base/rg-cw-px.XXXXXX")"
+chmod 700 "$proxy_dir"
+proxy_sock="$proxy_dir/proxy.sock"
+proxy_ready="$proxy_dir/proxy.ready"
+proxy_policy="$proxy_dir/policy.json"
+proxy_pid=""
+cfg_dir=""
 child_pid=""
+
 _cleanup() {
+    if [ -n "$proxy_pid" ] && kill -0 "$proxy_pid" 2>/dev/null; then
+        kill -TERM "$proxy_pid" 2>/dev/null || true
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            kill -0 "$proxy_pid" 2>/dev/null || break
+            sleep 0.05
+        done
+        kill -KILL "$proxy_pid" 2>/dev/null || true
+        wait "$proxy_pid" 2>/dev/null || true
+    fi
+    if [ -n "$proxy_dir" ] && [ -d "$proxy_dir" ]; then
+        chmod -R u+w "$proxy_dir" 2>/dev/null || true
+        rm -rf -- "$proxy_dir"
+    fi
     if [ -n "$cfg_dir" ] && [ -d "$cfg_dir" ]; then
         chmod -R u+w "$cfg_dir" 2>/dev/null || true
         rm -rf -- "$cfg_dir"
@@ -871,35 +1226,102 @@ trap '_forward_sig INT' INT
 trap '_forward_sig TERM' TERM
 trap '_forward_sig HUP' HUP
 
-# Export clean proxy, pin, and telemetry-off settings to pass through
-# rg-agent-sandbox's allowlist into the minimal jail.
+_rand_sig="$(openssl rand -hex 24)"
+sentinel="eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJyZy1jdXJzb3Itd29ya2VyLXNlbnRpbmVsIiwiZXhwIjo0MTAyNDQ0ODAwLCJpYXQiOjE3MDAwMDAwMDB9.${_rand_sig}"
+unset _rand_sig
+
+_upstream_ca_opt=""
+if [ "${RG_CURSOR_ALLOW_TEST_LOOPBACK_PORT:-0}" = "1" ] && [ -n "${RG_CURSOR_WORKER_UPSTREAM_CA:-}" ]; then
+    _upstream_ca_opt="$RG_CURSOR_WORKER_UPSTREAM_CA"
+fi
+(
+    umask 077
+    python3 -I - "$proxy_policy" "$door_url" "$sentinel" "$pass_entry" "$_upstream_ca_opt" <<'PY'
+import json, sys
+out_path, upstream, sentinel, pass_entry, upstream_ca = sys.argv[1:6]
+hosts = ["api2.cursor.sh", "api2direct.cursor.sh", "agent-credentials.api2.cursor.sh"]
+policy = {
+    "upstream": upstream,
+    "workspace": {
+        "single_upstream": True,
+        "pinned": hosts,
+    },
+    "rules": [
+        {
+            "hosts": hosts,
+            "allow_host_headers": ["api2.cursor.sh"],
+            "header": "authorization",
+            "prefix": "Bearer ",
+            "require_sentinel": sentinel,
+            "strict_sentinel": True,
+            "inject_if_missing": False,
+            "token_source": {
+                "type": "cursor_api_key_exchange",
+                "pass_entry": pass_entry,
+            },
+        }
+    ],
+}
+if upstream_ca:
+    policy["upstream_ca"] = upstream_ca
+with open(out_path, "w", encoding="utf-8") as fh:
+    json.dump(policy, fh)
+PY
+)
+chmod 600 "$proxy_policy"
+
+RG_AUTH_INJECT_PASS_BIN="$pass_bin" \
+    node "$proxy_bin" serve --quiet \
+        --state-dir "$proxy_state_dir" \
+        --config "$proxy_policy" \
+        --workspace-socket "$proxy_sock" \
+        --ready-file "$proxy_ready" &
+proxy_pid=$!
+
+for _ in $(seq 100); do
+    if [ -s "$proxy_ready" ] && [ -S "$proxy_sock" ]; then
+        break
+    fi
+    if ! kill -0 "$proxy_pid" 2>/dev/null; then
+        die "local auth-inject proxy exited before becoming ready"
+    fi
+    sleep 0.05
+done
+[ -s "$proxy_ready" ] && [ -S "$proxy_sock" ] || die "local auth-inject proxy did not become ready"
+
+cfg_dir="$(_make_cursor_config_dir "$sentinel" "$ca_cert_path")"
+unset sentinel
+
+# Export clean HTTP proxy, CA bundle, pin, and telemetry-off settings to pass
+# through rg-agent-sandbox's allowlist into the minimal jail. No API key or
+# live JWT is exported or written into the sandbox.
 export AGENT_CLI_CREDENTIAL_STORE="file"
+export RG_CURSOR_DOOR="$door_http_proxy"
 export RG_CURSOR_ACTIVE=1
 export RG_CURSOR_GRUND_PINNED=1
 export PI_CURSOR_PI_TOOL_BRIDGE=0
 export NODE_USE_ENV_PROXY=1
+export NODE_EXTRA_CA_CERTS="$home/.cursor/ca.pem"
+export SSL_CERT_FILE="$home/.cursor/roots.pem"
+export CURL_CA_BUNDLE="$home/.cursor/roots.pem"
 export DISABLE_TELEMETRY=1
 export DISABLE_ERROR_REPORTING=1
 export CURSOR_CURL_PROXY="$door_http_proxy"
-for _k in HTTPS_PROXY HTTP_PROXY https_proxy http_proxy; do
+for _k in HTTPS_PROXY HTTP_PROXY ALL_PROXY https_proxy http_proxy all_proxy; do
     export "$_k=$door_http_proxy"
-done
-for _k in ALL_PROXY all_proxy; do
-    export "$_k=$door_url"
 done
 for _k in NO_PROXY no_proxy; do
     export "$_k=localhost,127.0.0.1,::1"
 done
 
-build_sandbox_args "$cfg_dir"
+build_sandbox_args "$cfg_dir" "$proxy_sock"
 
 status=0
 if [ -x "$sandbox_bin" ]; then
-    CURSOR_API_KEY="$cursor_key" "$sandbox_bin" "${sbx_args[@]}" -- "${worker_cmd[@]}" &
+    "$sandbox_bin" "${sbx_args[@]}" -- "${worker_cmd[@]}" &
 else
-    CURSOR_API_KEY="$cursor_key" bash "$sandbox_bin" "${sbx_args[@]}" -- "${worker_cmd[@]}" &
+    bash "$sandbox_bin" "${sbx_args[@]}" -- "${worker_cmd[@]}" &
 fi
 child_pid=$!
-unset cursor_key
 wait "$child_pid" || status=$?
 exit "$status"

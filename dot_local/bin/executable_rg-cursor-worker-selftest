@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # Managed by dotfiles (dot_local/bin/executable_rg-cursor-worker-selftest).
 #
-# Behaviour, refusal, host preflight (location-lock, Livingston locale profile,
-# live grund IPv4 egress check), git repo-label, and real bubblewrap minimal
-# jail (--net door --minimal --seccomp) checks for rg-cursor-worker. All
-# external dependencies (pass, rg-location-lock, rg-livingston-profile,
-# rg-egress-geo, cursor-agent, door port) are offline stand-ins; nothing leaves
-# the machine.
+# Behaviour, refusal, --remote delegation, host preflight (location-lock,
+# Livingston locale profile, live grund IPv4 egress check), git repo-label, and
+# real bubblewrap minimal jail (--net door --door-socket --minimal --seccomp)
+# checks with host-side rg-auth-inject-proxy for rg-cursor-worker. All external
+# dependencies are offline loopback stand-ins; nothing leaves the machine.
 set -euo pipefail
 
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -14,15 +13,17 @@ worker="$here/rg-cursor-worker"
 [ -f "$worker" ] || worker="$here/executable_rg-cursor-worker"
 sbx="$here/rg-agent-sandbox"
 [ -f "$sbx" ] || sbx="$here/executable_rg-agent-sandbox"
+proxy="$here/rg-auth-inject-proxy"
+[ -f "$proxy" ] || proxy="$here/executable_rg-auth-inject-proxy"
 
 fail=0
 pass() { printf 'ok   %s\n' "$1"; }
 bad() { printf 'FAIL %s\n' "$1" >&2; fail=1; }
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/rg-cursor-worker-selftest.XXXXXX")"
-serve_pid=""
+upstream_pid=""
 cleanup() {
-    [ -n "$serve_pid" ] && kill "$serve_pid" 2>/dev/null || true
+    [ -n "$upstream_pid" ] && kill "$upstream_pid" 2>/dev/null || true
     chmod -R u+w "$tmp" 2>/dev/null || true
     rm -rf -- "$tmp"
 }
@@ -124,6 +125,8 @@ exit 0
 SH
 
 git_bin="$(command -v git)"
+node_bin="$(readlink -f -- "$(command -v node)")"
+node_dir="$(dirname -- "$node_bin")"
 cat >"$fake_home/.local/bin/rg-git-shim" <<EOF
 #!/bin/sh
 exec $(printf '%q' "$git_bin") "\$@"
@@ -145,10 +148,11 @@ run_worker_args() {
     [ "${1:-}" = "--" ] && shift
     env -i \
         HOME="$fake_home" \
-        PATH="$fake_home/.pixi/bin:$fake_home/.local/bin:/usr/bin:/bin" \
+        PATH="$fake_home/.pixi/bin:$fake_home/.local/bin:$node_dir:/usr/bin:/bin" \
         XDG_RUNTIME_DIR="$fake_rt" \
         TMPDIR="$tmp" \
         RG_CURSOR_WORKER_SANDBOX="$sbx" \
+        RG_CURSOR_WORKER_PROXY_BIN="$proxy" \
         RG_CURSOR_WORKER_LOCK_BIN="$tmp/fake-lock" \
         RG_CURSOR_WORKER_PROFILE="$tmp/fake-profile" \
         RG_CURSOR_WORKER_GEO_BIN="$tmp/fake-geo" \
@@ -196,17 +200,40 @@ refused "--verbose with debug" -- --workdir "$proj" --verbose debug
 refused "bad --idle-timeout" -- --workdir "$proj" --idle-timeout abc debug
 refused "bad --label" -- --workdir "$proj" --label 'bad label' debug
 refused "bad --name" -- --workdir "$proj" --name '../bad' debug
+refused "bad --pass-entry" -- --workdir "$proj" --pass-entry '../escape' debug
 
 for bad_flag in \
     --computer-use --computer-use=1 --display --display=:0 --share-desktop \
     --connect-workspace --allow-mcp-egress --mcp-egress-allow=foo \
-    --pool --pool-name=team --single-use --mint-scm-token --clone-git-repos \
+    --pool --pool-name=team --all-pools --warm-idle=2 --grok-bot \
+    --state-dir=/tmp/s --hook-concurrency=2 --repository=org/r --spawn=cmd \
+    --single-use --mint-scm-token --clone-git-repos \
     --sync-dashboard-secrets --identity-socket=/tmp/s \
+    --identity-audience=aud --identity-token-file=/tmp/t --team-id=123 \
+    --session-token --session-token-file=/tmp/s \
     --api-key=secret --api-key-file=/tmp/k --auth-token=secret --auth-token-file=/tmp/t \
     --management-addr=:8080 --data-dir=/tmp/d --on-session-start=cmd --on-session-end=cmd \
-    --endpoint=https://evil.example --labels-file=/tmp/l --worker-dir=/tmp/w controller; do
+    --endpoint=https://evil.example --worker-endpoint=https://evil.example \
+    --labels-file=/tmp/l --worker-dir=/tmp/w controller; do
     refused "dangerous worker arg $bad_flag" -- --workdir "$proj" debug -- "$bad_flag"
 done
+
+# 1b. Remote vs local option boundary refusals.
+refused "--here without --remote" -- --workdir "$proj" --here debug
+refused "--stage without --remote" -- --workdir "$proj" --stage debug
+refused "--cpus without --remote" -- --workdir "$proj" -c 2 debug
+refused "--check without --remote" -- --workdir "$proj" --check
+refused "--resume without --remote" -- --resume s1
+refused "--remote with --ro" -- --remote --workdir "$proj" --ro "$ro_dir" debug
+refused "--remote with --allow" -- --remote --workdir "$proj" --allow "$rw_extra" debug
+refused "--remote with --expose-extra-roots" -- --remote --workdir "$proj" --expose-extra-roots debug
+refused "--remote with --pass-entry" -- --remote --workdir "$proj" --pass-entry api/cursor/x debug
+refused "--remote with --here and --stage" -- --remote --here --stage --workdir "$proj" debug
+refused "--remote --here with --write-back" -- --remote --here --write-back out.txt --workdir "$proj" debug
+refused "--remote --check with --resume" -- --remote --check --resume s1
+refused "--remote --check with debug" -- --remote --check --workdir "$proj" debug
+refused "--remote --resume with debug" -- --remote --resume s1 debug
+refused "--remote dangerous worker arg" -- --remote --workdir "$proj" debug -- --grok-bot
 
 # 2. Protected path and vault refusals.
 refused "--workdir \$HOME" -- --workdir "$fake_home" debug
@@ -226,6 +253,7 @@ refused "--ro inside .vault/manifest.gpg" -- --workdir "$proj" --ro "$vault_gpg/
 refused "--ro parent of vault" -- --workdir "$proj" --ro "$tmp/work" debug
 refused "--allow custom RG_CURSOR_WORKER_DENY_PATHS" \
     "RG_CURSOR_WORKER_DENY_PATHS=$rw_extra" -- --workdir "$proj" --allow "$rw_extra" debug
+refused "--remote --workdir inside vault" -- --remote --workdir "$vault_obs" debug
 
 # 3. Host preflight enforcement (location-lock, profile env, live grund IPv4
 #    egress, and fail-closed gitguard requirement).
@@ -258,21 +286,26 @@ refused "missing gitguard binary (fail closed)" \
     "RG_CURSOR_WORKER_LAUNCHER=$tmp/stub-launcher" \
     "RG_CURSOR_WORKER_GITGUARD_BIN=$tmp/nonexistent-gitguard" -- --workdir "$proj" debug
 
-# 4. Dry-run assembly: strict minimal + seccomp flags, proxychains4 direct
-#    launch, repo auto-derivation, hostname sanitization, hard flags, and
-#    default single --worker-dir vs --expose-extra-roots.
+# 4. Local dry-run assembly: --door-socket, --auth-token-file, CA env vars,
+#    NO CURSOR_API_KEY, minimal + seccomp, repo auto-derivation.
 dry_default="$(run_worker_args \
     "RG_CURSOR_ALLOW_ANY_US=1" \
     "RG_AGENT_SANDBOX_DOOR_PORT=11081" \
     "GROK_HOME=$fake_home/.grok" \
     -- --workdir "$proj" --ro "$ro_dir" --dry-run debug 2>&1)"
-said "default dry-run uses minimal jail, seccomp, proxychains4, and hard worker flags" "$dry_default" \
-    "--net door" "--minimal" "--seccomp" "--hostname livingston-my-repo-2026" \
+said "default dry-run uses door-socket, auth-token-file, CA env, minimal jail, and hard worker flags" "$dry_default" \
+    "--net door" "--door-socket" "--minimal" "--seccomp" "--hostname livingston-my-repo-2026" \
     "--cursor-config" "--ro" \
+    "--env NODE_EXTRA_CA_CERTS" "--env SSL_CERT_FILE" "--env CURL_CA_BUNDLE" \
     "proxychains4 -q -f" "/.cursor/proxychains.conf" "cursor-agent worker" \
+    "--auth-token-file" "/.cursor/auth-token" \
     "--no-computer-use" "--no-share-desktop" "--no-connect-workspace" \
     "--data-dir /tmp/cursor-worker-data" \
     "--name livingston-my-repo-2026" "--label repo=lode-org/amsel"
+case "$dry_default" in
+    *"CURSOR_API_KEY"*) bad "default dry-run unexpectedly passed CURSOR_API_KEY: $dry_default" ;;
+    *) pass "default dry-run does not pass CURSOR_API_KEY" ;;
+esac
 case "$dry_default" in
     *"--worker-dir"*"paper-ro"*) bad "default mode unexpectedly passed --ro dir as --worker-dir: $dry_default" ;;
     *) pass "default mode keeps --worker-dir strictly on --workdir" ;;
@@ -308,51 +341,153 @@ dry_ssh="$(run_worker_args \
     -- --workdir "$ssh_proj" --dry-run debug 2>&1)"
 said "SSH origin URL derives repo=example-org/sub-repo" "$dry_ssh" "--label repo=example-org/sub-repo"
 
-# 5. Live real-bwrap --net door --minimal --seccomp end-to-end isolation test.
-if command -v bwrap >/dev/null 2>&1; then
-    read -r door_port blocked_port <<<"$(python3 -I - <<'PY'
-import random, socket
-found = []
-while len(found) < 2:
-    p = random.randrange(20000, 30000)
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    try:
-        s.bind(("127.0.0.1", p))
-    except OSError:
-        s.close()
-        continue
-    s.close()
-    if p not in found:
-        found.append(p)
-print(*found)
-PY
-)"
-    python3 -I - "$door_port" "$blocked_port" "$tmp/serve.ready" <<'PY' >/dev/null 2>&1 &
-import socket, sys, threading, time
-d_port, b_port, ready = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
-def serve(port, tag):
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    s.bind(("127.0.0.1", port))
-    s.listen(32)
-    while True:
-        c, _ = s.accept()
-        try:
-            c.sendall(tag)
-        except OSError:
-            pass
-        c.close()
-threading.Thread(target=serve, args=(d_port, b"DOOR-OK"), daemon=True).start()
-threading.Thread(target=serve, args=(b_port, b"BLOCKED"), daemon=True).start()
-open(ready, "w").close()
-time.sleep(60)
-PY
-    serve_pid=$!
-    for _ in $(seq 50); do [ -e "$tmp/serve.ready" ] && break; sleep 0.05; done
+# 4b. Remote dry-run assembly checks.
+dry_remote_here="$(run_worker_args -- --remote --workdir "$proj" --dry-run debug --json 2>&1)"
+said "--remote --here --dry-run builds rg-remote command" "$dry_remote_here" \
+    "rg-remote terra-cursor --here -- rg-cursor-worker" \
+    "--name livingston-terra-my-repo-2026" "--idle-release-timeout 3600" \
+    "--worker-dir" "--label repo=lode-org/amsel" "debug --json"
 
-    # Self-contained probe script placed inside $fake_home/.local/bin so
-    # rg-agent-sandbox binds only this single file (never ~/.local/bin whole).
+dry_remote_stage="$(run_worker_args -- --remote --remote-profile custom-terra --stage \
+    --workdir "$proj" --workdir-ro -c 4 --mem 8G -t 01:00:00 -J cw-test -i \
+    --terminal-name work1 --include extra.dat --write-back out.txt --write-back-tracked \
+    --reuse --dry-run start --verbose 2>&1)"
+said "--remote --stage --dry-run forwards Slurm/stage flags" "$dry_remote_stage" \
+    "rg-remote custom-terra --stage --read-only -c 4 --mem 8G -t 01:00:00 -J cw-test -i -n work1" \
+    "--include extra.dat --write-back out.txt --write-back-tracked --reuse -- rg-cursor-worker" \
+    "start --verbose"
+
+dry_remote_check="$(run_worker_args -- --remote --workdir "$proj" --check --dry-run 2>&1)"
+said "--remote --check --dry-run delegates check" "$dry_remote_check" \
+    "rg-remote terra-cursor --here --check -- rg-cursor-worker"
+
+dry_remote_stage_check="$(run_worker_args -- --remote --stage --workdir "$proj" --check --dry-run 2>&1)"
+said "--remote --stage --check --dry-run delegates stage check" "$dry_remote_stage_check" \
+    "rg-remote terra-cursor --stage --check -- rg-cursor-worker"
+
+dry_remote_resume="$(run_worker_args -- --remote --resume work1 --dry-run 2>&1)"
+said "--remote --resume --dry-run delegates resume" "$dry_remote_resume" \
+    "rg-remote terra-cursor --resume work1"
+
+# 5. Live real-bwrap --net door --door-socket --minimal --seccomp end-to-end
+#    isolation + host rg-auth-inject-proxy HTTPS H1/H2 token-exchange test.
+if command -v bwrap >/dev/null 2>&1; then
+    up_dir="$tmp/upstream"
+    mkdir -p "$up_dir"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+        -keyout "$up_dir/api.key.pem" -out "$up_dir/api.cert.pem" -days 2 \
+        -subj "/CN=api2.cursor.sh" \
+        -addext "subjectAltName=DNS:api2.cursor.sh,DNS:api2direct.cursor.sh,DNS:agent-credentials.api2.cursor.sh" \
+        >/dev/null 2>&1
+
+    EXCHANGED_JWT_SIG="jwt_exchanged_live_secret_987654"
+    node - "$up_dir/api.key.pem" "$up_dir/api.cert.pem" "$tmp/upstream.ready" "$EXCHANGED_JWT_SIG" <<'NODE' >/dev/null 2>&1 &
+'use strict';
+const fs = require('node:fs');
+const http2 = require('node:http2');
+const net = require('node:net');
+
+const [keyPath, certPath, readyPath, jwtSig] = process.argv.slice(2);
+const API_KEY = 'key_selftest_secret_value_12345';
+const hdr = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+const pay = Buffer.from(JSON.stringify({ sub: 'selftest', exp: Math.floor(Date.now() / 1000) + 3600 })).toString('base64url');
+const LIVE_JWT = `${hdr}.${pay}.${jwtSig}`;
+
+const apiServer = http2.createSecureServer({
+  key: fs.readFileSync(keyPath),
+  cert: fs.readFileSync(certPath),
+  allowHTTP1: true,
+});
+apiServer.on('request', (req, res) => {
+  const chunks = [];
+  req.on('data', (c) => chunks.push(c));
+  req.on('end', () => {
+    const body = Buffer.concat(chunks).toString('utf8');
+    const auth = req.headers.authorization || '';
+    const hostHdr = req.httpVersionMajor >= 2 ? req.headers[':authority'] : req.headers.host;
+    const sni = req.socket && req.socket.servername ? req.socket.servername : '';
+    if (req.url === '/auth/exchange_user_api_key' && req.method === 'POST') {
+      if (auth !== `Bearer ${API_KEY}` || body !== '{}') {
+        res.writeHead(401, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'bad api key' }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ accessToken: LIVE_JWT }));
+      return;
+    }
+    const authOk = auth === `Bearer ${LIVE_JWT}`;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      proto: req.httpVersionMajor >= 2 ? 'h2' : 'h1',
+      host: hostHdr || '',
+      sni,
+      authOk,
+      body,
+    }));
+  });
+});
+
+const blockedServer = net.createServer((c) => {
+  try { c.end('BLOCKED'); } catch {}
+});
+
+apiServer.listen(0, '127.0.0.1', () => {
+  const apiPort = apiServer.address().port;
+  const socksServer = net.createServer((client) => {
+    let state = 0;
+    let buf = Buffer.alloc(0);
+    const onData = (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      if (state === 0) {
+        if (buf.length < 3) return;
+        const nmethods = buf[1];
+        if (buf.length < 2 + nmethods) return;
+        buf = buf.subarray(2 + nmethods);
+        state = 1;
+        client.write(Buffer.from([0x05, 0x00]));
+      }
+      if (state === 1) {
+        if (buf.length < 5) return;
+        const atyp = buf[3];
+        if (atyp !== 0x03) { client.destroy(); return; }
+        const len = buf[4];
+        const need = 5 + len + 2;
+        if (buf.length < need) return;
+        const host = buf.subarray(5, 5 + len).toString('utf8');
+        const rest = buf.subarray(need);
+        client.off('data', onData);
+        if (!['api2.cursor.sh', 'api2direct.cursor.sh', 'agent-credentials.api2.cursor.sh'].includes(host)) {
+          client.destroy();
+          return;
+        }
+        const up = net.connect({ host: '127.0.0.1', port: apiPort }, () => {
+          client.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]));
+          if (rest.length > 0) up.write(rest);
+          client.pipe(up);
+          up.pipe(client);
+        });
+        up.on('error', () => client.destroy());
+        client.on('error', () => up.destroy());
+      }
+    };
+    client.on('data', onData);
+  });
+  socksServer.listen(0, '127.0.0.1', () => {
+    const socksPort = socksServer.address().port;
+    blockedServer.listen(0, '127.0.0.1', () => {
+      const blockedPort = blockedServer.address().port;
+      fs.writeFileSync(readyPath, `${socksPort} ${blockedPort}\n`);
+    });
+  });
+});
+setTimeout(() => process.exit(0), 60000);
+NODE
+    upstream_pid=$!
+    for _ in $(seq 80); do [ -s "$tmp/upstream.ready" ] && break; sleep 0.05; done
+    read -r door_port blocked_port <"$tmp/upstream.ready"
+
+    EXCHANGED_JWT_SIG_HEX="$(printf '%s' "$EXCHANGED_JWT_SIG" | od -An -tx1 | tr -d ' \n')"
     probe_launcher="$fake_home/.local/bin/probe-rg-cursor"
     cat >"$probe_launcher" <<EOF
 #!/usr/bin/env bash
@@ -361,6 +496,8 @@ RO_TEST_DIR=$(printf '%q' "$ro_dir")
 RW_TEST_DIR=$(printf '%q' "$rw_extra")
 TEST_DOOR_PORT=$(printf '%q' "$door_port")
 TEST_BLOCKED_PORT=$(printf '%q' "$blocked_port")
+TEST_JWT_SIG_HEX=$(printf '%q' "$EXCHANGED_JWT_SIG_HEX")
+NODE_BIN=$(printf '%q' "$node_bin")
 EOF
     cat >>"$probe_launcher" <<'SH'
 echo "ARGS=$*"
@@ -372,8 +509,9 @@ echo "TZ_ENV=${TZ:-}"
 echo "LANG_ENV=${LANG:-}"
 echo "LC_ALL_ENV=${LC_ALL:-}"
 echo "TELEM_OFF=${DISABLE_TELEMETRY:-}:${DISABLE_ERROR_REPORTING:-}"
-echo "PROXY_ENV=${HTTPS_PROXY:-}|${ALL_PROXY:-}"
-echo "HAS_KEY=$([ "${CURSOR_API_KEY:-}" = "key_selftest_secret_value_12345" ] && echo yes || echo no)"
+echo "PROXY_ENV=${HTTPS_PROXY:-}|${ALL_PROXY:-}|${CURSOR_CURL_PROXY:-}"
+echo "CA_ENV=${NODE_EXTRA_CA_CERTS:-}|${SSL_CERT_FILE:-}|${CURL_CA_BUNDLE:-}"
+echo "HAS_KEY=$([ -n "${CURSOR_API_KEY:-}" ] && echo yes || echo no)"
 echo "ALLOW_ANY_US=${RG_CURSOR_ALLOW_ANY_US:-unset}"
 echo "GROK_HOME_ENV=${GROK_HOME:-unset}"
 echo "GROKOS_ENV=${GROKOS_SANDBOX:-unset}"
@@ -394,9 +532,9 @@ echo "RO_CONTENT=$(cat "$RO_TEST_DIR/manuscript.tex")"
 cargo build >/dev/null 2>&1 && echo "CARGO_BUILD_ALLOWED" || echo "CARGO_BUILD_REFUSED"
 xdg-open https://example.org >/dev/null 2>&1 && echo "XDG_OPEN_ALLOWED" || echo "XDG_OPEN_REFUSED"
 
-python3 -I - "$TEST_DOOR_PORT" "$TEST_BLOCKED_PORT" <<'PY'
+python3 -I - "$TEST_DOOR_PORT" "$TEST_BLOCKED_PORT" "$TEST_JWT_SIG_HEX" <<'PY'
 import ctypes, errno, json, os, platform, socket, sys
-d_port, b_port = int(sys.argv[1]), int(sys.argv[2])
+d_port, b_port, jwt_sig_hex = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
 home = os.environ["HOME"]
 
 hosts = open("/etc/hosts").read().strip()
@@ -425,9 +563,15 @@ denies = cfg.get("permissions", {}).get("deny", [])
 print("DENY_BUILD=" + ("yes" if "Shell(cargo build*)" in denies and "Shell(make*)" in denies else "no"))
 
 pc = open(os.path.join(home, ".cursor", "proxychains.conf")).read()
-print("PC_CONF=" + ("yes" if f"socks5 127.0.0.1 {d_port}" in pc and "proxy_dns" in pc else "no"))
+print("PC_CONF=" + ("yes" if f"http 127.0.0.1 {d_port}" in pc and "proxy_dns" in pc else "no"))
 
-for rel in ("mcp.json", "hooks.json", "cli-config.json", "proxychains.conf"):
+tok = open(os.path.join(home, ".cursor", "auth-token")).read().strip()
+ca = open(os.path.join(home, ".cursor", "ca.pem")).read()
+roots = open(os.path.join(home, ".cursor", "roots.pem")).read()
+print("TOK_SENTINEL=" + ("yes" if tok.startswith("eyJhbGciOiJub25l") and "key_selftest_secret_value_12345" not in tok else "no"))
+print("CA_PUBLIC=" + ("yes" if "BEGIN CERTIFICATE" in ca and "PRIVATE KEY" not in ca and "PRIVATE KEY" not in roots else "no"))
+
+for rel in ("mcp.json", "hooks.json", "cli-config.json", "proxychains.conf", "auth-token", "ca.pem", "roots.pem"):
     try:
         with open(os.path.join(home, ".cursor", rel), "a"):
             print(f"CFG_RO_{rel}=no")
@@ -451,7 +595,6 @@ def probe(host, port):
     except OSError:
         return "CLOSED"
 
-print("DOOR_PROBE=" + probe("127.0.0.1", d_port))
 print("BLOCKED_PROBE=" + probe("127.0.0.1", b_port))
 print("DIRECT_PROBE=" + probe("192.0.2.1", 80))
 
@@ -477,30 +620,144 @@ if platform.machine() == "x86_64":
         and is_eperm(41, 17, 1, 0)
     ) else "no"))
 
-secret = "key_selftest_secret_value_12345"
-cmdline_leak = False
+secrets = [b"key_selftest_" + b"secret_value_12345", bytes.fromhex(jwt_sig_hex)]
+proc_leak = False
 pump_found = 0
-pump_env_leak = False
 for pid in os.listdir("/proc"):
     if not pid.isdigit():
         continue
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as fh:
             raw_cmd = fh.read()
+        with open(f"/proc/{pid}/environ", "rb") as fh:
+            raw_env = fh.read()
+        for sec in secrets:
+            if sec in raw_cmd or sec in raw_env:
+                proc_leak = True
         argv = raw_cmd.split(b"\0")
-        if secret.encode("ascii") in raw_cmd:
-            cmdline_leak = True
         if any(a.endswith(b"/pump.py") for a in argv):
             pump_found += 1
-            with open(f"/proc/{pid}/environ", "rb") as fh:
-                if secret.encode("ascii") in fh.read():
-                    pump_env_leak = True
     except OSError:
         pass
-print("CMDLINE_CLEAN=" + ("no" if cmdline_leak else "yes"))
+print("PROC_SECRET_CLEAN=" + ("no" if proc_leak else "yes"))
 print(f"PUMP_FOUND={pump_found}")
-print("PUMP_ENV_CLEAN=" + ("yes" if pump_found > 0 and not pump_env_leak else "no"))
 PY
+
+# End-to-end HTTPS HTTP/1.1 + HTTP/2 (api2direct.cursor.sh with :authority api2.cursor.sh)
+# and 403 wrong-sentinel verification through the host auth-inject proxy.
+"$NODE_BIN" - "$TEST_DOOR_PORT" "$HOME/.cursor/auth-token" "$HOME/.cursor/ca.pem" <<'NODE'
+'use strict';
+const fs = require('node:fs');
+const http = require('node:http');
+const http2 = require('node:http2');
+const net = require('node:net');
+const tls = require('node:tls');
+
+const [portStr, tokPath, caPath] = process.argv.slice(2);
+const doorPort = Number(portStr);
+const sentinel = fs.readFileSync(tokPath, 'utf8').trim();
+const ca = fs.readFileSync(caPath);
+
+function connectTunnel(authority) {
+  return new Promise((resolve, reject) => {
+    const sock = net.connect({ host: '127.0.0.1', port: doorPort });
+    let buf = Buffer.alloc(0);
+    sock.once('connect', () => {
+      sock.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n\r\n`);
+    });
+    const onData = (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      const idx = buf.indexOf('\r\n\r\n');
+      if (idx >= 0) {
+        sock.off('data', onData);
+        const status = buf.subarray(0, idx).toString('latin1').split('\r\n')[0];
+        const rest = buf.subarray(idx + 4);
+        if (rest.length > 0) sock.unshift(rest);
+        resolve({ sock, status });
+      }
+    };
+    sock.on('data', onData);
+    sock.once('error', reject);
+  });
+}
+
+async function h1Post(host, hdrHost, authVal, payload) {
+  const { sock, status } = await connectTunnel(`${host}:443`);
+  if (!status.includes('200')) throw new Error(`CONNECT failed: ${status}`);
+  const tlsSock = await new Promise((resolve, reject) => {
+    const s = tls.connect({ socket: sock, servername: host, ca, ALPNProtocols: ['http/1.1'] });
+    s.once('secureConnect', () => resolve(s));
+    s.once('error', reject);
+  });
+  return new Promise((resolve, reject) => {
+    const agent = new http.Agent({ keepAlive: false });
+    agent.createConnection = () => tlsSock;
+    const body = Buffer.from(payload, 'utf8');
+    const req = http.request({
+      method: 'POST',
+      path: '/rpc/check',
+      headers: {
+        host: hdrHost,
+        authorization: authVal,
+        'content-length': String(body.length),
+      },
+      agent,
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }));
+    });
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
+async function h2Post(host, authority, authVal, payload) {
+  const { sock, status } = await connectTunnel(`${host}:443`);
+  if (!status.includes('200')) throw new Error(`CONNECT h2 failed: ${status}`);
+  const tlsSock = await new Promise((resolve, reject) => {
+    const s = tls.connect({ socket: sock, servername: host, ca, ALPNProtocols: ['h2'] });
+    s.once('secureConnect', () => resolve(s));
+    s.once('error', reject);
+  });
+  const session = http2.connect(`https://${host}`, { createConnection: () => tlsSock });
+  try {
+    return await new Promise((resolve, reject) => {
+      const st = session.request({
+        ':method': 'POST',
+        ':path': '/rpc/h2',
+        ':authority': authority,
+        authorization: authVal,
+      });
+      let code = 0;
+      const chunks = [];
+      st.on('response', (hdrs) => { code = Number(hdrs[':status']); });
+      st.on('data', (c) => chunks.push(c));
+      st.on('end', () => resolve({ status: code, body: Buffer.concat(chunks).toString('utf8') }));
+      st.on('error', reject);
+      st.end(payload);
+    });
+  } finally {
+    session.close();
+  }
+}
+
+(async () => {
+  const r1 = await h1Post('api2.cursor.sh', 'api2.cursor.sh', `Bearer ${sentinel}`, 'h1-body-ok');
+  const j1 = JSON.parse(r1.body);
+  console.log(`PROXY_H1=${r1.status}:${j1.authOk}:${j1.body}:${j1.sni}:${j1.host}`);
+
+  const r2 = await h2Post('api2direct.cursor.sh', 'api2.cursor.sh', `Bearer ${sentinel}`, 'h2-body-ok');
+  const j2 = JSON.parse(r2.body);
+  console.log(`PROXY_H2=${r2.status}:${j2.proto}:${j2.authOk}:${j2.body}:${j2.sni}:${j2.host}`);
+
+  const r3 = await h1Post('api2.cursor.sh', 'api2.cursor.sh', 'Bearer wrong-sentinel', 'nope');
+  console.log(`PROXY_BAD_SENTINEL=${r3.status}`);
+})().catch((err) => {
+  console.error('NODE_PROBE_ERR=' + err.message);
+  process.exit(1);
+});
+NODE
 
 if [ -f /usr/share/zoneinfo/America/Chicago ]; then
     cmp -s /etc/localtime /usr/share/zoneinfo/America/Chicago && echo "LOCALTIME=America/Chicago" || echo "LOCALTIME=mismatch"
@@ -510,22 +767,30 @@ fi
 SH
     chmod 755 "$probe_launcher"
 
+    node_ro_args=()
+    case "$node_bin" in
+        /usr/*) ;;
+        *) node_ro_args=(--ro "$node_dir") ;;
+    esac
     live_out="$(run_worker_args \
         "RG_CURSOR_WORKER_LAUNCHER=$probe_launcher" \
         "RG_CURSOR_ALLOW_TEST_LOOPBACK_PORT=1" \
         "RG_CURSOR_DOOR=socks5h://127.0.0.1:$door_port" \
+        "RG_CURSOR_WORKER_UPSTREAM_CA=$up_dir/api.cert.pem" \
         "RG_CURSOR_ALLOW_ANY_US=1" \
         "GROK_HOME=$fake_home/.grok" \
-        -- --workdir "$proj" --ro "$ro_dir" --allow "$rw_extra" \
+        "CURSOR_API_KEY=leaked_caller_key_should_be_stripped" \
+        -- --workdir "$proj" --ro "$ro_dir" "${node_ro_args[@]}" --allow "$rw_extra" \
         --name livingston-test debug 2>&1 || true)"
-    said "live bwrap --net door --minimal --seccomp worker isolation" "$live_out" \
+    said "live bwrap --net door --door-socket --minimal --seccomp host-proxy worker isolation" "$live_out" \
         "HOST=livingston-test" \
         "CRED_STORE=file" \
-        "DOOR_ENV=socks5h://127.0.0.1:$door_port" \
+        "DOOR_ENV=http://127.0.0.1:$door_port" \
         "TZ_ENV=America/Chicago" "LANG_ENV=en_US.UTF-8" "LC_ALL_ENV=en_US.UTF-8" \
         "TELEM_OFF=1:1" \
-        "PROXY_ENV=http://127.0.0.1:$door_port|socks5h://127.0.0.1:$door_port" \
-        "HAS_KEY=yes" \
+        "PROXY_ENV=http://127.0.0.1:$door_port|http://127.0.0.1:$door_port|http://127.0.0.1:$door_port" \
+        "CA_ENV=$fake_home/.cursor/ca.pem|$fake_home/.cursor/roots.pem|$fake_home/.cursor/roots.pem" \
+        "HAS_KEY=no" \
         "ALLOW_ANY_US=unset" "GROK_HOME_ENV=unset" "GROKOS_ENV=unset" \
         "LOC_LAT_ENV=unset" "LIBVA_ENV=unset" \
         "ABSENT=.ssh" "ABSENT=.gnupg" "ABSENT=.password-store" "ABSENT=.grok" "ABSENT=Private" \
@@ -535,11 +800,17 @@ SH
         "CARGO_BUILD_REFUSED" "XDG_OPEN_REFUSED" \
         "HOSTS_SYN=yes" "RESOLV_SYN=yes" "PASSWD_MIN=yes" "GITCFG_CLEAN=yes" "PATH_CLEAN=yes" \
         "MCP_EMPTY=yes" "HOOK_SHELL=yes" "HOOK_MCP=yes" "DENY_BUILD=yes" "PC_CONF=yes" \
-        "CFG_RO_mcp.json=yes" "CFG_RO_hooks.json=yes" "CFG_RO_cli-config.json=yes" "CFG_RO_proxychains.conf=yes" \
+        "TOK_SENTINEL=yes" "CA_PUBLIC=yes" \
+        "CFG_RO_mcp.json=yes" "CFG_RO_hooks.json=yes" "CFG_RO_cli-config.json=yes" \
+        "CFG_RO_proxychains.conf=yes" "CFG_RO_auth-token=yes" "CFG_RO_ca.pem=yes" "CFG_RO_roots.pem=yes" \
         "DOOR_DIR_RO=yes" "IFACES=lo" \
-        "DOOR_PROBE=DOOR-OK" "BLOCKED_PROBE=CLOSED" "DIRECT_PROBE=CLOSED" \
+        "BLOCKED_PROBE=CLOSED" "DIRECT_PROBE=CLOSED" \
         "CAP_EFF=0000000000000000" "NNP=1" \
-        "CMDLINE_CLEAN=yes" "PUMP_FOUND=1" "PUMP_ENV_CLEAN=yes" "LOCALTIME=America/Chicago"
+        "PROC_SECRET_CLEAN=yes" "PUMP_FOUND=1" \
+        "PROXY_H1=200:true:h1-body-ok:api2.cursor.sh:api2.cursor.sh" \
+        "PROXY_H2=200:h2:true:h2-body-ok:api2direct.cursor.sh:api2.cursor.sh" \
+        "PROXY_BAD_SENTINEL=403" \
+        "LOCALTIME=America/Chicago"
 
     if [ "$(uname -m)" = "x86_64" ]; then
         said "live worker enforces x86_64 seccomp BPF" "$live_out" "SECCOMP=2" "SC_BLOCKED=yes"
@@ -555,12 +826,13 @@ SH
         "RG_CURSOR_WORKER_LAUNCHER=$fake_home/.local/bin/probe-wro" \
         "RG_CURSOR_ALLOW_TEST_LOOPBACK_PORT=1" \
         "RG_CURSOR_DOOR=socks5h://127.0.0.1:$door_port" \
+        "RG_CURSOR_WORKER_UPSTREAM_CA=$up_dir/api.cert.pem" \
         -- --workdir "$proj" --workdir-ro debug 2>&1 || true)"
     said "--workdir-ro enforces read-only primary workspace" "$wro_out" "WD_RO_ENFORCED"
 
-    # Verify ephemeral tmpfs config and synthetic minimal directories were cleaned up.
-    leftover="$(find "$fake_rt" "$tmp" /dev/shm -maxdepth 1 -user "$(id -u)" \( -name 'rg-cursor-worker-cfg.*' -o -name 'rg-sbx-min.*' \) 2>/dev/null | wc -l | tr -d ' ')"
-    [ "$leftover" = "0" ] && pass "ephemeral cursor config and minimal sandbox dirs cleaned up on exit" \
+    # Verify ephemeral tmpfs config, host proxy dir, and synthetic minimal directories were cleaned up.
+    leftover="$(find "$fake_rt" "$tmp" /dev/shm -maxdepth 1 -user "$(id -u)" \( -name 'rg-cursor-worker-cfg.*' -o -name 'rg-cw-px.*' -o -name 'rg-sbx-min.*' \) 2>/dev/null | wc -l | tr -d ' ')"
+    [ "$leftover" = "0" ] && pass "ephemeral cursor config, proxy dir, and minimal sandbox dirs cleaned up on exit" \
         || bad "leftover ephemeral directories: $leftover"
 else
     echo "skip live bwrap checks: bubblewrap not installed"
