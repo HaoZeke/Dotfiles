@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+{{- if and (eq .chezmoi.os "linux") (eq .chezmoi.hostname "rgx1gen11") }}
+# Enable kernel btrfs dynamic + periodic data block-group reclaim on rgx1gen11
+# after swap.target so active swapfile extents remain pinned in place.
+# enable-sha256: {{ include "dot_local/bin/executable_rg-btrfs-reclaim-enable" | sha256sum }}
+
+set -euo pipefail
+
+{{ template "sudo-or-skip.sh" "run_onchange_linux_btrfs_reclaim.sh.tmpl" }}
+
+write_if_diff() {
+    local dst="$1" content="$2"
+    local tmp
+    tmp=$(mktemp)
+    printf '%s' "$content" >"$tmp"
+    if ! sudo test -f "$dst" || ! sudo cmp -s "$tmp" "$dst"; then
+        echo "dotfiles: updating $dst"
+        sudo install -D -m 0644 -o root -g root "$tmp" "$dst"
+        rm -f "$tmp"
+        return 0
+    fi
+    rm -f "$tmp"
+    return 1
+}
+
+BTRFS_RECLAIM_SERVICE_CONTENT='# Managed by dotfiles (.chezmoiscripts/run_onchange_linux_btrfs_reclaim.sh.tmpl)
+[Unit]
+Description=Enable kernel btrfs data block-group reclaim on root filesystem
+After=local-fs.target swap.target
+Wants=swap.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/rg-btrfs-reclaim-enable
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+'
+
+ENABLE_SRC="$HOME/.local/bin/rg-btrfs-reclaim-enable"
+if [ ! -r "$ENABLE_SRC" ]; then
+    ENABLE_SRC="${CHEZMOI_SOURCE_DIR:-$HOME/.local/share/chezmoi}/dot_local/bin/executable_rg-btrfs-reclaim-enable"
+fi
+[ -r "$ENABLE_SRC" ] || {
+    echo "dotfiles: ERROR missing rg-btrfs-reclaim-enable source at $ENABLE_SRC" >&2
+    exit 1
+}
+
+CHANGED=0
+if ! sudo test -f /usr/local/sbin/rg-btrfs-reclaim-enable \
+   || ! sudo cmp -s "$ENABLE_SRC" /usr/local/sbin/rg-btrfs-reclaim-enable; then
+    echo "dotfiles: updating /usr/local/sbin/rg-btrfs-reclaim-enable"
+    sudo install -D -m 0755 -o root -g root "$ENABLE_SRC" /usr/local/sbin/rg-btrfs-reclaim-enable
+    CHANGED=1
+fi
+
+write_if_diff /etc/systemd/system/rg-btrfs-reclaim.service "$BTRFS_RECLAIM_SERVICE_CONTENT" && CHANGED=1 || true
+
+if [ "$CHANGED" = "1" ]; then
+    sudo systemctl daemon-reload
+fi
+if ! sudo systemctl is-enabled rg-btrfs-reclaim.service >/dev/null 2>&1; then
+    sudo systemctl enable rg-btrfs-reclaim.service >/dev/null
+fi
+if [ "$CHANGED" = "1" ] || ! sudo systemctl is-active rg-btrfs-reclaim.service >/dev/null 2>&1; then
+    sudo systemctl restart rg-btrfs-reclaim.service
+fi
+{{- end }}

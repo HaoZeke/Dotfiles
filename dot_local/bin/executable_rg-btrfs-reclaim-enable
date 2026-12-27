@@ -1,0 +1,199 @@
+#!/usr/bin/env bash
+# Managed by dotfiles (dot_local/bin/executable_rg-btrfs-reclaim-enable).
+# Enable or disable kernel btrfs automatic data block-group reclaim while
+# leaving metadata untouched and refusing to run if any btrfs swapfile is off.
+
+set -euo pipefail
+
+mode=on
+mount_target=/
+sysfs_root=/sys/fs/btrfs
+fstab=/etc/fstab
+proc_swaps=/proc/swaps
+uuid=
+uuid_override=0
+fstype=
+extra_swaps=()
+
+usage() {
+    cat <<'USAGE'
+usage: rg-btrfs-reclaim-enable [OPTIONS]
+
+Enable or disable btrfs kernel dynamic_reclaim and periodic_reclaim for data
+block groups only, leaving metadata reclaim disabled. Before enabling reclaim,
+every non-noauto file-backed swap entry on the same btrfs filesystem in fstab
+(plus any --require-swap paths) must be active in /proc/swaps so the kernel
+keeps swap extents pinned in place.
+
+Options:
+  --on                 Enable data dynamic_reclaim and periodic_reclaim (default).
+  --off                Disable data periodic_reclaim and dynamic_reclaim.
+  --mount PATH         Mounted btrfs path to configure (default: /).
+  --sysfs-root PATH    Override /sys/fs/btrfs root (for testing).
+  --fstab PATH         Override /etc/fstab path (for testing).
+  --proc-swaps PATH    Override /proc/swaps path (for testing).
+  --uuid UUID          Override filesystem UUID lookup (for testing).
+  --fstype TYPE        Override filesystem type lookup (for testing).
+  --require-swap PATH  Require PATH to be active in /proc/swaps (repeatable).
+  -h, --help           Show this help message.
+USAGE
+}
+
+die() {
+    printf 'rg-btrfs-reclaim-enable: %s\n' "$*" >&2
+    exit 1
+}
+
+usage_err() {
+    printf 'rg-btrfs-reclaim-enable: %s\n' "$*" >&2
+    exit 2
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+    --on)
+        mode=on
+        shift
+        ;;
+    --off)
+        mode=off
+        shift
+        ;;
+    --mount)
+        [ "$#" -ge 2 ] || usage_err "--mount requires a path"
+        mount_target=$2
+        shift 2
+        ;;
+    --sysfs-root)
+        [ "$#" -ge 2 ] || usage_err "--sysfs-root requires a path"
+        sysfs_root=$2
+        shift 2
+        ;;
+    --fstab)
+        [ "$#" -ge 2 ] || usage_err "--fstab requires a path"
+        fstab=$2
+        shift 2
+        ;;
+    --proc-swaps)
+        [ "$#" -ge 2 ] || usage_err "--proc-swaps requires a path"
+        proc_swaps=$2
+        shift 2
+        ;;
+    --uuid)
+        [ "$#" -ge 2 ] || usage_err "--uuid requires a value"
+        uuid=$2
+        uuid_override=1
+        shift 2
+        ;;
+    --fstype)
+        [ "$#" -ge 2 ] || usage_err "--fstype requires a value"
+        fstype=$2
+        shift 2
+        ;;
+    --require-swap)
+        [ "$#" -ge 2 ] || usage_err "--require-swap requires a path"
+        extra_swaps+=("$2")
+        shift 2
+        ;;
+    -h | --help)
+        usage
+        exit 0
+        ;;
+    *)
+        usage_err "unknown argument: $1"
+        ;;
+    esac
+done
+
+if [ "$uuid_override" = "1" ]; then
+    fstype=${fstype:-btrfs}
+else
+    command -v findmnt >/dev/null 2>&1 || die "findmnt is required"
+    if [ -z "$fstype" ]; then
+        fstype=$(findmnt -no FSTYPE --target "$mount_target" 2>/dev/null | head -n 1 || true)
+    fi
+    uuid=$(findmnt -no UUID --target "$mount_target" 2>/dev/null | head -n 1 || true)
+fi
+
+[ "$fstype" = "btrfs" ] || die "mount $mount_target has filesystem type '${fstype:-unknown}', expected btrfs"
+[[ "$uuid" =~ ^[0-9a-fA-F-]+$ ]] || die "cannot resolve btrfs UUID for $mount_target"
+
+resolve_path_uuid() {
+    local target=$1
+    while [ ! -e "$target" ] && [ "$target" != "/" ]; do
+        target=$(dirname -- "$target")
+    done
+    findmnt -no UUID --target "$target" 2>/dev/null | head -n 1 || true
+}
+
+swap_is_active() {
+    local swap_path=$1
+    awk -v wanted="$swap_path" '
+        NR > 1 && $1 == wanted && $2 == "file" { found = 1 }
+        END { exit !found }
+    ' "$proc_swaps"
+}
+
+check_required_swaps() {
+    local -a required=()
+    local line swap_path swap_uuid
+    if [ "${#extra_swaps[@]}" -gt 0 ]; then
+        required+=("${extra_swaps[@]}")
+    fi
+    if [ -r "$fstab" ]; then
+        while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            swap_path=$line
+            if [ "$uuid_override" = "1" ]; then
+                required+=("$swap_path")
+            else
+                swap_uuid=$(resolve_path_uuid "$swap_path")
+                if [ "$swap_uuid" = "$uuid" ]; then
+                    required+=("$swap_path")
+                fi
+            fi
+        done < <(awk '
+            /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+            $3 == "swap" && $1 ~ /^\// && $1 !~ /^\/dev\// && $4 !~ /(^|,)noauto(,|$)/ {
+                print $1
+            }
+        ' "$fstab")
+    fi
+
+    [ "${#required[@]}" -gt 0 ] || return 0
+    [ -r "$proc_swaps" ] || die "cannot read $proc_swaps"
+
+    for swap_path in "${required[@]}"; do
+        if ! swap_is_active "$swap_path"; then
+            die "refusing to enable data reclaim while swapfile $swap_path is inactive"
+        fi
+    done
+}
+
+data_dir="$sysfs_root/$uuid/allocation/data"
+dyn_file="$data_dir/dynamic_reclaim"
+per_file="$data_dir/periodic_reclaim"
+
+[ -f "$dyn_file" ] || die "missing sysfs control $dyn_file"
+[ -f "$per_file" ] || die "missing sysfs control $per_file"
+[ -w "$dyn_file" ] || die "sysfs control $dyn_file is not writable"
+[ -w "$per_file" ] || die "sysfs control $per_file is not writable"
+
+read_scalar() {
+    tr -d '[:space:]' <"$1"
+}
+
+if [ "$mode" = "on" ]; then
+    check_required_swaps
+    printf '1\n' >"$dyn_file"
+    printf '1\n' >"$per_file"
+    [ "$(read_scalar "$dyn_file")" = "1" ] || die "failed to enable $dyn_file"
+    [ "$(read_scalar "$per_file")" = "1" ] || die "failed to enable $per_file"
+    printf 'ok: enabled btrfs data reclaim for %s (%s)\n' "$mount_target" "$uuid"
+else
+    printf '0\n' >"$per_file"
+    printf '0\n' >"$dyn_file"
+    [ "$(read_scalar "$per_file")" = "0" ] || die "failed to disable $per_file"
+    [ "$(read_scalar "$dyn_file")" = "0" ] || die "failed to disable $dyn_file"
+    printf 'ok: disabled btrfs data reclaim for %s (%s)\n' "$mount_target" "$uuid"
+fi

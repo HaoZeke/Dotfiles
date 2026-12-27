@@ -1,0 +1,252 @@
+#!/usr/bin/env bash
+# Managed by dotfiles (dot_local/bin/executable_rg-btrfs-reclaim-check-selftest).
+
+set -euo pipefail
+
+repo=${1:-"$HOME/.local/share/chezmoi"}
+enable_script="$repo/dot_local/bin/executable_rg-btrfs-reclaim-enable"
+check_script="$repo/dot_local/bin/executable_rg-btrfs-reclaim-check"
+installer="$repo/.chezmoiscripts/run_onchange_linux_btrfs_reclaim.sh.tmpl"
+
+fail() {
+    printf 'FAIL: %s\n' "$*" >&2
+    exit 1
+}
+
+test -r "$enable_script" || fail "missing $enable_script"
+test -r "$check_script" || fail "missing $check_script"
+test -r "$installer" || fail "missing $installer"
+
+# --- Static invariants on the installer template ---
+rg -q 'hostname "rgx1gen11"' "$installer" \
+    || fail "btrfs reclaim installer must be gated to rgx1gen11"
+rg -q 'enable-sha256:.*executable_rg-btrfs-reclaim-enable' "$installer" \
+    || fail "btrfs reclaim installer must hash rg-btrfs-reclaim-enable"
+rg -q 'template "sudo-or-skip\.sh" "run_onchange_linux_btrfs_reclaim\.sh\.tmpl"' "$installer" \
+    || fail "btrfs reclaim installer must use sudo-or-skip.sh with its exact filename"
+rg -q '^After=local-fs\.target swap\.target$' "$installer" \
+    || fail "rg-btrfs-reclaim.service must run After=local-fs.target swap.target"
+rg -q '^Wants=swap\.target$' "$installer" \
+    || fail "rg-btrfs-reclaim.service must declare Wants=swap.target"
+rg -q '^ExecStart=/usr/local/sbin/rg-btrfs-reclaim-enable$' "$installer" \
+    || fail "rg-btrfs-reclaim.service must run /usr/local/sbin/rg-btrfs-reclaim-enable"
+rg -q '^WantedBy=multi-user\.target$' "$installer" \
+    || fail "rg-btrfs-reclaim.service must be WantedBy=multi-user.target"
+
+# --- Fixture tree ---
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+root="$tmpdir/root"
+bin="$tmpdir/bin"
+uuid="54f660eb-1356-48fd-826a-63030ba906f8"
+data_dir="$root/sys/fs/btrfs/$uuid/allocation/data"
+meta_dir="$root/sys/fs/btrfs/$uuid/allocation/metadata"
+
+mkdir -p "$data_dir" "$meta_dir" "$root/etc/systemd/system/multi-user.target.wants" \
+    "$root/proc" "$root/usr/local/sbin" "$bin"
+
+reset_sysfs() {
+    printf '0\n' >"$data_dir/dynamic_reclaim"
+    printf '0\n' >"$data_dir/periodic_reclaim"
+    printf '0\n' >"$data_dir/bg_reclaim_threshold"
+    printf '0\n' >"$data_dir/reclaim_errors"
+    printf '3\n' >"$data_dir/reclaim_count"
+    printf '1073741824\n' >"$data_dir/reclaim_bytes"
+    printf '0\n' >"$meta_dir/dynamic_reclaim"
+    printf '0\n' >"$meta_dir/periodic_reclaim"
+}
+
+cat >"$root/etc/fstab" <<'EOF'
+# Commented swap line must be ignored:
+#/btrfs/@swap/ignored.swap none swap defaults 0 0
+UUID=54f660eb-1356-48fd-826a-63030ba906f8 / btrfs rw,noatime,ssd,space_cache=v2,subvol=/@ 0 0
+/btrfs/@swap/swapfile.24G none swap defaults,pri=10 0 0
+/btrfs/@swap/swapfile none swap defaults,pri=20 0 0
+/btrfs/@swap/manual.swap none swap defaults,noauto 0 0
+/dev/zram0 none swap defaults,pri=0 0 0
+EOF
+
+write_all_swaps() {
+    cat >"$root/proc/swaps" <<'EOF'
+Filename				Type		Size		Used		Priority
+/dev/zram0                              partition	16247292	0		0
+/btrfs/@swap/swapfile                   file		15624188	1000		20
+/btrfs/@swap/swapfile.24G               file		25165820	2000		10
+EOF
+}
+
+cp "$enable_script" "$root/usr/local/sbin/rg-btrfs-reclaim-enable"
+chmod 0755 "$root/usr/local/sbin/rg-btrfs-reclaim-enable"
+
+cat >"$root/etc/systemd/system/rg-btrfs-reclaim.service" <<'EOF'
+[Unit]
+Description=Enable kernel btrfs data block-group reclaim on root filesystem
+After=local-fs.target swap.target
+Wants=swap.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/rg-btrfs-reclaim-enable
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat >"$bin/systemctl" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ ${RG_TEST_SYSTEMCTL_DENIED:-0} == 1 ]]; then
+    printf 'Failed to connect to system scope bus via local transport: Operation not permitted\n' >&2
+    exit 1
+fi
+case "$*" in
+"is-enabled rg-btrfs-reclaim.service")
+    printf '%s\n' "${RG_TEST_RECLAIM_ENABLED:-enabled}"
+    [[ ${RG_TEST_RECLAIM_ENABLED:-enabled} == enabled ]]
+    ;;
+*)
+    printf 'unexpected systemctl call: %s\n' "$*" >&2
+    exit 2
+    ;;
+esac
+SH
+chmod 0755 "$bin/systemctl"
+
+# --- Test 1: enable succeeds when all required swapfiles are active ---
+reset_sysfs
+write_all_swaps
+bash "$enable_script" \
+    --sysfs-root "$root/sys/fs/btrfs" \
+    --fstab "$root/etc/fstab" \
+    --proc-swaps "$root/proc/swaps" \
+    --uuid "$uuid" >"$tmpdir/enable-ok.out" 2>&1 \
+    || fail "enable should succeed when both btrfs swapfiles are active"
+
+[ "$(tr -d '[:space:]' <"$data_dir/dynamic_reclaim")" = "1" ] \
+    || fail "data dynamic_reclaim should be 1"
+[ "$(tr -d '[:space:]' <"$data_dir/periodic_reclaim")" = "1" ] \
+    || fail "data periodic_reclaim should be 1"
+[ "$(tr -d '[:space:]' <"$data_dir/bg_reclaim_threshold")" = "0" ] \
+    || fail "data bg_reclaim_threshold must remain untouched (0)"
+[ "$(tr -d '[:space:]' <"$meta_dir/dynamic_reclaim")" = "0" ] \
+    || fail "metadata dynamic_reclaim must remain 0"
+[ "$(tr -d '[:space:]' <"$meta_dir/periodic_reclaim")" = "0" ] \
+    || fail "metadata periodic_reclaim must remain 0"
+
+# --- Test 2: enable refuses when either swapfile is inactive ---
+for missing_swap in /btrfs/@swap/swapfile.24G /btrfs/@swap/swapfile; do
+    reset_sysfs
+    grep -vxF -- "$(grep -F "$missing_swap " "$root/proc/swaps")" "$root/proc/swaps" >"$tmpdir/swaps.partial"
+    if bash "$enable_script" \
+        --sysfs-root "$root/sys/fs/btrfs" \
+        --fstab "$root/etc/fstab" \
+        --proc-swaps "$tmpdir/swaps.partial" \
+        --uuid "$uuid" >"$tmpdir/enable-miss.out" 2>&1; then
+        fail "enable must refuse when $missing_swap is inactive"
+    fi
+    rg -q "refusing to enable data reclaim while swapfile $missing_swap is inactive" "$tmpdir/enable-miss.out" \
+        || fail "missing swapfile error should name $missing_swap"
+    [ "$(tr -d '[:space:]' <"$data_dir/dynamic_reclaim")" = "0" ] \
+        || fail "data dynamic_reclaim must stay 0 after refusal"
+    [ "$(tr -d '[:space:]' <"$data_dir/periodic_reclaim")" = "0" ] \
+        || fail "data periodic_reclaim must stay 0 after refusal"
+done
+
+# --- Test 3: --require-swap blocks when custom swap is inactive ---
+reset_sysfs
+write_all_swaps
+if bash "$enable_script" \
+    --sysfs-root "$root/sys/fs/btrfs" \
+    --fstab "$root/etc/fstab" \
+    --proc-swaps "$root/proc/swaps" \
+    --uuid "$uuid" \
+    --require-swap /btrfs/@swap/extra.swap >"$tmpdir/enable-extra.out" 2>&1; then
+    fail "--require-swap must reject an inactive swapfile"
+fi
+
+# --- Test 4: non-btrfs filesystem and unknown flag are rejected ---
+if bash "$enable_script" \
+    --sysfs-root "$root/sys/fs/btrfs" \
+    --fstab "$root/etc/fstab" \
+    --proc-swaps "$root/proc/swaps" \
+    --uuid "$uuid" \
+    --fstype ext4 >"$tmpdir/enable-ext4.out" 2>&1; then
+    fail "non-btrfs filesystem must be rejected"
+fi
+set +e
+bash "$enable_script" --no-such-flag >"$tmpdir/enable-bad.out" 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 2 ] || fail "unknown flag should exit 2, got $rc"
+
+# --- Test 5: --off disables data reclaim cleanly and leaves metadata alone ---
+printf '1\n' >"$data_dir/dynamic_reclaim"
+printf '1\n' >"$data_dir/periodic_reclaim"
+bash "$enable_script" --off \
+    --sysfs-root "$root/sys/fs/btrfs" \
+    --uuid "$uuid" >"$tmpdir/disable-ok.out" 2>&1 \
+    || fail "--off should disable data reclaim"
+[ "$(tr -d '[:space:]' <"$data_dir/dynamic_reclaim")" = "0" ] \
+    || fail "--off must set data dynamic_reclaim to 0"
+[ "$(tr -d '[:space:]' <"$data_dir/periodic_reclaim")" = "0" ] \
+    || fail "--off must set data periodic_reclaim to 0"
+[ "$(tr -d '[:space:]' <"$meta_dir/dynamic_reclaim")" = "0" ] \
+    || fail "--off must leave metadata dynamic_reclaim at 0"
+
+# --- Test 6: rg-btrfs-reclaim-check passes on healthy state ---
+reset_sysfs
+write_all_swaps
+printf '1\n' >"$data_dir/dynamic_reclaim"
+printf '1\n' >"$data_dir/periodic_reclaim"
+PATH="$bin:$PATH" bash "$check_script" --check --root "$root" --uuid "$uuid" >"$tmpdir/check-ok.out" 2>&1 || {
+    cat "$tmpdir/check-ok.out" >&2
+    fail "healthy btrfs reclaim state should pass --check"
+}
+rg -q 'ok: data\.dynamic_reclaim=1' "$tmpdir/check-ok.out" || fail "check missing data.dynamic_reclaim=1"
+rg -q 'ok: data\.periodic_reclaim=1' "$tmpdir/check-ok.out" || fail "check missing data.periodic_reclaim=1"
+rg -q 'ok: data\.reclaim_errors=0' "$tmpdir/check-ok.out" || fail "check missing data.reclaim_errors=0"
+rg -q 'ok: metadata\.dynamic_reclaim=0' "$tmpdir/check-ok.out" || fail "check missing metadata.dynamic_reclaim=0"
+rg -q 'ok: all 2 btrfs swapfile\(s\) active in /proc/swaps' "$tmpdir/check-ok.out" || fail "check missing active swapfile summary"
+rg -q 'ok: rg-btrfs-reclaim\.service enabled' "$tmpdir/check-ok.out" || fail "check missing enabled service report"
+
+# --- Test 7: rg-btrfs-reclaim-check catches every failure class ---
+printf '0\n' >"$data_dir/periodic_reclaim"
+if PATH="$bin:$PATH" bash "$check_script" --check --root "$root" --uuid "$uuid" >"$tmpdir/check-per.out" 2>&1; then
+    fail "disabled periodic_reclaim must fail --check"
+fi
+printf '1\n' >"$data_dir/periodic_reclaim"
+
+printf '1\n' >"$data_dir/reclaim_errors"
+if PATH="$bin:$PATH" bash "$check_script" --check --root "$root" --uuid "$uuid" >"$tmpdir/check-err.out" 2>&1; then
+    fail "non-zero reclaim_errors must fail --check"
+fi
+printf '0\n' >"$data_dir/reclaim_errors"
+
+printf '1\n' >"$meta_dir/dynamic_reclaim"
+if PATH="$bin:$PATH" bash "$check_script" --check --root "$root" --uuid "$uuid" >"$tmpdir/check-meta.out" 2>&1; then
+    fail "enabled metadata dynamic_reclaim must fail --check"
+fi
+printf '0\n' >"$meta_dir/dynamic_reclaim"
+
+if RG_TEST_RECLAIM_ENABLED=disabled PATH="$bin:$PATH" bash "$check_script" --check --root "$root" --uuid "$uuid" >"$tmpdir/check-svc.out" 2>&1; then
+    fail "disabled rg-btrfs-reclaim.service must fail --check"
+fi
+
+# Bus-denied fallback: missing wants symlink fails; present symlink passes.
+if RG_TEST_SYSTEMCTL_DENIED=1 PATH="$bin:$PATH" bash "$check_script" --check --root "$root" --uuid "$uuid" >"$tmpdir/check-denied-fail.out" 2>&1; then
+    fail "bus-denied check without wants symlink must fail"
+fi
+ln -sf /etc/systemd/system/rg-btrfs-reclaim.service "$root/etc/systemd/system/multi-user.target.wants/rg-btrfs-reclaim.service"
+RG_TEST_SYSTEMCTL_DENIED=1 PATH="$bin:$PATH" bash "$check_script" --check --root "$root" --uuid "$uuid" >"$tmpdir/check-denied-ok.out" 2>&1 || {
+    cat "$tmpdir/check-denied-ok.out" >&2
+    fail "bus-denied check with wants symlink should pass"
+}
+
+# Missing After=swap.target fails.
+sed -i 's/^After=.*$/After=local-fs.target/' "$root/etc/systemd/system/rg-btrfs-reclaim.service"
+if PATH="$bin:$PATH" bash "$check_script" --check --root "$root" --uuid "$uuid" >"$tmpdir/check-after.out" 2>&1; then
+    fail "unit without After=swap.target must fail --check"
+fi
+
+printf 'ok\n'

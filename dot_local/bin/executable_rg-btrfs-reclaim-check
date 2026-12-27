@@ -1,0 +1,279 @@
+#!/usr/bin/env bash
+# Managed by dotfiles (dot_local/bin/executable_rg-btrfs-reclaim-check).
+# Validate btrfs kernel data block-group reclaim settings, swapfile pinning,
+# and boot persistence unit on rgx1gen11.
+
+set -euo pipefail
+
+root=${RG_BTRFS_RECLAIM_ROOT:-}
+mount_target=/
+uuid=
+uuid_override=0
+fstype=
+check=0
+failures=0
+
+usage() {
+    cat <<'USAGE'
+usage: rg-btrfs-reclaim-check [OPTIONS]
+
+Validate the btrfs kernel data reclaim policy for rgx1gen11:
+data dynamic_reclaim and periodic_reclaim are enabled, reclaim_errors is 0,
+metadata reclaim stays disabled, btrfs swapfiles in fstab are active, and
+rg-btrfs-reclaim.service is installed and enabled after swap.target.
+
+Options:
+  --check            Exit non-zero if any policy check fails.
+  --root PATH        Read /etc, /proc, /sys, /usr under PATH (for testing).
+  --mount PATH       Mounted btrfs path to inspect (default: /).
+  --uuid UUID        Override filesystem UUID lookup (for testing).
+  --fstype TYPE      Override filesystem type lookup (for testing).
+  -h, --help         Show this help message.
+USAGE
+}
+
+host_path() {
+    local path=$1
+    if [[ -n $root && $path == /* ]]; then
+        printf '%s%s\n' "$root" "$path"
+    else
+        printf '%s\n' "$path"
+    fi
+}
+
+pass() {
+    printf 'ok: %s\n' "$*"
+}
+
+info() {
+    printf 'info: %s\n' "$*"
+}
+
+warn() {
+    printf 'warn: %s\n' "$*" >&2
+}
+
+fail() {
+    printf 'fail: %s\n' "$*" >&2
+    failures=$((failures + 1))
+}
+
+trim_spaces() {
+    sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
+}
+
+read_scalar() {
+    tr -d '[:space:]' <"$1"
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+    --check)
+        check=1
+        shift
+        ;;
+    --root)
+        [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+        root=$2
+        shift 2
+        ;;
+    --mount)
+        [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+        mount_target=$2
+        shift 2
+        ;;
+    --uuid)
+        [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+        uuid=$2
+        uuid_override=1
+        shift 2
+        ;;
+    --fstype)
+        [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+        fstype=$2
+        shift 2
+        ;;
+    -h | --help)
+        usage
+        exit 0
+        ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+    esac
+done
+
+resolve_fs() {
+    if [ "$uuid_override" = "1" ]; then
+        fstype=${fstype:-btrfs}
+        return 0
+    fi
+    if ! command -v findmnt >/dev/null 2>&1; then
+        fail "findmnt not available to resolve $mount_target"
+        return 1
+    fi
+    if [ -z "$fstype" ]; then
+        fstype=$(findmnt -no FSTYPE --target "$mount_target" 2>/dev/null | head -n 1 || true)
+    fi
+    uuid=$(findmnt -no UUID --target "$mount_target" 2>/dev/null | head -n 1 || true)
+    if [ "$fstype" != "btrfs" ]; then
+        fail "mount $mount_target has filesystem type '${fstype:-unknown}', expected btrfs"
+        return 1
+    fi
+    if ! [[ "$uuid" =~ ^[0-9a-fA-F-]+$ ]]; then
+        fail "cannot resolve btrfs UUID for $mount_target"
+        return 1
+    fi
+    return 0
+}
+
+check_sysfs_scalar() {
+    local path=$1 label=$2 expected=$3 val
+    if [ ! -r "$path" ]; then
+        fail "missing readable $label at $path"
+        return
+    fi
+    val=$(read_scalar "$path")
+    if [ "$val" = "$expected" ]; then
+        pass "$label=$val"
+    else
+        fail "$label=$val expected=$expected"
+    fi
+}
+
+check_sysfs() {
+    local base data_dir meta_dir count bytes
+    printf '== btrfs reclaim sysfs ==\n'
+    base=$(host_path "/sys/fs/btrfs/$uuid/allocation")
+    data_dir="$base/data"
+    meta_dir="$base/metadata"
+
+    check_sysfs_scalar "$data_dir/dynamic_reclaim" "data.dynamic_reclaim" "1"
+    check_sysfs_scalar "$data_dir/periodic_reclaim" "data.periodic_reclaim" "1"
+    check_sysfs_scalar "$data_dir/reclaim_errors" "data.reclaim_errors" "0"
+    if [ -r "$data_dir/reclaim_count" ] && [ -r "$data_dir/reclaim_bytes" ]; then
+        count=$(read_scalar "$data_dir/reclaim_count")
+        bytes=$(read_scalar "$data_dir/reclaim_bytes")
+        info "data.reclaim_count=$count data.reclaim_bytes=$bytes"
+    fi
+
+    check_sysfs_scalar "$meta_dir/dynamic_reclaim" "metadata.dynamic_reclaim" "0"
+    check_sysfs_scalar "$meta_dir/periodic_reclaim" "metadata.periodic_reclaim" "0"
+}
+
+resolve_path_uuid() {
+    local target=$1
+    while [ ! -e "$target" ] && [ "$target" != "/" ]; do
+        target=$(dirname -- "$target")
+    done
+    findmnt -no UUID --target "$target" 2>/dev/null | head -n 1 || true
+}
+
+check_swaps() {
+    local fstab swaps swap_path swap_uuid checked=0 missing=0
+    fstab=$(host_path /etc/fstab)
+    swaps=$(host_path /proc/swaps)
+    printf '\n== btrfs swapfile pinning ==\n'
+    if [ ! -r "$fstab" ]; then
+        fail "missing readable $fstab"
+        return
+    fi
+    if [ ! -r "$swaps" ]; then
+        fail "missing readable $swaps"
+        return
+    fi
+
+    while IFS= read -r swap_path; do
+        [ -n "$swap_path" ] || continue
+        if [ "$uuid_override" != "1" ]; then
+            swap_uuid=$(resolve_path_uuid "$swap_path")
+            [ "$swap_uuid" = "$uuid" ] || continue
+        fi
+        checked=$((checked + 1))
+        if awk -v wanted="$swap_path" 'NR > 1 && $1 == wanted && $2 == "file" { found = 1 } END { exit !found }' "$swaps"; then
+            pass "swapfile active: $swap_path"
+        else
+            fail "swapfile inactive: $swap_path"
+            missing=1
+        fi
+    done < <(awk '
+        /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+        $3 == "swap" && $1 ~ /^\// && $1 !~ /^\/dev\// && $4 !~ /(^|,)noauto(,|$)/ {
+            print $1
+        }
+    ' "$fstab")
+
+    if [ "$checked" = "0" ]; then
+        info "no file-backed swap entries on btrfs UUID $uuid in $fstab"
+    elif [ "$missing" = "0" ]; then
+        pass "all $checked btrfs swapfile(s) active in /proc/swaps"
+    fi
+}
+
+check_service() {
+    local helper unit wants enabled
+    helper=$(host_path /usr/local/sbin/rg-btrfs-reclaim-enable)
+    unit=$(host_path /etc/systemd/system/rg-btrfs-reclaim.service)
+    wants=$(host_path /etc/systemd/system/multi-user.target.wants/rg-btrfs-reclaim.service)
+    printf '\n== boot persistence unit ==\n'
+
+    if [ -L "$helper" ]; then
+        fail "root helper $helper must not be a symlink"
+    elif [ -x "$helper" ]; then
+        pass "root helper present and executable: $helper"
+    else
+        fail "missing executable root helper $helper"
+    fi
+
+    if [ ! -r "$unit" ]; then
+        fail "missing systemd unit $unit"
+    else
+        if grep -Eq '^After=.*swap\.target([[:space:]]|$)' "$unit"; then
+            pass "unit orders After=swap.target"
+        else
+            fail "unit $unit missing After=swap.target"
+        fi
+        if grep -Eq '^ExecStart=/usr/local/sbin/rg-btrfs-reclaim-enable([[:space:]]|$)' "$unit"; then
+            pass "unit invokes /usr/local/sbin/rg-btrfs-reclaim-enable"
+        else
+            fail "unit $unit does not invoke /usr/local/sbin/rg-btrfs-reclaim-enable"
+        fi
+    fi
+
+    if enabled=$(systemctl is-enabled rg-btrfs-reclaim.service 2>&1); then
+        enabled=$(printf '%s' "$enabled" | trim_spaces)
+        if [ "$enabled" = "enabled" ]; then
+            pass "rg-btrfs-reclaim.service enabled"
+        else
+            fail "rg-btrfs-reclaim.service enabled=$enabled expected=enabled"
+        fi
+    else
+        enabled=$(printf '%s' "$enabled" | trim_spaces)
+        case "$enabled" in
+        *"Operation not permitted"* | *"Failed to connect"*)
+            if [ -e "$wants" ] || [ -L "$wants" ]; then
+                pass "rg-btrfs-reclaim.service enabled via systemd wants symlink"
+            else
+                fail "rg-btrfs-reclaim.service not enabled via systemd wants symlink"
+            fi
+            ;;
+        *)
+            fail "rg-btrfs-reclaim.service enabled=$enabled expected=enabled"
+            ;;
+        esac
+    fi
+}
+
+if resolve_fs; then
+    check_sysfs
+    check_swaps
+fi
+check_service
+
+if (( check == 1 && failures > 0 )); then
+    printf '\nbtrfs reclaim policy failed: %d issue(s)\n' "$failures" >&2
+    exit 1
+fi
+
+printf '\nbtrfs reclaim policy: ok\n'
