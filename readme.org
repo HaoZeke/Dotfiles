@@ -48,182 +48,31 @@ host; shared role capabilities list every host in that role.
   sandboxed execution (~rg-agent-sandbox~), commit-hook enforcement shims
   (~dot_local/libexec/rg-git-shim/~), and hermetic ~*-selftest~ suites.
 
-* Run a command from the same directory on a build host
+* Scheduled workspaces
 
-=rg-remote= uses the remote checkout. From =~/src/project/lib= it opens
-=~/src/project/lib= under the remote user's home. A missing directory stops
-the launch. Local edits stay on the laptop. Run =--check= to see both Git
-commits, the directory and the scheduler's memory allocation.
+The standalone =rg-remote= repository supplies the launcher and the job
+worker. From that checkout install a tagged release into =~/.local=.
 
 #+begin_src sh
-rg-remote --check
-rg-remote --require-head -J project-check -c 2 --mem 1G -t 10 -- sh -c 'make -j "$SLURM_CPUS_PER_TASK" check'
-rg-remote -n editor -- vi README
-rg-remote --list
-rg-remote --resume editor
+git archive v0.1.0 bin/rg-remote bin/rg-remote-session libexec | tar -x -C "$HOME/.local"
+rg-remote --version
 #+end_src
 
-With no command, =rg-remote= opens a shell and prints its name. Use =-n=
-to choose a name or =-i= to give a program a terminal. Close the local
-terminal to disconnect. The allocation's time limit still applies. Rejoin
-with =--resume NAME= from any directory. A missing or finished terminal
-returns an error. Reconnecting never submits another job.
+Machine settings stay in =~/.config/rg-remote-session/workspaces.toml=.
+The sandbox calls =~/.local/bin/rg-remote --service= for a configured
+subcommand. The local proxy keeps the account on this machine.
 
-A command after =--= runs once over SSH with separate input, output and
-error streams. Its exit status passes through Slurm. Quote arguments as
-for a local command. Use =-- sh -c '...'= when the remote shell should
-interpret a pipeline. For a terminal over SSH, use =-i --ssh=. This mode
-ends with the connection. The launcher never retries a command on a
-different transport.
-
-Use =--dry-run= to see the plan offline. =--require-head= checks the commit
-before submission and again inside the allocation. Uncommitted changes can
-still differ. The default request is one CPU and either 1 GiB for 15 minutes
-for a command or 2 GiB for 120 minutes for a terminal. Use =--peak= to
-measure a first run. Each job can request up to 32 CPUs and 26 GiB.
-Slurm queues the job until resources are available. =--wait 300= limits
-that wait to five minutes and requests status 75 when the wait expires.
-
-** Work on files that stay on this machine
-
-From inside a trusted Git project under your home directory, use =--here=
-to run the program on the build host with the laptop's working tree at
-the same path. The program sees uncommitted edits. Writes change the
-laptop files immediately. There is no checkout to sync at the end.
-
-#+begin_src sh
-rg-remote --here --dry-run -- pwd
-rg-remote --here --check
-rg-remote --here --read-only -- git status --short
-rg-remote --here -n live -- vi README
-rg-remote --resume live
-#+end_src
-
-Check the root printed by =--dry-run=. The job can read the entire
-selected tree, including ignored files. The file server masks common
-top-level credential files and makes Git metadata read-only. A linked
-worktree's external Git directory stays outside the mount. Check for
-secrets elsewhere in the tree before sharing it. Use =--read-only=
-to prevent writes and keep any application history temporary.
-
-The file server runs in the foreground. Keep the laptop awake while
-the job needs its files. A dropped file connection can reconnect while
-the terminal stays open. After closing a named terminal, run =--resume=
-on the same laptop to restore the files and terminal. File operations
-may block while disconnected. Reopen files if a handle reports an I/O
-error. Commands and interrupted writes are never replayed.
-
-The job starts with an empty home and no external network interface.
-To use an application configured in the private workspace profile,
-pass its alias directly after =--=. For an alias called =client= use
-=rg-remote --here --check -- client= to check the local routes and
-remote installation, then =rg-remote --here -n work -- client=.
-The check makes no application request. The running job can use the
-authorized service and read its replies. The local proxy handles
-authentication for the configured hosts. The job gets a placeholder
-and a public certificate. It has no access to the laptop account store
-or other sessions. New history for configured paths stays under
-=$XDG_STATE_HOME/rg-remote-session=, separate for each checkout.
-
-*** Run a service from the sandbox
-
-The private profile can select a local account by subcommand. In these
-examples =client= stands for the configured application alias. Run the
-commands from the Git project you want to work in.
-
-#+begin_src sh
-rg-remote --service --check -- client cloud
-rg-agent-sandbox --remote -- client cloud list
-rg-remote --service -J remote-client -c 1 --mem=256M -t 00:05:00 -- client cloud list
-rg-remote --service --check -- client cloud send
-#+end_src
-
-The first check verifies the account entry, routes and installation.
-Only a live query confirms that the service accepts the login. The two
-list commands use the same read-only job. Use the longer form to set
-resource limits. The sandbox shortcut accepts =--workdir= and refuses
-extra mounts, environment settings and network overrides.
-
-The last check reads the published branch tip without sending a request
-to the project service. A project request requires a standalone checkout,
-an existing trust decision for that exact root, a clean index and work
-tree, and a named branch at the published commit. Review the message
-and repository before submitting. Supply an explicit =--model= and a
-fresh =--message=. The launcher rejects session attachments and pushes.
-
-The job rechecks the mounted tree after waiting for resources. It sees
-only the selected folder decision and a credential-free HTTPS origin.
-The service needs access to the repository and Git must be able to
-fetch over HTTPS without the laptop's keys. Fetch results and an
-index copy live in temporary memory. The original index, refs and
-working files stay read-only. Check the task list before repeating
-a request whose outcome is uncertain.
-
-Live mode requires compatible Linux hosts. The laptop supplies the
-OpenSSH file server, =systemd-socket-activate= and the SSHFS executable.
-Both hosts need =bwrap= and =rsync=. The build host needs FUSE 3,
-=script=, =uv=, Python, =rtrash= and =rg-job-peak=. The launcher stages
-the worker and SSHFS in a private runtime directory for each job.
-The SSH alias must allow Unix socket forwarding. Use the ordinary
-remote checkout for builds that produce many files or need full Git
-metadata.
-
-** Configure a destination
-
-Put the machine settings in =~/.config/rg-remote-session/workspaces.toml=.
-Choose an SSH alias and the name reported by the remote host. Set
-=terminal= to the installed client that provides =target session list= and
-=target attach --name NAME --shell PATH=. The terminal service and SSH
-must reach the same user on the same host. The client uses the hostname
-as its target unless the profile supplies =target=.
-
-#+begin_src toml
-default = "build"
-
-[profiles.build]
-ssh_target = "build"
-hostname = "builder"
-terminal = "terminal-client"
-local_root = "~/src"
-remote_root = "~/projects"
-#+end_src
-
-Both roots default to =~=. Pass =--cwd= to select a remote directory
-explicitly. A relative path starts at the remote home. =rg-remote build=
-names the profile directly. The long command is =rg-remote-session run build=.
-
-** Authentication
-
-Ordinary launches use the account already on the host. They request no
-SSH agent forwarding and open no reverse tunnels. Keep secrets out of
-arguments, paths and configuration. Programs that need a sign-in can use
-their own supported remote login.
-
-To use an existing forwarding profile, open it explicitly with
-=rg-remote-session up build=, check =rg-remote-session status build=,
-then pass =--bridge= to the launcher. This grants the remote program
-access to the configured local services while the tunnel is open.
-The program reads the profile environment inside its allocation.
-If the bridge goes away, restore it before reconnecting. Close it with
-=rg-remote-session down build= once the programs using it have exited.
-Close the bridge before changing the profile. The launcher refuses a
-tunnel opened with different settings. For a tunnel opened by an older
-version, run =down= with the original destination and then =up=.
+Use =rg-remote --check= for the remote checkout, =rg-remote --here --check=
+for live edits or =rg-remote --stage --check= for a snapshot. The standalone
+README covers file selection, terminal recovery and batch collection.
+Run the command, live and snapshot suites from that checkout. The dotfiles
+suite checks the arguments passed by the sandbox.
 
 * Verification
 Run the full hermetic self-test, template-render, and ~shellcheck~ suite from
 any checkout:
 #+begin_src bash
 ./dot_local/bin/executable_rg-dotfiles-selftest
-#+end_src
-
-The live workspace check needs a scheduled allocation with FUSE and
-user namespaces. Pass the path to a compatible SSHFS binary when it
-is outside =/usr/bin=. The check uses disposable projects and local
-test services.
-
-#+begin_src sh
-srun -J remote-live -c 1 --mem=256M -t 00:03:00 rg-job-peak uv run --no-project --offline -- ./dot_local/bin/executable_rg-remote-live-selftest /path/to/sshfs
 #+end_src
 
 Inspect live thermal, power, PSI memory/CPU/IO pressure, storage, and daemon

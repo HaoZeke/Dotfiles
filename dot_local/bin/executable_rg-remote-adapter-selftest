@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Check the boundary with the separately installed workspace launcher.
+set -euo pipefail
+
+root=${1:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}
+adapter="$root/dot_local/bin/executable_rg-agent-sandbox"
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/workspace-args.XXXXXXXX")
+trap 'rtrash put -rf -- "$tmp" >/dev/null' EXIT
+export HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp/runtime"
+project="$HOME/sample project"
+mkdir -p "$HOME/.local/bin" "$project" "$XDG_RUNTIME_DIR"
+
+run_remote_adapter() {
+    bash "$adapter" --remote --workdir "$project" "$@"
+}
+
+if run_remote_adapter -- client cloud list 2>"$tmp/error"; then
+    exit 1
+fi
+grep -Fq 'requires the installed workspace launcher' "$tmp/error"
+
+cat >"$HOME/.local/bin/rg-remote" <<'PROGRAM'
+#!/usr/bin/env bash
+set -eu
+printf '%s\0' "$PWD" "$@"
+PROGRAM
+chmod 700 "$HOME/.local/bin/rg-remote"
+
+for dry in 0 1; do
+    args=(--service -J remote-client -c 1 --mem=256M -t 00:05:00)
+    if [[ $dry == 1 ]]; then args+=(--dry-run); fi
+    command=(client cloud get "name with spaces" '$literal' "" --)
+    printf '%s\0' "$project" "${args[@]}" -- "${command[@]}" >"$tmp/expected"
+    RG_AGENT_SANDBOX_DRY_RUN=$dry run_remote_adapter -- "${command[@]}" >"$tmp/actual"
+    cmp "$tmp/expected" "$tmp/actual"
+done
+
+for flag in --minimal --seccomp --workdir-ro; do
+    if run_remote_adapter "$flag" -- client cloud list 2>"$tmp/error"; then exit 1; fi
+    grep -Fq -- '--remote takes only' "$tmp/error"
+done
+printf 'remote adapter selftest OK\n'
