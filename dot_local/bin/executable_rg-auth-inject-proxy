@@ -274,24 +274,273 @@ function hostMatchesPattern(hostname, pattern) {
   return host === pat;
 }
 
+function validPassEntry(entry) {
+  return (
+    typeof entry === 'string' &&
+    entry.length > 0 &&
+    entry.length <= 256 &&
+    /^[A-Za-z0-9._/-]+$/.test(entry) &&
+    !entry.startsWith('/') &&
+    !entry.endsWith('/') &&
+    !entry.startsWith('-') &&
+    !entry.includes('..') &&
+    !entry.includes('//')
+  );
+}
+
+function cleanPassEnv() {
+  const env = { ...process.env };
+  delete env.LD_PRELOAD;
+  delete env.LD_AUDIT;
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('PROXYCHAINS_')) {
+      delete env[key];
+      continue;
+    }
+    const lower = key.toLowerCase();
+    if (
+      lower === 'http_proxy' ||
+      lower === 'https_proxy' ||
+      lower === 'all_proxy' ||
+      lower === 'no_proxy' ||
+      lower === 'ftp_proxy' ||
+      lower === 'socks_proxy' ||
+      lower === 'rsync_proxy'
+    ) {
+      delete env[key];
+    }
+  }
+  return env;
+}
+
+function parseJwtExpMs(token) {
+  const parts = String(token || '').split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+    if (payload && typeof payload.exp === 'number' && Number.isFinite(payload.exp)) {
+      return payload.exp * 1000;
+    }
+  } catch {}
+  return null;
+}
+
+function parseExchangeEndpoint(raw, requireWorkspaceWeb) {
+  const endpoint = raw === undefined || raw === null
+    ? 'https://api2.cursor.sh/auth/exchange_user_api_key'
+    : String(raw);
+  let u;
+  try {
+    u = new URL(endpoint);
+  } catch {
+    throw new Error('invalid cursor_api_key_exchange endpoint URL');
+  }
+  if (u.protocol !== 'https:' || u.username || u.password) {
+    throw new Error('cursor_api_key_exchange endpoint must be https without credentials');
+  }
+  const host = u.hostname.toLowerCase().replace(/\.$/, '');
+  const port = u.port ? Number(u.port) : 443;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error('invalid cursor_api_key_exchange endpoint port');
+  }
+  if (requireWorkspaceWeb) {
+    if (!webName(host) || port !== 443) {
+      throw new Error('workspace cursor_api_key_exchange endpoint must use a public hostname on port 443');
+    }
+  } else if (!HOSTNAME_RE.test(host) && !IPV4_RE.test(host)) {
+    throw new Error('invalid cursor_api_key_exchange endpoint hostname');
+  }
+  return { host, port, path: (u.pathname || '/') + u.search };
+}
+
+function normalizeIncomingHost(rawHost, expectedPort) {
+  const val = Array.isArray(rawHost) ? rawHost[0] : rawHost;
+  const s = String(val || '').trim().toLowerCase();
+  if (!s || /[\r\n\s/@\\]/.test(s) || s.startsWith('[')) return null;
+  let host = s;
+  const colon = s.lastIndexOf(':');
+  if (colon >= 0) {
+    const port = Number(s.slice(colon + 1));
+    if (!Number.isInteger(port) || port !== expectedPort) return null;
+    host = s.slice(0, colon);
+  }
+  host = host.replace(/\.$/, '');
+  if (!host || !HOSTNAME_RE.test(host)) return null;
+  return host;
+}
+
+function resolveEffectiveHost(targetHost, targetPort, isHttps, incomingHost, rule) {
+  const defaultPort = isHttps ? 443 : 80;
+  const formatAuth = (h) => (targetPort === defaultPort ? h : `${h}:${targetPort}`);
+  if (!rule || !rule.allowHostHeaders || rule.allowHostHeaders.size === 0 || !incomingHost) {
+    return formatAuth(targetHost);
+  }
+  const norm = normalizeIncomingHost(incomingHost, targetPort);
+  if (norm && rule.allowHostHeaders.has(norm)) {
+    return formatAuth(norm);
+  }
+  return formatAuth(targetHost);
+}
+
+function isExchangeTokenType(t) {
+  return t === 'bearer_exchange' || t === 'cursor_api_key_exchange';
+}
+
 class TokenProvider {
-  constructor(spec) {
+  constructor(spec, ctx = {}) {
     if (!spec || typeof spec !== 'object' || !spec.type) {
       throw new Error('token_source must be an object with a type');
     }
     this.spec = spec;
+    this.upstreamUrl = ctx.upstreamUrl || null;
+    this.upstreamCa = ctx.upstreamCa || null;
     this.cachedValue = null;
     this.cachedKey = '';
     this.cachedUntil = 0;
+    this.inflight = null;
+    this.generation = 0;
+    this.exchangeEndpoint = null;
+
+    if (isExchangeTokenType(spec.type)) {
+      const hasPass = spec.pass_entry !== undefined && spec.pass_entry !== null;
+      const hasFile = spec.key_file !== undefined && spec.key_file !== null;
+      if (hasPass === hasFile) {
+        throw new Error(`${spec.type} requires exactly one of pass_entry or key_file`);
+      }
+      if (hasPass && !validPassEntry(spec.pass_entry)) {
+        throw new Error(`invalid pass_entry for ${spec.type}`);
+      }
+      if (hasFile && (typeof spec.key_file !== 'string' || !spec.key_file.trim())) {
+        throw new Error(`invalid key_file for ${spec.type}`);
+      }
+      if (spec.type === 'bearer_exchange' && (typeof spec.endpoint !== 'string' || !spec.endpoint.trim())) {
+        throw new Error('bearer_exchange requires an explicit https endpoint');
+      }
+      this.exchangeEndpoint = parseExchangeEndpoint(spec.endpoint, false);
+    }
   }
 
   invalidate() {
+    this.generation++;
     this.cachedValue = null;
     this.cachedKey = '';
     this.cachedUntil = 0;
+    this.inflight = null;
   }
 
-  getToken() {
+  _readCursorApiKey() {
+    if (this.spec.pass_entry !== undefined && this.spec.pass_entry !== null) {
+      const passBin = process.env.RG_AUTH_INJECT_PASS_BIN || 'pass';
+      const res = spawnSync(passBin, ['show', this.spec.pass_entry], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        env: cleanPassEnv(),
+        timeout: 15000,
+      });
+      if (res.error || res.status !== 0) {
+        throw new Error('cursor API key lookup failed');
+      }
+      const line = (res.stdout || '').split(/\r?\n/)[0].trim();
+      if (!line) throw new Error('empty cursor API key');
+      return line;
+    }
+    const filePath = path.resolve(expandHome(this.spec.key_file));
+    const st = fs.lstatSync(filePath);
+    if (st.isSymbolicLink() || !st.isFile() || st.uid !== process.getuid() || (st.mode & 0o077) !== 0) {
+      throw new Error('insecure or invalid cursor key file');
+    }
+    const line = fs.readFileSync(filePath, 'utf8').split(/\r?\n/)[0].trim();
+    if (!line) throw new Error('empty cursor key file');
+    return line;
+  }
+
+  async _exchangeCursorApiKey() {
+    const apiKey = this._readCursorApiKey();
+    const ep = this.exchangeEndpoint;
+    const upSocket = await dialUpstreamTls(this.upstreamUrl, ep.host, ep.port, ['http/1.1'], this.upstreamCa);
+    const bodyBuf = Buffer.from('{}', 'utf8');
+    const rawResp = await new Promise((resolve, reject) => {
+      let settled = false;
+      const done = (err, val) => {
+        if (settled) return;
+        settled = true;
+        if (err) {
+          try {
+            upSocket.destroy();
+          } catch {}
+          reject(err);
+        } else {
+          resolve(val);
+        }
+      };
+      const singleAgent = new http.Agent({ keepAlive: false });
+      singleAgent.createConnection = () => upSocket;
+      const req = http.request(
+        {
+          method: 'POST',
+          path: ep.path,
+          headers: {
+            host: ep.port === 443 ? ep.host : `${ep.host}:${ep.port}`,
+            authorization: `Bearer ${apiKey}`,
+            'content-type': 'application/json',
+            'content-length': String(bodyBuf.length),
+            accept: 'application/json',
+            connection: 'close',
+          },
+          agent: singleAgent,
+          timeout: 20000,
+        },
+        (res) => {
+          const chunks = [];
+          let total = 0;
+          res.on('data', (chunk) => {
+            total += chunk.length;
+            if (total > 262144) {
+              done(new Error('cursor key exchange response too large'));
+              return;
+            }
+            chunks.push(chunk);
+          });
+          res.on('end', () => {
+            done(null, { status: res.statusCode || 0, body: Buffer.concat(chunks).toString('utf8') });
+          });
+          res.on('error', (err) => done(new Error(`cursor key exchange read error: ${err.code || 'io'}`)));
+        }
+      );
+      req.on('timeout', () => {
+        req.destroy();
+        done(new Error('cursor key exchange timed out'));
+      });
+      req.on('error', (err) => done(new Error(`cursor key exchange request failed: ${err.code || 'io'}`)));
+      req.end(bodyBuf);
+    });
+
+    if (rawResp.status !== 200) {
+      throw new Error(`cursor key exchange failed with HTTP ${rawResp.status}`);
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(rawResp.body);
+    } catch {
+      throw new Error('cursor key exchange returned invalid JSON');
+    }
+    const token = parsed && typeof parsed.accessToken === 'string' ? parsed.accessToken.trim() : '';
+    if (!token) {
+      throw new Error('cursor key exchange returned no accessToken');
+    }
+    const now = Date.now();
+    const maxTtlMs = Math.max(60, Number(this.spec.max_ttl_sec ?? 3600)) * 1000;
+    const skewMs = Math.max(0, Number(this.spec.skew_sec ?? 300)) * 1000;
+    const expMs = parseJwtExpMs(token);
+    let cachedUntil = now + maxTtlMs;
+    if (expMs !== null && expMs > now) {
+      const expLimit = expMs > now + skewMs ? expMs - skewMs : Math.max(now + 1000, expMs - 1000);
+      cachedUntil = Math.min(now + maxTtlMs, expLimit);
+    }
+    return { token, cachedUntil };
+  }
+
+  async getToken() {
     const { type } = this.spec;
     if (type === 'file') {
       const filePath = expandHome(this.spec.path);
@@ -369,16 +618,54 @@ class TokenProvider {
       this.cachedUntil = now + ttlMs;
       return val;
     }
+    if (isExchangeTokenType(type)) {
+      const now = Date.now();
+      if (this.cachedValue !== null && now < this.cachedUntil) {
+        return this.cachedValue;
+      }
+      if (this.inflight) {
+        return this.inflight;
+      }
+      const gen = this.generation;
+      const task = this._exchangeCursorApiKey()
+        .then(({ token, cachedUntil }) => {
+          if (this.generation === gen) {
+            this.cachedValue = token;
+            this.cachedUntil = cachedUntil;
+          }
+          return token;
+        })
+        .finally(() => {
+          if (this.inflight === task) {
+            this.inflight = null;
+          }
+        });
+      this.inflight = task;
+      return task;
+    }
     throw new Error(`unsupported token_source type: ${type}`);
   }
 }
 
 class CompiledRule {
-  constructor(raw) {
+  constructor(raw, ctx = {}) {
     if (!raw || !Array.isArray(raw.hosts) || raw.hosts.length === 0) {
       throw new Error('rule must specify a non-empty hosts array');
     }
     this.hosts = raw.hosts.map((h) => String(h));
+    this.allowHostHeaders = new Set();
+    if (raw.allow_host_headers !== undefined) {
+      if (!Array.isArray(raw.allow_host_headers)) {
+        throw new Error('rule allow_host_headers must be an array');
+      }
+      for (const h of raw.allow_host_headers) {
+        const norm = String(h || '').trim().toLowerCase().replace(/\.$/, '');
+        if (!norm || !HOSTNAME_RE.test(norm)) {
+          throw new Error(`invalid allow_host_headers entry: ${h}`);
+        }
+        this.allowHostHeaders.add(norm);
+      }
+    }
     this.header = String(raw.header || 'authorization').toLowerCase();
     this.prefix = raw.prefix !== undefined ? String(raw.prefix) : 'Bearer ';
     this.requireSentinel = raw.require_sentinel !== undefined && raw.require_sentinel !== null
@@ -389,14 +676,14 @@ class CompiledRule {
     this.on401Cmd = raw.on_401_cmd ? String(raw.on_401_cmd) : null;
     this.on401CooldownMs = Math.max(0, Number(raw.on_401_cooldown_sec ?? 30)) * 1000;
     this.last401Run = 0;
-    this.provider = new TokenProvider(raw.token_source);
+    this.provider = new TokenProvider(raw.token_source, ctx);
   }
 
   matches(hostname) {
     return this.hosts.some((pat) => hostMatchesPattern(hostname, pat));
   }
 
-  rewriteHeaders(headersObj) {
+  async rewriteHeaders(headersObj) {
     const out = {};
     let existingVal = undefined;
     for (const [k, v] of Object.entries(headersObj)) {
@@ -413,14 +700,14 @@ class CompiledRule {
         if (!this.injectIfMissing) {
           return { action: 'pass', injected: false, headers: out };
         }
-        const live = this.provider.getToken();
+        const live = await this.provider.getToken();
         out[this.header] = `${this.prefix}${live}`;
         return { action: 'inject', injected: true, headers: out };
       }
       const trimmed = String(existingVal).trim();
       const expectedPrefixed = `${this.prefix}${this.requireSentinel}`.trim();
       if (trimmed === expectedPrefixed || trimmed === this.requireSentinel) {
-        const live = this.provider.getToken();
+        const live = await this.provider.getToken();
         out[this.header] = `${this.prefix}${live}`;
         return { action: 'inject', injected: true, headers: out };
       }
@@ -435,7 +722,7 @@ class CompiledRule {
     if (existingVal === undefined && !this.injectIfMissing) {
       return { action: 'pass', injected: false, headers: out };
     }
-    const live = this.provider.getToken();
+    const live = await this.provider.getToken();
     out[this.header] = `${this.prefix}${live}`;
     return { action: 'inject', injected: true, headers: out };
   }
@@ -723,24 +1010,86 @@ function webName(host) {
     && !/(?:^|\.)(?:local|localhost|internal|arpa)$/.test(host);
 }
 
+function validLocalSocksRoute(route) {
+  return (
+    typeof route === 'string' &&
+    /^socks5h:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/.test(route) &&
+    Number(new URL(route).port) <= 65535
+  );
+}
+
 function workspaceRoutes(opts, policy) {
-  // Both routes carry hostnames to a local SOCKS service. No direct fallback
-  // is available, even when the secondary route or its domain list is down.
-  if (!policy || !Array.isArray(policy.pinned) || !Array.isArray(policy.domains)
-      || !policy.domains.length || !policy.pinned.every(webName) || !policy.domains.every(webName)
-      || opts.reverseMaps.length || !opts.rules.length) {
+  // Every route carries hostnames to a local SOCKS service. No direct fallback
+  // is available, even when a route or its domain list is down.
+  if (!policy || typeof policy !== 'object' || opts.reverseMaps.length || !opts.rules.length) {
+    throw new Error('incomplete workspace routing policy');
+  }
+  for (const rule of opts.rules) {
+    const ts = rule && rule.token_source;
+    const allowedType = ts && (ts.type === 'json' || isExchangeTokenType(ts.type));
+    if (
+      !allowedType ||
+      rule.strict_sentinel !== true ||
+      !rule.require_sentinel ||
+      rule.inject_if_missing ||
+      rule.on_401_cmd ||
+      !Array.isArray(rule.hosts) ||
+      !rule.hosts.length ||
+      !rule.hosts.every(webName)
+    ) {
+      throw new Error('unsafe workspace authorization rule');
+    }
+    if (rule.allow_host_headers !== undefined) {
+      if (!Array.isArray(rule.allow_host_headers) || !rule.allow_host_headers.every((h) => typeof h === 'string' && webName(h))) {
+        throw new Error('unsafe workspace allow_host_headers rule');
+      }
+    }
+    if (isExchangeTokenType(ts.type)) {
+      const hasPass = ts.pass_entry !== undefined && ts.pass_entry !== null;
+      const hasFile = ts.key_file !== undefined && ts.key_file !== null;
+      if (hasPass === hasFile) {
+        throw new Error(`unsafe workspace ${ts.type} rule`);
+      }
+      if (hasPass && !validPassEntry(ts.pass_entry)) {
+        throw new Error('unsafe workspace pass_entry');
+      }
+      if (hasFile && (typeof ts.key_file !== 'string' || !ts.key_file.trim())) {
+        throw new Error('unsafe workspace key_file');
+      }
+      if (ts.type === 'bearer_exchange' && (typeof ts.endpoint !== 'string' || !ts.endpoint.trim())) {
+        throw new Error('workspace bearer_exchange requires an explicit endpoint');
+      }
+      parseExchangeEndpoint(ts.endpoint, true);
+    }
+  }
+
+  if (policy.single_upstream === true) {
+    if (
+      (policy.domains !== undefined && (!Array.isArray(policy.domains) || policy.domains.length !== 0)) ||
+      (policy.upstream !== undefined && policy.upstream !== opts.upstream) ||
+      (policy.pinned !== undefined && (!Array.isArray(policy.pinned) || !policy.pinned.every(webName)))
+    ) {
+      throw new Error('incomplete single-upstream workspace routing policy');
+    }
+    if (!validLocalSocksRoute(opts.upstream)) {
+      throw new Error('workspace requires local hostname-resolving SOCKS routes');
+    }
+    return () => opts.upstream;
+  }
+
+  if (
+    (policy.single_upstream !== undefined && policy.single_upstream !== false) ||
+    !Array.isArray(policy.pinned) ||
+    !Array.isArray(policy.domains) ||
+    !policy.domains.length ||
+    !policy.pinned.every(webName) ||
+    !policy.domains.every(webName)
+  ) {
     throw new Error('incomplete workspace routing policy');
   }
   for (const route of [opts.upstream, policy.upstream]) {
-    if (!/^socks5h:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/.test(route) || Number(new URL(route).port) > 65535) {
+    if (!validLocalSocksRoute(route)) {
       throw new Error('workspace requires local hostname-resolving SOCKS routes');
-    }
-  }
-  for (const rule of opts.rules) {
-    if (rule.token_source?.type !== 'json' || rule.strict_sentinel !== true
-        || !rule.require_sentinel || rule.inject_if_missing || rule.on_401_cmd
-        || !rule.hosts.every(webName)) {
-      throw new Error('unsafe workspace authorization rule');
     }
   }
   const pinned = new Set(policy.pinned);
@@ -756,12 +1105,12 @@ function workspaceRoutes(opts, policy) {
 }
 
 function createServerApp(opts) {
-  const rules = opts.rules.map((r) => new CompiledRule(r));
+  const upstreamUrl = opts.upstream || null;
+  const upstreamCa = opts.upstreamCa ? fs.readFileSync(expandHome(opts.upstreamCa)) : null;
+  const route = opts.workspace ? workspaceRoutes(opts, opts.workspace) : () => upstreamUrl;
+  const rules = opts.rules.map((r) => new CompiledRule(r, { upstreamUrl, upstreamCa }));
   const reverseMaps = opts.reverseMaps || [];
   const ca = new LeafCertAuthority(opts.stateDir);
-  const upstreamUrl = opts.upstream || null;
-  const route = opts.workspace ? workspaceRoutes(opts, opts.workspace) : () => upstreamUrl;
-  const upstreamCa = opts.upstreamCa ? fs.readFileSync(expandHome(opts.upstreamCa)) : null;
 
   const log = (msg) => {
     if (!opts.quiet) {
@@ -778,7 +1127,7 @@ function createServerApp(opts) {
     return rules.find((r) => r.matches(hostname)) || null;
   }
 
-  function forwardHttp1ToUpstream(req, res, targetHost, targetPort, isHttps, pathWithQuery, rule, protoTag) {
+  async function forwardHttp1ToUpstream(req, res, targetHost, targetPort, isHttps, pathWithQuery, rule, protoTag) {
     if (opts.workspace && (!webName(targetHost) ||
         (rule ? !isHttps || targetPort !== 443 : targetPort !== (isHttps ? 443 : 80)))) {
       res.writeHead(403);
@@ -786,22 +1135,24 @@ function createServerApp(opts) {
       return;
     }
     const baseHeaders = stripHopByHop(req.headers);
-    baseHeaders.host = (isHttps && targetPort === 443) || (!isHttps && targetPort === 80)
-      ? targetHost
-      : `${targetHost}:${targetPort}`;
+    baseHeaders.host = resolveEffectiveHost(targetHost, targetPort, isHttps, req.headers.host, rule);
 
     let injected = false;
     let finalHeaders = baseHeaders;
     if (rule) {
+      req.pause();
       let decision;
       try {
-        decision = rule.rewriteHeaders(baseHeaders);
+        decision = await rule.rewriteHeaders(baseHeaders);
       } catch (err) {
         log(`token-error host=${targetHost} proto=${protoTag} err=${err.message}`);
-        res.writeHead(502, { 'content-type': 'text/plain' });
-        res.end('auth token unavailable\n');
+        if (!res.destroyed && !res.headersSent) {
+          res.writeHead(502, { 'content-type': 'text/plain' });
+          res.end('auth token unavailable\n');
+        }
         return;
       }
+      if (res.destroyed || req.destroyed) return;
       if (decision.action === 'forbid') {
         log(`forbid host=${targetHost} method=${req.method} proto=${protoTag} status=403`);
         res.writeHead(403, { 'content-type': 'text/plain' });
@@ -818,6 +1169,10 @@ function createServerApp(opts) {
 
     dialer()
       .then((upSocket) => {
+        if (res.destroyed || req.destroyed) {
+          upSocket.destroy();
+          return;
+        }
         // upSocket is already connected (and TLS-wrapped when isHttps is true).
         const singleAgent = new http.Agent({ keepAlive: false });
         singleAgent.createConnection = () => upSocket;
@@ -848,7 +1203,11 @@ function createServerApp(opts) {
           res.end('bad gateway\n');
         });
         req.on('aborted', () => upReq.destroy());
-        req.pipe(upReq);
+        if (req.readableEnded) {
+          upReq.end();
+        } else {
+          req.pipe(upReq);
+        }
       })
       .catch((err) => {
         log(`dial-error host=${targetHost} proto=${protoTag} err=${err.message}`);
@@ -891,11 +1250,13 @@ function createServerApp(opts) {
     let upstream;
     client.pause();
     try {
-      const decision = target.rule.rewriteHeaders(stripHopByHop(req.headers));
+      const decision = await target.rule.rewriteHeaders(stripHopByHop(req.headers));
+      if (client.destroyed) return;
       if (!decision.injected) {
         deny('403 Forbidden');
         return;
       }
+      const effectiveHost = resolveEffectiveHost(target.host, target.port, true, req.headers.host, target.rule);
       upstream = await dialUpstreamTls(upstreamUrl, target.host, target.port, ['http/1.1'], upstreamCa);
       if (client.destroyed) {
         upstream.destroy();
@@ -905,12 +1266,15 @@ function createServerApp(opts) {
       agent.createConnection = () => upstream;
       const outgoing = http.request({
         agent, method: 'GET', path: req.url,
-        headers: { ...decision.headers, host: target.host, connection: 'Upgrade', upgrade: 'websocket' },
+        headers: { ...decision.headers, host: effectiveHost, connection: 'Upgrade', upgrade: 'websocket' },
       });
       client.once('close', () => upstream.destroy());
       outgoing.once('error', () => deny('502 Bad Gateway'));
       outgoing.once('response', (response) => {
         response.resume();
+        if (response.statusCode === 401) {
+          target.rule.trigger401Refresh(vlog);
+        }
         deny(response.statusCode === 401 ? '401 Unauthorized' : '502 Bad Gateway');
       });
       outgoing.once('upgrade', (response, stream, buffered) => {
@@ -989,13 +1353,21 @@ function createServerApp(opts) {
     });
     downSession.on('error', () => {});
 
-    downSession.on('stream', (downStream, reqHeaders, flags) => {
+    downSession.on('stream', async (downStream, reqHeaders, flags) => {
       if (!target) {
         downStream.respond({ ':status': 500 }, { endStream: true });
         return;
       }
       const method = reqHeaders[':method'] || 'GET';
       const reqPath = reqHeaders[':path'] || '/';
+      const incomingAuthority = reqHeaders.host || reqHeaders[':authority'];
+      const effectiveAuthority = resolveEffectiveHost(
+        target.host,
+        target.port,
+        true,
+        incomingAuthority,
+        target.rule
+      );
       const stripped = {};
       for (const [k, v] of Object.entries(reqHeaders)) {
         const lower = k.toLowerCase();
@@ -1004,15 +1376,25 @@ function createServerApp(opts) {
         stripped[lower] = v;
       }
 
+      const bodyEnded = Boolean(flags & http2.constants.NGHTTP2_FLAG_END_STREAM);
+      if (!bodyEnded) {
+        downStream.pause();
+      }
+
       let decision;
       try {
-        decision = target.rule.rewriteHeaders(stripped);
+        decision = await target.rule.rewriteHeaders(stripped);
       } catch (err) {
         log(`token-error host=${target.host} proto=h2 err=${err.message}`);
-        downStream.respond({ ':status': 502, 'content-type': 'text/plain' });
-        downStream.end('auth token unavailable\n');
+        if (!downStream.destroyed) {
+          try {
+            downStream.respond({ ':status': 502, 'content-type': 'text/plain' });
+            downStream.end('auth token unavailable\n');
+          } catch {}
+        }
         return;
       }
+      if (downStream.destroyed) return;
       if (decision.action === 'forbid') {
         log(`forbid host=${target.host} method=${method} proto=h2 status=403`);
         downStream.respond({ ':status': 403, 'content-type': 'text/plain' });
@@ -1020,16 +1402,16 @@ function createServerApp(opts) {
         return;
       }
       const injected = decision.injected;
-      const bodyEnded = Boolean(flags & http2.constants.NGHTTP2_FLAG_END_STREAM);
 
       getUpstreamTransport()
         .then((transport) => {
+          if (downStream.destroyed) return;
           if (transport.proto === 'h2') {
             const outHeaders = {
               ':method': method,
               ':path': reqPath,
               ':scheme': 'https',
-              ':authority': target.port === 443 ? target.host : `${target.host}:${target.port}`,
+              ':authority': effectiveAuthority,
               ...decision.headers,
             };
             const upStream = transport.session.request(outHeaders, { endStream: bodyEnded });
@@ -1108,25 +1490,34 @@ function createServerApp(opts) {
             });
 
             if (!bodyEnded) {
-              downStream.on('data', (chunk) => {
-                if (!upStream.destroyed) {
-                  if (!upStream.write(chunk)) {
-                    downStream.pause();
-                    upStream.once('drain', () => downStream.resume());
-                  }
-                }
-              });
-              downStream.on('end', () => {
+              if (downStream.readableEnded) {
                 if (!upStream.destroyed) upStream.end();
-              });
+              } else {
+                downStream.on('data', (chunk) => {
+                  if (!upStream.destroyed) {
+                    if (!upStream.write(chunk)) {
+                      downStream.pause();
+                      upStream.once('drain', () => downStream.resume());
+                    }
+                  }
+                });
+                downStream.on('end', () => {
+                  if (!upStream.destroyed) upStream.end();
+                });
+                downStream.resume();
+              }
             }
           } else {
             // Bridge HTTP/2 client stream to HTTP/1.1 HTTPS upstream.
             dialUpstreamTls(upstreamUrl, target.host, target.port, ['http/1.1'], upstreamCa)
               .then((upSock) => {
+                if (downStream.destroyed) {
+                  upSock.destroy();
+                  return;
+                }
                 const h1Headers = {
                   ...decision.headers,
-                  host: target.port === 443 ? target.host : `${target.host}:${target.port}`,
+                  host: effectiveAuthority,
                 };
                 const singleAgent = new http.Agent({ keepAlive: false });
                 singleAgent.createConnection = () => upSock;
@@ -1161,10 +1552,11 @@ function createServerApp(opts) {
                     } catch {}
                   }
                 });
-                if (bodyEnded) {
+                if (bodyEnded || downStream.readableEnded) {
                   upReq.end();
                 } else {
                   downStream.pipe(upReq);
+                  downStream.resume();
                 }
               })
               .catch((err) => {

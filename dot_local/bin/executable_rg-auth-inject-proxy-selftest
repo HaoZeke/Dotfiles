@@ -724,6 +724,422 @@ async function main() {
         await new Promise((r) => scoped.once('exit', r));
       }
     }
+
+    // 10. single_upstream workspace mode, allow_host_headers, and
+    //     cursor_api_key_exchange (pass_entry + key_file, cold POST H1/H2,
+    //     concurrent inflight dedupe, 401 refresh, and zero secret logging).
+    const exCert = makeTestCert(
+      upDir,
+      'exchange',
+      'api2direct.inject.test',
+      'DNS:api.inject.test,DNS:api2direct.inject.test'
+    );
+    const exCaBundle = path.join(upDir, 'exchange-ca.pem');
+    fs.writeFileSync(exCaBundle, exCert.cert);
+
+    const API_KEY = 'key_cursor_exchange_secret_xyz987';
+    const EX_SENTINEL = 'eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJ0ZXN0IiwiZXhwIjo0MTAyNDQ0ODAwfQ.sentinel-ex';
+    let exchangeCount = 0;
+    const mintedJwts = [];
+    const makeJwt = (seq) => {
+      const hdr = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+      const exp = Math.floor(Date.now() / 1000) + 3600;
+      const pay = Buffer.from(JSON.stringify({ sub: 'u1', seq, exp })).toString('base64url');
+      const tok = `${hdr}.${pay}.sig_secret_${seq}`;
+      mintedJwts.push(tok);
+      return tok;
+    };
+
+    const exServer = http2.createSecureServer({
+      key: exCert.key,
+      cert: exCert.cert,
+      allowHTTP1: true,
+    });
+    exServer.on('request', (req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const body = Buffer.concat(chunks).toString('utf8');
+        const auth = req.headers.authorization || '';
+        const hostHdr = req.httpVersionMajor >= 2 ? req.headers[':authority'] : req.headers.host;
+        const sni = req.socket && req.socket.servername ? req.socket.servername : '';
+        if (req.url === '/auth/exchange_user_api_key' && req.method === 'POST') {
+          if (auth !== `Bearer ${API_KEY}` || body !== '{}') {
+            res.writeHead(401, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: 'bad api key' }));
+            return;
+          }
+          exchangeCount++;
+          const jwt = makeJwt(exchangeCount);
+          setTimeout(() => {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ accessToken: jwt, refreshToken: 'unused' }));
+          }, 40);
+          return;
+        }
+        if (req.url === '/force-401') {
+          res.writeHead(401, { 'content-type': 'text/plain' });
+          res.end('expired\n');
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            proto: req.httpVersionMajor >= 2 ? 'h2' : 'h1',
+            host: hostHdr || '',
+            sni,
+            auth,
+            body,
+          })
+        );
+      });
+    });
+    await new Promise((r) => exServer.listen(0, '127.0.0.1', r));
+    const exPort = exServer.address().port;
+    const exHostMap = new Map([
+      ['api.inject.test:443', exPort],
+      ['api2direct.inject.test:443', exPort],
+    ]);
+    const exSocksSeen = [];
+    const exSocks = await startSocks5Server(exHostMap, exSocksSeen);
+
+    const fakePass = path.join(tmpDir, 'fake-pass');
+    fs.writeFileSync(
+      fakePass,
+      `#!/bin/sh\nif [ "$1" = "show" ] && [ "$2" = "api/cursor/test" ]; then\n  printf '%s\\n' '${API_KEY}'\n  exit 0\nfi\nexit 1\n`,
+      { mode: 0o700 }
+    );
+
+    const exSockPath = path.join(tmpDir, 'single.sock');
+    const exPolicyPath = path.join(tmpDir, 'single-policy.json');
+    const exReady = path.join(tmpDir, 'single.ready');
+    const exPolicy = {
+      upstream: 'socks5h://127.0.0.1:' + exSocks.port,
+      upstream_ca: exCaBundle,
+      workspace: {
+        single_upstream: true,
+        pinned: ['api.inject.test', 'api2direct.inject.test'],
+      },
+      rules: [
+        {
+          hosts: ['api.inject.test', 'api2direct.inject.test'],
+          allow_host_headers: ['api.inject.test'],
+          header: 'authorization',
+          prefix: 'Bearer ',
+          require_sentinel: EX_SENTINEL,
+          strict_sentinel: true,
+          inject_if_missing: false,
+          token_source: {
+            type: 'cursor_api_key_exchange',
+            endpoint: 'https://api.inject.test/auth/exchange_user_api_key',
+            pass_entry: 'api/cursor/test',
+          },
+        },
+      ],
+    };
+
+    const exArgs = [
+      toolPath,
+      'serve',
+      '--state-dir',
+      stateDir,
+      '--config',
+      exPolicyPath,
+      '--workspace-socket',
+      exSockPath,
+      '--ready-file',
+      exReady,
+    ];
+    for (const invalid of [
+      { ...exPolicy, workspace: { single_upstream: true, domains: ['pass.test'] } },
+      { ...exPolicy, workspace: { single_upstream: true, upstream: 'socks5h://127.0.0.1:9' } },
+      { ...exPolicy, rules: [{ ...exPolicy.rules[0], allow_host_headers: ['localhost'] }] },
+      {
+        ...exPolicy,
+        rules: [
+          {
+            ...exPolicy.rules[0],
+            token_source: { type: 'cursor_api_key_exchange', pass_entry: '../escape' },
+          },
+        ],
+      },
+      {
+        ...exPolicy,
+        rules: [
+          {
+            ...exPolicy.rules[0],
+            token_source: {
+              type: 'cursor_api_key_exchange',
+              pass_entry: 'api/cursor/test',
+              key_file: '/tmp/both',
+            },
+          },
+        ],
+      },
+      {
+        ...exPolicy,
+        rules: [
+          {
+            ...exPolicy.rules[0],
+            token_source: {
+              type: 'cursor_api_key_exchange',
+              pass_entry: 'api/cursor/test',
+              endpoint: 'https://api.inject.test:8443/auth/exchange_user_api_key',
+            },
+          },
+        ],
+      },
+    ]) {
+      fs.writeFileSync(exPolicyPath, JSON.stringify(invalid));
+      const bad = spawnSync(process.execPath, exArgs, { timeout: 3000 });
+      ok(bad.status === 1 && !fs.existsSync(exSockPath), 'unsafe single_upstream/exchange policy refused');
+    }
+
+    const h1PostOverConnect = async (sockOrPort, authority, servername, hostHdr, reqPath, headers, bodyStr) => {
+      const { sock, status } = await connectTunnel(sockOrPort, authority);
+      ok(status.includes('200'), `CONNECT 200 for POST ${authority}`);
+      const tlsSock = await new Promise((resolve, reject) => {
+        const s = tls.connect({ socket: sock, servername, ca: proxyCaPem, ALPNProtocols: ['http/1.1'] });
+        s.once('secureConnect', () => resolve(s));
+        s.once('error', reject);
+      });
+      return new Promise((resolve, reject) => {
+        const singleAgent = new http.Agent({ keepAlive: false });
+        singleAgent.createConnection = () => tlsSock;
+        const bodyBuf = Buffer.from(bodyStr, 'utf8');
+        const req = http.request(
+          {
+            path: reqPath,
+            method: 'POST',
+            headers: {
+              host: hostHdr,
+              'content-length': String(bodyBuf.length),
+              ...headers,
+            },
+            agent: singleAgent,
+          },
+          (res) => {
+            const chunks = [];
+            res.on('data', (c) => chunks.push(c));
+            res.on('end', () =>
+              resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') })
+            );
+          }
+        );
+        req.on('error', reject);
+        req.end(bodyBuf);
+      });
+    };
+
+    const h2AuthOverConnect = async (sockOrPort, authority, servername, h2Authority, reqPath, headers, chunks) => {
+      const { sock, status } = await connectTunnel(sockOrPort, authority);
+      ok(status.includes('200'), `CONNECT 200 for h2 ${authority}`);
+      const tlsSock = await new Promise((resolve, reject) => {
+        const s = tls.connect({ socket: sock, servername, ca: proxyCaPem, ALPNProtocols: ['h2'] });
+        s.once('secureConnect', () => resolve(s));
+        s.once('error', reject);
+      });
+      const session = http2.connect(`https://${servername}`, { createConnection: () => tlsSock });
+      try {
+        return await new Promise((resolve, reject) => {
+          const st = session.request({
+            ':method': 'POST',
+            ':path': reqPath,
+            ':authority': h2Authority,
+            ...headers,
+          });
+          let resStatus = 0;
+          const out = [];
+          st.on('response', (hdrs) => {
+            resStatus = Number(hdrs[':status']);
+          });
+          st.on('data', (c) => out.push(c));
+          st.on('end', () => resolve({ status: resStatus, body: Buffer.concat(out).toString('utf8') }));
+          st.on('error', reject);
+          for (const ch of chunks) st.write(ch);
+          st.end();
+        });
+      } finally {
+        session.close();
+      }
+    };
+
+    fs.writeFileSync(exPolicyPath, JSON.stringify(exPolicy));
+    const exLogs = [];
+    const exProxy = spawn(process.execPath, exArgs, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, RG_AUTH_INJECT_PASS_BIN: fakePass },
+    });
+    exProxy.stdout.on('data', (d) => exLogs.push(d.toString('utf8')));
+    exProxy.stderr.on('data', (d) => exLogs.push(d.toString('utf8')));
+    try {
+      eq(await waitFile(exReady), exSockPath, 'single_upstream exchange socket ready');
+
+      // Cold HTTP/1.1 POST preserves body across async key exchange and honors allow_host_headers.
+      const coldH1 = await h1PostOverConnect(
+        exSockPath,
+        'api2direct.inject.test:443',
+        'api2direct.inject.test',
+        'api.inject.test',
+        '/cold-h1',
+        { authorization: `Bearer ${EX_SENTINEL}` },
+        'cold-h1-payload'
+      );
+      eq(coldH1.status, 200, 'cold H1 POST succeeds');
+      const coldH1Json = JSON.parse(coldH1.body);
+      eq(coldH1Json.body, 'cold-h1-payload', 'cold H1 POST body preserved during async exchange');
+      eq(coldH1Json.sni, 'api2direct.inject.test', 'cold H1 TLS SNI stays on target host');
+      eq(coldH1Json.host, 'api.inject.test', 'allow_host_headers permits api.inject.test Host');
+      eq(coldH1Json.auth, `Bearer ${mintedJwts[0]}`, 'cold H1 received exchanged JWT');
+      eq(exchangeCount, 1, 'exactly one exchange performed');
+
+      // Non-allowlisted Host header is pinned back to target host.
+      const pinnedH1 = await h1PostOverConnect(
+        exSockPath,
+        'api2direct.inject.test:443',
+        'api2direct.inject.test',
+        'evil.inject.test',
+        '/pinned-h1',
+        { authorization: `Bearer ${EX_SENTINEL}` },
+        'pin-body'
+      );
+      eq(JSON.parse(pinnedH1.body).host, 'api2direct.inject.test', 'non-allowlisted Host header pinned to target');
+      eq(exchangeCount, 1, 'cached JWT reused without re-exchange');
+
+      // 401 invalidates cache, then concurrent H2 + H1 cold requests share one exchange.
+      const ex401 = await h1PostOverConnect(
+        exSockPath,
+        'api.inject.test:443',
+        'api.inject.test',
+        'api.inject.test',
+        '/force-401',
+        { authorization: `Bearer ${EX_SENTINEL}` },
+        ''
+      );
+      eq(ex401.status, 401, '401 forwarded and invalidates cached exchange JWT');
+
+      const [concH2, concH1, concH2Pin] = await Promise.all([
+        h2AuthOverConnect(
+          exSockPath,
+          'api2direct.inject.test:443',
+          'api2direct.inject.test',
+          'api.inject.test',
+          '/cold-h2',
+          { authorization: `Bearer ${EX_SENTINEL}` },
+          ['cold-', 'h2-', 'payload']
+        ),
+        h1PostOverConnect(
+          exSockPath,
+          'api.inject.test:443',
+          'api.inject.test',
+          'api.inject.test',
+          '/conc-h1',
+          { authorization: `Bearer ${EX_SENTINEL}` },
+          'conc-body'
+        ),
+        h2AuthOverConnect(
+          exSockPath,
+          'api2direct.inject.test:443',
+          'api2direct.inject.test',
+          'evil.inject.test',
+          '/pin-h2',
+          { authorization: `Bearer ${EX_SENTINEL}` },
+          ['pin-h2']
+        ),
+      ]);
+      eq(exchangeCount, 2, 'concurrent cold requests deduplicated into one refresh exchange');
+      eq(concH2.status, 200, 'cold H2 POST after 401 succeeds');
+      const concH2Json = JSON.parse(concH2.body);
+      eq(concH2Json.body, 'cold-h2-payload', 'cold H2 POST body preserved during async exchange');
+      eq(concH2Json.sni, 'api2direct.inject.test', 'H2 TLS SNI stays on target host');
+      eq(concH2Json.host, 'api.inject.test', 'H2 :authority allowed via allow_host_headers');
+      eq(concH2Json.auth, `Bearer ${mintedJwts[1]}`, 'H2 received refreshed JWT');
+      eq(JSON.parse(concH1.body).auth, `Bearer ${mintedJwts[1]}`, 'concurrent H1 shared refreshed JWT');
+      eq(JSON.parse(concH2Pin.body).host, 'api2direct.inject.test', 'non-allowlisted H2 :authority pinned to target');
+
+      // Wrong sentinel refused with 403.
+      const exBad = await h1PostOverConnect(
+        exSockPath,
+        'api.inject.test:443',
+        'api.inject.test',
+        'api.inject.test',
+        '/denied',
+        { authorization: 'Bearer wrong-sentinel' },
+        ''
+      );
+      eq(exBad.status, 403, 'wrong sentinel returns 403 on exchange rule');
+
+      // Zero secret leakage in logs.
+      const joinedExLogs = exLogs.join('');
+      ok(!joinedExLogs.includes(API_KEY), 'exchange logs do not contain API key');
+      ok(!joinedExLogs.includes(EX_SENTINEL), 'exchange logs do not contain sentinel');
+      for (const jwt of mintedJwts) {
+        ok(!joinedExLogs.includes(jwt), 'exchange logs do not contain exchanged JWT');
+      }
+    } finally {
+      if (exProxy.exitCode === null) {
+        exProxy.kill('SIGTERM');
+        await new Promise((r) => exProxy.once('exit', r));
+      }
+    }
+
+    // key_file mode: accepts 0600 regular file, rejects 0644 and symlink.
+    const kfPath = path.join(tmpDir, 'cursor.key');
+    fs.writeFileSync(kfPath, `${API_KEY}\n`, { mode: 0o600 });
+    const kfLink = path.join(tmpDir, 'cursor.link');
+    fs.symlinkSync(kfPath, kfLink);
+    for (const [label, filePath, mode, wantStatus] of [
+      ['0600 regular key_file', kfPath, 0o600, 200],
+      ['0644 key_file refused', kfPath, 0o644, 502],
+      ['symlink key_file refused', kfLink, null, 502],
+    ]) {
+      if (mode !== null) fs.chmodSync(filePath, mode);
+      const kfSock = path.join(tmpDir, `kf-${checks}.sock`);
+      const kfReady = path.join(tmpDir, `kf-${checks}.ready`);
+      const kfCfg = path.join(tmpDir, `kf-${checks}.json`);
+      fs.writeFileSync(
+        kfCfg,
+        JSON.stringify({
+          ...exPolicy,
+          rules: [
+            {
+              ...exPolicy.rules[0],
+              token_source: {
+                type: 'cursor_api_key_exchange',
+                endpoint: 'https://api.inject.test/auth/exchange_user_api_key',
+                key_file: filePath,
+              },
+            },
+          ],
+        })
+      );
+      const kfProc = spawn(
+        process.execPath,
+        [toolPath, 'serve', '--state-dir', stateDir, '--config', kfCfg, '--workspace-socket', kfSock, '--ready-file', kfReady, '--quiet'],
+        { stdio: ['ignore', 'ignore', 'ignore'] }
+      );
+      try {
+        await waitFile(kfReady);
+        const r = await h1PostOverConnect(
+          kfSock,
+          'api.inject.test:443',
+          'api.inject.test',
+          'api.inject.test',
+          '/kf',
+          { authorization: `Bearer ${EX_SENTINEL}` },
+          'ok'
+        );
+        eq(r.status, wantStatus, label);
+      } finally {
+        if (kfProc.exitCode === null) {
+          kfProc.kill('SIGTERM');
+          await new Promise((r) => kfProc.once('exit', r));
+        }
+      }
+    }
+    if (typeof exServer.closeAllConnections === 'function') exServer.closeAllConnections();
+    exServer.close();
+    exSocks.srv.close();
   } finally {
     proxy.kill('SIGTERM');
     await new Promise((r) => proxy.once('exit', r));
