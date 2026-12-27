@@ -88,8 +88,15 @@ else
 fi
 seat_home=1
 remote=0
+local_options=0
 
 while [ $# -gt 0 ]; do
+    # The remote job has its own isolation policy. Never silently drop
+    # caller restrictions, including newly added local sandbox options.
+    case "$1" in
+        --remote | --workdir | --) ;;
+        *) local_options=1 ;;
+    esac
     case "$1" in
         --remote)
             remote=1
@@ -249,8 +256,7 @@ if [ -n "$cursor_config_dir" ]; then
 fi
 
 if (( remote )); then
-    if [[ -n "$net_mode" || -n "${RG_AGENT_SANDBOX_DOOR_PORT:-}" ]] ||
-        (( !seat_home || ${#allow_paths[@]} || ${#extra_env[@]} )); then
+    if (( local_options )) || [[ -n "${RG_AGENT_SANDBOX_DOOR_PORT:-}" ]]; then
         die "--remote takes only --workdir and the configured service command"
     fi
     launcher="$home/.local/bin/rg-remote"
