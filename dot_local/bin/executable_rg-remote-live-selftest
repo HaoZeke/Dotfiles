@@ -143,6 +143,8 @@ test ! -w .git/config && test ! -w .
 test ! -w .git/refs && test ! -w .git/HEAD
 git -c gc.auto=0 -c maintenance.auto=false fetch --no-tags --no-recurse-submodules --refmap= . refs/heads/main
 test "$(git rev-parse FETCH_HEAD)" = "$(git rev-parse HEAD)"
+touch -d @1700000000 .git/index
+test -z "$(git status --porcelain)"
 test ! -e "$HOME/trust.toml"
 test -r "$HOME/.example/folder.toml" && test ! -w "$HOME/.example/folder.toml"
 grep -q 'decided_at = 1700000000' "$HOME/.example/folder.toml"
@@ -328,8 +330,11 @@ def check(root, source, sshfs):
         git("init", "-q", "-b", "main")
         git("remote", "add", "origin", "git@code.test:owner/example.git")
         git("config", "credential.helper", "never-forward-this")
+        tracked = repository / "tracked"
+        tracked.write_text("published")
+        git("add", "--", tracked.name)
         git("-c", "user.name=Sample", "-c", "user.email=sample@example.test",
-            "commit", "--allow-empty", "-m", "test: sample project")
+            "commit", "-m", "test: sample project")
         git("update-ref", "refs/remotes/origin/main", "HEAD")
         trust = home / "trust.toml"
         check_project = ("--service", "--check", "--", "protected", "projects", "send")
@@ -360,6 +365,9 @@ def check(root, source, sshfs):
         run(*check_project, cwd=repository, code=1)
         git("restore", "--staged", new.name)
         new.unlink()
+        tracked.write_text("local change")
+        run(*check_project, cwd=repository, code=1)
+        tracked.write_text("published")
         expect(not (root / "state").exists(), "checks left no history")
         for secret in (home / "account", home / "service/ca.key.pem"):
             alternate = secret.with_suffix(".missing")
@@ -459,9 +467,12 @@ curl --silent --show-error --max-time 5 --noproxy '' --proxy "$HTTP_PROXY" -o /d
                                capture_output=True, timeout=60)
         expect(boxed.returncode == 0 and boxed.stdout == result.stdout,
                f"remote sandbox selected the service and kept the directory: {boxed.stderr!r}")
+        index = repository / ".git/index"
+        before_index = (index.read_bytes(), index.stat().st_mtime_ns)
         result = run(*send, *flags, cwd=repository, EXPECT_ENTRY="projects:session")
         expect(result.stdout == b"verified\n", "only validated project metadata reaches the client")
         expect(not (repository / ".git/FETCH_HEAD").exists(), "fetch state stayed in the job")
+        expect(before_index == (index.read_bytes(), index.stat().st_mtime_ns), "original index unchanged")
         other.close()
         run("--here", "--", "protected", "true", code=1)
         expect(len(started.read_text().splitlines()) == 9, "one step per admitted launch")
