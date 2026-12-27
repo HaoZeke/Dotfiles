@@ -6,12 +6,12 @@ root=${1:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}
 adapter="$root/dot_local/bin/executable_rg-agent-sandbox"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/workspace-args.XXXXXXXX")
 trap 'rtrash put -rf -- "$tmp" >/dev/null' EXIT
-export HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp/runtime"
-project="$HOME/sample project"
-mkdir -p "$HOME/.local/bin" "$project" "$XDG_RUNTIME_DIR"
+fixture_home="$tmp/home"
+project="$fixture_home/sample project"
+mkdir -p "$fixture_home/.local/bin" "$project" "$tmp/runtime"
 
 run_remote_adapter() {
-    bash "$adapter" --remote --workdir "$project" "$@"
+    HOME="$fixture_home" XDG_RUNTIME_DIR="$tmp/runtime" bash "$adapter" --remote --workdir "$project" "$@"
 }
 
 if run_remote_adapter -- client cloud list 2>"$tmp/error"; then
@@ -19,12 +19,12 @@ if run_remote_adapter -- client cloud list 2>"$tmp/error"; then
 fi
 grep -Fq 'requires the installed workspace launcher' "$tmp/error"
 
-cat >"$HOME/.local/bin/rg-remote" <<'PROGRAM'
+cat >"$fixture_home/.local/bin/rg-remote" <<'PROGRAM'
 #!/usr/bin/env bash
 set -eu
 printf '%s\0' "$PWD" "$@"
 PROGRAM
-chmod 700 "$HOME/.local/bin/rg-remote"
+chmod 700 "$fixture_home/.local/bin/rg-remote"
 
 for dry in 0 1; do
     args=(--service -J remote-client -c 1 --mem=256M -t 00:05:00)
