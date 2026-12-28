@@ -330,7 +330,9 @@ esac
             found |= {os.path.join(folder, n) for n in folders + names}
         return {p for p in found if not p.startswith(str(home / ".local/state"))}
 
+    real_disk_usage = shutil.disk_usage
     try:
+        shutil.disk_usage = lambda _: type("U", (), {"free": 500 * 2**30})()
         os.environ.update(HOME=str(home), PATH=f"{bin_dir}:/usr/local/bin:/usr/bin", GIT_CONFIG_GLOBAL="/dev/null")
         home.mkdir()
         put("early/build/input.txt", "x")
@@ -413,6 +415,7 @@ esac
         check("low space uses the short limits", "limits 0 h and 0 h" in out and "fresh/target/release" in out.split("would go", 1)[1])
         check("and a dry run still removes nothing", snapshot() == kept)
     finally:
+        shutil.disk_usage = real_disk_usage
         os.environ.clear()
         os.environ.update(old_env)
         for process in helpers:
