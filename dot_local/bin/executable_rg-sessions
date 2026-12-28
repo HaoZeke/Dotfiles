@@ -1211,12 +1211,40 @@ def begin(*command: str) -> subprocess.Popen | None:
 
 
 def result(job: subprocess.Popen | None, seconds: float = 15) -> str:
-    """What the command printed, or nothing when it is missing or takes too long."""
-    try:
-        return job.communicate(timeout=seconds)[0] if job else ""
-    except subprocess.TimeoutExpired:
-        job.kill()
+    """Only report output from a probe that completed successfully."""
+    if job is None:
         return ""
+    with job:
+        try:
+            output, _ = job.communicate(timeout=seconds)
+        except subprocess.TimeoutExpired:
+            job.kill()
+            return ""  # The context manager closes the pipe and waits for the child.
+    return output if job.returncode == 0 else ""
+
+
+def run_counts(output: str) -> tuple[int, int] | None:
+    """Read a list or a stream of JSON records. A partial reply gives no count."""
+    if not output.strip():
+        return None
+    try:
+        records = json.loads(output)
+    except json.JSONDecodeError:
+        try:
+            records = [json.loads(line) for line in output.splitlines() if line.strip()]
+        except json.JSONDecodeError:
+            return None
+    if isinstance(records, dict):
+        records = [records]
+    if not isinstance(records, list):
+        return None
+    running = 0
+    for row in records:
+        status = row.get("status") if isinstance(row, dict) else None
+        if not isinstance(status, str) or not status.strip():
+            return None
+        running += status == "RUNNING"
+    return running, len(records)
 
 
 def builds_refused() -> bool:
@@ -1256,10 +1284,13 @@ def show_elsewhere(queue: subprocess.Popen | None, cloud: subprocess.Popen | Non
             f" {given / 1024:.1f} of {memory / 1024:.1f} G{in_use}, {waiting} wait"
         )
     layer(bool(told), BUILD_HOST, figures)
-    listed = result(cloud).splitlines()
-    running = sum('"RUNNING"' in line for line in listed)
-    figures = f"{running} of the newest {len(listed)} runs active"
-    layer(bool(listed), "cloud agents", figures if listed else "no answer")
+    counts = run_counts(result(cloud))
+    figures = "no answer"
+    if counts is not None:
+        running, total = counts
+        unit = "run" if total == 1 else "runs"
+        figures = f"{running} of the newest {total} {unit} active"
+    layer(counts is not None, "cloud agents", figures)
 
 
 def show_sessions(found: list[Window], daemon: SharedDaemon | None = None) -> None:
@@ -1350,8 +1381,16 @@ def show_desktop() -> None:
     layer(watched, "last resort", "earlyoom ends the largest program before memory runs out")
 
 
+def queue_probe() -> subprocess.Popen | None:
+    # Use the existing control socket. If it disappears, refuse a new connection.
+    return begin(
+        "ssh", "-o", "ControlMaster=no", "-o", "ProxyCommand=false",
+        "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", BUILD_HOST, QUEUE,
+    )
+
+
 def cmd_layers(_: argparse.Namespace) -> int:
-    queue = begin("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", BUILD_HOST, QUEUE)
+    queue = queue_probe()
     cloud = begin("grok", "cloud", "list", "--format", "json", "--limit", "40")
     show_elsewhere(queue, cloud)
     found = windows()

@@ -1107,6 +1107,38 @@ user = f"user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service"
 parents = [user, "user.slice", user.rsplit("/", 1)[0]]
 
 
+def check_probes():
+    start = tool.begin
+    try:
+        tool.begin = lambda *args: args
+        command = tool.queue_probe()
+    finally:
+        tool.begin = start
+    same(command[0], "ssh", "the queue uses the saved connection")
+    same(command[-2:], (tool.BUILD_HOST, tool.QUEUE), "the queue keeps its target and query")
+    for option in ("ControlMaster=no", "ProxyCommand=false", "BatchMode=yes"):
+        same(("-o", option) in zip(command, command[1:]), True, f"queue option {option}")
+
+    failed = start("/bin/sh", "-c", "printf partial; exit 3")
+    same(tool.result(failed), "", "a failed probe cannot supply status")
+    slow = start("/bin/sleep", "10")
+    same(tool.result(slow, 0.05), "", "a timed out probe has no result")
+    same(slow.returncode, -signal.SIGKILL, "the caller collects the stopped probe")
+    same(slow.stdout.closed, True, "the timed out pipe is closed")
+
+    active = '{"status":"RUNNING"}'
+    ended = '{"status":"FINISHED","title":"RUNNING"}'
+    same(tool.run_counts(ended), (0, 1), "a title cannot change the status")
+    same(tool.run_counts(f"{active}\n{ended}\n"), (1, 2), "one record per line")
+    same(tool.run_counts(f"[{active},{active},{ended}]"), (2, 3), "an array of runs")
+    same(tool.run_counts("[]"), (0, 0), "a successful empty listing")
+    for invalid in ("", "error", "{}", "null", '["RUNNING"]', '{"status":""}', active + "\nerror"):
+        same(tool.run_counts(invalid), None, "an incomplete listing cannot supply a count")
+
+
+check_probes()
+
+
 def layers(answers, refused=True, panes=None):
     tool.begin = lambda *command: command[0]
     tool.result = lambda job, seconds=15: answers.get(job, "")
