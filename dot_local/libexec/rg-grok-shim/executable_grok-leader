@@ -15,6 +15,16 @@ if [ -r "$_shim_dir/env.sh" ]; then
     rg_grok_apply_multiplexer_baseline
     rg_grok_normalize_env
     rg_grok_configure_node_args leader "$@"
+elif [[ ! -v GROK_AGENT_HOST_NODE_ARGS ]]; then
+    # The service keeps its heap limit during a partial restore.
+    cache="$_shim_dir/history-cache.cjs"
+    state=off
+    [[ ! -e ${XDG_CONFIG_HOME:-$HOME/.config}/rg-sessions/cache-on ]] || state=on
+    node_args="--max-old-space-size=10240 --max-semi-space-size=8"
+    if [[ ${RG_SESSIONS_CACHE:-$state} == on && -r $cache ]]; then
+        node_args="$node_args --heap-growing-percent=50 --require $cache"
+    fi
+    export GROK_AGENT_HOST_NODE_ARGS="$node_args"
 fi
 unset _shim_src _shim_dir
 
