@@ -61,6 +61,7 @@ tool.CACHE, tool.RUNTIMES = tmp / "history-cache.cjs", tmp / "runtime"
 tool.TRANSCRIPTS = tmp / "projects"
 tool.LEVEL = tmp / "level"
 tool.DESKTOP_LIMITS = tmp / "limits.conf"
+tool.LEADER_SOCK = tmp / "leader.sock"
 
 checks = 0
 
@@ -1458,6 +1459,188 @@ panes.add("b:2", "two", state="working")
 code, text = run(panes, "refresh", "--all", "--when-idle")
 same((code, panes.opened()), (0, ["b:1", "b:2"]), "with patience every window is reopened, each once")
 same([panes.panes[pane]["loading"] for pane in panes.panes], [0, 0], "reopened means loaded")
+
+
+# Gap 1: split-brain fallback private daemons and writer_held detection under shared_daemon = true.
+import socket as _socket
+import threading as _threading
+
+mcp_settings.write_text("[features]\nshared_daemon = true\n")
+os.utime(mcp_settings, (now - 500, now - 500))
+switch.parent.mkdir(parents=True, exist_ok=True)
+switch.touch()
+add_shared_leader(leader_group, leader_pid=9600, host_pid=9601, opened=900, cached=True, ram_gib=3)
+
+split_panes = Panes()
+split_panes.next_pid = 9620
+make_thin_window(split_panes, "sp:sh", "sh_ok", opened=900)
+# Fresh fallback private window opened AFTER config.toml mtime, with cache matching switch.
+split_panes.add("sp:priv", "priv1", opened=900)
+with_cache(split_panes, "sp:priv", TAKEN)
+# Another fresh fallback window hitting writer_held after >16 KiB of prior log output.
+split_panes.add("sp:wh", "wh1", opened=900)
+with_cache(
+    split_panes,
+    "sp:wh",
+    TAKEN + ("x" * 20000) + '\n{"sessionId":"wh1","outcome":"writer_held","heldByAnotherProcess":true}\n',
+)
+# A FIFO stderr must never block writer_held inspection.
+split_panes.add("sp:fifo", "fifo1", opened=900)
+with_cache(split_panes, "sp:fifo", None)
+
+code, text = run(split_panes, "list", "--json")
+split_rows = {w["pane"]: w for w in json.loads(text)}
+same((split_rows["sp:sh"]["shared"], split_rows["sp:sh"]["outdated"], split_rows["sp:sh"]["writer_held"]), (True, False, False), "shared window stays current")
+same((split_rows["sp:priv"]["shared"], split_rows["sp:priv"]["outdated"], split_rows["sp:priv"]["writer_held"]), (False, True, False), "fresh fallback private window is flagged outdated under shared_daemon")
+same((split_rows["sp:wh"]["shared"], split_rows["sp:wh"]["outdated"], split_rows["sp:wh"]["writer_held"]), (False, True, True), "tail writer_held log marks fallback private window")
+same((split_rows["sp:fifo"]["shared"], split_rows["sp:fifo"]["outdated"], split_rows["sp:fifo"]["writer_held"]), (False, True, False), "FIFO stderr is skipped safely by writer_held check")
+
+code, text = run(split_panes, "list")
+same("[unshared]" in text and "[writer_held]" in text, True, "list tags unshared and writer_held windows")
+same("3 unshared grok windows (1 hitting writer_held)" in text, True, "list summarizes unshared and writer_held count")
+seen_sp, _ = layers({}, panes=split_panes)
+same("1 of 4 grok windows share it, 3 unshared (1 writer_held)" in seen_sp["shared daemon"][1], True, "layers reports unshared and writer_held counts")
+
+code, text = run(split_panes, "refresh", "--all", "--dry-run")
+same(("sp:sh" in text, "sp:priv" in text, "sp:wh" in text), (False, True, True), "refresh --all targets fallback private windows")
+code, text = run(split_panes, "refresh", "--all")
+same(sorted(split_panes.opened()), ["sp:fifo", "sp:priv", "sp:wh"], "refresh --all consolidates all resting fallback windows")
+
+# Gap 2: thin-client admission budget when grok-leader.service is active and reachable.
+group.mkdir(parents=True, exist_ok=True)
+capacity(ram=19, high="22", waiting="0.50", cpu="2.00")
+memory(0.5, 7.0)
+tool.LEADER_SOCK.unlink(missing_ok=True)
+_stop = _threading.Event()
+lsrv = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+lsrv.bind(str(tool.LEADER_SOCK))
+lsrv.listen(16)
+lsrv.settimeout(0.05)
+
+
+def _accept_loop(sock, stop):
+    while not stop.is_set():
+        try:
+            conn, _ = sock.accept()
+        except TimeoutError:
+            continue
+        except OSError:
+            break
+        conn.close()
+
+
+_accept_thread = _threading.Thread(target=_accept_loop, args=(lsrv, _stop), daemon=True)
+_accept_thread.start()
+try:
+    same(tool.leader_reachable(), True, "reachable grok-leader socket is detected")
+    fits_thin, fig_thin = tool.room()
+    same(fits_thin, True, "thin start fits at 19/22 G when shared leader is reachable")
+    same("0.5 G per thin start" in fig_thin and "4.0 G kept for the desktop" in fig_thin, True, "thin budget message names 0.5 G start and 4.0 G desktop reserve")
+    fits_std, fig_std = tool.room(mode="standalone")
+    same((fits_std, "4.0 G per start" in fig_std), (False, True), "standalone start still charges 4.0 G and blocks at 19/22 G")
+    # Desktop 4.0 G reserve and 5% memory PSI gates remain strictly enforced for thin starts.
+    memory(0.5, 4.2)
+    same(tool.room()[0], False, "thin start respects the 4.0 G desktop MemAvailable reserve")
+    memory(5.0, 7.0)
+    same(tool.room()[0], False, "thin start respects the 5% memory PSI gate")
+    memory(0.5, 7.0)
+
+    # Per-start reservation accounting: thin reserves 512 MiB, legacy 1-column entries parse as 4 GiB.
+    record.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    record.unlink(missing_ok=True)
+    with patch.dict(os.environ, {"RG_SESSIONS_START_MODE": "thin"}):
+        same(tool.admit(False), 0, "non-interactive thin admit succeeds at 19/22 G")
+    same(tool.pending_memory(), tool.THIN_MIN, "thin admit reserves 512 MiB, not 4 GiB")
+    with patch.dict(os.environ, {"RG_SESSIONS_START_MODE": "standalone"}):
+        with contextlib.redirect_stderr(io.StringIO()):
+            same(tool.admit(False), 75, "standalone admit stays held at 19/22 G")
+    # Unset RG_SESSIONS_START_MODE for a non-grok parent defaults to standalone 4 GiB.
+    with patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("RG_SESSIONS_START_MODE", None)
+        with patch.object(tool, "parent_is_thin_grok", return_value=False), contextlib.redirect_stderr(io.StringIO()):
+            same(tool.admit(False), 75, "non-grok caller without thin flag gets 4 GiB standalone budget")
+        with patch.object(tool, "parent_is_thin_grok", return_value=True):
+            same(tool.admit(False), 0, "grok launcher parent gets thin budget")
+    same(tool.pending_memory(), 2 * tool.THIN_MIN, "two thin admits reserve 1.0 GiB total")
+    # Legacy single-timestamp start record remains compatible (parsed as FREE_MIN).
+    record.write_text(f"{clock[0]!r}\n")
+    same(tool.pending_memory(), tool.FREE_MIN, "legacy single-column start entry parses as 4 GiB")
+    record.unlink(missing_ok=True)
+
+    # CLI flags on room and waiting_admits recognition of --thin/--standalone.
+    code, text = run(split_panes, "room", "--thin")
+    same((code, text.startswith("yes:")), (0, True), "room --thin exits 0 at 19/22 G")
+    code, text = run(split_panes, "room", "--standalone")
+    same((code, text.startswith("no:")), (1, True), "room --standalone exits 1 at 19/22 G")
+    write("proc/811/cmdline", "rg-sessions\0admit\0--thin\0")
+    write("proc/812/cmdline", "python3\0/home/me/.local/bin/rg-sessions\0admit\0--standalone\0")
+    same(tool.waiting_admits(), 2, "waiting_admits counts admit with --thin and --standalone flags")
+    for pid in (811, 812):
+        clear_proc(pid)
+finally:
+    _stop.set()
+    lsrv.close()
+    _accept_thread.join(timeout=1.0)
+    tool.LEADER_SOCK.unlink(missing_ok=True)
+
+# Unreachable socket falls back to standalone 4.0 G even when --thin is requested.
+same(tool.leader_reachable(), False, "missing leader socket is not reachable")
+same(tool.room(mode="thin")[0], False, "unreachable leader falls back to 4.0 G standalone budget")
+for entry in group.iterdir():
+    if entry.is_dir():
+        for sub in entry.iterdir():
+            sub.unlink()
+        entry.rmdir()
+    else:
+        entry.unlink()
+group.rmdir()
+
+# Gap 3C: idle leader update rollover during rg-sessions refresh --all.
+add_shared_leader(leader_group, leader_pid=9600, host_pid=9601, opened=900, cached=True, ram_gib=3)
+(root / "proc/9600/exe").symlink_to("/opt/grok-build/grok.real (deleted)")
+memory(0.0, 12.0)
+
+roll_panes = Panes()
+roll_panes.next_pid = 9700
+make_thin_window(roll_panes, "rl:1", "r1", opened=900)
+make_thin_window(roll_panes, "rl:2", "r2", opened=900)
+roll_panes.panes["rl:2"]["state"] = "working"
+
+code, text = run(roll_panes, "refresh", "--all", "--dry-run")
+same((code, "grok-leader.service (deleted binary)" in text and "not now, rl:2: a turn is running" in text), (0, True), "dry-run previews held leader rollover when a shared window is busy")
+restarts = []
+with patch.object(tool, "restart_leader_service", side_effect=lambda: (restarts.append("leader") or (True, "restarted grok-leader.service"))):
+    code, text = run(roll_panes, "refresh", "--all")
+same((code, restarts, "leader: left running, rl:2: a turn is running" in text), (1, [], True), "refresh --all skips leader restart while a shared window is busy")
+
+# Once all shared windows rest, leader rolls over before reopening stale unshared windows.
+roll_panes.panes["rl:2"]["state"] = "idle"
+roll_panes.add("rl:priv", "rp1", opened=900)
+with_cache(roll_panes, "rl:priv", TAKEN)
+order = []
+orig_reopen = tool.reopen_undisturbed
+
+
+def tracked_reopen(window):
+    order.append(f"reopen:{window.pane}")
+    return orig_reopen(window)
+
+
+def tracked_restart():
+    order.append("restart:leader")
+    return True, "restarted grok-leader.service"
+
+
+with patch.object(tool, "restart_leader_service", side_effect=tracked_restart), \
+     patch.object(tool, "reopen_undisturbed", side_effect=tracked_reopen):
+    code, text = run(roll_panes, "refresh", "--all")
+same((code, order), (0, ["restart:leader", "reopen:rl:priv"]), "idle leader rollover restarts grok-leader.service before reopening waiting windows")
+same("leader: restarted grok-leader.service" in text, True, "leader rollover result is reported")
+
+clear_proc(9600)
+clear_proc(9601)
+switch.unlink(missing_ok=True)
+mcp_settings.unlink(missing_ok=True)
 
 print(f"rg-sessions selftest OK ({checks} checks)")
 PY

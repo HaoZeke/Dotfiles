@@ -107,7 +107,8 @@ rg_grok_normalize_env() {
         RG_THEME_MODE \
         RG_THEME_PALETTE \
         RG_THEME_WALL \
-        RG_LOCKSCREEN_IMAGE
+        RG_LOCKSCREEN_IMAGE \
+        RG_SESSIONS_START_MODE
 
     local _ble_var
     for _ble_var in "${!_ble_@}"; do
