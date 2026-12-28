@@ -48,6 +48,7 @@ import stat
 import subprocess
 import sys
 import time
+from collections import Counter
 try:
     import tomllib
 except ImportError:  # pragma: no cover
@@ -1075,7 +1076,13 @@ def cmd_list(args: argparse.Namespace) -> int:
     daemon = measure(found)
     found.sort(key=lambda window: window.ram + window.swap, reverse=True)
     if args.json:
-        print(json.dumps([asdict(window) for window in found], indent=1))
+        counts = Counter(window.group for window in found)
+        rows = []
+        for window in found:
+            row = asdict(window)
+            row["private_group"] = counts[window.group] == 1 and owns_group(window, daemon)
+            rows.append(row)
+        print(json.dumps(rows, indent=1))
         return 0
     wide = max(20, shutil.get_terminal_size((120, 40)).columns - 80)
     print("PANE    PROGRAM  STATE       RAM    SWAP    CPU    READ  LAST KEY  OPENED  FOLDER AND TITLE")
@@ -1475,17 +1482,28 @@ def close(window: Window) -> str:
     return "left open: it did not react to the quit key"
 
 
+def owns_group(window: Window, daemon: SharedDaemon | None = None) -> bool:
+    """Check the current scope membership, including hosts between startup and shutdown."""
+    if not window.group or window.pid <= 0 or (daemon and daemon.group == window.group):
+        return False
+    members = group_file(window, "cgroup.procs").split()
+    if str(window.pid) not in members:
+        return False
+    for pid in members:
+        raw = proc(pid, "cmdline")
+        # Reclaim affects every member. A missing command or a shared child
+        # in a different scope from its leader makes the inventory uncertain.
+        if daemon and (not raw or int(pid) in daemon.host_pids):
+            return False
+        if is_leader(raw.split("\0")) or (HOST_COMMAND.match(raw) and SHARED_SOCKET.search(raw)):
+            return False
+    return True
+
+
 def releasable_memory(window: Window) -> int:
     """A shared host can stay in the scope after the window closes."""
     held = int(group_file(window, "memory.current") or 0)
-    members = group_file(window, "cgroup.procs").split()
-    if str(window.pid) not in members:
-        return 0
-    for pid in members:
-        raw = proc(pid, "cmdline")
-        if is_leader(raw.split("\0")) or (HOST_COMMAND.match(raw) and SHARED_SOCKET.search(raw)):
-            return 0
-    return held
+    return held if owns_group(window) else 0
 
 
 def replacement_room(window: Window) -> tuple[bool, str]:

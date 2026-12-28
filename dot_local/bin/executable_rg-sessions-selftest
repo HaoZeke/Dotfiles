@@ -1298,6 +1298,43 @@ def check_replacement_memory():
 check_replacement_memory()
 
 
+def check_reclaim_groups():
+    panes = Panes()
+    panes.next_pid = 9400
+    panes.add("i:1", "rest")
+    scope = panes.panes["i:1"]["group"]
+    members = f"sys/fs/cgroup/{scope}/cgroup.procs"
+    write("proc/9400/cmdline", "screen\0")
+
+    def inventory():
+        result, listing = run(panes, "list", "--json")
+        same(result, 0, "the group inventory succeeds")
+        return {w["pane"]: w["private_group"] for w in json.loads(listing)}
+
+    same(inventory(), {"i:1": True}, "a private window can give back memory")
+    add_shared_leader(scope, leader_pid=9420, host_pid=9421)
+    write(members, "9400\n9420\n9421\n")
+    same(inventory(), {"i:1": False}, "a resting window can own the serving host")
+    clear_proc(9420)
+    write(members, "9400\n9421\n")
+    same(inventory(), {"i:1": False}, "a host can outlive the leader")
+    clear_proc(9421)
+    same(inventory(), {"i:1": False}, "a disappearing member makes ownership uncertain")
+    write(members, "9400\n")
+    add_shared_leader(f"{user}/agent.slice/leader.service", leader_pid=9420, host_pid=9421)
+    same(inventory(), {"i:1": True}, "the serving host has a separate scope")
+    panes.add("i:2", "working", state="working")
+    write("proc/9410/cmdline", "screen\0")
+    write("proc/9410/cgroup", f"0::/{scope}\n")
+    write(members, "9400\n9410\n")
+    same(inventory(), {"i:1": False, "i:2": False}, "two windows share the same scope")
+    for pid in (9400, 9401, 9402, 9410, 9411, 9412, 9420, 9421):
+        clear_proc(pid)
+
+
+check_reclaim_groups()
+
+
 # A window changes its state while the tool looks on.
 class Changing(Panes):
     def __init__(self, look, state):

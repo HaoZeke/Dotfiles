@@ -5,7 +5,8 @@
 # sessions is close to its limit. Nothing is stopped or killed: the kernel
 # moves the pages of a resting window to swap, and they come back when the
 # window is used. A window counts as resting when it reports idle or done, is
-# not the one in focus, and no key reached it for ten minutes.
+# not the one in focus, and no key reached it for ten minutes. Reclaim only
+# a private scope. A shared host can still be serving other windows.
 #
 #   rg-sessions-rest            page out, one line per window
 #   rg-sessions-rest --dry-run  only say what would be asked
@@ -39,9 +40,11 @@ mib() { echo $(($1 >> 20)); }
 "$HOME/.local/bin/rg-sessions" list --json |
     jq -r --argjson away "$AWAY" '
         .[] | select((.state == "idle" or .state == "done")
-                     and (.focused | not) and .key_age >= $away and .group != "")
+                     and (.focused | not) and .key_age >= $away and .group != ""
+                     and .private_group == true)
         | [.pane, .group] | @tsv' |
     while IFS=$'\t' read -r pane name; do
+        [[ ${name%/*} == "${group#/sys/fs/cgroup/}" && ${name##*/} == agent-*.scope ]] || continue
         dir=$group/${name##*/}
         [[ -w $dir/memory.reclaim ]] || continue
         now=$(<"$dir/memory.current")
