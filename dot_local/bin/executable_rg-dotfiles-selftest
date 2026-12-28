@@ -119,6 +119,10 @@ rg -q '^CPUWeight=400$' "$grok_leader_unit" \
     || fail "grok-leader.service must set CPUWeight=400"
 rg -q '^Nice=5$' "$grok_leader_unit" \
     || fail "grok-leader.service must set Nice=5"
+rg -q '^Restart=always$' "$grok_leader_unit" \
+    || fail "grok-leader.service must set Restart=always so update exits relaunch"
+rg -q '^StartLimitIntervalSec=0$' "$grok_leader_unit" \
+    || fail "grok-leader.service must disable start-limit lockout"
 unset grok_leader_unit
 # Run both names of the launcher with a stand-in for the program: the screen of
 # a window has to start behind its helper, which ananicy puts at 5.
@@ -187,6 +191,44 @@ noleader_args=$(
 )
 [ -z "$noleader_args" ] \
     || fail "--no-leader must not force shared-daemon 10240M heap args"
+mkdir -p "$shim_home/.config/systemd/user" "$shim_home/.grok/agent-host"
+: >"$shim_home/.config/systemd/user/grok-leader.service"
+cat >"$shim_home/.local/bin/systemctl" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$HOME/systemctl.calls"
+case "$*" in
+    "--user is-active --quiet grok-leader.service")
+        [ -f "$HOME/leader.active" ]
+        ;;
+    "--user start grok-leader.service")
+        : >"$HOME/leader.active"
+        python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])' \
+            "$HOME/.grok/agent-host/daemon.sock.leader.sock"
+        ;;
+    *)
+        exit 1
+        ;;
+esac
+EOF
+chmod 755 "$shim_home/.local/bin/systemctl"
+for skip_arg in "--no-leader" "--version" "inspect" "leader"; do
+    env -i HOME="$shim_home" PATH="$shim_home/.local/bin:/usr/bin:/bin" \
+        bash "$REPO/dot_local/libexec/rg-grok-shim/executable_grok" "$skip_arg" >/dev/null
+done
+[ ! -e "$shim_home/systemctl.calls" ] \
+    || fail "non-session invocations must not start grok-leader.service"
+ensured_env=$(
+    env -i HOME="$shim_home" PATH="$shim_home/.local/bin:/usr/bin:/bin" \
+        bash "$REPO/dot_local/libexec/rg-grok-shim/executable_grok" --resume s1 \
+        | grep -vE '^(_|SHLVL|PWD|OLDPWD)='
+)
+[ -S "$shim_home/.grok/agent-host/daemon.sock.leader.sock" ] \
+    || fail "session launch must start grok-leader.service when the leader socket is absent"
+rg -q '^--user start grok-leader\.service$' "$shim_home/systemctl.calls" \
+    || fail "session launch must invoke systemctl --user start grok-leader.service"
+printf '%s\n' "$ensured_env" | rg -q '^GROK_AGENT_HOST_NODE_ARGS=--max-old-space-size=10240 ' \
+    || fail "ensuring grok-leader.service must keep shared-daemon node args"
+unset skip_arg ensured_env
 _vt_mcp="vault"$'-'"tools-mcp"
 rg -q '_runtime_dir="\$\{XDG_RUNTIME_DIR:-/run/user/\$\(id -u\)\}"' \
     "$REPO/dot_local/bin/executable_${_vt_mcp}.tmpl" \

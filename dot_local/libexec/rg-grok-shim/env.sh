@@ -190,3 +190,46 @@ rg_grok_configure_node_args() {
         export GROK_AGENT_HOST_NODE_ARGS="--max-semi-space-size=8 --heap-growing-percent=50 --require $cache"
     fi
 }
+
+rg_grok_ensure_leader_service() {
+    rg_grok_shared_daemon_enabled "$@" || return 0
+    local arg
+    for arg in "$@"; do
+        case "$arg" in
+            --) break ;;
+            -h|--help|-v|-V|--version|--leader-socket|--leader-socket=*) return 0 ;;
+        esac
+    done
+    case "${1-}" in
+        about|agent-host|ah|cloud|completions|doctor|du|disk-usage|env|help|inspect|leader|login|logout|mcp|models|plugin|sessions|setup|team|trace|update|usage|version|v|whoami|worktree)
+            return 0
+            ;;
+        agent)
+            case "${2-}" in
+                leader|-h|--help|help) return 0 ;;
+            esac
+            ;;
+    esac
+    local unit_file="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/grok-leader.service"
+    [ -f "$unit_file" ] || return 0
+    command -v systemctl >/dev/null 2>&1 || return 0
+    local leader_sock="${GROK_HOME:-$HOME/.grok}/agent-host/daemon.sock.leader.sock"
+    local uid="${UID:-}"
+    if [ -z "$uid" ]; then
+        uid="$(id -u 2>/dev/null || printf '')"
+    fi
+    local leader_procs="/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service/agent.slice/grok-leader.service/cgroup.procs"
+    if [ -S "$leader_sock" ] && [ -n "$uid" ] && [ -s "$leader_procs" ]; then
+        return 0
+    fi
+    if ! systemctl --user is-active --quiet grok-leader.service 2>/dev/null; then
+        systemctl --user start grok-leader.service >/dev/null 2>&1 || return 0
+    fi
+    local tries=0
+    while [ ! -S "$leader_sock" ] && [ "$tries" -lt 75 ]; do
+        systemctl --user is-active --quiet grok-leader.service 2>/dev/null || break
+        sleep 0.2
+        tries=$((tries + 1))
+    done
+    return 0
+}
