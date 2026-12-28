@@ -106,8 +106,14 @@ rg -q '^ManagedOOMPreference=omit$' "$agent_slice" \
 if rg -q '^MemoryMax=' "$agent_slice"; then
     fail "agent.slice must not set MemoryMax"
 fi
-rg -q '^CPUWeight=200$' "$REPO/dot_config/systemd/user/agent-grok-.scope.d/50-share.conf" \
+grok_scope_share="$REPO/dot_config/systemd/user/agent-grok-.scope.d/50-share.conf"
+rg -q '^CPUWeight=200$' "$grok_scope_share" \
     || fail "a chat window needs twice the processor share of the other sessions"
+rg -q '^MemoryHigh=6G$' "$grok_scope_share" \
+    || fail "agent-grok-.scope drop-in must cap MemoryHigh=6G for private fallback daemons"
+rg -q '^MemorySwapMax=4G$' "$grok_scope_share" \
+    || fail "agent-grok-.scope drop-in must cap MemorySwapMax=4G for private fallback daemons"
+unset grok_scope_share
 grok_leader_unit="$REPO/dot_config/systemd/user/grok-leader.service"
 rg -q '^Slice=agent\.slice$' "$grok_leader_unit" \
     || fail "grok-leader.service must run inside agent.slice"
@@ -121,6 +127,8 @@ rg -q '^Nice=5$' "$grok_leader_unit" \
     || fail "grok-leader.service must set Nice=5"
 rg -q '^Restart=always$' "$grok_leader_unit" \
     || fail "grok-leader.service must set Restart=always so update exits relaunch"
+rg -q '^TimeoutStopSec=30$' "$grok_leader_unit" \
+    || fail "grok-leader.service must set TimeoutStopSec=30 so wedged restarts recover promptly"
 rg -q '^StartLimitIntervalSec=0$' "$grok_leader_unit" \
     || fail "grok-leader.service must disable start-limit lockout"
 unset grok_leader_unit
@@ -228,7 +236,26 @@ rg -q '^--user start grok-leader\.service$' "$shim_home/systemctl.calls" \
     || fail "session launch must invoke systemctl --user start grok-leader.service"
 printf '%s\n' "$ensured_env" | rg -q '^GROK_AGENT_HOST_NODE_ARGS=--max-old-space-size=10240 ' \
     || fail "ensuring grok-leader.service must keep shared-daemon node args"
-unset skip_arg ensured_env
+# Managed-desktop admission sees RG_SESSIONS_START_MODE=thin for shared starts
+# and standalone for --no-leader, while the child environment never retains it.
+mkdir -p "$shim_home/.config/systemd/user/agent.slice.d" "$shim_home/.local/libexec"
+: >"$shim_home/.config/systemd/user/agent.slice.d/50-efficiency-cores.conf"
+printf 'printf "%%s\\n" "${RG_SESSIONS_START_MODE:-unset}" >>"$HOME/start.modes"\n' \
+    >"$shim_home/.local/libexec/rg-session-start"
+thin_env=$(
+    env -i HOME="$shim_home" PATH="$shim_home/.local/bin:/usr/bin:/bin" \
+        bash "$REPO/dot_local/libexec/rg-grok-shim/executable_grok" --resume s2
+)
+standalone_env=$(
+    env -i HOME="$shim_home" PATH="$shim_home/.local/bin:/usr/bin:/bin" \
+        bash "$REPO/dot_local/libexec/rg-grok-shim/executable_grok" --no-leader --resume s2
+)
+[ "$(tr '\n' ',' <"$shim_home/start.modes")" = "thin,standalone," ] \
+    || fail "grok launcher must export thin/standalone RG_SESSIONS_START_MODE around rg-session-start"
+if printf '%s\n%s\n' "$thin_env" "$standalone_env" | rg -q '^RG_SESSIONS_START_MODE='; then
+    fail "grok launcher must unset RG_SESSIONS_START_MODE before execing rg-grok"
+fi
+unset skip_arg ensured_env thin_env standalone_env
 _vt_mcp="vault"$'-'"tools-mcp"
 rg -q '_runtime_dir="\$\{XDG_RUNTIME_DIR:-/run/user/\$\(id -u\)\}"' \
     "$REPO/dot_local/bin/executable_${_vt_mcp}.tmpl" \

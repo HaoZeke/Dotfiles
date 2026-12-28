@@ -228,6 +228,98 @@ with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
     assert any("heavy zswap thrash: zswpin 2500.0/s" in w for w in warnings), warnings
     assert next_state["zswpin"] == 10000
     assert not actions and run.call_count == 0
+
+# grok-leader RPC watchdog: default absent, live probe parsing, streak restart + cooldown, deleted binary.
+assert "grok_leader" in data["services"]
+assert data["services"]["grok_leader"]["unit"] == "absent"
+assert "grok-leader=" not in guard["format_human"](data, [], [])
+
+import os, socket, tempfile
+from pathlib import Path
+with tempfile.TemporaryDirectory() as ltmp:
+    lhome = Path(ltmp)
+    (lhome / ".config/systemd/user").mkdir(parents=True)
+    (lhome / ".config/systemd/user/grok-leader.service").write_text("[Service]\n")
+    sock_dir = lhome / ".grok/agent-host"
+    sock_dir.mkdir(parents=True)
+    lsock = sock_dir / "daemon.sock.leader.sock"
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(lsock))
+    srv.listen(1)
+    try:
+        read_gl = guard["read_grok_leader"]
+        with patch.dict(os.environ, {"HOME": str(lhome), "GROK_HOME": str(lhome / ".grok")}), \
+             patch.dict(
+                 read_gl.__globals__,
+                 unit_active=lambda u, user=False: "active",
+                 unit_enabled=lambda u, user=False: True,
+                 grok_leader_binary=lambda: "/opt/grok-build/grok.real",
+                 leader_binary_deleted=lambda pid: False,
+             ):
+            ok_json = json.dumps({"pid": 12345, "classification": "Reachable"})
+            with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, ok_json, "")):
+                res = read_gl()
+            assert res["unit"] == "active" and res["reachable"] is True and res["pid"] == 12345, res
+
+            with patch("subprocess.run", side_effect=subprocess.TimeoutExpired(["grok"], 5)):
+                res = read_gl()
+            assert res["unit"] == "active" and res["reachable"] is False and "RPC timeout" in res["detail"], res
+
+            lsock.unlink()
+            res = read_gl()
+            assert res["unit"] == "active" and res["reachable"] is False and "socket missing" in res["detail"], res
+    finally:
+        srv.close()
+
+data["load"].update(load1=1.0, mem_avail_gib=12.0, zswpin_per_s=None, _zswpin=0)
+data["power"].update(pl1_watts=None)
+data["services"]["grok_leader"] = {
+    "unit": "active",
+    "enabled": True,
+    "reachable": False,
+    "socket_present": True,
+    "binary_deleted": False,
+    "pid": 12345,
+    "detail": "RPC timeout after 5s",
+}
+assert "grok-leader=wedged" in guard["format_human"](data, [], [])
+with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+     patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run, \
+     patch("shutil.which", return_value=None):
+    # First unhealthy sample warns and increments streak without restarting.
+    w1, a1, s1 = evaluate(data, {}, True)
+    assert any("grok-leader RPC unhealthy" in w and "streak 1" in w for w in w1), w1
+    assert not a1 and s1["leader_unhealthy_streak"] == 1
+    run.assert_not_called()
+    # Second consecutive unhealthy sample restarts grok-leader.service and resets streak.
+    w2, a2, s2 = evaluate(data, s1, True)
+    assert any("restarted wedged grok-leader.service" in a for a in a2), a2
+    assert s2["leader_unhealthy_streak"] == 0 and s2["last_leader_restart_at"] == data["ts"]
+    assert any(c.args[0] == ["systemctl", "--user", "restart", "grok-leader.service"] for c in run.call_args_list)
+    # Within restart cooldown, streak >= 2 warns without issuing another restart.
+    run.reset_mock()
+    s_cool = {**s2, "leader_unhealthy_streak": 1, "last_leader_restart_at": data["ts"] - 30}
+    w3, a3, s3 = evaluate(data, s_cool, True)
+    assert any("grok-leader RPC unhealthy" in w and "streak 2" in w for w in w3), w3
+    assert not a3 and s3["leader_unhealthy_streak"] == 2
+    run.assert_not_called()
+
+# Healthy leader on deleted binary warns without restarting; inactive enabled leader warns.
+data["services"]["grok_leader"].update(reachable=True, binary_deleted=True, detail="reachable")
+assert "grok-leader=ok(deleted-bin)" in guard["format_human"](data, [], [])
+with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+     patch("subprocess.run") as run, patch("shutil.which", return_value=None):
+    wd, ad, sd = evaluate(data, {"leader_unhealthy_streak": 2}, True)
+    assert any("deleted binary" in w for w in wd), wd
+    assert not ad and sd["leader_unhealthy_streak"] == 0
+    run.assert_not_called()
+
+data["services"]["grok_leader"].update(unit="inactive", enabled=True, reachable=False, binary_deleted=False)
+with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+     patch("subprocess.run") as run, patch("shutil.which", return_value=None):
+    wi, ai, _ = evaluate(data, {}, True)
+    assert any("grok-leader is inactive" in w for w in wi), wi
+    assert not ai and run.call_count == 1
 PY
 
 printf 'ok\n'

@@ -17,6 +17,8 @@ import json
 import os
 import re
 import shutil
+import socket
+import stat
 import subprocess
 import sys
 import time
@@ -46,6 +48,9 @@ STORAGE_DROP_ALERT_GIB = 3.0
 ALERT_COOLDOWN_S = 900.0
 SWEEP_COOLDOWN_S = 1800.0
 HEAVY_DU_CACHE_S = 1800.0
+LEADER_PROBE_TIMEOUT_S = 5.0
+LEADER_RESTART_COOLDOWN_S = 600.0
+LEADER_UNHEALTHY_STREAK_RESTART = 2
 
 ROOT_HELPER = Path("/usr/local/sbin/rg-x1gen11-profile-root")
 USER_HELPER = Path.home() / ".local/bin/rg-x1gen11-profile"
@@ -429,6 +434,144 @@ def failed_units(user: bool = False) -> list[str]:
         return []
 
 
+def grok_leader_binary() -> str | None:
+    for candidate in (
+        Path("/opt/grok-build/grok.real"),
+        Path.home() / ".local/libexec/rg-grok-shim/grok",
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return shutil.which("grok")
+
+
+def leader_binary_deleted(pid: int | None) -> bool:
+    pids: list[int] = []
+    if isinstance(pid, int) and pid > 0:
+        pids.append(pid)
+    else:
+        try:
+            res = subprocess.run(
+                ["systemctl", "--user", "show", "-p", "MainPID", "--value", "grok-leader.service"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            raw = res.stdout.strip()
+            if raw.isdigit() and int(raw) > 0:
+                pids.append(int(raw))
+        except (subprocess.SubprocessError, OSError):
+            pass
+    uid = os.getuid()
+    cg_procs = Path(
+        f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/agent.slice/grok-leader.service/cgroup.procs"
+    )
+    cg_text = read_text(cg_procs)
+    if cg_text:
+        for tok in cg_text.split():
+            if tok.isdigit() and int(tok) not in pids:
+                pids.append(int(tok))
+    for p in pids:
+        try:
+            if os.readlink(f"/proc/{p}/exe").endswith(" (deleted)"):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def read_grok_leader() -> dict[str, Any]:
+    """Probe grok-leader.service unit state, RPC liveness, and deleted-binary drift."""
+    unit_file = Path.home() / ".config/systemd/user/grok-leader.service"
+    if not unit_file.is_file():
+        return {
+            "unit": "absent",
+            "enabled": False,
+            "reachable": None,
+            "socket_present": False,
+            "binary_deleted": False,
+            "pid": None,
+            "detail": "unit not installed",
+        }
+    state = unit_active("grok-leader.service", user=True)
+    enabled = unit_enabled("grok-leader.service", user=True)
+    grok_home = Path(os.environ.get("GROK_HOME") or (Path.home() / ".grok"))
+    leader_sock = grok_home / "agent-host/daemon.sock.leader.sock"
+    try:
+        socket_present = stat.S_ISSOCK(leader_sock.stat().st_mode)
+    except OSError:
+        socket_present = False
+    if state != "active":
+        return {
+            "unit": state,
+            "enabled": enabled,
+            "reachable": False,
+            "socket_present": socket_present,
+            "binary_deleted": False,
+            "pid": None,
+            "detail": f"unit {state}",
+        }
+    if not socket_present:
+        return {
+            "unit": "active",
+            "enabled": enabled,
+            "reachable": False,
+            "socket_present": False,
+            "binary_deleted": leader_binary_deleted(None),
+            "pid": None,
+            "detail": "leader socket missing",
+        }
+    pid: int | None = None
+    reachable = False
+    detail = "unresponsive"
+    bin_path = grok_leader_binary()
+    if bin_path:
+        try:
+            res = subprocess.run(
+                [bin_path, "leader", "info", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=LEADER_PROBE_TIMEOUT_S,
+                check=False,
+            )
+            if res.returncode == 0:
+                payload = json.loads(res.stdout)
+                cls = str(payload.get("classification") or "")
+                raw_pid = payload.get("pid")
+                if isinstance(raw_pid, int) and raw_pid > 0:
+                    pid = raw_pid
+                if cls == "Reachable":
+                    reachable = True
+                    detail = "reachable"
+                else:
+                    detail = f"classification={cls or 'unknown'}"
+            else:
+                err = (res.stderr or res.stdout).strip().splitlines()
+                detail = err[-1] if err else f"exit {res.returncode}"
+        except subprocess.TimeoutExpired:
+            detail = f"RPC timeout after {int(LEADER_PROBE_TIMEOUT_S)}s"
+        except (subprocess.SubprocessError, OSError, ValueError) as exc:
+            detail = str(exc)
+    else:
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                conn.settimeout(2.0)
+                conn.connect(str(leader_sock))
+            reachable = True
+            detail = "socket connectable"
+        except OSError as exc:
+            detail = f"socket connect failed: {exc}"
+    return {
+        "unit": "active",
+        "enabled": enabled,
+        "reachable": reachable,
+        "socket_present": socket_present,
+        "binary_deleted": leader_binary_deleted(pid),
+        "pid": pid,
+        "detail": detail,
+    }
+
+
 def has_active_build_lease() -> bool:
     try:
         proc = subprocess.run(
@@ -568,6 +711,7 @@ def collect_snapshot(prev: dict[str, Any], now: float) -> dict[str, Any]:
         "systemd_oomd": unit_active("systemd-oomd.service"),
         "tlp": unit_active("tlp.service"),
         "mesh": unit_active("tailscale-leidarljos.service", user=True),
+        "grok_leader": read_grok_leader(),
         "failed_system": failed_units(user=False),
         "failed_user": failed_units(user=True),
     }
@@ -609,6 +753,8 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
     alerts_sent: dict[str, float] = dict(prev.get("alerts_sent", {}))
     hot_streak = int(prev.get("hot_streak", 0))
     last_sweep = float(prev.get("last_sweep_at", 0.0))
+    leader_unhealthy_streak = int(prev.get("leader_unhealthy_streak", 0))
+    last_leader_restart = float(prev.get("last_leader_restart_at", 0.0))
 
     cpu_c = snap["thermal"]["cpu_c"]
     nvme_c = snap["thermal"]["nvme_c"]
@@ -730,6 +876,66 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
                     now,
                 )
 
+    gl = snap["services"].get("grok_leader") or {}
+    gl_unit = gl.get("unit", "absent")
+    if gl_unit == "active":
+        if gl.get("reachable") is False:
+            leader_unhealthy_streak += 1
+            detail = gl.get("detail") or "unresponsive"
+            warnings.append(
+                f"grok-leader RPC unhealthy ({detail}, streak {leader_unhealthy_streak})"
+            )
+            if (
+                mutate
+                and leader_unhealthy_streak >= LEADER_UNHEALTHY_STREAK_RESTART
+                and (now - last_leader_restart >= LEADER_RESTART_COOLDOWN_S)
+            ):
+                try:
+                    rc = subprocess.run(
+                        ["systemctl", "--user", "restart", "grok-leader.service"],
+                        capture_output=True,
+                        text=True,
+                        timeout=40,
+                        check=False,
+                    ).returncode
+                except (subprocess.SubprocessError, OSError):
+                    rc = -1
+                last_leader_restart = now
+                if rc == 0:
+                    leader_unhealthy_streak = 0
+                    actions.append(f"restarted wedged grok-leader.service ({detail})")
+                else:
+                    actions.append(f"attempted grok-leader.service restart (rc={rc})")
+                log_and_notify(
+                    "grok-leader-wedged",
+                    "critical" if rc != 0 else "normal",
+                    "grok-leader.service watchdog restart",
+                    f"Reason: {detail}; restart rc={rc}",
+                    alerts_sent,
+                    now,
+                )
+        else:
+            leader_unhealthy_streak = 0
+            if gl.get("binary_deleted"):
+                warnings.append(
+                    "grok-leader running deleted binary (roll over when idle: rg-sessions refresh --all --when-idle)"
+                )
+    elif gl_unit != "absent":
+        leader_unhealthy_streak = 0
+        if gl.get("enabled"):
+            warnings.append(f"grok-leader is {gl_unit}")
+            if mutate:
+                log_and_notify(
+                    "svc-grok-leader",
+                    "critical",
+                    "Shared grok-leader.service inactive",
+                    f"State: {gl_unit}",
+                    alerts_sent,
+                    now,
+                )
+    else:
+        leader_unhealthy_streak = 0
+
     if snap["services"]["failed_system"] or snap["services"]["failed_user"]:
         warnings.append(
             f"failed units: sys={snap['services']['failed_system']} user={snap['services']['failed_user']}"
@@ -844,6 +1050,8 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
         "zswpin": snap["load"].get("_zswpin"),
         "hot_streak": hot_streak,
         "last_sweep_at": last_sweep,
+        "leader_unhealthy_streak": leader_unhealthy_streak,
+        "last_leader_restart_at": last_leader_restart,
         "alerts_sent": alerts_sent,
         "free_samples": samples[-60:],
         "dir_sizes_gib": snap["storage"]["hotspots_gib"],
@@ -873,13 +1081,27 @@ def format_human(snap: dict[str, Any], warnings: list[str], actions: list[str]) 
         for k, v in sorted(s["hotspots_gib"].items(), key=lambda kv: kv[1], reverse=True)
         if v >= 0.25
     )
+    daemons_line = f"daemons : oomd={svc['oomd']} systemd-oomd={svc['systemd_oomd']} tlp={svc['tlp']} mesh={svc['mesh']}"
+    gl = svc.get("grok_leader") or {}
+    gl_unit = gl.get("unit", "absent")
+    if gl_unit != "absent":
+        if gl_unit == "active":
+            if gl.get("reachable") is False:
+                gl_state = "wedged"
+            elif gl.get("binary_deleted"):
+                gl_state = "ok(deleted-bin)"
+            else:
+                gl_state = "ok"
+        else:
+            gl_state = str(gl_unit)
+        daemons_line += f" grok-leader={gl_state}"
     lines = [
         f"thermal : CPU {cpu_s} | NVMe {nvme_s} | fans {fans_s} | pkg {watts_s}",
         f"power   : rg_profile={p['rg_profile']} | acpi={p['platform_profile']} | epp={p['epp']} | hwp_boost={p['hwp_dynamic_boost']} | max={max_mhz_s} | pl1={pl1_s}",
         f"load    : {l['load1']} / {l['load5']} / {l['load15']} | MemAvail {l['mem_avail_gib']}/{l['mem_total_gib']} GiB | SwapFree {l['swap_free_gib']}/{l['swap_total_gib']} GiB | zswpin={zswpin_s} | PSI cpu={l['psi']['cpu'].get('some_avg10', 0)}% mem={l['psi']['memory'].get('some_avg10', 0)}% io={l['psi']['io'].get('some_avg10', 0)}%",
         f"storage : / {s['root_free_gib']} GiB free of {s['root_total_gib']} GiB ({s['root_used_pct']}% used, 10m delta -{s['drop_10m_gib']} GiB) | /boot {boot_s}",
         f"hotspots: {hotspots or 'none'}",
-        f"daemons : oomd={svc['oomd']} systemd-oomd={svc['systemd_oomd']} tlp={svc['tlp']} mesh={svc['mesh']}",
+        daemons_line,
     ]
     if s.get("btrfs"):
         lines.append("btrfs   : " + describe_btrfs(s["btrfs"]))
