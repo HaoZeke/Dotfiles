@@ -134,8 +134,65 @@ for name in grok agent; do
     [ "$got" = "$want" ] \
         || fail "$name starts the screen at nice $got, not behind its helper"
 done
+# Verify shared leader and interactive window launchers normalize to identical
+# fingerprinted environments when shared_daemon is enabled.
+mkdir -p "$shim_home/.grok" "$shim_home/.config/herdr" "$shim_home/.config/shellrc/posix.d" \
+    "$shim_home/.local/libexec/rg-git-shim" "$shim_home/.local/libexec/rg-grok-shim"
+printf '[features]\nshared_daemon = true\n' >"$shim_home/.grok/config.toml"
+printf '#!/bin/sh\necho "herdr 0.9.5"\n' >"$shim_home/.local/bin/herdr"
+chmod 755 "$shim_home/.local/bin/herdr"
+ln -sf /tmp/fake-ssh-agent "$shim_home/.config/herdr/herdr.sock.agent"
+printf 'export EDITOR=nvim\nexport PAGER=less\n' >"$shim_home/.config/shellrc/posix.d/03_exports.sh"
+printf '#!/bin/sh\nenv | LC_ALL=C sort\n' >"$shim_home/.local/bin/rg-grok"
+chmod 755 "$shim_home/.local/bin/rg-grok"
+leader_env=$(
+    env -i HOME="$shim_home" PATH="/usr/bin:/bin" \
+        TERM=linux SSH_AUTH_SOCK=/run/user/1001/gcr/ssh \
+        INVOCATION_ID=aaa JOURNAL_STREAM=1:2 SYSTEMD_EXEC_PID=10 \
+        MEMORY_PRESSURE_WATCH=/a CPU_PRESSURE_WATCH=/b CPU_PRESSURE_WRITE=c \
+        PERL5LIB=/p/a \
+        bash "$REPO/dot_local/libexec/rg-grok-shim/executable_grok-leader" \
+        | grep -vE '^(_|SHLVL|PWD|OLDPWD)='
+)
+client_env=$(
+    env -i HOME="$shim_home" \
+        PATH="$shim_home/.local/libexec/rg-grok-shim:$shim_home/.local/libexec/rg-git-shim:/usr/bin:/bin:/usr/bin" \
+        TERM=xterm-256color COLORTERM=truecolor TERM_PROGRAM=herdr TERM_PROGRAM_VERSION=0.9.5 \
+        HERDR_ENV=1 HERDR_BIN_PATH="$shim_home/.local/bin/herdr" \
+        HERDR_SOCKET_PATH="$shim_home/.config/herdr/herdr.sock" \
+        HERDR_PANE_ID=w1:p1 HERDR_TAB_ID=w1:t1 HERDR_WORKSPACE_ID=w1 \
+        SSH_AUTH_SOCK="$shim_home/.config/herdr/herdr.sock.agent" \
+        INVOCATION_ID=bbb JOURNAL_STREAM=3:4 SYSTEMD_EXEC_PID=20 MEMORY_PRESSURE_WATCH=/d \
+        ATUIN_HISTORY_ID=hist1 STARSHIP_SHELL=bash STARSHIP_CONFIG=/s \
+        BAT_THEME=dark DELTA_FEATURES=--dark RG_THEME_MODE=dark _ble_util_fd_null=33 \
+        fish_handle_reflow=0 EDITOR=nvim PAGER=less PERL5LIB=/p/a:/p/a \
+        bash "$REPO/dot_local/libexec/rg-grok-shim/executable_grok" \
+        | grep -vE '^(_|SHLVL|PWD|OLDPWD|HERDR_PANE_ID)='
+)
+[ "$leader_env" = "$client_env" ] \
+    || fail "grok-leader and grok produced different fingerprinted environments"
+printf '%s\n' "$client_env" | rg -q '^GROK_AGENT_HOST_NODE_ARGS=--max-old-space-size=10240 --max-semi-space-size=8$' \
+    || fail "shared_daemon client must match leader GROK_AGENT_HOST_NODE_ARGS"
+client_pane=$(
+    env -i HOME="$shim_home" PATH="/usr/bin:/bin" HERDR_PANE_ID=w1:p1 \
+        bash "$REPO/dot_local/libexec/rg-grok-shim/executable_grok" \
+        | rg '^HERDR_PANE_ID='
+)
+[ "$client_pane" = "HERDR_PANE_ID=w1:p1" ] \
+    || fail "grok launcher must preserve HERDR_PANE_ID for hooks"
+noleader_args=$(
+    env -i HOME="$shim_home" PATH="/usr/bin:/bin" \
+        bash "$REPO/dot_local/libexec/rg-grok-shim/executable_grok" --no-leader \
+        | rg '^GROK_AGENT_HOST_NODE_ARGS=' || true
+)
+[ -z "$noleader_args" ] \
+    || fail "--no-leader must not force shared-daemon 10240M heap args"
+_vt_mcp="vault"$'-'"tools-mcp"
+rg -q '_runtime_dir="\$\{XDG_RUNTIME_DIR:-/run/user/\$\(id -u\)\}"' \
+    "$REPO/dot_local/bin/executable_${_vt_mcp}.tmpl" \
+    || fail "notes MCP socket wrapper must fall back to /run/user/UID when XDG_RUNTIME_DIR is unset"
 rm -rf -- "$shim_home"
-unset shim_home want got
+unset shim_home want got leader_env client_env client_pane noleader_args _vt_mcp
 rg -q '^MemoryAccounting=yes$' "$browser_slice" \
     || fail "browser.slice must account memory for MemoryLow"
 rg -q '^MemoryLow=4G$' "$browser_slice" \
@@ -697,6 +754,9 @@ if command -v shellcheck >/dev/null 2>&1; then
         "$REPO/dot_local/bin/executable_rg-sessions-selftest" \
         "$REPO/dot_local/bin/executable_rg-auth-inject-proxy-selftest" \
         "$REPO/dot_local/bin/executable_rg-remote-adapter-selftest" \
+        "$REPO/dot_local/libexec/rg-grok-shim/env.sh" \
+        "$REPO/dot_local/libexec/rg-grok-shim/executable_agent" \
+        "$REPO/dot_local/libexec/rg-grok-shim/executable_grok" \
         "$REPO/dot_local/libexec/rg-grok-shim/executable_grok-leader" \
         "$REPO/dot_local/bin/executable_rg-btrfs-reclaim-check" \
         "$REPO/dot_local/bin/executable_rg-btrfs-reclaim-enable" \

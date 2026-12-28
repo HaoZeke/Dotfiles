@@ -3,17 +3,20 @@
 # Node heap ceiling and optional history cache when enabled via rg-sessions.
 set -euo pipefail
 
-cache="$HOME/.local/libexec/rg-grok-shim/history-cache.cjs"
-state=off
-[ ! -e "${XDG_CONFIG_HOME:-$HOME/.config}/rg-sessions/cache-on" ] || state=on
-
-if [ -z "${GROK_AGENT_HOST_NODE_ARGS+set}" ]; then
-    node_args="--max-old-space-size=10240 --max-semi-space-size=8"
-    if [ "${RG_SESSIONS_CACHE:-$state}" = on ] && [ -r "$cache" ]; then
-        node_args="$node_args --heap-growing-percent=50 --require $cache"
-    fi
-    export GROK_AGENT_HOST_NODE_ARGS="$node_args"
+_shim_src="${BASH_SOURCE[0]}"
+if command -v readlink >/dev/null 2>&1; then
+    _shim_src="$(readlink -f "$_shim_src" 2>/dev/null || printf '%s' "$_shim_src")"
 fi
+_shim_dir="$(cd -- "$(dirname -- "$_shim_src")" && pwd)"
+if [ -r "$_shim_dir/env.sh" ]; then
+    # shellcheck source=./env.sh
+    source "$_shim_dir/env.sh"
+    rg_grok_load_shell_env
+    rg_grok_apply_multiplexer_baseline
+    rg_grok_normalize_env
+    rg_grok_configure_node_args leader "$@"
+fi
+unset _shim_src _shim_dir
 
 if [ -x "$HOME/.local/bin/rg-grok" ]; then
     exec "$HOME/.local/bin/rg-grok" agent leader \
