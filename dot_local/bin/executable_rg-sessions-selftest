@@ -1367,6 +1367,72 @@ def check_reclaim_groups():
 check_reclaim_groups()
 
 
+def check_shared_refresh():
+    panes = Panes()
+    panes.next_pid = 9500
+    panes.add("r:1", "rest")
+    panes.add("r:2", "busy", state="working")
+    first, other = (panes.panes[pane]["group"] for pane in ("r:1", "r:2"))
+    members = f"sys/fs/cgroup/{first}/cgroup.procs"
+    for pid in (9500, 9510):
+        write(f"proc/{pid}/cmdline", "screen\0")
+
+    def share():
+        write("proc/9510/cgroup", f"0::/{first}\n")
+        write(members, "9500\n9510\n")
+
+    def private():
+        write("proc/9510/cgroup", f"0::/{other}\n")
+        write(members, "9500\n")
+
+    def held(reason):
+        code, text = run(panes, "refresh", "r:1", "--dry-run")
+        same((code, "no room to reopen" in text), (0, True), f"preview waits for {reason}")
+        code, text = run(panes, "refresh", "r:1")
+        same((code, panes.opened(), panes.presses, tool.allow_status()), (1, [], {}, None), reason)
+
+    tool.DESKTOP_LIMITS.touch()
+    memory(9, 3)
+    share()
+    code, text = run(panes, "list")
+    same((code, "2 windows: 2.0 G in RAM, 1.0 G in swap" in text), (0, True), "count a shared group once")
+    same(layers({}, panes=panes)[0]["a group per session"], ("off", "0 of 2 windows"), "neither pane is alone")
+    held("an unselected window in the same group")
+    until(panes, 12, "refresh", "r:1", "--when-idle")
+    same((panes.presses, panes.opened()), ({}, []), "waiting does not spend the other window's memory")
+    private()
+    write(members, "9500\n9520\n")
+    held("a member that has disappeared")
+    add_shared_leader(f"{user}/agent.slice/leader.service", leader_pid=9530, host_pid=9531)
+    write("proc/9531/cmdline", "node\0/x/agent-host.cjs\0")
+    write("proc/9531/cgroup", f"0::/{first}\n")
+    write(members, "9500\n9531\n")
+    held("a child of the leader in a separate group without a socket argument")
+    private()
+    code, text = run(panes, "refresh", "r:1", "--dry-run")
+    same((code, " now\n" in text), (0, True), "a private window can restore the desktop reserve")
+
+    def share_before_quit(window):
+        share()
+        return reopen(window)
+
+    with patch.object(tool, "reopen", share_before_quit):
+        code, text = run(panes, "refresh", "r:1")
+    same((code, panes.presses, panes.opened(), tool.allow_status()), (1, {}, [], None), "recheck peers before quit")
+    private()
+    code, text = run(panes, "refresh", "r:1")
+    same((code, panes.opened()), (0, ["r:1"]), "a private replacement still works below the reserve")
+    same(tool.allow_status().shell, panes.panes["r:1"]["shell"], "only the original shell gets its slot")
+    tool.clear_allow()
+    tool.DESKTOP_LIMITS.unlink()
+    memory(9, 12)
+    for pid in range(9500, 9532):
+        clear_proc(pid)
+
+
+check_shared_refresh()
+
+
 # A window changes its state while the tool looks on.
 class Changing(Panes):
     def __init__(self, look, state):

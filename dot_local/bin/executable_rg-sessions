@@ -53,7 +53,7 @@ try:
     import tomllib
 except ImportError:  # pragma: no cover
     tomllib = None
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 ROOT = Path(os.environ.get("RG_SESSIONS_ROOT", "/"))
@@ -1071,6 +1071,15 @@ def measure(found: list[Window], pause: float = 1.0) -> SharedDaemon:
     return daemon
 
 
+def group_total(found: list[Window], name: str) -> int | float:
+    """Two panes can report the same group. Keep one reading per group."""
+    values = {}
+    for window in found:
+        if window.group:
+            values[window.group] = max(values.get(window.group, 0), getattr(window, name))
+    return sum(values.values())
+
+
 def cmd_list(args: argparse.Namespace) -> int:
     found = windows()
     daemon = measure(found)
@@ -1092,7 +1101,7 @@ def cmd_list(args: argparse.Namespace) -> int:
             f"{w.pane:7} {w.program:8} {w.state:8} {size(w.ram):>6} {size(w.swap):>7} {w.cpu:4.0f} %"
             f" {size(w.read) if w.read else '-':>7} {span(w.key_age):>9} {span(w.age):>6}{name}"
         )
-    ram, swap, cpu, read = (sum(getattr(w, name) for w in found) for name in ("ram", "swap", "cpu", "read"))
+    ram, swap, cpu, read = (group_total(found, name) for name in ("ram", "swap", "cpu", "read"))
     whole = (os.cpu_count() or 1) * 100
     print(
         f"\n{len(found)} windows: {size(ram)} in RAM, {size(swap)} in swap,"
@@ -1296,13 +1305,15 @@ def show_elsewhere(queue: subprocess.Popen | None, cloud: subprocess.Popen | Non
 def show_sessions(found: list[Window], daemon: SharedDaemon | None = None) -> None:
     ours = [window for window in found if window.program == "grok"]
     others = [window for window in found if window.program != "grok" and window.group]
-    grouped, new = sum(bool(w.group) for w in found), sum(not w.outdated for w in ours)
+    counts = Counter(w.group for w in found if w.group)
+    grouped = sum(count == 1 for count in counts.values())
+    new = sum(not w.outdated for w in ours)
     fits, figures = room()
     print("What may run here")
     layer(True, "check for room", f"{'yes' if fits else 'no'}: {figures}")
     limits = [group_file(w, "memory.high").strip() for w in found if w.group]
     figures = f"{grouped} of {len(found)} windows"
-    if limits and all(limit.isdigit() for limit in limits):
+    if limits and grouped == len(found) and all(limit.isdigit() for limit in limits):
         figures += f", each up to {size(max(map(int, limits)))} in RAM"
     layer(grouped == len(found), "a group per session", figures)
     if daemon and (daemon.configured or daemon.active):
@@ -1325,7 +1336,7 @@ def show_sessions(found: list[Window], daemon: SharedDaemon | None = None) -> No
                 "systemctl --user start grok-leader.service",
             )
     cached, unknown = sum(w.cached for w in ours), any(w.unknown for w in ours)
-    total_read = sum(w.read for w in ours) + (
+    total_read = group_total(ours, "read") + (
         daemon.read if daemon and daemon.active and not daemon.trapped_in_window else 0
     )
     figures = f"{cached} of {len(ours)} windows use it, {size(total_read)} read"
@@ -1532,11 +1543,35 @@ def owns_group(window: Window, daemon: SharedDaemon | None = None) -> bool:
         raw = proc(pid, "cmdline")
         # Reclaim affects every member. A missing command or a shared child
         # in a different scope from its leader makes the inventory uncertain.
-        if daemon and (not raw or int(pid) in daemon.host_pids):
+        if not raw or (daemon and int(pid) in daemon.host_pids):
             return False
-        if is_leader(raw.split("\0")) or (HOST_COMMAND.match(raw) and SHARED_SOCKET.search(raw)):
+        if is_leader(raw.split("\0")):
             return False
+        if HOST_COMMAND.match(raw):
+            parent = re.search(r"^PPid:\s+(\d+)", proc(pid, "status"), re.M)
+            if SHARED_SOCKET.search(raw) or not parent:
+                return False
+            command = proc(parent[1], "cmdline")
+            if not command or is_leader(command.split("\0")):
+                return False
     return True
+
+
+def sole_window(window: Window, peers: list[Window]) -> bool:
+    """Include unselected panes. Reuse each lookup only within this inventory."""
+    matched = False
+    for peer in peers:
+        if not peer.pid:
+            locate(peer)
+        if not peer.pid:
+            return False
+        if peer.pane == window.pane:
+            matched = (peer.session, peer.pid, peer.shell, peer.group) == (
+                window.session, window.pid, window.shell, window.group
+            )
+        elif peer.group == window.group:
+            return False
+    return matched
 
 
 def releasable_memory(window: Window) -> int:
@@ -1545,21 +1580,23 @@ def releasable_memory(window: Window) -> int:
     return held if owns_group(window) else 0
 
 
-def replacement_room(window: Window) -> tuple[bool, str]:
+def replacement_room(window: Window, peers: list[Window] | None = None) -> tuple[bool, str]:
     """Keep the desktop reserve when replacing a window under pressure."""
-    free = free_memory() + releasable_memory(window)
+    free = free_memory()
+    if free < FREE_MIN and sole_window(window, windows() if peers is None else peers):
+        free += releasable_memory(window)
     figures = f"{size(free)} available once it is closed, {size(FREE_MIN)} kept for the desktop"
     return free >= FREE_MIN, figures
 
 
-def refresh_hold(window: Window) -> str:
+def refresh_hold(window: Window, peers: list[Window] | None = None) -> str:
     """Why a managed desktop keeps this window as it is, or nothing."""
     if not DESKTOP_LIMITS.is_file() or room()[0]:
         return ""
     try:
-        fits, reason = replacement_room(window)
-    except (OSError, ValueError):
-        fits, reason = False, "cannot read the current memory limits"
+        fits, reason = replacement_room(window, peers)
+    except (HerdrError, OSError, ValueError):
+        fits, reason = False, "cannot verify the memory available to this window"
     return "" if fits else f"no room to reopen ({reason})"
 
 
@@ -1678,13 +1715,13 @@ def last_key() -> float:
     return max(0.0, min(ages, default=0.0))
 
 
-def verdict(window: Window, args: argparse.Namespace) -> str:
+def verdict(window: Window, args: argparse.Namespace, peers: list[Window]) -> str:
     waits = args.all or args.when_idle or args.between_steps
     if window.focused and waits and last_key() < AWAY:
         return "you are in this window"
     if window.state == "working" and window.onward and time.monotonic() - window.stopped < 180:
         return "its turn was told to stop"
-    return busy(window, args.between_steps) or refresh_hold(window)
+    return busy(window, args.between_steps) or refresh_hold(window, peers)
 
 
 def cmd_refresh(args: argparse.Namespace) -> int:
@@ -1699,7 +1736,7 @@ def cmd_refresh(args: argparse.Namespace) -> int:
     patient = args.when_idle or args.between_steps
     print("Reopen in place, with the same conversation:")
     for window in waiting.values():
-        why = verdict(window, args)
+        why = verdict(window, args, found)
         when = "now" if not why else f"later, {why}" if patient else f"not now, {why}"
         print(f"  {window.pane:7} {window.title[:60]:60} {when}")
     if args.dry_run:
@@ -1720,17 +1757,20 @@ def refresh(waiting: dict[str, Window], args: argparse.Namespace, patient: bool)
     looks = 0
     while waiting:
         looks += 1
-        current = {window.pane: window for window in windows()}
+        peers = windows()
+        current = {window.pane: window for window in peers}
         for pane, old in list(waiting.items()):
             window = current.get(pane)
             if window is None or window.session != old.session:
                 print(f"{pane}: closed or replaced by hand, skipped")
                 del waiting[pane]
                 continue
-            window.pid, window.shell, window.group = old.pid, old.shell, old.group
-            window.stopped, window.onward = old.stopped, old.onward
+            # Keep the new inventory separate from the identity selected at confirmation.
+            window = replace(
+                window, pid=old.pid, shell=old.shell, group=old.group, stopped=old.stopped, onward=old.onward
+            )
             try:
-                why = verdict(window, args)
+                why = verdict(window, args, peers)
             except HerdrError as error:
                 why = str(error)
             if why:
