@@ -1545,11 +1545,14 @@ def owns_group(window: Window, daemon: SharedDaemon | None = None) -> bool:
         # in a different scope from its leader makes the inventory uncertain.
         if not raw or (daemon and int(pid) in daemon.host_pids):
             return False
-        if is_leader(raw.split("\0")):
+        host = HOST_COMMAND.match(raw)
+        if is_leader(raw.split("\0")) or (host and SHARED_SOCKET.search(raw)):
             return False
-        if HOST_COMMAND.match(raw):
+        # The inventory already matched hosts against every leader. A
+        # replacement only reads this group and needs the parent directly.
+        if host and daemon is None:
             parent = re.search(r"^PPid:\s+(\d+)", proc(pid, "status"), re.M)
-            if SHARED_SOCKET.search(raw) or not parent:
+            if not parent:
                 return False
             command = proc(parent[1], "cmdline")
             if not command or is_leader(command.split("\0")):
