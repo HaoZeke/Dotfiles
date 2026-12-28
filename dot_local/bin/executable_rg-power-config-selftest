@@ -15,12 +15,25 @@ tlp_helper="$repo/dot_local/bin/executable_rg-tlp-baseline"
 swayidle_source="$repo/dot_config/systemd/user/encrypted_swayidle.service.age"
 swayidle_service="${RG_INSTALLED_UNITS:-${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user}/swayidle.service"
 
+# Headless hosts (display_manager = "none") exclude swayidle.service via
+# .chezmoiignore. Skip deployed-unit checks only when RG_INSTALLED_UNITS is
+# unset and the host profile reports display_manager = "none".
+check_swayidle_unit=1
+if [ -z "${RG_INSTALLED_UNITS:-}" ] && [ ! -r "$swayidle_service" ]; then
+    host_dm="$(chezmoi data --format json 2>/dev/null | python3 -c 'import json, sys; print((json.load(sys.stdin) or {}).get("display_manager", ""))' 2>/dev/null || true)"
+    if [ "$host_dm" = "none" ]; then
+        check_swayidle_unit=0
+    fi
+fi
+
 test -r "$plymouth_script" || fail "missing $plymouth_script"
 test -r "$laptop_script" || fail "missing $laptop_script"
 test -r "$tlp_baseline" || fail "missing shared TLP baseline $tlp_baseline"
 test -r "$tlp_helper" || fail "missing rg-tlp-baseline helper"
 test -r "$swayidle_source" || fail "missing encrypted swayidle source $swayidle_source"
-test -r "$swayidle_service" || fail "missing deployed user unit $swayidle_service"
+if [ "$check_swayidle_unit" -eq 1 ]; then
+    test -r "$swayidle_service" || fail "missing deployed user unit $swayidle_service"
+fi
 
 python - "$plymouth_script" <<'PY'
 import sys
@@ -201,13 +214,20 @@ KICK_HANG='type:pointer events disabled' "$kick_dir/kick" sway thawed 2>/dev/nul
 rg -q 'type:pointer events enabled' "$KICK_LOG" \
     || fail "resume kick can leave an input class disabled"
 
-rg -q "after-resume '%h/.local/bin/rg-sway-input-rearm --dpms'" "$swayidle_service" \
-    || fail "swayidle does not re-arm input after resume"
-rg -q '^RestartPreventExitStatus=SIGKILL$' "$swayidle_service" \
-    || fail "swayidle SIGKILL escape hatch is missing"
+if [ "$check_swayidle_unit" -eq 1 ]; then
+    rg -q "after-resume '%h/.local/bin/rg-sway-input-rearm --dpms'" "$swayidle_service" \
+        || fail "swayidle does not re-arm input after resume"
+    rg -q '^RestartPreventExitStatus=SIGKILL$' "$swayidle_service" \
+        || fail "swayidle SIGKILL escape hatch is missing"
+fi
 
-if [ -r /etc/mkinitcpio.conf ]; then
-    python - /etc/mkinitcpio.conf <<'PY'
+# Live host initramfs and bootloader checks apply only on rgx1gen11, matching
+# the hostname gate in run_onchange_linux_plymouth_resume.sh.tmpl and
+# run_onchange_linux_laptop_power.sh.tmpl.
+host_short="$(hostname -s 2>/dev/null || uname -n)"
+if [ "$host_short" = "rgx1gen11" ]; then
+    if [ -r /etc/mkinitcpio.conf ]; then
+        python - /etc/mkinitcpio.conf <<'PY'
 import re
 import sys
 
@@ -226,11 +246,11 @@ for stop in ("filesystems", "fsck"):
             "FAIL: /etc/mkinitcpio.conf puts resume after " + stop
         )
 PY
-fi
+    fi
 
-if [ -d /boot/loader/entries ]; then
-    resume_uuid=$(findmnt --noheadings --output UUID --target /swap/swapfile | tr -d '[:space:]')
-    python - /boot/loader/entries "$resume_uuid" <<'PY'
+    if [ -d /boot/loader/entries ]; then
+        resume_uuid=$(findmnt --noheadings --output UUID --target /swap/swapfile | tr -d '[:space:]')
+        python - /boot/loader/entries "$resume_uuid" <<'PY'
 import pathlib
 import re
 import sys
@@ -255,11 +275,11 @@ for path, option_lines in entries:
     if len(offsets) != 1 or not re.fullmatch(r"resume_offset=[0-9]+", offsets[0]):
         raise SystemExit(f"FAIL: {path} has a missing or invalid resume offset")
 PY
-fi
+    fi
 
-refind_conf=/boot/EFI/refind/refind.conf
-if [ -r "$refind_conf" ]; then
-    python - "$refind_conf" <<'PY'
+    refind_conf=/boot/EFI/refind/refind.conf
+    if [ -r "$refind_conf" ]; then
+        python - "$refind_conf" <<'PY'
 import sys
 
 path = sys.argv[1]
@@ -278,6 +298,7 @@ for line in lines:
                 "FAIL: rEFInd fallback submenu is missing its opening brace"
             )
 PY
+    fi
 fi
 
 printf 'ok\n'
