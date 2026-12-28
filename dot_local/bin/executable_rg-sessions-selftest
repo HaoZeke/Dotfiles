@@ -1277,6 +1277,27 @@ switch.unlink(missing_ok=True)
 mcp_settings.unlink(missing_ok=True)
 
 
+def check_replacement_memory():
+    scope = f"{user}/agent.slice/agent-replacement.scope"
+    window = tool.Window("r:1", "test", "idle", "sid", "", "", False, pid=9300, group=scope)
+    write("proc/9300/cmdline", "screen\0")
+    add_shared_leader(scope, leader_pid=9301, host_pid=9302, ram_gib=6)
+    for members, gib, reason in (
+        ("9300\n9301\n9302\n", 0, "the shared host stays alive"),
+        ("9300\n9301\n", 0, "the leader is starting"),
+        ("9300\n9302\n", 0, "the host outlives the leader"),
+        ("9300\n", 6, "only the window remains"),
+        ("9303\n", 0, "the window has left the group"),
+    ):
+        write(f"sys/fs/cgroup/{scope}/cgroup.procs", members)
+        same(tool.releasable_memory(window), gib << 30, reason)
+    for pid in (9300, 9301, 9302):
+        clear_proc(pid)
+
+
+check_replacement_memory()
+
+
 # A window changes its state while the tool looks on.
 class Changing(Panes):
     def __init__(self, look, state):

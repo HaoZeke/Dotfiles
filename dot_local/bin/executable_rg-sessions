@@ -208,10 +208,21 @@ def group_file(window: Window, name: str) -> str:
         return ""
 
 
+HOST_COMMAND = re.compile(r"[^\0]*node\0.*agent-host", re.S)
+SHARED_SOCKET = re.compile(r"(?:leader(?:-[^/\0]*)?\.sock\.daemon|/daemon\.sock(?:\0|$))")
+
+
+def is_leader(parts: list[str]) -> bool:
+    if not parts or Path(parts[0]).name not in ("grok", "grok.real", "rg-grok"):
+        return False
+    args = parts[1:]
+    return "agent" in args and "leader" in args[args.index("agent") + 1 :]
+
+
 def hosts(window: Window) -> dict[str, str]:
     """The processes that run the session itself, with their command lines."""
     lines = {pid: proc(pid, "cmdline") for pid in group_file(window, "cgroup.procs").split()}
-    return {pid: line for pid, line in lines.items() if re.match(r"[^\0]*node\0.*agent-host", line, re.S)}
+    return {pid: line for pid, line in lines.items() if HOST_COMMAND.match(line)}
 
 
 def binary_outdated(pid: int, started: float) -> bool:
@@ -934,12 +945,10 @@ def detect_shared_daemon(settings_mtime: float, now: float) -> SharedDaemon:
         cg = proc(pid, "cgroup").strip().rpartition("::/")[2]
         unit = Path(cg).name if cg else ""
 
-        if prog in ("grok", "grok.real", "rg-grok"):
-            args = parts[1:]
-            if "agent" in args and "leader" in args[args.index("agent") + 1 :]:
-                score = (2 if unit == "grok-leader.service" else 0) + (1 if prog == "grok.real" else 0)
-                leader_candidates.append((score, pid, cg))
-        elif re.match(r"[^\0]*node\0.*agent-host", raw, re.S):
+        if is_leader(parts):
+            score = (2 if unit == "grok-leader.service" else 0) + (1 if prog == "grok.real" else 0)
+            leader_candidates.append((score, pid, cg))
+        elif HOST_COMMAND.match(raw):
             ppid_match = re.search(r"^PPid:\s+(\d+)", proc(pid, "status"), re.M)
             ppid = ppid_match[1] if ppid_match else ""
             host_candidates.append((pid, raw, cg, ppid))
@@ -953,7 +962,7 @@ def detect_shared_daemon(settings_mtime: float, now: float) -> SharedDaemon:
     shared_hosts: dict[int, tuple[str, str]] = {}
     for pid, raw, cg, ppid in host_candidates:
         unit = Path(cg).name if cg else ""
-        has_leader_sock = bool(re.search(r"(?:leader(?:-[^/\0]*)?\.sock\.daemon|/daemon\.sock(?:\0|$))", raw))
+        has_leader_sock = bool(SHARED_SOCKET.search(raw))
         under_leader = bool(ppid and ppid.isdigit() and int(ppid) in leader_pids)
         same_leader_group = bool(daemon.group and cg == daemon.group)
         if has_leader_sock or under_leader or same_leader_group or unit == "grok-leader.service":
@@ -1466,15 +1475,22 @@ def close(window: Window) -> str:
     return "left open: it did not react to the quit key"
 
 
-def replacement_room(window: Window) -> tuple[bool, str]:
-    """May this window be closed and opened again while one more session does not fit?
-
-    A replacement adds no session. Closing gives the memory of the window back
-    before its successor asks for any, so the waiting shares and the room of
-    the group do not count against it. What stays is the desktop reserve.
-    """
+def releasable_memory(window: Window) -> int:
+    """A shared host can stay in the scope after the window closes."""
     held = int(group_file(window, "memory.current") or 0)
-    free = free_memory() + held
+    members = group_file(window, "cgroup.procs").split()
+    if str(window.pid) not in members:
+        return 0
+    for pid in members:
+        raw = proc(pid, "cmdline")
+        if is_leader(raw.split("\0")) or (HOST_COMMAND.match(raw) and SHARED_SOCKET.search(raw)):
+            return 0
+    return held
+
+
+def replacement_room(window: Window) -> tuple[bool, str]:
+    """Keep the desktop reserve when replacing a window under pressure."""
+    free = free_memory() + releasable_memory(window)
     figures = f"{size(free)} available once it is closed, {size(FREE_MIN)} kept for the desktop"
     return free >= FREE_MIN, figures
 
