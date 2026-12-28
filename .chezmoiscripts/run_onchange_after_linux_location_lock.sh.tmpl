@@ -1,76 +1,27 @@
 #!/usr/bin/env bash
 {{- if and (eq .chezmoi.os "linux") (has .chezmoi.hostname (list "rgx1gen11" "rglat5340")) }}
-{{- $helper := joinPath .chezmoi.sourceDir "dot_local/bin/executable_rg-location-lock" }}
-{{- if not (stat $helper) }}
-# The helper is sealed; this renders again with its hash once it is unsealed.
-echo "chezmoi: rg-location-lock is not unsealed yet; skipping the location lock" >&2
-exit 0
-{{- else }}
-# location-lock-sha256: {{ include $helper | sha256sum }}
+{{- $launchSrc := joinPath .chezmoi.homeDir "Git/Private/rg-launch" }}
+{{- $installer := joinPath $launchSrc "system/install-location-lock.sh" }}
+{{- $helper := joinPath $launchSrc "bin/rg-location-lock" }}
+{{- $service := joinPath $launchSrc "system/etc/systemd/system/rg-location-lock.service" }}
+{{- $pathUnit := joinPath $launchSrc "system/etc/systemd/system/rg-location-lock.path" }}
 # Pin the system location service to a persona address and keep it pinned.
-# GeoClue is D-Bus activated and its stock sources place the host by Wi-Fi and
-# address. The root copy of the helper is the only writer of that state; a
-# path unit re-asserts it when the files change and a oneshot does at boot.
+# The standalone rg-launch repository owns the helper, units, and installer.
+{{- if and (stat $installer) (stat $helper) (stat $service) (stat $pathUnit) }}
+# rg-launch-location-lock-sha256: {{ output "sha256sum" $helper $installer $service $pathUnit | sha256sum }}
+{{- else }}
+# rg-launch-location-lock-sha256: absent
+{{- end }}
 set -euo pipefail
 
-{{ template "sudo-or-skip.sh" "run_onchange_after_linux_location_lock.sh.tmpl" }}
-sudo install -D -m 0755 -o root -g root "$HOME/.local/bin/rg-location-lock" /usr/local/sbin/rg-location-lock
+REPO="${RG_LAUNCH_REPO:-$HOME/Git/Private/rg-launch}"
+INSTALLER="$REPO/system/install-location-lock.sh"
 
-work=$(mktemp -d)
-trap 'rtrash -rf "$work"' EXIT
-
-{{ template "sudo-secure-path.sh" . }}
-cat >"$work/sudoers" <<'EOF'
-# Switch the pinned location persona. Fixed arguments only.
-{{ .chezmoi.username }} ALL=(root) NOPASSWD: /usr/local/sbin/rg-location-lock set us, /usr/local/sbin/rg-location-lock set nl, /usr/local/sbin/rg-location-lock set is
-EOF
-sudo visudo -cf "$work/sudoers" >/dev/null
-sudo install -D -m 0440 -o root -g root "$work/sudoers" /etc/sudoers.d/rg-location-lock
-
-cat >"$work/service" <<'EOF'
-[Unit]
-Description=Re-assert the pinned system location (GeoClue static source and network fence)
-Documentation=file:///usr/local/sbin/rg-location-lock
-StartLimitIntervalSec=30
-StartLimitBurst=10
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/sbin/rg-location-lock reassert
-ProtectHome=yes
-PrivateNetwork=yes
-NoNewPrivileges=yes
-
-[Install]
-WantedBy=multi-user.target
-EOF
-cat >"$work/path" <<'EOF'
-[Unit]
-Description=Watch the pinned system location files
-
-[Path]
-PathChanged=/etc/geolocation
-PathChanged=/etc/rg-location-lock.persona
-PathChanged=/etc/geoclue/conf.d/90-rg-location-lock.conf
-PathChanged=/etc/systemd/system/geoclue.service.d/10-rg-location-lock.conf
-PathChanged=/etc/firefox/policies/policies.json
-Unit=rg-location-lock.service
-
-[Install]
-WantedBy=multi-user.target
-EOF
-sudo install -D -m 0644 -o root -g root "$work/service" /etc/systemd/system/rg-location-lock.service
-sudo install -D -m 0644 -o root -g root "$work/path" /etc/systemd/system/rg-location-lock.path
-sudo systemctl daemon-reload
-sudo /usr/local/sbin/rg-location-lock reassert
-sudo systemctl enable --now rg-location-lock.service rg-location-lock.path
-{{- end }}
-
-# Persona launches carry a proxy auto-config as one data: URL argument,
-# longer than firejail's default limit for a single argument.
-if [ -f /etc/firejail/firejail.config ] && ! grep -qx 'arg-max-len 131072' /etc/firejail/firejail.config; then
-    sudo sed -i -E '/^[[:space:]]*arg-max-len[[:space:]]/d' /etc/firejail/firejail.config
-    printf 'arg-max-len 131072\n' | sudo tee -a /etc/firejail/firejail.config >/dev/null
+if [ ! -x "$INSTALLER" ]; then
+    echo "chezmoi: rg-launch location-lock installer missing at $INSTALLER; skipping" >&2
+    exit 0
 fi
 
+{{ template "sudo-or-skip.sh" "run_onchange_after_linux_location_lock.sh.tmpl" }}
+RG_LOCATION_LOCK_USER="{{ .chezmoi.username }}" exec "$INSTALLER"
 {{- end }}

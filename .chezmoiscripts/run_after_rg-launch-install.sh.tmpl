@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+{{- if and (eq .chezmoi.os "linux") (has .chezmoi.hostname (list "rgam5terra" "rgx1gen11" "rglat5340")) }}
+# Keep ~/.local/bin/{rg-grok,rg-grok-bot,grok-bot,rg-cursor,rg-egress-geo,
+# rg-houston-protected,rg-livingston-profile,rg-location-lock,rg-net-browser}
+# and ~/.local/share/rg-location-profiles/livingston synchronized with the
+# standalone private repository (~/Git/Private/rg-launch) built inside Slurm on
+# rgam5terra; never compiling on a laptop.
+
+set -euo pipefail
+
+REPO="${RG_LAUNCH_REPO:-$HOME/Git/Private/rg-launch}"
+
+if [ -x "$REPO/install.sh" ]; then
+    # The checkout may stand on a branch that somebody is working on.
+{{- if eq .chezmoi.hostname "rgam5terra" }}
+    "$REPO/install.sh" --release --bins-only ||
+        echo "chezmoi: rg-launch install.sh failed; what did not build keeps its installed version." >&2
+{{- else }}
+    "$REPO/install.sh" --release ||
+        echo "chezmoi: rg-launch install.sh failed; what did not build keeps its installed version." >&2
+{{- end }}
+    exit 0
+fi
+{{- if ne .chezmoi.hostname "rgam5terra" }}
+
+# Without the repository: the compiled binaries as the build host has them, each
+# with the stamp that says what it is.
+BIN_DIR="$HOME/.local/bin"
+STATE_DIR="$HOME/.local/state/rg-launch"
+mkdir -p "$BIN_DIR" "$STATE_DIR"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+for name in rg-grok rg-grok-bot; do
+    [ ! -x "$BIN_DIR/$name" ] || continue
+    if scp -q -o BatchMode=yes -o ConnectTimeout=10 \
+        "rg.terra:.local/bin/$name" "rg.terra:.local/state/rg-launch/$name.sha256" "$tmp/" &&
+        read -r _ sum <"$tmp/$name.sha256" &&
+        printf '%s  %s\n' "$sum" "$tmp/$name" | sha256sum --check --quiet; then
+        install -m 0755 "$tmp/$name" "$BIN_DIR/.$name.new"
+        mv -f "$BIN_DIR/.$name.new" "$BIN_DIR/$name"
+        install -m 0644 "$tmp/$name.sha256" "$STATE_DIR/$name.sha256"
+        echo "chezmoi: fetched $name from rg.terra."
+    else
+        echo "chezmoi: could not fetch $name from rg.terra." >&2
+    fi
+done
+{{- end }}
+{{- end }}
