@@ -152,22 +152,17 @@ rg_grok_shared_daemon_enabled() {
         line="${line#"${line%%[![:space:]]*}"}"
         line="${line%"${line##*[![:space:]]}"}"
         [ -n "$line" ] || continue
-        case "$line" in
-            \[*\])
-                section="${line#\[}"
-                section="${section%\]}"
-                continue
-                ;;
-        esac
-        if [ "$section" = "features" ]; then
-            case "$line" in
-                shared_daemon[[:space:]]*=[[:space:]]*true) shared=1 ;;
-                shared_daemon[[:space:]]*=[[:space:]]*false) shared=0 ;;
-            esac
-        elif [ "$section" = "cli" ]; then
-            case "$line" in
-                use_leader[[:space:]]*=[[:space:]]*false) use_leader=0 ;;
-                use_leader[[:space:]]*=[[:space:]]*true) use_leader=1 ;;
+        if [[ $line == \[*\] ]]; then
+            section=""
+            if [[ $line =~ ^\[[[:blank:]]*(features|cli)[[:blank:]]*\]$ ]]; then
+                section=${BASH_REMATCH[1]}
+            fi
+        elif [[ $line =~ ^(shared_daemon|use_leader)[[:blank:]]*=[[:blank:]]*(true|false)$ ]]; then
+            case "$section.${BASH_REMATCH[1]}.${BASH_REMATCH[2]}" in
+                features.shared_daemon.true) shared=1 ;;
+                features.shared_daemon.false) shared=0 ;;
+                cli.use_leader.true) use_leader=1 ;;
+                cli.use_leader.false) use_leader=0 ;;
             esac
         fi
     done < "$cfg"
