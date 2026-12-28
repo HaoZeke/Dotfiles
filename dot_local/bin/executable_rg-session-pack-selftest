@@ -175,14 +175,107 @@ ok "the last change is there again" '[ "$(sqlite3 "$DIR/$A/session.sqlite" "$que
 ok "and the database is sound" '[ "$(sqlite3 "$DIR/$A/session.sqlite" "pragma integrity_check")" = ok ]'
 exec 7>&-; wait $holder
 
+# Sweep hygiene: dead unlocked daemon artifacts, old closed logs, and unused runtimes.
+SW="$T/sweep-test"
+AH="$SW/agent-host"
+RT="$SW/runtime"
+SP="$SW/proc"
+mkdir -p "$AH/daemon-logs" "$AH/sessions" "$RT" "$SP/77701/fd" "$SP/2"
+: > "$SP/locks"
+printf 'node\0/x/agent-host.cjs\0--rt\0cccccccccccccccc3333333333333333\0' > "$SP/77701/cmdline"
+: > "$SP/2/cmdline"
+
+# Shared leader files must never be swept.
+python3 - "$AH" <<'PY'
+import socket, sys
+from pathlib import Path
+ah = Path(sys.argv[1])
+for name in (
+    "daemon.sock",
+    "daemon.sock.leader.sock",
+    "daemon-77701.sock",
+    "daemon-2.sock",
+    "daemon-999992.sock",
+    "daemon-999993.sock",
+):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.bind(str(ah / name))
+    s.close()
+PY
+for f in daemon.sock.lock daemon.sock.leader.sock.lock daemon.json daemon-launch.json \
+         daemon-77701.sock.lock daemon-77701-abc.remote-settings.json \
+         daemon-232a8a5966122473-77701.remote-settings.json \
+         daemon-2.sock.lock daemon-2-xyz.remote-settings.json \
+         daemon-232a8a5966122473-999991.remote-settings.json \
+         daemon-999992.sock.lock; do
+  echo x > "$AH/$f"
+done
+touch -d '5 minutes ago' "$AH"/daemon*
+# Fresh dead artifact (mtime now) stays under the 60s freshness guard.
+touch "$AH/daemon-999993.sock"
+# Lock daemon-999992.sock.lock with an exclusive flock in the background.
+( exec 8< "$AH/daemon-999992.sock.lock"; flock -x 8; sleep 30 ) &
+lock_dead_pid=$!
+
+# Logs: old closed, old .previous, recent, and old-but-open.
+echo oldlog > "$AH/daemon-logs/daemon-111-aaa.log"
+echo oldprev > "$AH/daemon-logs/daemon-111-aaa.log.previous"
+echo recent > "$AH/daemon-logs/daemon-222-bbb.log"
+echo openlog > "$AH/daemon-logs/daemon-333-ccc.log"
+touch -d '5 days ago' "$AH/daemon-logs/daemon-111-aaa.log" "$AH/daemon-logs/daemon-111-aaa.log.previous" "$AH/daemon-logs/daemon-333-ccc.log"
+touch -d '1 day ago' "$AH/daemon-logs/daemon-222-bbb.log"
+ln -s "$AH/daemon-logs/daemon-333-ccc.log" "$SP/77701/fd/2"
+
+# Runtimes: newest (keep), locked (keep), cmdline-referenced (keep), unused superseded (sweep).
+for h in aaaaaaaaaaaaaaaa1111111111111111 bbbbbbbbbbbbbbbb2222222222222222 cccccccccccccccc3333333333333333 dddddddddddddddd4444444444444444; do
+  mkdir -p "$RT/$h/node/bin"
+  echo bin > "$RT/$h/node/bin/node"
+  : > "$RT/.lock-$h"
+  : > "$RT/.host-$h@1"
+done
+touch -d '1 hour ago' "$RT/aaaaaaaaaaaaaaaa1111111111111111" "$RT/.lock-aaaaaaaaaaaaaaaa1111111111111111" "$RT/.host-aaaaaaaaaaaaaaaa1111111111111111@1"
+touch -d '2 days ago' "$RT/bbbbbbbbbbbbbbbb2222222222222222" "$RT/.lock-bbbbbbbbbbbbbbbb2222222222222222" "$RT/.host-bbbbbbbbbbbbbbbb2222222222222222@1"
+touch -d '2 days ago' "$RT/cccccccccccccccc3333333333333333" "$RT/.lock-cccccccccccccccc3333333333333333" "$RT/.host-cccccccccccccccc3333333333333333@1"
+touch -d '3 days ago' "$RT/dddddddddddddddd4444444444444444" "$RT/.lock-dddddddddddddddd4444444444444444" "$RT/.host-dddddddddddddddd4444444444444444@1"
+( exec 8< "$RT/.lock-bbbbbbbbbbbbbbbb2222222222222222"; flock -x 8; sleep 30 ) &
+lock_rt_pid=$!
+sleep 0.3
+
+out=$(AGENT_HOST_DIR="$AH" RUNTIME_DIR="$RT" PROC="$SP" $C sweep --dry-run 3); echo "      $out"
+ok "sweep --dry-run counts dead daemon files, old logs, and unused runtimes" \
+  '[[ $out == "would sweep 4 dead daemon files"*"2 old logs"*"1 unused runtimes"* ]]'
+ok "sweep --dry-run leaves every file intact" \
+  '[ -S "$AH/daemon-2.sock" ] && [ -f "$AH/daemon-logs/daemon-111-aaa.log" ] && [ -d "$RT/dddddddddddddddd4444444444444444" ]'
+
+out=$(AGENT_HOST_DIR="$AH" RUNTIME_DIR="$RT" PROC="$SP" $C sweep 3); echo "      $out"
+ok "sweep removes dead daemon files, old logs, and unused runtimes" \
+  '[[ $out == "swept 4 dead daemon files"*"2 old logs"*"1 unused runtimes"* ]]'
+ok "shared leader sockets and config files stay untouched" \
+  '[ -S "$AH/daemon.sock" ] && [ -S "$AH/daemon.sock.leader.sock" ] && [ -f "$AH/daemon.sock.lock" ] && [ -f "$AH/daemon.json" ] && [ -f "$AH/daemon-launch.json" ]'
+ok "live private daemon and live remote-settings stay untouched" \
+  '[ -S "$AH/daemon-77701.sock" ] && [ -f "$AH/daemon-77701.sock.lock" ] && [ -f "$AH/daemon-77701-abc.remote-settings.json" ] && [ -f "$AH/daemon-232a8a5966122473-77701.remote-settings.json" ]'
+ok "kernel-thread PID 2 artifacts and dead shared remote-settings are swept" \
+  '[ ! -e "$AH/daemon-2.sock" ] && [ ! -e "$AH/daemon-2.sock.lock" ] && [ ! -e "$AH/daemon-2-xyz.remote-settings.json" ] && [ ! -e "$AH/daemon-232a8a5966122473-999991.remote-settings.json" ]'
+ok "locked dead daemon group and fresh dead socket stay untouched" \
+  '[ -S "$AH/daemon-999992.sock" ] && [ -f "$AH/daemon-999992.sock.lock" ] && [ -S "$AH/daemon-999993.sock" ]'
+ok "old closed logs are swept while recent and open logs stay" \
+  '[ ! -e "$AH/daemon-logs/daemon-111-aaa.log" ] && [ ! -e "$AH/daemon-logs/daemon-111-aaa.log.previous" ] && [ -f "$AH/daemon-logs/daemon-222-bbb.log" ] && [ -f "$AH/daemon-logs/daemon-333-ccc.log" ]'
+ok "unused runtime and its lock/host markers are swept while newest, locked, and referenced stay" \
+  '[ ! -e "$RT/dddddddddddddddd4444444444444444" ] && [ ! -e "$RT/.lock-dddddddddddddddd4444444444444444" ] && [ ! -e "$RT/.host-dddddddddddddddd4444444444444444@1" ] && [ -d "$RT/aaaaaaaaaaaaaaaa1111111111111111" ] && [ -d "$RT/bbbbbbbbbbbbbbbb2222222222222222" ] && [ -d "$RT/cccccccccccccccc3333333333333333" ]'
+ok "swept files are not left in the trash" \
+  '! rtrash list --home-only 2>/dev/null | grep -qF "$SW"'
+
+kill "$lock_dead_pid" "$lock_rt_pid" 2>/dev/null || true
+wait "$lock_dead_pid" "$lock_rt_pid" 2>/dev/null || true
+
 # Static repository invariants when invoked against the dotfiles source tree.
 if [ -n "$REPO" ] && [ -r "$REPO/.chezmoiignore" ]; then
   svc="$REPO/dot_config/systemd/user/rg-session-pack.service"
   tmr="$REPO/dot_config/systemd/user/rg-session-pack.timer"
   scr="$REPO/.chezmoiscripts/run_onchange_after_linux_rg_session_pack.sh.tmpl"
   ign="$REPO/.chezmoiignore"
-  ok "user service runs rg-session-pack pack 3 1 at idle priority" \
-    'grep -qxF "ExecStart=%h/.local/bin/rg-session-pack pack 3 1" "$svc" && grep -qxF "Nice=19" "$svc" && grep -qxF "IOSchedulingClass=idle" "$svc"'
+  ok "user service runs rg-session-pack pack 3 1 and sweep 3 at idle priority" \
+    'grep -qxF "ExecStart=%h/.local/bin/rg-session-pack pack 3 1" "$svc" && grep -qxF "ExecStart=%h/.local/bin/rg-session-pack sweep 3" "$svc" && grep -qxF "Nice=19" "$svc" && grep -qxF "IOSchedulingClass=idle" "$svc"'
   ok "user timer schedules nightly 22:40 persistent runs" \
     'grep -qxF "OnCalendar=*-*-* 22:40:00" "$tmr" && grep -qxF "Persistent=true" "$tmr" && grep -qxF "WantedBy=timers.target" "$tmr"'
   ok "onchange script hashes script, service, and timer and enables timer on laptops" \

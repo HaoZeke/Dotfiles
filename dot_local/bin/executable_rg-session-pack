@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Managed by dotfiles (dot_local/bin/executable_rg-session-pack).
-# Stores closed chats packed and brings them back.
+# Stores closed chats packed, brings them back, and sweeps dead daemon/runtime files.
 #
 #   rg-session-pack list [DAYS [RUN_DAYS]]   what can be packed: closed, not used for DAYS days (3)
 #   rg-session-pack pack [DAYS [RUN_DAYS]]   pack these, the largest first
 #   rg-session-pack packed                   what is packed; chats with a title come last
 #   rg-session-pack unpack ID...             bring chats back; the first letters of an id are enough
 #   rg-session-pack unpack all               bring every one back
+#   rg-session-pack sweep [--dry-run] [DAYS] prune dead daemon files, old logs (DAYS=3), unused runtimes
 #   rg-session-pack -h | --help              show this help text and exit
 #
 # RUN_DAYS holds for runs, the chats without a title that another chat has started.
@@ -34,13 +35,20 @@ export LC_ALL=C
 
 case "${1:-}" in
   -h | --help)
-    sed -n '3,10s/^# \{0,1\}//p' "$0"
+    sed -n '3,11s/^# \{0,1\}//p' "$0"
     exit 0 ;;
 esac
 
 DIR=${DIR:-$HOME/.grok/agent-host/sessions}
+_ah_default=${DIR%/}
+if [[ $_ah_default == */sessions ]]; then
+  _ah_default=${_ah_default%/sessions}
+fi
+AGENT_HOST_DIR=${AGENT_HOST_DIR:-$_ah_default}
+RUNTIME_DIR=${RUNTIME_DIR:-${_ah_default%/agent-host}/runtime}
 PROC=${PROC:-/proc}
 KEEP_FREE_MIB=${KEEP_FREE_MIB:-15360}
+SWEEP_MIN_AGE_SECS=${SWEEP_MIN_AGE_SECS:-60}
 STORE=session.sqlite
 
 say() { printf '%s\n' "$*"; }
@@ -48,9 +56,14 @@ stop() { printf 'stopped: %s\n' "$*" >&2; exit 1; }
 free_mib() { df -B1M --output=avail -- "$DIR" | tail -n 1 | tr -d ' '; }
 mib() { awk -v b="$1" 'BEGIN { printf "%.1f", b / 1048576 }'; }
 
+# The files under a root folder that some process has open, one name per line.
+open_files_under() {
+  find "$PROC"/[0-9]*/fd -maxdepth 1 -lname "$1/*" -printf '%l\n' 2>/dev/null | sort -u
+}
+
 # The files of this folder that some process has open, one name per line.
 open_files() {
-  find "$PROC"/[0-9]*/fd -maxdepth 1 -lname "$DIR/*" -printf '%l\n' 2>/dev/null | sort -u
+  open_files_under "$DIR"
 }
 
 # Whether some process has locked one of these files. That also shows a process whose
@@ -102,8 +115,9 @@ begin() {
   done
 }
 
-# Removes a file for good, by way of the trash.
+# Removes a file or directory for good, by way of the trash.
 drop() { rtrash -- "$1" > /dev/null 2>&1 && rtrash rm --home-only "$1" > /dev/null 2>&1; }
+drop_dir() { rtrash -r -- "$1" > /dev/null 2>&1 && rtrash rm --home-only "$1" > /dev/null 2>&1; }
 
 # Puts the changes of a write-ahead log that is left into the store. The time of the
 # last use stays.
@@ -222,10 +236,226 @@ list() {
     END { printf "%d chats can be packed, %.1f GiB; %d of them are larger than 100 MiB, %.1f GiB\n", n, s / 2^30, b, t / 2^30 }'
 }
 
-[ -d "$DIR" ] || stop "$DIR does not exist"
-DIR=$(readlink -f -- "$DIR")
+# Whether PID exists in PROC and belongs to a live grok/node/agent-host process.
+# Kernel threads (e.g. PID 2 kthreadd) have an empty cmdline and return false.
+pid_is_live_daemon() {
+  local pid=$1 cmd
+  [ -r "$PROC/$pid/cmdline" ] || return 1
+  cmd=$(tr '\0' ' ' < "$PROC/$pid/cmdline" 2>/dev/null || true)
+  [ -n "$cmd" ] || return 1
+  case "$cmd" in
+    *agent-host*|*grok*|*node*) return 0 ;;
+  esac
+  return 1
+}
+
+lockfile_busy() {
+  local lf=$1
+  [ -f "$lf" ] || return 1
+  locked "$lf" && return 0
+  ! ( exec 8< "$lf" && flock -x -n 8 ) 2>/dev/null
+}
+
+# Avoid matching grep's own cmdline by bracketing the first hex char in the regex.
+runtime_is_referenced() {
+  local hash=$1 rdir=$2 busy_rt=$3 pat
+  grep -qF -- "$rdir" <<< "$busy_rt" && return 0
+  pat="[${hash:0:1}]${hash:1}"
+  grep -aqE -- "$pat" "$PROC"/[0-9]*/cmdline 2>/dev/null && return 0
+  grep -qE -- "$pat" "$PROC"/[0-9]*/maps 2>/dev/null && return 0
+  find "$PROC"/[0-9]*/exe -maxdepth 0 -lname "*$hash*" 2>/dev/null | grep -q . && return 0
+  return 1
+}
+
+sweep() {
+  local dry_run=0 log_days=3 now busy_ah busy_rt
+  local dead_n=0 dead_b=0 log_n=0 log_b=0 rt_n=0 rt_b=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --dry-run) dry_run=1; shift ;;
+      *) break ;;
+    esac
+  done
+  if [ $# -gt 1 ]; then
+    stop "usage: rg-session-pack sweep [--dry-run] [DAYS]"
+  fi
+  if [ $# -eq 1 ]; then
+    log_days=$1
+    [[ $log_days =~ ^[0-9]+$ ]] || stop "DAYS is a number"
+    log_days=$((10#$log_days))
+  fi
+
+  local lock_root=""
+  if [ -d "$AGENT_HOST_DIR" ]; then
+    AGENT_HOST_DIR=$(readlink -f -- "$AGENT_HOST_DIR")
+    lock_root=$AGENT_HOST_DIR
+  fi
+  if [ -d "$RUNTIME_DIR" ]; then
+    RUNTIME_DIR=$(readlink -f -- "$RUNTIME_DIR")
+    [ -n "$lock_root" ] || lock_root=$RUNTIME_DIR
+  fi
+  if [ -n "$lock_root" ]; then
+    exec 9< "$lock_root"
+    flock -n 9 || stop "another sweep is at work"
+  fi
+
+  now=$(date +%s)
+
+  # 1. Dead unlocked private daemon-<PID>.* and daemon-<HEX>-<PID>.remote-settings.json
+  if [ -d "$AGENT_HOST_DIR" ]; then
+    busy_ah=$(open_files_under "$AGENT_HOST_DIR")
+    local -A pid_groups=()
+    local entry base pid
+    for entry in "$AGENT_HOST_DIR"/daemon-*; do
+      [ -e "$entry" ] || [ -L "$entry" ] || continue
+      [ -d "$entry" ] && continue
+      base=${entry##*/}
+      pid=""
+      if [[ $base =~ ^daemon-([0-9]+)(\..*|-.*\.remote-settings\.json)$ ]]; then
+        pid=${BASH_REMATCH[1]}
+      elif [[ $base =~ ^daemon-[0-9a-fA-F]{6,}-([0-9]+)\.remote-settings\.json$ ]]; then
+        pid=${BASH_REMATCH[1]}
+      else
+        continue
+      fi
+      if [ -n "${pid_groups[$pid]+set}" ]; then
+        pid_groups[$pid]+=$'\n'"$entry"
+      else
+        pid_groups[$pid]=$entry
+      fi
+    done
+
+    local f mtime skip bytes
+    local -a nonlocks locks
+    for pid in "${!pid_groups[@]}"; do
+      pid_is_live_daemon "$pid" && continue
+      skip=0
+      nonlocks=()
+      locks=()
+      while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        mtime=$(stat -c %Y -- "$f" 2>/dev/null) || { skip=1; break; }
+        if [ $((now - mtime)) -lt "$SWEEP_MIN_AGE_SECS" ]; then
+          skip=1; break
+        fi
+        if grep -qxF -- "$f" <<< "$busy_ah"; then
+          skip=1; break
+        fi
+        if [[ $f == *.lock ]]; then
+          lockfile_busy "$f" && { skip=1; break; }
+          locks+=("$f")
+        else
+          locked "$f" && { skip=1; break; }
+          nonlocks+=("$f")
+        fi
+      done <<< "${pid_groups[$pid]}"
+      [ "$skip" = 0 ] || continue
+      for f in "${nonlocks[@]}" "${locks[@]}"; do
+        bytes=$(stat -c %s -- "$f" 2>/dev/null || echo 0)
+        if [ "$dry_run" = 1 ]; then
+          dead_n=$((dead_n + 1)); dead_b=$((dead_b + bytes))
+        elif drop "$f"; then
+          dead_n=$((dead_n + 1)); dead_b=$((dead_b + bytes))
+        fi
+      done
+    done
+
+    # 2. Closed un-opened daemon logs older than log_days
+    local log_dir="$AGENT_HOST_DIR/daemon-logs" cutoff
+    cutoff=$((log_days * 86400))
+    [ "$cutoff" -ge "$SWEEP_MIN_AGE_SECS" ] || cutoff=$SWEEP_MIN_AGE_SECS
+    if [ -d "$log_dir" ]; then
+      for f in "$log_dir"/daemon-*.log "$log_dir"/daemon-*.log.previous; do
+        [ -f "$f" ] && [ ! -L "$f" ] || continue
+        mtime=$(stat -c %Y -- "$f" 2>/dev/null) || continue
+        [ $((now - mtime)) -gt "$cutoff" ] || continue
+        grep -qxF -- "$f" <<< "$busy_ah" && continue
+        locked "$f" && continue
+        bytes=$(stat -c %s -- "$f" 2>/dev/null || echo 0)
+        if [ "$dry_run" = 1 ]; then
+          log_n=$((log_n + 1)); log_b=$((log_b + bytes))
+        elif drop "$f"; then
+          log_n=$((log_n + 1)); log_b=$((log_b + bytes))
+        fi
+      done
+    fi
+  fi
+
+  # 3. Unreferenced superseded ~/.grok/runtime/<hash> trees (always retain newest 1)
+  if [ -d "$RUNTIME_DIR" ]; then
+    busy_rt=$(open_files_under "$RUNTIME_DIR")
+    local -a rt_rows=()
+    local rdir hash latest mt marker lockf
+    for rdir in "$RUNTIME_DIR"/*; do
+      [ -d "$rdir" ] && [ ! -L "$rdir" ] || continue
+      hash=${rdir##*/}
+      [[ $hash =~ ^[0-9a-f]{16,}$ ]] || continue
+      latest=$(stat -c %Y -- "$rdir" 2>/dev/null) || continue
+      lockf="$RUNTIME_DIR/.lock-$hash"
+      if [ -e "$lockf" ]; then
+        mt=$(stat -c %Y -- "$lockf" 2>/dev/null || echo 0)
+        [ "$mt" -le "$latest" ] || latest=$mt
+      fi
+      for marker in "$RUNTIME_DIR/.host-$hash"*; do
+        [ -e "$marker" ] || continue
+        mt=$(stat -c %Y -- "$marker" 2>/dev/null || echo 0)
+        [ "$mt" -le "$latest" ] || latest=$mt
+      done
+      rt_rows+=("$latest $hash")
+    done
+
+    if [ "${#rt_rows[@]}" -gt 1 ]; then
+      local idx=0
+      while read -r latest hash; do
+        idx=$((idx + 1))
+        # Always keep the newest runtime directory even when no daemon runs.
+        [ "$idx" -gt 1 ] || continue
+        [ $((now - latest)) -ge "$SWEEP_MIN_AGE_SECS" ] || continue
+        rdir="$RUNTIME_DIR/$hash"
+        lockf="$RUNTIME_DIR/.lock-$hash"
+        lockfile_busy "$lockf" && continue
+        runtime_is_referenced "$hash" "$rdir" "$busy_rt" && continue
+        bytes=$(du -sb -- "$rdir" 2>/dev/null | awk '{print $1}')
+        bytes=${bytes:-0}
+        if [ "$dry_run" = 1 ]; then
+          rt_n=$((rt_n + 1)); rt_b=$((rt_b + bytes))
+        elif [ -f "$lockf" ]; then
+          if (
+            exec 8< "$lockf" && flock -x -n 8 &&
+            ! runtime_is_referenced "$hash" "$rdir" "$(open_files_under "$RUNTIME_DIR")" &&
+            drop_dir "$rdir"
+          ); then
+            for marker in "$RUNTIME_DIR/.host-$hash"*; do
+              [ -e "$marker" ] || [ -L "$marker" ] || continue
+              drop "$marker" || true
+            done
+            drop "$lockf" || true
+            rt_n=$((rt_n + 1)); rt_b=$((rt_b + bytes))
+          fi
+        elif drop_dir "$rdir"; then
+          for marker in "$RUNTIME_DIR/.host-$hash"*; do
+            [ -e "$marker" ] || [ -L "$marker" ] || continue
+            drop "$marker" || true
+          done
+          rt_n=$((rt_n + 1)); rt_b=$((rt_b + bytes))
+        fi
+      done < <(printf '%s\n' "${rt_rows[@]}" | sort -rn)
+    fi
+  fi
+
+  local verb="swept"
+  [ "$dry_run" = 0 ] || verb="would sweep"
+  say "$verb $dead_n dead daemon files ($(mib "$dead_b") MiB), $log_n old logs ($(mib "$log_b") MiB), $rt_n unused runtimes ($(mib "$rt_b") MiB)"
+}
+
 what=${1:-list}
 [ $# = 0 ] || shift
+if [ "$what" = sweep ]; then
+  sweep "$@"
+  exit $?
+fi
+[ -d "$DIR" ] || stop "$DIR does not exist"
+DIR=$(readlink -f -- "$DIR")
 case $what in
   list | pack)
     days=${1:-3}
@@ -234,5 +464,5 @@ case $what in
     "$what" $((10#$days)) $((10#$run_days)) ;;
   packed) packed ;;
   unpack) [ $# -gt 0 ] || stop "which chats? give ids, or all"; unpack "$@" ;;
-  *) stop "unknown word $what; use list, pack, packed or unpack" ;;
+  *) stop "unknown word $what; use list, pack, packed, unpack or sweep" ;;
 esac
