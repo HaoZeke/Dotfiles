@@ -1,15 +1,8 @@
 #!/bin/sh
-# Heal a stale rgterra-ssh-fwd relay pairing. The cosmoet bridge keeps both
-# endpoints "active" while the relay session un-pairs, so
-# every consumer of 127.0.0.1:22222 (ssh rg.terra, the GitLab ProxyJump)
-# hangs at banner exchange until BOTH ends bounce. Probe; on failure restart
-# terra's connector via the rg.surf hop, then the local listener. The probe
-# names the plain forward: rg.terra itself falls back to the tailnet, and would
-# report a dead forward as healthy.
+# Repair a failed SSH forward only through the independent management path.
+# The regular destination can fall back automatically, masking a dead relay.
 set -u
-
-# The whole helper is a local control path. A connect hook must not ride along
-# on the probe, systemctl, or the surf hop.
+export LC_ALL=C
 unset LD_PRELOAD LD_AUDIT PROXYCHAINS_CONF_FILE PROXYCHAINS_QUIET_MODE || true
 
 SSH="${RG_TERRA_SSH:-ssh}"
@@ -17,41 +10,162 @@ TIMEOUT="${RG_TERRA_TIMEOUT:-timeout}"
 SYSTEMCTL="${RG_TERRA_SYSTEMCTL:-systemctl}"
 LOGGER="${RG_TERRA_LOGGER:-logger}"
 SLEEP="${RG_TERRA_SLEEP:-sleep}"
+SS="${RG_TERRA_SS:-ss}"
+port=22222
+uid=$(id -u) || exit 1
+mesh_socket="/run/user/$uid/leidarljos-mesh/tailscaled.sock"
 
-# A stale ControlMaster answers (or hangs) while 127.0.0.1:22222 is dead, and
-# ConnectTimeout does not apply to the mux socket. Proxychains can reach the
-# host without the local forward and report it healthy. Neither may be used.
+# Refuse overlapping repairs without creating a persistent lock file.
+exec 9<"$0"
+flock -n 9 || exit 1
+
+fail() {
+    "$LOGGER" -t rgterra-fwd-heal "$1"
+    exit 1
+}
+
+# A connected or queued client takes precedence over the check. A socket
+# waiting for the TCP close timeout no longer belongs to a live application.
+require_idle() {
+    sockets=$("$SS" -H -n -t -a "( sport = :$port or dport = :$port )") ||
+        fail "cannot check listener activity"
+    printf '%s\n' "$sockets" | awk -v addr="127.0.0.1:$port" '
+        NF == 0 || $1 == "TIME-WAIT" { next }
+        $1 == "LISTEN" && $2 == "0" && $4 == addr && !seen++ { next }
+        { exit 1 }
+    ' || exit 0
+}
+
+# Discover the private aliases from the unique direct loopback stanza.
+# Neither a wildcard nor the default SSH name is a recovery route.
+select_forward() {
+    config=$HOME/.ssh/config
+    [ -f "$config" ] && [ ! -L "$config" ] || return 1
+    case $(stat -c %u:%a "$config") in
+        "$uid:600"|"$uid:400") ;;
+        *) return 1 ;;
+    esac
+    awk -v port="$port" '
+        function finish() {
+            if (alias && host == "127.0.0.1" && number == port &&
+                key != "" && key ".fwd" == alias) { n++; found=alias }
+            alias=host=number=key=""
+        }
+        tolower($1) == "host" || tolower($1) == "match" {
+            finish()
+            if (tolower($1) == "host" && NF == 2 &&
+                $2 ~ /^[a-zA-Z0-9][.a-zA-Z0-9_-]*[.]fwd$/) alias=$2
+            next
+        }
+        tolower($1) == "hostname" { host=$2 }
+        tolower($1) == "port" { number=$2 }
+        tolower($1) == "hostkeyalias" { key=$2 }
+        END { finish(); if (n != 1) exit 1; print found }
+    ' "$config"
+}
+
 run_ssh() {
     _cto=$1
     shift
-    env -u LD_PRELOAD -u LD_AUDIT -u PROXYCHAINS_CONF_FILE -u PROXYCHAINS_QUIET_MODE \
-        "$TIMEOUT" --kill-after=1 12 "$SSH" \
-        -o BatchMode=yes \
-        -o "ConnectTimeout=$_cto" \
-        -o ConnectionAttempts=1 \
-        -o ControlMaster=no \
-        -o ControlPath=none \
-        -o ClearAllForwardings=yes \
-        -S none \
-        "$@"
+    "$TIMEOUT" --kill-after=1 12 "$SSH" -n -T -x \
+        -o BatchMode=yes -o "ConnectTimeout=$_cto" -o ConnectionAttempts=1 \
+        -o ControlMaster=no -o ControlPath=none -o ControlPersist=no \
+        -o StrictHostKeyChecking=yes -o UpdateHostKeys=no \
+        -o ClearAllForwardings=yes -o ForwardAgent=no -o PermitLocalCommand=no \
+        -o CanonicalizeHostname=no \
+        -S none "$@"
 }
 
+# Check effective settings as well. An absent mesh stanza must never turn
+# into a DNS lookup, an inherited jump host or a public connection.
+check_route() {
+    effective=$(run_ssh 6 -G "$1" 2>/dev/null) || return 1
+    printf '%s\n' "$effective" |
+        awk -v name="$1" -v key="$identity" -v socket="$mesh_socket" -v port="$port" '
+        $1 == "host" { alias=$2 }
+        $1 == "hostkeyalias" { pin=$2 }
+        $1 == "hostname" { addr=$2 }
+        $1 == "port" { number=$2 }
+        $1 == "proxyjump" { jump=1 }
+        $1 == "proxycommand" {
+            count++
+            valid=(NF == 6 && $2 == "/usr/bin/tailscale" &&
+                $3 == ("--socket=" socket) &&
+                $4 == "nc" && $6 == "22")
+            dest=$5
+        }
+        END {
+            if (jump || alias != name || pin != key) exit 1
+            if (name == key ".fwd")
+                exit !(addr == "127.0.0.1" && number == port && !count)
+            if (name != key ".mesh" || number != 22 || count != 1 ||
+                !valid || dest != addr || split(addr, part, "[.]") != 4) exit 1
+            for (i=1; i<=4; ++i)
+                if (part[i] !~ /^[0-9]+$/ || part[i]+0 > 255) exit 1
+            if (part[1] != "100" || part[2]+0 < 64 || part[2]+0 > 127) exit 1
+            print addr
+        }'
+}
+
+# Do not treat authentication, host key or integrity failures as an outage.
 probe() {
-    run_ssh 6 rg.terra.fwd true 2>/dev/null
+    if diagnostic=$(run_ssh 6 -o ProxyCommand=none -o HostName=127.0.0.1 \
+        -o Port="$port" -o HostKeyAlias="$identity" "$forward" true 2>&1); then
+        return 0
+    else
+        rc=$?
+    fi
+    case "$rc:$diagnostic" in
+        124:*|255:*"Connection timed out during banner exchange"*|\
+        255:*"Connection refused"*|255:*"kex_exchange_identification: Connection closed by remote host"*)
+            return 1 ;;
+        *) fail "SSH check failed outside connection setup, leaving both endpoints alone" ;;
+    esac
 }
 
+require_idle
+forward=$(select_forward) || fail "missing or ambiguous forward configuration"
+identity=${forward%.fwd}
+management=$identity.mesh
+check_route "$forward" || fail "unsafe direct route"
 probe && exit 0
+require_idle
+"$SLEEP" 3 || exit 1
+require_idle
+probe && exit 0
+require_idle
+peer=$(check_route "$management") || fail "private management route unavailable"
 
-"$LOGGER" -t rgterra-fwd-heal "forward stale; re-pairing both ends"
-run_ssh 8 rg.surf \
-    "ssh -o ConnectTimeout=8 -o BatchMode=yes -o ConnectionAttempts=1 -o ControlMaster=no -o ControlPath=none -S none rg.terra 'systemctl --user restart cosmoet-ssh-fwd.service'" \
-    2>/dev/null
-"$SYSTEMCTL" --user restart cosmoet-ssh-fwd-local.service
-"$SLEEP" 6
-
+# The connector opens a loopback SSH socket for each forwarded stream.
+# Reject unknown owners as well as sockets belonging to the connector.
+remote=$(cat <<'REMOTE'
+set -eu
+unit=cosmoet-ssh-fwd.service
+pid=$(systemctl --user show "$unit" -p MainPID --value)
+case "$pid" in ""|0|*[!0-9]*) exit 1 ;; esac
+streams=$(ss -H -n -t -a -p "( dport = :22 )")
+printf "%s\n" "$streams" | awk -v pid="$pid" '
+    NF == 0 || $1 == "TIME-WAIT" { next }
+    !index($0,"pid=") || index($0,"pid=" pid ",") { exit 1 }
+' || exit 75
+[ "$(systemctl --user show "$unit" -p MainPID --value)" = "$pid" ] || exit 75
+systemctl --user restart "$unit"
+REMOTE
+)
+require_idle
+if run_ssh 8 -o HostName="$peer" -o Port=22 -o HostKeyAlias="$identity" \
+    -o "ProxyCommand=/usr/bin/tailscale --socket=$mesh_socket nc $peer 22" \
+    "$management" "$remote" 2>/dev/null; then
+    require_idle
+else
+    rc=$?
+    [ "$rc" != 75 ] || exit 0
+    fail "connector unavailable, leaving the listener alone"
+fi
+"$SYSTEMCTL" --user restart cosmoet-ssh-fwd-local.service || fail "listener restart failed"
+"$SLEEP" 6 || exit 1
 if probe; then
     "$LOGGER" -t rgterra-fwd-heal "re-paired"
 else
-    "$LOGGER" -t rgterra-fwd-heal "re-pair FAILED (surf hop or terra down); manual attention needed"
-    exit 1
+    fail "forward still unavailable after repair"
 fi
