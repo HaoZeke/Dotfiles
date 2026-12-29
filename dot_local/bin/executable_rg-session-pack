@@ -49,6 +49,8 @@ RUNTIME_DIR=${RUNTIME_DIR:-${_ah_default%/agent-host}/runtime}
 PROC=${PROC:-/proc}
 KEEP_FREE_MIB=${KEEP_FREE_MIB:-15360}
 SWEEP_MIN_AGE_SECS=${SWEEP_MIN_AGE_SECS:-60}
+ZSTD_THREADS=${ZSTD_THREADS:-1}
+DAEMON_LOG_MAX_MIB=${DAEMON_LOG_MAX_MIB:-256}
 STORE=session.sqlite
 
 say() { printf '%s\n' "$*"; }
@@ -135,7 +137,7 @@ pack_one() {
   local dir=$1 store=$1/$STORE held=$1/$STORE.packing before
   settle "$store" || return 1
   before=$(stat -c '%s %Y %i' -- "$store") || return 1
-  zstd -q -f -3 --long=27 -T4 -o "$store.zst.new" -- "$store" || { rm -f -- "$store.zst.new"; return 1; }
+  zstd -q -f -3 --long=27 -T"$ZSTD_THREADS" -o "$store.zst.new" -- "$store" || { rm -f -- "$store.zst.new"; return 1; }
   if ! zstd -q -d -c --long=27 -- "$store.zst.new" | cmp -s - "$store"; then
     rm -f -- "$store.zst.new"
     return 1
@@ -360,24 +362,55 @@ sweep() {
       done
     done
 
-    # 2. Closed un-opened daemon logs older than log_days
+    # 2. Closed un-opened daemon logs older than log_days, then bound total size
+    # of remaining closed logs to DAEMON_LOG_MAX_MIB (oldest pruned first).
     local log_dir="$AGENT_HOST_DIR/daemon-logs" cutoff
     cutoff=$((log_days * 86400))
     [ "$cutoff" -ge "$SWEEP_MIN_AGE_SECS" ] || cutoff=$SWEEP_MIN_AGE_SECS
     if [ -d "$log_dir" ]; then
+      local total_log_b=0 max_log_b=0 age
+      local -a cap_candidates=()
+      if [[ $DAEMON_LOG_MAX_MIB =~ ^[0-9]+$ ]] && [ "$DAEMON_LOG_MAX_MIB" -gt 0 ]; then
+        max_log_b=$((10#$DAEMON_LOG_MAX_MIB * 1048576))
+      fi
       for f in "$log_dir"/daemon-*.log "$log_dir"/daemon-*.log.previous; do
         [ -f "$f" ] && [ ! -L "$f" ] || continue
         mtime=$(stat -c %Y -- "$f" 2>/dev/null) || continue
-        [ $((now - mtime)) -gt "$cutoff" ] || continue
-        grep -qxF -- "$f" <<< "$busy_ah" && continue
-        locked "$f" && continue
         bytes=$(stat -c %s -- "$f" 2>/dev/null || echo 0)
-        if [ "$dry_run" = 1 ]; then
-          log_n=$((log_n + 1)); log_b=$((log_b + bytes))
-        elif drop "$f"; then
-          log_n=$((log_n + 1)); log_b=$((log_b + bytes))
+        age=$((now - mtime))
+        if grep -qxF -- "$f" <<< "$busy_ah" || locked "$f"; then
+          total_log_b=$((total_log_b + bytes))
+          continue
+        fi
+        if [ "$age" -gt "$cutoff" ]; then
+          if [ "$dry_run" = 1 ]; then
+            log_n=$((log_n + 1)); log_b=$((log_b + bytes))
+          elif drop "$f"; then
+            log_n=$((log_n + 1)); log_b=$((log_b + bytes))
+          else
+            total_log_b=$((total_log_b + bytes))
+          fi
+        else
+          total_log_b=$((total_log_b + bytes))
+          if [ "$age" -ge "$SWEEP_MIN_AGE_SECS" ]; then
+            cap_candidates+=("$(printf '%s\t%s\t%s' "$mtime" "$bytes" "$f")")
+          fi
         fi
       done
+      if [ "$max_log_b" -gt 0 ] && [ "$total_log_b" -gt "$max_log_b" ] && [ "${#cap_candidates[@]}" -gt 0 ]; then
+        local c_bytes c_file
+        while IFS=$'\t' read -r _ c_bytes c_file; do
+          [ "$total_log_b" -gt "$max_log_b" ] || break
+          [ -n "$c_file" ] || continue
+          if [ "$dry_run" = 1 ]; then
+            log_n=$((log_n + 1)); log_b=$((log_b + c_bytes))
+            total_log_b=$((total_log_b - c_bytes))
+          elif drop "$c_file"; then
+            log_n=$((log_n + 1)); log_b=$((log_b + c_bytes))
+            total_log_b=$((total_log_b - c_bytes))
+          fi
+        done < <(printf '%s\n' "${cap_candidates[@]}" | sort -n -k1,1)
+      fi
     fi
   fi
 

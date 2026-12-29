@@ -265,6 +265,28 @@ ok "unused runtime and its lock/host markers are swept while newest, locked, and
 ok "swept files are not left in the trash" \
   '! rtrash list --home-only 2>/dev/null | grep -qF "$SW"'
 
+# Total closed daemon-log cap: oldest closed recent logs are pruned first while
+# open, fresh (<SWEEP_MIN_AGE_SECS), and newest closed logs stay within cap.
+LCAP="$T/logcap-test"
+mkdir -p "$LCAP/agent-host/daemon-logs" "$LCAP/proc/88801/fd"
+: > "$LCAP/proc/locks"
+truncate -s 2M "$LCAP/agent-host/daemon-logs/daemon-1-oldest.log"
+truncate -s 2M "$LCAP/agent-host/daemon-logs/daemon-2-mid.log"
+truncate -s 2M "$LCAP/agent-host/daemon-logs/daemon-3-newest.log"
+truncate -s 2M "$LCAP/agent-host/daemon-logs/daemon-4-open.log"
+truncate -s 2M "$LCAP/agent-host/daemon-logs/daemon-5-fresh.log"
+touch -d '10 hours ago' "$LCAP/agent-host/daemon-logs/daemon-1-oldest.log"
+touch -d '6 hours ago' "$LCAP/agent-host/daemon-logs/daemon-2-mid.log"
+touch -d '2 hours ago' "$LCAP/agent-host/daemon-logs/daemon-3-newest.log"
+touch -d '8 hours ago' "$LCAP/agent-host/daemon-logs/daemon-4-open.log"
+ln -s "$LCAP/agent-host/daemon-logs/daemon-4-open.log" "$LCAP/proc/88801/fd/2"
+out=$(AGENT_HOST_DIR="$LCAP/agent-host" RUNTIME_DIR="$LCAP/none" PROC="$LCAP/proc" DAEMON_LOG_MAX_MIB=6 $C sweep --dry-run 3); echo "      $out"
+ok "daemon-log size cap --dry-run counts oldest closed logs over budget" \
+  '[[ $out == "would sweep 0 dead daemon files"*"2 old logs (4.0 MiB)"* ]] && [ -f "$LCAP/agent-host/daemon-logs/daemon-1-oldest.log" ]'
+out=$(AGENT_HOST_DIR="$LCAP/agent-host" RUNTIME_DIR="$LCAP/none" PROC="$LCAP/proc" DAEMON_LOG_MAX_MIB=6 $C sweep 3); echo "      $out"
+ok "daemon-log size cap prunes oldest closed logs and keeps newest, open, and fresh logs" \
+  '[[ $out == "swept 0 dead daemon files"*"2 old logs (4.0 MiB)"* ]] && [ ! -e "$LCAP/agent-host/daemon-logs/daemon-1-oldest.log" ] && [ ! -e "$LCAP/agent-host/daemon-logs/daemon-2-mid.log" ] && [ -f "$LCAP/agent-host/daemon-logs/daemon-3-newest.log" ] && [ -f "$LCAP/agent-host/daemon-logs/daemon-4-open.log" ] && [ -f "$LCAP/agent-host/daemon-logs/daemon-5-fresh.log" ]'
+
 kill "$lock_dead_pid" "$lock_rt_pid" 2>/dev/null || true
 wait "$lock_dead_pid" "$lock_rt_pid" 2>/dev/null || true
 
@@ -274,8 +296,10 @@ if [ -n "$REPO" ] && [ -r "$REPO/.chezmoiignore" ]; then
   tmr="$REPO/dot_config/systemd/user/rg-session-pack.timer"
   scr="$REPO/.chezmoiscripts/run_onchange_after_linux_rg_session_pack.sh.tmpl"
   ign="$REPO/.chezmoiignore"
-  ok "user service runs rg-session-pack pack 3 1 and sweep 3 at idle priority" \
-    'grep -qxF "ExecStart=%h/.local/bin/rg-session-pack pack 3 1" "$svc" && grep -qxF "ExecStart=%h/.local/bin/rg-session-pack sweep 3" "$svc" && grep -qxF "Nice=19" "$svc" && grep -qxF "IOSchedulingClass=idle" "$svc"'
+  ok "user service runs rg-session-pack pack 3 1 and sweep 3 at idle priority with memory bounds" \
+    'grep -qxF "Slice=background.slice" "$svc" && grep -qxF "ExecStart=%h/.local/bin/rg-session-pack pack 3 1" "$svc" && grep -qxF "ExecStart=%h/.local/bin/rg-session-pack sweep 3" "$svc" && grep -qxF "Nice=19" "$svc" && grep -qxF "IOSchedulingClass=idle" "$svc" && grep -qxF "MemoryAccounting=yes" "$svc" && grep -qxF "MemoryHigh=1G" "$svc" && grep -qxF "MemoryMax=1536M" "$svc" && grep -qxF "MemorySwapMax=256M" "$svc" && grep -qxF "OOMScoreAdjust=500" "$svc"'
+  ok "pack script defaults to single-threaded zstd and bounded closed daemon logs" \
+    'grep -qxF "ZSTD_THREADS=\${ZSTD_THREADS:-1}" "$tool" && grep -qxF "DAEMON_LOG_MAX_MIB=\${DAEMON_LOG_MAX_MIB:-256}" "$tool" && grep -q -- "-T\"\$ZSTD_THREADS\"" "$tool"'
   ok "user timer schedules nightly 22:40 persistent runs" \
     'grep -qxF "OnCalendar=*-*-* 22:40:00" "$tmr" && grep -qxF "Persistent=true" "$tmr" && grep -qxF "WantedBy=timers.target" "$tmr"'
   ok "onchange script hashes script, service, and timer and enables timer on laptops" \
