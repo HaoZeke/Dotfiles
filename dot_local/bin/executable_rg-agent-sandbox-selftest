@@ -524,6 +524,45 @@ printf 'cert-pem\n' >"$work/cursor-cfg/ca.pem"
 printf 'roots-pem\n' >"$work/cursor-cfg/roots.pem"
 printf 'ignored\n' >"$work/cursor-cfg/extra-ignored.txt"
 
+# A rejected or merely queued scope must never run the payload. Capture
+# only the scope request, which contains the launcher's own pid.
+mkdir "$work/scope-bin"
+cat >"$work/scope-bin/busctl" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+expected=(--user --quiet --timeout=5s call org.freedesktop.systemd1
+    /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager
+    StartTransientUnit 'ssa(sv)a(sa(sv))' "campaign-desk-$PPID.scope" fail 2
+    Slice s campaign.slice PIDs au 1 "$PPID" 0)
+[[ $# == ${#expected[@]} ]] || exit 2
+for value in "${expected[@]}"; do
+    [[ $1 == "$value" ]] || exit 2
+    shift
+done
+printf '%s\n' "$PPID" >>"$SCOPE_LOG"
+exit "$SCOPE_RESULT"
+EOF
+chmod +x "$work/scope-bin/busctl"
+for result in 1 0; do
+    if scope_error="$(env -u RG_CURSOR_NO_SLICE PATH="$work/scope-bin:$PATH" \
+        SCOPE_LOG="$work/requests" SCOPE_RESULT="$result" \
+        bash "$sbx" --net none --no-seat-home --workdir "$work/rw-work" \
+        -- touch "$work/rw-work/unscoped" 2>&1)"; then
+        bad "a desk ran outside its scope"
+    fi
+    case "$result:$scope_error" in
+        "1:rg-agent-sandbox: cannot start isolated campaign scope" | \
+        "0:rg-agent-sandbox: cannot confirm isolated campaign scope") ;;
+        *) bad "unexpected scope failure: $scope_error" ;;
+    esac
+done
+if [[ ! -e "$work/rw-work/unscoped" && -s "$work/requests" ]] \
+    && [[ $(sort -u "$work/requests" | wc -l) -eq 2 ]]; then
+    pass "each desk requests its own campaign scope and waits for membership"
+else
+    bad "missing scope separation or payload ran before membership"
+fi
+
 _no_slice_env=()
 if [ -n "${SLURM_JOB_ID:-}" ] \
     || ! systemctl --user is-active default.target >/dev/null 2>&1 \

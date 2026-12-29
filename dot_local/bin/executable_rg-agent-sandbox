@@ -1262,12 +1262,23 @@ fi
 # and /sys/fs/cgroup from the child.
 if [ "$seat_home" = 0 ]; then
     if [ "${RG_CURSOR_NO_SLICE:-0}" != "1" ]; then
-        systemctl --user start campaign.slice >/dev/null 2>&1 \
-            || die "cannot start campaign.slice"
-        cg="$(systemctl --user show -p ControlGroup --value campaign.slice)"
-        [ -n "$cg" ] || die "campaign.slice has no cgroup"
-        echo "$BASHPID" >"/sys/fs/cgroup${cg}/cgroup.procs" \
-            || die "cannot enter campaign.slice"
+        # A slice with controllers enabled cannot hold processes itself.
+        # Move only this launcher into a new leaf. The manager queues the
+        # job, so verify membership before the sandbox can inherit it.
+        _sbx_pid=$BASHPID
+        _sbx_scope="campaign-desk-${_sbx_pid}.scope"
+        busctl --user --quiet --timeout=5s call org.freedesktop.systemd1 \
+            /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager \
+            StartTransientUnit 'ssa(sv)a(sa(sv))' "$_sbx_scope" fail 2 \
+            Slice s campaign.slice PIDs au 1 "$_sbx_pid" 0 \
+            || die "cannot start isolated campaign scope"
+        for ((_sbx_try = 0; _sbx_try < 100; _sbx_try++)); do
+            if [[ "$(<"/proc/$_sbx_pid/cgroup")" == 0::*/campaign.slice/"$_sbx_scope" ]]; then
+                break
+            fi
+            sleep 0.05
+        done
+        (( _sbx_try < 100 )) || die "cannot confirm isolated campaign scope"
     fi
 elif [ "${RG_CURSOR_NO_SLICE:-0}" != "1" ] \
     && ! { [ -r /proc/self/cgroup ] && [[ "$(< /proc/self/cgroup)" =~ /(agent|campaign)\.slice(/|$) ]]; }; then
