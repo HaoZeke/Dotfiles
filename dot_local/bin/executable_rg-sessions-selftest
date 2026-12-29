@@ -1729,5 +1729,55 @@ with patch.object(tool, "ROOT", tmp / "pressure"):
     same((code, text), (1, ""), "absent groups have no totals")
     same("cannot read memory counters" in err.getvalue(), True, "name the missing measurement")
 
+# Hold a full shared pool even when the desktop and resident budgets fit.
+pool = tmp / "swap-pool"
+pool.mkdir()
+for resource in ("memory", "cpu"):
+    (pool / f"{resource}.pressure").write_text("some avg10=0 avg60=1.00 avg300=0 total=9\n")
+(pool / "memory.current").write_text(str(17 << 30))
+(pool / "memory.high").write_text(str(22 << 30))
+(pool / "memory.swap.events").write_text("max 300\nfail 300\n")
+memory(1, 12)
+used = pool / "memory.swap.current"
+limit = pool / "memory.swap.max"
+cap = 24 << 30
+with (
+    patch.object(tool, "group_dir", return_value=pool),
+    patch.object(tool, "starts_file", return_value=tmp / "swap-starts"),
+    patch.object(tool, "allow_file", return_value=tmp / "swap-allow"),
+    patch.object(tool, "leader_reachable", return_value=True),
+):
+    same(tool.room()[0], True, "a system without swap accounting still checks resident memory")
+    limit.write_text(str(cap))
+    same(tool.room()[0], False, "a known limit needs a usage reading")
+    for value, ceiling, fits in (
+        (0, 0, True),
+        (4096, 0, False),
+        (cap, "max", True),
+        (cap - 4096, cap, True),
+        (cap, cap, False),
+        (cap + 4096, cap, False),
+        (-1, cap, False),
+        (0, -1, False),
+        (0, "bad", False),
+        ("bad", "max", False),
+    ):
+        used.write_text(str(value))
+        limit.write_text(str(ceiling))
+        for mode in ("thin", "standalone"):
+            same(tool.room(mode=mode)[0], fits, f"{mode} swap usage {value}, limit {ceiling}")
+    used.write_text(str(cap))
+    limit.write_text(str(cap))
+    same("group swap limit reached" in tool.room()[1], True, "explain the full pool")
+    same(at_gate(False, "once abcdef\n"), (75, 0), "a full pool holds an unattended request")
+    same(tool.pending_memory(), 0, "a swap hold takes no reservation")
+    with patch.dict(os.environ, {"RG_SESSIONS_START_MODE": "thin"}):
+        same(at_gate(True, "once abcdef\n")[0], 0, "one foreground exception can pass")
+        same(at_gate(False, "")[0], 75, "the exception covers only one request")
+    same(tool.pending_memory(), tool.THIN_MIN, "only the granted request counts")
+    used.write_text(str(cap - 4096))
+    fits, detail = tool.room(mode="standalone")
+    same((fits, "under 1 MiB left" in detail), (True, True), "one free page clears the hold")
+
 print(f"rg-sessions selftest OK ({checks} checks)")
 PY

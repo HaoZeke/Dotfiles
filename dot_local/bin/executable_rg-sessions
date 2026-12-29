@@ -488,6 +488,37 @@ def resolve_start_cost(mode: str | None = None, *, for_admit: bool = False) -> i
     return THIN_MIN if leader_reachable() else FREE_MIN
 
 
+def swap_room(group: Path) -> tuple[bool, str]:
+    """An exhausted pool holds new starts. Idle pages below the limit can stay."""
+    def counter(name: str) -> str | None:
+        try:
+            return (group / f"memory.swap.{name}").read_text().strip()
+        except FileNotFoundError:
+            return None
+
+    limit = counter("max")
+    current = counter("current")
+    if current is None and limit is None:
+        return True, ""
+    if not current or not re.fullmatch(r"[0-9]{1,20}", current):
+        raise ValueError("invalid group swap usage")
+    used = int(current)
+    usage = f"{size(used)} in swap"
+    if limit is None or limit == "max":
+        return True, usage
+    if not re.fullmatch(r"[0-9]{1,20}", limit):
+        raise ValueError("invalid group swap limit")
+    cap = int(limit)
+    # With swapping disabled, the resident and pressure checks still apply.
+    if cap == used == 0:
+        return True, "group swap disabled"
+    if used >= cap:
+        return False, f"{usage}, group swap limit reached ({size(cap)})"
+    left = cap - used
+    free = f"{left // MIB} MiB" if left >= MIB else "under 1 MiB"
+    return True, f"{usage} (limit {size(cap)}, {free} left)"
+
+
 def measure_room(reserved: int, per_start: int | None = None) -> tuple[bool, str]:
     cost = resolve_start_cost() if per_start is None else per_start
     waited = wait_share(ROOT / "proc/pressure/memory")
@@ -519,9 +550,10 @@ def measure_room(reserved: int, per_start: int | None = None) -> tuple[bool, str
                 raise ValueError("invalid group usage")
             fits = fits and used + budget <= limit
             figures.append(f"resident {size(used)} of {size(limit)}")
-        swap = group / "memory.swap.current"
-        if swap.exists():
-            figures.append(f"{size(int(swap.read_text()))} in swap")
+        swap_fits, swap = swap_room(group)
+        fits = fits and swap_fits
+        if swap:
+            figures.append(swap)
         for resource, maximum in (("memory", STALLED_MAX), ("cpu", CPU_WAIT_MAX)):
             pressure = wait_share(group / f"{resource}.pressure")
             fits = fits and pressure < maximum
