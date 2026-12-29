@@ -18,6 +18,8 @@ fail() {
 
 NETDATA_DIR="${REPO}/dot_local/share/terra-buildbot/netdata"
 USER_SLICE="${REPO}/dot_local/share/terra-slurm/etc/user-slice-memory.conf"
+NIX_MEM="${REPO}/dot_local/share/terra-slurm/etc/nix-daemon-memory.conf"
+SLURM_APPLY="${REPO}/dot_local/share/terra-slurm/bin/apply-terra-slurm.sh"
 APPLY_SCRIPT="${NETDATA_DIR}/executable_apply-terra-netdata-alerts.sh"
 OOM_TMPL="${REPO}/dot_local/share/terra-observability/bin/executable_terra-oom-watch.tmpl"
 OOM_SVC="${REPO}/dot_config/systemd/user/terra-oom-watch.service.tmpl"
@@ -29,6 +31,7 @@ for f in \
   disk-space-buildbot.conf \
   file_descriptors.conf \
   cpu.conf \
+  ram.conf \
   btrfs.conf \
   swap.conf \
   systemdunits.conf \
@@ -36,10 +39,10 @@ for f in \
   [[ -r "${NETDATA_DIR}/${f}" ]] || fail "missing ${f}"
 done
 
-# disk_space_usage must carry hysteresis and an up delay.
-rg -q 'warn:.*78.*82' "${NETDATA_DIR}/disk-space-buildbot.conf" \
+# disk_space_usage must carry hysteresis and an up delay matched to the 1.82 TiB build root.
+rg -q 'warn:.*88.*92' "${NETDATA_DIR}/disk-space-buildbot.conf" \
   || fail "disk-space-buildbot.conf missing warn hysteresis"
-rg -q 'crit:.*87.*91' "${NETDATA_DIR}/disk-space-buildbot.conf" \
+rg -q 'crit:.*93.*96' "${NETDATA_DIR}/disk-space-buildbot.conf" \
   || fail "disk-space-buildbot.conf missing crit hysteresis"
 rg -q 'delay:.*up 2m' "${NETDATA_DIR}/disk-space-buildbot.conf" \
   || fail "disk-space-buildbot.conf missing up debounce"
@@ -84,21 +87,43 @@ if rg -q 'chart labels: unit_name=.*\.service' "${NETDATA_DIR}/systemdunits.conf
   fail "systemdunits.conf must omit .service suffix in unit_name labels"
 fi
 
-# terra-real-faults.conf must define all four host-fault alerts.
+# ram.conf must silence ram_in_use, ram_available, and oom_kill.
+for alarm in ram_in_use ram_available oom_kill; do
+  awk -v target="$alarm" '
+    $1 == "alarm:" && $2 == target { in_blk = 1; next }
+    in_blk && /^[[:space:]]*to:[[:space:]]*silent/ { found = 1; exit }
+    in_blk && /^[[:space:]]*to:[[:space:]]*sysadmin/ { exit 1 }
+    END { exit !found }
+  ' "${NETDATA_DIR}/ram.conf" || fail "ram.conf must silence ${alarm}"
+done
+
+# terra-real-faults.conf must define all ten host-fault alerts.
 for alarm in \
   terra_kernel_cpu_thrash \
   terra_memory_full_pressure \
+  terra_io_full_pressure \
   terra_non_slab_available_memory \
-  terra_nvme_temperature; do
+  terra_cpu_tctl_temperature \
+  terra_gpu_temperature \
+  terra_nvme_temperature \
+  terra_nvme_available_spare \
+  terra_nvme_media_errors \
+  terra_nvme_smart_failed; do
   rg -q "(template|alarm):[[:space:]]*${alarm}" "${NETDATA_DIR}/terra-real-faults.conf" \
     || fail "terra-real-faults.conf missing ${alarm}"
 done
 
-# 2. Verify user.slice drop-in matches 10G/12G + ManagedOOMMemoryPressure=kill.
+# 2. Verify user.slice, nix-daemon, and apply-terra-slurm defaults.
 rg -q '^MemoryHigh=10G$' "$USER_SLICE" || fail "user-slice-memory.conf must set MemoryHigh=10G"
 rg -q '^MemoryMax=12G$' "$USER_SLICE" || fail "user-slice-memory.conf must set MemoryMax=12G"
 rg -q '^ManagedOOMMemoryPressure=kill$' "$USER_SLICE" \
   || fail "user-slice-memory.conf must set ManagedOOMMemoryPressure=kill"
+[[ -r "$NIX_MEM" ]] || fail "missing nix-daemon-memory.conf"
+rg -q '^MemoryHigh=10G$' "$NIX_MEM" || fail "nix-daemon-memory.conf must set MemoryHigh=10G"
+rg -q 'TERRA_HOST_RESERVE_MB:-12288' "$SLURM_APPLY" \
+  || fail "apply-terra-slurm.sh must default TERRA_HOST_RESERVE_MB to 12288"
+rg -q 'nix-daemon\.service\.d/50-terra-memory\.conf' "$SLURM_APPLY" \
+  || fail "apply-terra-slurm.sh must install nix-daemon memory drop-in"
 
 # 3. Verify apply script idempotency in an isolated staging tree.
 tmp_dir="$(mktemp -d)"
@@ -110,7 +135,7 @@ out1="$(bash "$APPLY_SCRIPT" \
   --netdata-dir "$tmp_dir/etc/netdata/health.d" \
   --systemd-dir "$tmp_dir/etc/systemd/system/user.slice.d" \
   --no-reload)"
-rg -q 'changed=8' <<<"$out1" || fail "first apply expected changed=8, got: $out1"
+rg -q 'changed=9' <<<"$out1" || fail "first apply expected changed=9, got: $out1"
 
 out2="$(bash "$APPLY_SCRIPT" \
   --src-dir "$NETDATA_DIR" \
@@ -123,6 +148,14 @@ rg -q 'changed=0' <<<"$out2" || fail "second apply must be idempotent (changed=0
 # 4. Verify terra-oom-watch units and hook wiring.
 rg -q 'ExecStart=%h/\.local/share/terra-observability/bin/terra-oom-watch' "$OOM_SVC" \
   || fail "terra-oom-watch.service.tmpl missing ExecStart"
+rg -q '^OnFailure=terra-notify-failure@%n\.service$' "$OOM_SVC" \
+  || fail "terra-oom-watch.service.tmpl missing OnFailure="
+rg -q '^MemoryHigh=256M$' "$OOM_SVC" \
+  || fail "terra-oom-watch.service.tmpl missing MemoryHigh=256M"
+rg -q '^MemoryMax=512M$' "$OOM_SVC" \
+  || fail "terra-oom-watch.service.tmpl missing MemoryMax=512M"
+rg -q '^MemorySwapMax=0$' "$OOM_SVC" \
+  || fail "terra-oom-watch.service.tmpl missing MemorySwapMax=0"
 rg -q 'Unit=terra-oom-watch\.service' "$OOM_TMR" \
   || fail "terra-oom-watch.timer.tmpl missing Unit="
 rg -q 'terra-oom-watch\.timer' "$OBS_HOOK" \
