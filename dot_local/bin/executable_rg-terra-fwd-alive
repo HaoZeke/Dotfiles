@@ -23,6 +23,62 @@ esac
 case "$wait_s" in
     ''|*[!0-9]*) exit 2 ;;
 esac
+
+# A greeting-only connection counts against the server's preauth limit.
+# Share only default successes, for less than two seconds on the same
+# user-owned listener. An explicit diagnostic always reads a new banner.
+listener() {
+    awk -v uid="$UID" '
+        $2 == "0100007F:56CE" && $4 == "0A" && $8 == uid { socket = $10; n++ }
+        END { if (n != 1 || socket !~ /^[1-9][0-9]*$/) exit 1; print socket }
+    ' /proc/net/tcp
+}
+ticks() {
+    local up
+    read -r up _ </proc/uptime || return 1
+    [[ $up =~ ^([0-9]{1,11})\.([0-9]{2})$ ]] || return 1
+    printf '%d\n' "$((10#${BASH_REMATCH[1]} * 100 + 10#${BASH_REMATCH[2]}))"
+}
+private_dir() {
+    [[ -d $1 && ! -L $1 && $(stat -c %u:%a -- "$1") == "$UID:700" ]]
+}
+plain_record() {
+    [[ -f $record && ! -L $record && $(stat -c %u:%a:%h -- "$record") == "$UID:600:1" ]]
+}
+share_check() {
+    local runtime=/run/user/$UID start now saved previous rest left
+    start=$(ticks) || return 1
+    private_dir "$runtime" || return 1
+    local state=$runtime/rg-ssh-check
+    [[ -d $state ]] || mkdir -m700 -- "$state" 2>/dev/null || :
+    private_dir "$state" || return 1
+    { exec {lock}<"$state"; } 2>/dev/null || return 1
+    flock -w "$wait_s" "$lock" || exit 1
+    [[ /proc/self/fd/$lock -ef $state ]] || return 1
+    inode=$(listener) || return 1
+    record=$state/recent
+    if [[ ! -e $record && ! -L $record ]]; then
+        (set -C; : >"$record") 2>/dev/null || return 1
+    fi
+    plain_record || return 1
+    now=$(ticks) || return 1
+    if read -r -n 64 saved previous rest <"$record" &&
+        [[ $previous == "$inode" && -z $rest && $saved =~ ^[0-9]{1,13}$ ]] &&
+        (( now >= 10#$saved && now - 10#$saved < 199 )); then
+        exit 0
+    fi
+    # A caller waiting behind a silent listener has the same total budget.
+    left=$((start + 300 - now))
+    (( left > 1 )) || exit 1
+    printf -v wait_s '%d.%02d' "$((left / 100))" "$((left % 100))"
+}
+shared=0
+if (( $# == 0 )); then
+    unset LD_PRELOAD LD_AUDIT PROXYCHAINS_CONF_FILE PROXYCHAINS_QUIET_MODE
+    export LC_ALL=C PATH=/usr/bin:/bin
+    umask 077
+    if share_check 2>/dev/null; then shared=1; fi
+fi
 # bash /dev/tcp has no connect timeout: a dropped SYN never fails, so Match
 # exec never reaches the tailnet. Bound connect and the banner read together.
 # Strip proxychains hooks so an ambient LD_PRELOAD cannot answer from
@@ -36,4 +92,10 @@ banner="$(
             printf %s "$banner"
         ' _ "$host" "$port" "$wait_s" 2>/dev/null
 )" || exit 1
-[ "$banner" = "SSH-" ]
+[ "$banner" = "SSH-" ] || exit 1
+if (( shared )); then
+    [[ $(listener 2>/dev/null) == "$inode" ]] || exit 1
+    if now=$(ticks) && plain_record; then
+        printf '%s %s\n' "$now" "$inode" 2>/dev/null >"$record" || :
+    fi
+fi
