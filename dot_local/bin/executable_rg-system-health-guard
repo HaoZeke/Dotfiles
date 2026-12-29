@@ -49,8 +49,12 @@ ALERT_COOLDOWN_S = 900.0
 SWEEP_COOLDOWN_S = 1800.0
 HEAVY_DU_CACHE_S = 1800.0
 LEADER_PROBE_TIMEOUT_S = 5.0
+LEADER_DAEMON_PROBE_TIMEOUT_S = 2.0
 LEADER_RESTART_COOLDOWN_S = 600.0
 LEADER_UNHEALTHY_STREAK_RESTART = 2
+LEADER_UNHEALTHY_STREAK_WITH_CLIENTS = 3
+H2_CLIENT_PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00"
+TRAPPED_HOST_DAEMONS = frozenset({"gpg-agent", "scdaemon", "adb"})
 
 ROOT_HELPER = Path("/usr/local/sbin/rg-x1gen11-profile-root")
 USER_HELPER = Path.home() / ".local/bin/rg-x1gen11-profile"
@@ -480,8 +484,112 @@ def leader_binary_deleted(pid: int | None) -> bool:
     return False
 
 
+def probe_h2_unix_socket(
+    sock: Path, timeout: float = LEADER_DAEMON_PROBE_TIMEOUT_S
+) -> tuple[bool, str]:
+    """Verify a Node HTTP/2 Unix socket answers on its event loop (beyond kernel backlog)."""
+    try:
+        if not stat.S_ISSOCK(sock.stat().st_mode):
+            return False, "socket missing"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(timeout)
+            conn.connect(str(sock))
+            conn.sendall(H2_CLIENT_PREFACE)
+            buf = bytearray()
+            deadline = time.perf_counter() + timeout
+            while len(buf) < 9:
+                remaining = deadline - time.perf_counter()
+                if remaining <= 0:
+                    return False, f"HTTP/2 timeout after {timeout:g}s"
+                conn.settimeout(remaining)
+                chunk = conn.recv(9 - len(buf))
+                if not chunk:
+                    return False, "HTTP/2 EOF before server SETTINGS"
+                buf.extend(chunk)
+        frame_type = buf[3]
+        stream_id = int.from_bytes(buf[5:9], "big") & 0x7FFFFFFF
+        if frame_type == 0x04 and stream_id == 0:
+            return True, "ok"
+        if frame_type == 0x07 and stream_id == 0:
+            return False, "HTTP/2 GOAWAY"
+        return False, f"unexpected HTTP/2 frame type={frame_type:#x} stream={stream_id}"
+    except TimeoutError:
+        return False, f"HTTP/2 timeout after {timeout:g}s"
+    except OSError as exc:
+        return False, f"HTTP/2 connect/read failed: {exc}"
+
+
+def inspect_leader_cgroup(
+    cgroup_procs: Path | None = None, proc_root: Path = Path("/proc")
+) -> dict[str, Any]:
+    """Check grok-leader.service processes for a live node host and D/Z-state stalls."""
+    if cgroup_procs is None:
+        uid = os.getuid()
+        cgroup_procs = Path(
+            f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/agent.slice/grok-leader.service/cgroup.procs"
+        )
+    raw = read_text(cgroup_procs)
+    if raw is None:
+        return {"cgroup_present": False, "node_pids": [], "d_state_pids": []}
+    node_pids: list[int] = []
+    d_state_pids: list[int] = []
+    for tok in raw.split():
+        if not tok.isdigit():
+            continue
+        pid = int(tok)
+        st = read_text(proc_root / tok / "stat")
+        if not st or ") " not in st:
+            continue
+        head, _, tail = st.rpartition(") ")
+        comm = head.partition("(")[2]
+        fields = tail.split()
+        if not fields:
+            continue
+        state = fields[0]
+        if comm == "node":
+            node_pids.append(pid)
+        if comm in ("node", "grok", "grok.real") and state in ("D", "Z", "X"):
+            d_state_pids.append(pid)
+    return {
+        "cgroup_present": True,
+        "node_pids": node_pids,
+        "d_state_pids": d_state_pids,
+    }
+
+
+def read_trapped_agent_daemons(
+    agent_slice_dir: Path | None = None, proc_root: Path = Path("/proc")
+) -> list[dict[str, Any]]:
+    """Detect persistent host daemons (gpg-agent, scdaemon, adb) trapped inside agent.slice."""
+    if agent_slice_dir is None:
+        uid = os.getuid()
+        agent_slice_dir = Path(
+            f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/agent.slice"
+        )
+    if not agent_slice_dir.is_dir():
+        return []
+    found: list[dict[str, Any]] = []
+    try:
+        entries = sorted(agent_slice_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.is_dir():
+            continue
+        raw = read_text(entry / "cgroup.procs")
+        if not raw:
+            continue
+        for tok in raw.split():
+            if not tok.isdigit():
+                continue
+            comm = read_text(proc_root / tok / "comm")
+            if comm in TRAPPED_HOST_DAEMONS:
+                found.append({"unit": entry.name, "pid": int(tok), "comm": comm})
+    return found
+
+
 def read_grok_leader() -> dict[str, Any]:
-    """Probe grok-leader.service unit state, RPC liveness, and deleted-binary drift."""
+    """Probe grok-leader.service unit state, leader RPC, Node daemon.sock HTTP/2, and drift."""
     unit_file = Path.home() / ".config/systemd/user/grok-leader.service"
     if not unit_file.is_file():
         return {
@@ -489,6 +597,10 @@ def read_grok_leader() -> dict[str, Any]:
             "enabled": False,
             "reachable": None,
             "socket_present": False,
+            "daemon_socket_present": False,
+            "daemon_reachable": None,
+            "client_count": None,
+            "node_alive": None,
             "binary_deleted": False,
             "pid": None,
             "detail": "unit not installed",
@@ -497,16 +609,25 @@ def read_grok_leader() -> dict[str, Any]:
     enabled = unit_enabled("grok-leader.service", user=True)
     grok_home = Path(os.environ.get("GROK_HOME") or (Path.home() / ".grok"))
     leader_sock = grok_home / "agent-host/daemon.sock.leader.sock"
+    daemon_sock = grok_home / "agent-host/daemon.sock"
     try:
         socket_present = stat.S_ISSOCK(leader_sock.stat().st_mode)
     except OSError:
         socket_present = False
+    try:
+        daemon_socket_present = stat.S_ISSOCK(daemon_sock.stat().st_mode)
+    except OSError:
+        daemon_socket_present = False
     if state != "active":
         return {
             "unit": state,
             "enabled": enabled,
             "reachable": False,
             "socket_present": socket_present,
+            "daemon_socket_present": daemon_socket_present,
+            "daemon_reachable": False,
+            "client_count": None,
+            "node_alive": False,
             "binary_deleted": False,
             "pid": None,
             "detail": f"unit {state}",
@@ -517,13 +638,18 @@ def read_grok_leader() -> dict[str, Any]:
             "enabled": enabled,
             "reachable": False,
             "socket_present": False,
+            "daemon_socket_present": daemon_socket_present,
+            "daemon_reachable": False,
+            "client_count": None,
+            "node_alive": False,
             "binary_deleted": leader_binary_deleted(None),
             "pid": None,
             "detail": "leader socket missing",
         }
     pid: int | None = None
-    reachable = False
-    detail = "unresponsive"
+    client_count: int | None = None
+    leader_ok = False
+    leader_detail = "unresponsive"
     bin_path = grok_leader_binary()
     if bin_path:
         try:
@@ -540,32 +666,73 @@ def read_grok_leader() -> dict[str, Any]:
                 raw_pid = payload.get("pid")
                 if isinstance(raw_pid, int) and raw_pid > 0:
                     pid = raw_pid
+                info = payload.get("info")
+                if isinstance(info, dict):
+                    raw_clients = info.get("other_client_count")
+                    if isinstance(raw_clients, int) and raw_clients >= 0:
+                        client_count = raw_clients
                 if cls == "Reachable":
-                    reachable = True
-                    detail = "reachable"
+                    leader_ok = True
+                    leader_detail = "reachable"
                 else:
-                    detail = f"classification={cls or 'unknown'}"
+                    leader_detail = f"classification={cls or 'unknown'}"
             else:
                 err = (res.stderr or res.stdout).strip().splitlines()
-                detail = err[-1] if err else f"exit {res.returncode}"
+                leader_detail = err[-1] if err else f"exit {res.returncode}"
         except subprocess.TimeoutExpired:
-            detail = f"RPC timeout after {int(LEADER_PROBE_TIMEOUT_S)}s"
+            leader_detail = f"RPC timeout after {int(LEADER_PROBE_TIMEOUT_S)}s"
         except (subprocess.SubprocessError, OSError, ValueError) as exc:
-            detail = str(exc)
+            leader_detail = str(exc)
     else:
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
                 conn.settimeout(2.0)
                 conn.connect(str(leader_sock))
-            reachable = True
-            detail = "socket connectable"
+            leader_ok = True
+            leader_detail = "socket connectable"
         except OSError as exc:
-            detail = f"socket connect failed: {exc}"
+            leader_detail = f"socket connect failed: {exc}"
+
+    cg = inspect_leader_cgroup()
+    node_problem: str | None = None
+    node_alive = True
+    if cg["cgroup_present"]:
+        if cg["d_state_pids"]:
+            node_alive = False
+            pids_s = ",".join(str(p) for p in cg["d_state_pids"])
+            node_problem = f"leader/node in D/Z state (pids={pids_s})"
+        elif not cg["node_pids"]:
+            node_alive = False
+            node_problem = "node agent-host missing from grok-leader.service"
+
+    daemon_ok, daemon_detail = probe_h2_unix_socket(daemon_sock)
+    if not daemon_socket_present:
+        node_alive = False
+
+    if not leader_ok:
+        reachable = False
+        detail = f"leader.sock: {leader_detail}"
+        if not daemon_ok:
+            detail += f"; daemon.sock: {daemon_detail}"
+    elif node_problem is not None:
+        reachable = False
+        detail = node_problem
+    elif not daemon_ok:
+        reachable = False
+        detail = f"daemon.sock: {daemon_detail}"
+    else:
+        reachable = True
+        detail = "reachable"
+
     return {
         "unit": "active",
         "enabled": enabled,
         "reachable": reachable,
         "socket_present": socket_present,
+        "daemon_socket_present": daemon_socket_present,
+        "daemon_reachable": daemon_ok,
+        "client_count": client_count,
+        "node_alive": node_alive,
         "binary_deleted": leader_binary_deleted(pid),
         "pid": pid,
         "detail": detail,
@@ -712,6 +879,7 @@ def collect_snapshot(prev: dict[str, Any], now: float) -> dict[str, Any]:
         "tlp": unit_active("tlp.service"),
         "mesh": unit_active("tailscale-leidarljos.service", user=True),
         "grok_leader": read_grok_leader(),
+        "trapped_agent_daemons": read_trapped_agent_daemons(),
         "failed_system": failed_units(user=False),
         "failed_user": failed_units(user=True),
     }
@@ -882,12 +1050,24 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
         if gl.get("reachable") is False:
             leader_unhealthy_streak += 1
             detail = gl.get("detail") or "unresponsive"
+            client_count = gl.get("client_count")
+            has_clients = isinstance(client_count, int) and client_count > 0
+            node_alive = (
+                gl.get("node_alive", True) is not False
+                and gl.get("socket_present", True) is not False
+            )
+            needed_streak = (
+                LEADER_UNHEALTHY_STREAK_WITH_CLIENTS
+                if (has_clients and node_alive)
+                else LEADER_UNHEALTHY_STREAK_RESTART
+            )
+            client_note = f", clients={client_count}" if has_clients else ""
             warnings.append(
-                f"grok-leader RPC unhealthy ({detail}, streak {leader_unhealthy_streak})"
+                f"grok-leader RPC unhealthy ({detail}, streak {leader_unhealthy_streak}/{needed_streak}{client_note})"
             )
             if (
                 mutate
-                and leader_unhealthy_streak >= LEADER_UNHEALTHY_STREAK_RESTART
+                and leader_unhealthy_streak >= needed_streak
                 and (now - last_leader_restart >= LEADER_RESTART_COOLDOWN_S)
             ):
                 try:
@@ -935,6 +1115,20 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
                 )
     else:
         leader_unhealthy_streak = 0
+
+    trapped = snap["services"].get("trapped_agent_daemons") or []
+    if trapped:
+        summary = ", ".join(f"{d['comm']}(pid={d['pid']}, {d['unit']})" for d in trapped)
+        warnings.append(f"trapped host daemon(s) in agent.slice: {summary}")
+        if mutate:
+            log_and_notify(
+                "trapped-agent-daemons",
+                "normal",
+                "Host daemon trapped in agent.slice",
+                summary,
+                alerts_sent,
+                now,
+            )
 
     if snap["services"]["failed_system"] or snap["services"]["failed_user"]:
         warnings.append(

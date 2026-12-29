@@ -109,7 +109,7 @@ data["storage"].update(btrfs=pressure, root_free_gib=521, boot_free_mib=128.0, d
 data["thermal"].update(cpu_c=51, nvme_c=35, max_fan_rpm=1500, _rapl_uj=0)
 data["load"].update(load1=1, mem_avail_gib=12, zswpin_per_s=None, _zswpin=0)
 data["power"].update(rg_profile="default", hwp_dynamic_boost=0, pl1_watts=None)
-data["services"].update(failed_system=[], failed_user=[])
+data["services"].update(failed_system=[], failed_user=[], trapped_agent_daemons=[])
 evaluate = guard["evaluate_and_act"]
 with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
      patch("subprocess.run") as run, patch("shutil.which", return_value=None):
@@ -229,12 +229,14 @@ with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
     assert next_state["zswpin"] == 10000
     assert not actions and run.call_count == 0
 
-# grok-leader RPC watchdog: default absent, live probe parsing, streak restart + cooldown, deleted binary.
+# grok-leader RPC + Node daemon.sock HTTP/2 watchdog: default absent, live probe parsing,
+# frozen daemon.sock detection, D-state node detection, client-aware streak restart + cooldown,
+# deleted binary, and trapped host daemons in agent.slice.
 assert "grok_leader" in data["services"]
 assert data["services"]["grok_leader"]["unit"] == "absent"
 assert "grok-leader=" not in guard["format_human"](data, [], [])
 
-import os, socket, tempfile
+import os, socket, tempfile, threading
 from pathlib import Path
 with tempfile.TemporaryDirectory() as ltmp:
     lhome = Path(ltmp)
@@ -243,11 +245,44 @@ with tempfile.TemporaryDirectory() as ltmp:
     sock_dir = lhome / ".grok/agent-host"
     sock_dir.mkdir(parents=True)
     lsock = sock_dir / "daemon.sock.leader.sock"
+    dsock = sock_dir / "daemon.sock"
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(str(lsock))
     srv.listen(1)
+    dsrv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    dsrv.bind(str(dsock))
+    dsrv.listen(4)
+    dsrv.settimeout(0.05)
+    h2_stop = threading.Event()
+    h2_answer = [True]
+
+    def _h2_server():
+        held = []
+        while not h2_stop.is_set():
+            try:
+                conn, _ = dsrv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            if h2_answer[0]:
+                try:
+                    conn.settimeout(0.5)
+                    conn.recv(33)
+                    conn.sendall(b"\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+                except OSError:
+                    pass
+                conn.close()
+            else:
+                held.append(conn)
+        for c in held:
+            c.close()
+
+    h2_thread = threading.Thread(target=_h2_server, daemon=True)
+    h2_thread.start()
     try:
         read_gl = guard["read_grok_leader"]
+        healthy_cg = lambda: {"cgroup_present": True, "node_pids": [12346], "d_state_pids": []}
         with patch.dict(os.environ, {"HOME": str(lhome), "GROK_HOME": str(lhome / ".grok")}), \
              patch.dict(
                  read_gl.__globals__,
@@ -255,11 +290,44 @@ with tempfile.TemporaryDirectory() as ltmp:
                  unit_enabled=lambda u, user=False: True,
                  grok_leader_binary=lambda: "/opt/grok-build/grok.real",
                  leader_binary_deleted=lambda pid: False,
+                 inspect_leader_cgroup=healthy_cg,
+                 LEADER_DAEMON_PROBE_TIMEOUT_S=0.25,
              ):
-            ok_json = json.dumps({"pid": 12345, "classification": "Reachable"})
+            ok_json = json.dumps({
+                "pid": 12345,
+                "classification": "Reachable",
+                "info": {"other_client_count": 4},
+            })
             with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, ok_json, "")):
                 res = read_gl()
-            assert res["unit"] == "active" and res["reachable"] is True and res["pid"] == 12345, res
+            assert (
+                res["unit"] == "active"
+                and res["reachable"] is True
+                and res["daemon_reachable"] is True
+                and res["client_count"] == 4
+                and res["pid"] == 12345
+            ), res
+
+            # Frozen daemon.sock accepts in kernel backlog but never answers HTTP/2 SETTINGS.
+            h2_answer[0] = False
+            with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, ok_json, "")):
+                res = read_gl()
+            assert (
+                res["unit"] == "active"
+                and res["reachable"] is False
+                and res["daemon_reachable"] is False
+                and "daemon.sock" in res["detail"]
+                and res["client_count"] == 4
+            ), res
+            h2_answer[0] = True
+
+            # Node in uninterruptible D state fails health check even when sockets respond.
+            with patch.dict(
+                read_gl.__globals__,
+                inspect_leader_cgroup=lambda: {"cgroup_present": True, "node_pids": [12346], "d_state_pids": [12346]},
+            ), patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, ok_json, "")):
+                res = read_gl()
+            assert res["reachable"] is False and "D/Z state" in res["detail"] and res["node_alive"] is False, res
 
             with patch("subprocess.run", side_effect=subprocess.TimeoutExpired(["grok"], 5)):
                 res = read_gl()
@@ -269,7 +337,10 @@ with tempfile.TemporaryDirectory() as ltmp:
             res = read_gl()
             assert res["unit"] == "active" and res["reachable"] is False and "socket missing" in res["detail"], res
     finally:
+        h2_stop.set()
+        dsrv.close()
         srv.close()
+        h2_thread.join(timeout=1.0)
 
 data["load"].update(load1=1.0, mem_avail_gib=12.0, zswpin_per_s=None, _zswpin=0)
 data["power"].update(pl1_watts=None)
@@ -278,6 +349,10 @@ data["services"]["grok_leader"] = {
     "enabled": True,
     "reachable": False,
     "socket_present": True,
+    "daemon_socket_present": True,
+    "daemon_reachable": False,
+    "client_count": 0,
+    "node_alive": True,
     "binary_deleted": False,
     "pid": 12345,
     "detail": "RPC timeout after 5s",
@@ -288,7 +363,7 @@ with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
      patch("shutil.which", return_value=None):
     # First unhealthy sample warns and increments streak without restarting.
     w1, a1, s1 = evaluate(data, {}, True)
-    assert any("grok-leader RPC unhealthy" in w and "streak 1" in w for w in w1), w1
+    assert any("grok-leader RPC unhealthy" in w and "streak 1/2" in w for w in w1), w1
     assert not a1 and s1["leader_unhealthy_streak"] == 1
     run.assert_not_called()
     # Second consecutive unhealthy sample restarts grok-leader.service and resets streak.
@@ -300,9 +375,47 @@ with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
     run.reset_mock()
     s_cool = {**s2, "leader_unhealthy_streak": 1, "last_leader_restart_at": data["ts"] - 30}
     w3, a3, s3 = evaluate(data, s_cool, True)
-    assert any("grok-leader RPC unhealthy" in w and "streak 2" in w for w in w3), w3
+    assert any("grok-leader RPC unhealthy" in w and "streak 2/2" in w for w in w3), w3
     assert not a3 and s3["leader_unhealthy_streak"] == 2
     run.assert_not_called()
+
+# Active attached clients with live node require 3 consecutive unhealthy samples before restart.
+data["services"]["grok_leader"].update(client_count=5, node_alive=True, detail="daemon.sock: HTTP/2 timeout after 2s")
+with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+     patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run, \
+     patch("shutil.which", return_value=None):
+    wc1, ac1, sc1 = evaluate(data, {}, True)
+    wc2, ac2, sc2 = evaluate(data, sc1, True)
+    assert not ac1 and not ac2 and sc2["leader_unhealthy_streak"] == 2
+    assert any("streak 2/3, clients=5" in w for w in wc2), wc2
+    run.assert_not_called()
+    wc3, ac3, sc3 = evaluate(data, sc2, True)
+    assert any("restarted wedged grok-leader.service" in a for a in ac3), ac3
+    assert sc3["leader_unhealthy_streak"] == 0
+
+# Trapped host daemons in agent.slice detection and warning.
+with tempfile.TemporaryDirectory() as ttmp:
+    troot = Path(ttmp)
+    aslice = troot / "agent.slice"
+    pdir = troot / "proc"
+    (aslice / "agent-grok-100.scope").mkdir(parents=True)
+    (aslice / "agent-grok-100.scope/cgroup.procs").write_text("401\n402\n403\n")
+    for pid, comm in ((401, "grok.real"), (402, "gpg-agent"), (403, "adb")):
+        (pdir / str(pid)).mkdir(parents=True)
+        (pdir / str(pid) / "comm").write_text(comm + "\n")
+    trapped = guard["read_trapped_agent_daemons"](aslice, pdir)
+    assert [(d["comm"], d["pid"], d["unit"]) for d in trapped] == [
+        ("gpg-agent", 402, "agent-grok-100.scope"),
+        ("adb", 403, "agent-grok-100.scope"),
+    ], trapped
+    data["services"]["grok_leader"].update(reachable=True, binary_deleted=False, detail="reachable")
+    data["services"]["trapped_agent_daemons"] = trapped
+    with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+         patch("subprocess.run") as run, patch("shutil.which", return_value=None):
+        wt, _, _ = evaluate(data, {}, False)
+        assert any("trapped host daemon(s) in agent.slice" in w and "gpg-agent(pid=402" in w and "adb(pid=403" in w for w in wt), wt
+        run.assert_not_called()
+    data["services"]["trapped_agent_daemons"] = []
 
 # Healthy leader on deleted binary warns without restarting; inactive enabled leader warns.
 data["services"]["grok_leader"].update(reachable=True, binary_deleted=True, detail="reachable")
