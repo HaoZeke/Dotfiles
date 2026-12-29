@@ -1,0 +1,210 @@
+#!/usr/bin/env bash
+# Offline selftest for rgam5terra Netdata health overrides, user.slice memory
+# policy, apply script idempotency, and terra-oom-watch classification.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+if [[ $# -ge 1 ]]; then
+  REPO="$1"
+else
+  REPO="$(cd -- "$SCRIPT_DIR/../.." && pwd)"
+fi
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+NETDATA_DIR="${REPO}/dot_local/share/terra-buildbot/netdata"
+USER_SLICE="${REPO}/dot_local/share/terra-slurm/etc/user-slice-memory.conf"
+APPLY_SCRIPT="${NETDATA_DIR}/executable_apply-terra-netdata-alerts.sh"
+OOM_TMPL="${REPO}/dot_local/share/terra-observability/bin/executable_terra-oom-watch.tmpl"
+OOM_SVC="${REPO}/dot_config/systemd/user/terra-oom-watch.service.tmpl"
+OOM_TMR="${REPO}/dot_config/systemd/user/terra-oom-watch.timer.tmpl"
+OBS_HOOK="${REPO}/.chezmoiscripts/run_onchange_linux_terra_observability.sh.tmpl"
+
+# 1. Verify Netdata health override invariants.
+for f in \
+  disk-space-buildbot.conf \
+  file_descriptors.conf \
+  cpu.conf \
+  btrfs.conf \
+  swap.conf \
+  systemdunits.conf \
+  terra-real-faults.conf; do
+  [[ -r "${NETDATA_DIR}/${f}" ]] || fail "missing ${f}"
+done
+
+# disk_space_usage must carry hysteresis and an up delay.
+rg -q 'warn:.*78.*82' "${NETDATA_DIR}/disk-space-buildbot.conf" \
+  || fail "disk-space-buildbot.conf missing warn hysteresis"
+rg -q 'crit:.*87.*91' "${NETDATA_DIR}/disk-space-buildbot.conf" \
+  || fail "disk-space-buildbot.conf missing crit hysteresis"
+rg -q 'delay:.*up 2m' "${NETDATA_DIR}/disk-space-buildbot.conf" \
+  || fail "disk-space-buildbot.conf missing up debounce"
+
+# file_descriptors must exclude slurmstepd and build groups and average over 5m.
+rg -q 'chart labels:.*!slurmstepd.*!build' "${NETDATA_DIR}/file_descriptors.conf" \
+  || fail "file_descriptors.conf must exclude slurmstepd and build groups"
+rg -q 'lookup: average -5m unaligned' "${NETDATA_DIR}/file_descriptors.conf" \
+  || fail "file_descriptors.conf must use 5m average lookup"
+rg -q 'delay:.*up 5m' "${NETDATA_DIR}/file_descriptors.conf" \
+  || fail "file_descriptors.conf must require 5m up delay"
+
+# cpu.conf must silence 10min_cpu_usage (Slurm compute is normal).
+awk '
+  /template:[[:space:]]*10min_cpu_usage/ { in_blk = 1 }
+  in_blk && /^[[:space:]]*to:[[:space:]]*silent/ { found = 1; exit }
+  in_blk && /^[[:space:]]*to:[[:space:]]*sysadmin/ { exit 1 }
+  END { exit !found }
+' "${NETDATA_DIR}/cpu.conf" || fail "10min_cpu_usage must route to silent"
+
+# btrfs.conf must silence btrfs_data and keep btrfs_metadata on sysadmin.
+awk '
+  /template:[[:space:]]*btrfs_data/ { in_d = 1; next }
+  in_d && /^[[:space:]]*to:[[:space:]]*silent/ { data_ok = 1; in_d = 0 }
+  /template:[[:space:]]*btrfs_metadata/ { in_m = 1; next }
+  in_m && /^[[:space:]]*to:[[:space:]]*sysadmin/ { meta_ok = 1; in_m = 0 }
+  END { exit !(data_ok && meta_ok) }
+' "${NETDATA_DIR}/btrfs.conf" || fail "btrfs.conf must silence btrfs_data and page on btrfs_metadata"
+
+# swap.conf must smooth used_swap over 2m with 3m up delay.
+rg -q 'lookup: average -2m unaligned percentage of used' "${NETDATA_DIR}/swap.conf" \
+  || fail "swap.conf must average used_swap over 2m"
+rg -q 'delay:.*up 3m' "${NETDATA_DIR}/swap.conf" \
+  || fail "swap.conf must require 3m up delay"
+
+# systemdunits.conf must monitor core services without .service suffix.
+for svc in slurmd slurmctld munge dovecot unbound ctrld sshd tailscaled systemd-oomd nix-daemon; do
+  rg -q "chart labels: unit_name=.*\\b${svc}\\b" "${NETDATA_DIR}/systemdunits.conf" \
+    || fail "systemdunits.conf missing ${svc}"
+done
+if rg -q 'chart labels: unit_name=.*\.service' "${NETDATA_DIR}/systemdunits.conf"; then
+  fail "systemdunits.conf must omit .service suffix in unit_name labels"
+fi
+
+# terra-real-faults.conf must define all four host-fault alerts.
+for alarm in \
+  terra_kernel_cpu_thrash \
+  terra_memory_full_pressure \
+  terra_non_slab_available_memory \
+  terra_nvme_temperature; do
+  rg -q "(template|alarm):[[:space:]]*${alarm}" "${NETDATA_DIR}/terra-real-faults.conf" \
+    || fail "terra-real-faults.conf missing ${alarm}"
+done
+
+# 2. Verify user.slice drop-in matches 10G/12G + ManagedOOMMemoryPressure=kill.
+rg -q '^MemoryHigh=10G$' "$USER_SLICE" || fail "user-slice-memory.conf must set MemoryHigh=10G"
+rg -q '^MemoryMax=12G$' "$USER_SLICE" || fail "user-slice-memory.conf must set MemoryMax=12G"
+rg -q '^ManagedOOMMemoryPressure=kill$' "$USER_SLICE" \
+  || fail "user-slice-memory.conf must set ManagedOOMMemoryPressure=kill"
+
+# 3. Verify apply script idempotency in an isolated staging tree.
+tmp_dir="$(mktemp -d)"
+trap 'rm -rf -- "$tmp_dir"' EXIT
+
+out1="$(bash "$APPLY_SCRIPT" \
+  --src-dir "$NETDATA_DIR" \
+  --user-slice-conf "$USER_SLICE" \
+  --netdata-dir "$tmp_dir/etc/netdata/health.d" \
+  --systemd-dir "$tmp_dir/etc/systemd/system/user.slice.d" \
+  --no-reload)"
+rg -q 'changed=8' <<<"$out1" || fail "first apply expected changed=8, got: $out1"
+
+out2="$(bash "$APPLY_SCRIPT" \
+  --src-dir "$NETDATA_DIR" \
+  --user-slice-conf "$USER_SLICE" \
+  --netdata-dir "$tmp_dir/etc/netdata/health.d" \
+  --systemd-dir "$tmp_dir/etc/systemd/system/user.slice.d" \
+  --no-reload)"
+rg -q 'changed=0' <<<"$out2" || fail "second apply must be idempotent (changed=0), got: $out2"
+
+# 4. Verify terra-oom-watch units and hook wiring.
+rg -q 'ExecStart=%h/\.local/share/terra-observability/bin/terra-oom-watch' "$OOM_SVC" \
+  || fail "terra-oom-watch.service.tmpl missing ExecStart"
+rg -q 'Unit=terra-oom-watch\.service' "$OOM_TMR" \
+  || fail "terra-oom-watch.timer.tmpl missing Unit="
+rg -q 'terra-oom-watch\.timer' "$OBS_HOOK" \
+  || fail "terra observability hook must enable terra-oom-watch.timer"
+
+# 5. Render terra-oom-watch script (strip outer hostname template guard) and test offline.
+oom_script="${tmp_dir}/terra-oom-watch"
+sed '1d;$d' "$OOM_TMPL" >"$oom_script"
+chmod 0755 "$oom_script"
+bash -n "$oom_script" || fail "terra-oom-watch bash syntax error"
+
+notify_log="${tmp_dir}/notify.log"
+fake_notify="${tmp_dir}/fake-notify"
+cat >"$fake_notify" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"${notify_log}"
+EOF
+chmod 0755 "$fake_notify"
+
+# 5a. Slurm job-step memcg OOM must be completely ignored.
+cat <<'EOF' | TERRA_OOM_WATCH_NOTIFY="$fake_notify" TERRA_OOM_WATCH_HOST="rgam5terra" \
+  "$oom_script" --from-stdin
+2026-12-29T12:14:21+0000 rgam5terra kernel: oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),cpuset=task_0,mems_allowed=0,oom_memcg=/system.slice/slurmstepd.scope/job_99/step_batch/user,task_memcg=/system.slice/slurmstepd.scope/job_99/step_batch/user/task_0,task=rustc,pid=796475,uid=1000
+2026-12-29T12:15:00+0000 rgam5terra systemd-oomd[123]: Killed /system.slice/slurmstepd.scope/job_99 due to memory pressure
+EOF
+[[ ! -s "$notify_log" ]] || fail "Slurm memcg OOM should not notify, got: $(cat "$notify_log")"
+
+# 5b. Global OOM, non-Slurm memcg OOM, and systemd-oomd user.slice kill coalesce into one alert.
+{
+  printf '2026-12-28T09:10:47+0000 rgam5terra kernel: oom-kill:constraint=CONSTRAINT_NONE,nodemask=(null),cpuset=/,mems_allowed=0,global_oom,task_memcg=/system.slice/slurmstepd.scope/job_1,task=cc1plus,pid=1001,uid=1000\n'
+  printf '2026-12-29T08:00:01+0000 rgam5terra kernel: oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),cpuset=/,mems_allowed=0,oom_memcg=/user.slice/user-1000.slice/user@1000.service/cite.slice/cite-corpus.slice,task_memcg=/user.slice/user-1000.slice/user@1000.service/cite.slice/cite-corpus.slice/cite-overlay-maintenance.service,task=cite-daily-fold,pid=2002,uid=1000\n'
+  printf '2026-12-29T12:28:23+0000 rgam5terra systemd-oomd[42]: Marked /user.slice/user-1000.slice/user@1000.service/cite.slice/cite-corpus.slice/cite-overlay-maintenance.service for killing due to memory pressure\n'
+  for i in $(seq 1 10); do
+    printf '2026-12-29T08:01:%02d+0000 rgam5terra kernel: oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),cpuset=/,mems_allowed=0,oom_memcg=/user.slice/user-1000.slice,task_memcg=/user.slice/user-1000.slice,task=worker,pid=%d,uid=1000\n' "$i" $((3000 + i))
+  done
+} | TERRA_OOM_WATCH_NOTIFY="$fake_notify" TERRA_OOM_WATCH_HOST="rgam5terra" \
+  "$oom_script" --from-stdin 2>/dev/null
+
+[[ "$(wc -l <"$notify_log")" -eq 1 ]] \
+  || fail "burst OOM events must coalesce into 1 notification, got $(wc -l <"$notify_log")"
+rg -q 'rgam5terra OOM alert: 13 event\(s\) \(global=1, non-slurm-memcg=11, oomd=1\)' "$notify_log" \
+  || fail "unexpected OOM summary: $(cat "$notify_log")"
+rg -q '\+9 more' "$notify_log" \
+  || fail "OOM summary must cap examples and report remainder: $(cat "$notify_log")"
+
+# 5c. Cursor seeding on first run must not alert; second run reads new events.
+: >"$notify_log"
+fake_journal="${tmp_dir}/fake-journalctl"
+cat >"$fake_journal" <<'EOF'
+#!/usr/bin/env bash
+cursor_file=""
+seed_only=0
+for arg in "$@"; do
+  case "$arg" in
+    --cursor-file=*) cursor_file="${arg#--cursor-file=}" ;;
+    -n) seed_only=1 ;;
+  esac
+done
+if [[ $seed_only -eq 1 ]]; then
+  printf 's=seed-cursor-1\n' >"$cursor_file"
+  exit 0
+fi
+printf 's=seed-cursor-2\n' >"$cursor_file"
+printf '2026-12-29T14:00:00+0000 rgam5terra kernel: oom-kill:constraint=CONSTRAINT_NONE,nodemask=(null),cpuset=/,mems_allowed=0,global_oom,task_memcg=/system.slice/foo,task=bigproc,pid=9999,uid=1000\n'
+EOF
+chmod 0755 "$fake_journal"
+
+TERRA_OOM_WATCH_STATE_DIR="${tmp_dir}/state" \
+  TERRA_OOM_WATCH_NOTIFY="$fake_notify" \
+  TERRA_OOM_WATCH_JOURNAL_CMD="$fake_journal" \
+  TERRA_OOM_WATCH_HOST="rgam5terra" \
+  "$oom_script"
+[[ -s "${tmp_dir}/state/oom-watch.cursor" ]] || fail "first run did not create cursor file"
+[[ ! -s "$notify_log" ]] || fail "first cursor-seeding run must not notify"
+
+TERRA_OOM_WATCH_STATE_DIR="${tmp_dir}/state" \
+  TERRA_OOM_WATCH_NOTIFY="$fake_notify" \
+  TERRA_OOM_WATCH_JOURNAL_CMD="$fake_journal" \
+  TERRA_OOM_WATCH_HOST="rgam5terra" \
+  "$oom_script" 2>/dev/null
+[[ "$(wc -l <"$notify_log")" -eq 1 ]] || fail "second run must notify on global OOM"
+rg -q 'global=1' "$notify_log" || fail "second run missing global=1"
+rg -q 's=seed-cursor-2' "${tmp_dir}/state/oom-watch.cursor" || fail "cursor did not advance"
+
+printf 'rg-terra-alerting-selftest: ok\n'
