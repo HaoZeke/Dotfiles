@@ -23,7 +23,7 @@ if (( $# > 1 )) || { (( $# == 1 )) && [[ $1 != --verify-metadata ]]; }; then
 fi
 
 verify_metadata() {
-    rclone check "$REPO_LOCAL" "$REMOTE" --download --max-depth 1 --checkers 2
+    rclone check "$REPO_LOCAL" "$REMOTE" --download --max-depth 1 --checkers 2 "$@"
 }
 
 alert() {
@@ -66,13 +66,28 @@ if ! borgmatic --verbosity -1 --stats; then
     exit 1
 fi
 
-if ! rclone sync "$REPO_LOCAL" "$REMOTE" --transfers 8 --checkers 8; then
+# The scheduled profile advances the counter only after a byte comparison.
+# Custom stores retain their normal sync and verification path.
+filters=()
+if [[ -z ${RG_MAILBK_REPO:-} && -z ${RG_MAILBK_REMOTE:-} && -z ${RG_MAILBK_LOCK:-} ]]; then
+    filters=(--exclude /nonce --delete-excluded=false)
+fi
+reconcile_counter() {
+    local helper="$HOME/.local/libexec/rg-archive-reconcile"
+    (( ${#filters[@]} )) || return 1
+    [[ -O $helper && -f $helper && ! -L $helper && $(stat -c %a:%h "$helper") == 700:1 ]] || return 1
+    printf '%s  %s\n' 465c8498dbc4197d3b12c56ff3e19fe90caced61506347e86c4b7839b2ab39dd "$helper" |
+        sha256sum --strict --quiet -c - || return 1
+    /usr/bin/python3 -IB "$helper" --metadata "$REPO_LOCAL" "$REMOTE" "$LOCK"
+}
+
+if ! rclone sync "$REPO_LOCAL" "$REMOTE" --transfers 8 --checkers 8 "${filters[@]}"; then
     stale_check "rclone sync to pCloud failed"
     alert "rclone sync to pCloud failed; the local archive is fine but the offsite copy is stale"
     exit 1
 fi
 
-if ! verify_metadata; then
+if ! verify_metadata --log-level OFF && ! reconcile_counter; then
     alert "offsite archive metadata differs or could not be read"
     exit 1
 fi

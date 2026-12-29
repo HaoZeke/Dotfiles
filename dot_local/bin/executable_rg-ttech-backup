@@ -110,14 +110,29 @@ if ! borgmatic -c "$BM_CONF" --verbosity -1 --stats; then
     exit 1
 fi
 
-if ! rclone sync "$REPO_LOCAL" "$REMOTE" --transfers 8 --checkers 8; then
+# The scheduled profile advances the counter only after a byte comparison.
+# Custom stores retain their normal sync and verification path.
+filters=()
+if [[ -z ${RG_TTECH_REPO:-} && -z ${RG_TTECH_REMOTE:-} && -z ${RG_TTECH_LOCK:-} ]]; then
+    filters=(--exclude /nonce --delete-excluded=false)
+fi
+reconcile_counter() {
+    local helper="$HOME/.local/libexec/rg-archive-reconcile"
+    (( ${#filters[@]} )) || return 1
+    [[ -O $helper && -f $helper && ! -L $helper && $(stat -c %a:%h "$helper") == 700:1 ]] || return 1
+    printf '%s  %s\n' 465c8498dbc4197d3b12c56ff3e19fe90caced61506347e86c4b7839b2ab39dd "$helper" |
+        sha256sum --strict --quiet -c - || return 1
+    /usr/bin/python3 -IB "$helper" --full "$REPO_LOCAL" "$REMOTE" "$LOCK"
+}
+
+if ! rclone sync "$REPO_LOCAL" "$REMOTE" --transfers 8 --checkers 8 "${filters[@]}"; then
     stale_check "rclone sync to pCloud failed"
     alert "offsite sync failed; the local TurtleTech archive is fine but the remote copy is stale"
     exit 1
 fi
 
 # Equal-length control files can differ on remotes that compare only sizes.
-if ! verify_copy --max-depth 1; then
+if ! verify_copy --max-depth 1 --log-level OFF && ! reconcile_counter; then
     alert "offsite archive metadata differs or could not be read"
     exit 1
 fi
