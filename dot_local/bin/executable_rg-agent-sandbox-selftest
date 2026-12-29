@@ -394,7 +394,7 @@ wait "$late_pid" || true
 said "door: a late answer arrives" "$(cat "$work/late.out")" "late $door_late open"
 
 # A caller without a proxy is given the door; a proxy of the caller stays.
-no_proxy=(env -u HTTPS_PROXY -u HTTP_PROXY -u ALL_PROXY -u NO_PROXY -u https_proxy -u http_proxy -u all_proxy -u no_proxy
+no_proxy=(env -u HTTPS_PROXY -u HTTP_PROXY -u ALL_PROXY -u NO_PROXY -u https_proxy -u http_proxy -u all_proxy -u no_proxy -u NODE_USE_ENV_PROXY
     RG_AGENT_SANDBOX_DOOR_PORT="$door_test")
 out="$("${no_proxy[@]}" bash "$sbx" --net door -- env 2>&1)"
 door_url="http://127.0.0.1:$door_test"
@@ -403,6 +403,9 @@ said "door: the proxy variables name the door" "$out" "HTTPS_PROXY=$door_url" "H
 out="$("${no_proxy[@]}" HTTPS_PROXY=http://127.0.0.1:9 bash "$sbx" --net door -- env 2>&1)"
 said "door: a proxy of the caller stays" "$out" "HTTPS_PROXY=http://127.0.0.1:9" "NODE_USE_ENV_PROXY=1"
 case "$out" in *"$door_url"*) bad "door: the door was added to the proxy of the caller: $out" ;; *) pass "door: nothing is added to it" ;; esac
+out="$("${no_proxy[@]}" HTTPS_PROXY=socks5h://127.0.0.1:9 NODE_USE_ENV_PROXY=1 bash "$sbx" --net door -- env 2>&1)"
+said "door: socks5h proxy of the caller stays" "$out" "HTTPS_PROXY=socks5h://127.0.0.1:9"
+case "$out" in *NODE_USE_ENV_PROXY=*) bad "door: NODE_USE_ENV_PROXY leaked alongside socks5h proxy: $out" ;; *) pass "door: NODE_USE_ENV_PROXY omitted for socks5h proxy" ;; esac
 kill "$serve_pid" 2>/dev/null || true
 
 # What the caller has reaches the program by name only: no other variable in the

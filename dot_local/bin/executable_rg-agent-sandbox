@@ -670,6 +670,7 @@ pass_env() {
     [ -n "${!name+x}" ] && args+=(--setenv "$name" "${!name}")
     return 0
 }
+_sbx_non_http_proxy=0
 for name in PATH USER LOGNAME SHELL TERM COLORTERM LANG LANGUAGE TZ \
     EDITOR VISUAL PAGER NO_COLOR \
     HTTPS_PROXY HTTP_PROXY ALL_PROXY NO_PROXY https_proxy http_proxy all_proxy no_proxy \
@@ -700,6 +701,21 @@ for name in PATH USER LOGNAME SHELL TERM COLORTERM LANG LANGUAGE TZ \
                 ;;
         esac
     fi
+    case "$name" in
+        HTTPS_PROXY|HTTP_PROXY|https_proxy|http_proxy)
+            if [ -n "${!name:-}" ]; then
+                case "${!name}" in
+                    http://*|https://*) ;;
+                    *) _sbx_non_http_proxy=1 ;;
+                esac
+            fi
+            ;;
+        NODE_USE_ENV_PROXY)
+            # Node.js EnvHttpProxyAgent throws UND_ERR_INVALID_ARG at startup
+            # when HTTP(S)_PROXY uses socks5h:// instead of http(s)://.
+            [ "$_sbx_non_http_proxy" -eq 0 ] || continue
+            ;;
+    esac
     pass_env "$name"
 done
 if [ "$minimal" -eq 1 ]; then
@@ -725,7 +741,7 @@ if [ "$net_mode" = "door" ] \
         [ -n "${!name:-}" ] || args+=(--setenv "$name" "localhost,127.0.0.1,::1")
     done
     args+=(--setenv NODE_USE_ENV_PROXY 1)
-elif [ "$net_mode" = "door" ] && [ -z "${NODE_USE_ENV_PROXY:-}" ]; then
+elif [ "$net_mode" = "door" ] && [ -z "${NODE_USE_ENV_PROXY:-}" ] && [ "$_sbx_non_http_proxy" -eq 0 ]; then
     args+=(--setenv NODE_USE_ENV_PROXY 1)
 fi
 _env_re='^(LC_[A-Z_]+|GROK_[A-Z0-9_]+|RG_GROK_[A-Z0-9_]+)$'
