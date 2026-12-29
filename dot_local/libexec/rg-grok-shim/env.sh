@@ -174,6 +174,11 @@ rg_grok_configure_node_args() {
     local mode="$1"
     shift || true
     [ -z "${GROK_AGENT_HOST_NODE_ARGS+set}" ] || return 0
+    # Admission can change a request for the shared service into a
+    # separate window. Wait for that decision on the managed desktop.
+    if [[ $mode == client && -f "$HOME/.config/systemd/user/agent.slice.d/50-efficiency-cores.conf" ]]; then
+        return 0
+    fi
     local cache="$HOME/.local/libexec/rg-grok-shim/history-cache.cjs"
     local state=off
     [ ! -e "${XDG_CONFIG_HOME:-$HOME/.config}/rg-sessions/cache-on" ] || state=on
@@ -181,7 +186,8 @@ rg_grok_configure_node_args() {
     if [ "${RG_SESSIONS_CACHE:-$state}" = on ] && [ -r "$cache" ]; then
         cache_on=1
     fi
-    if [ "$mode" = "leader" ] || rg_grok_shared_daemon_enabled "$@"; then
+    if [[ $mode == leader || $mode == thin ]] ||
+        { [[ $mode == client ]] && rg_grok_shared_daemon_enabled "$@"; }; then
         local node_args="--max-old-space-size=10240 --max-semi-space-size=8"
         if [ "$cache_on" -eq 1 ]; then
             node_args="$node_args --heap-growing-percent=50 --require $cache"
