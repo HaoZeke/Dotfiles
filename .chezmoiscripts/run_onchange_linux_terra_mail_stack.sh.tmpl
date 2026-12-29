@@ -40,13 +40,72 @@ run_root() {
   fi
 }
 
-echo "chezmoi: installing dovecot configs on rgam5terra ..."
-run_root /bin/mkdir -p /etc/dovecot
-install_as_root "$DOVECOT_MAIN" /etc/dovecot/dovecot.conf 0644
-install_as_root "$DOVECOT_LOCAL" /etc/dovecot/local.conf 0644
+# Keep an installed file that already contains the entire managed prefix.
+# For other edits, require every installed namespace to survive verbatim.
+# Nested and unnamed sections need a manual comparison.
+mail_config_action() {
+  local src=$1 dest=$2 size
+  [[ -f $src && -r $src && -s $src && ! -L $src && ! -L $dest ]] || return 1
+  if [[ ! -e $dest ]]; then
+    echo install
+    return
+  fi
+  [[ -f $dest && -r $dest && -s $dest && $(stat -c %h "$dest") == 1 ]] || return 1
+  size=$(stat -c %s "$src") || return 1
+  if cmp -s -n "$size" -- "$src" "$dest"; then
+    echo keep
+    return
+  elif [[ $? != 1 ]]; then
+    return 1
+  fi
+  LC_ALL=C awk '
+    FNR == 1 && block != "" { exit 1 }
+    tolower($1) == "namespace" {
+      if (block != "" || NF != 3 || $3 != "{") exit 1
+      block = $0 ORS
+      next
+    }
+    block != "" {
+      block = block $0 ORS
+      if ($1 == "}" && NF == 1) {
+        if (FILENAME == ARGV[1]) present[block]++
+        else if (--present[block] < 0) exit 1
+        block = ""
+      } else if ($0 ~ /[{}]/) exit 1
+    }
+    END { if (block != "") exit 1 }
+  ' "$src" "$dest" || return 1
+  echo install
+}
+
+# Decide both actions before asking for privileges or changing either file.
+if [[ -L /etc/dovecot || ( -d /etc/dovecot && ! -x /etc/dovecot ) ]] ||
+   ! grep -Eq '^[[:space:]]*!include(_try)?[[:space:]]+local[.]conf[[:space:]]*$' "$DOVECOT_MAIN" ||
+   ! main_action=$(mail_config_action "$DOVECOT_MAIN" /etc/dovecot/dovecot.conf) ||
+   ! local_action=$(mail_config_action "$DOVECOT_LOCAL" /etc/dovecot/local.conf); then
+  echo "Review the Dovecot files and preserve local namespaces before applying." >&2
+  exit 1
+fi
+if [[ $# != 0 ]]; then
+  [[ $# == 1 && $1 == --check ]] || exit 64
+  printf 'dovecot.conf=%s local.conf=%s\n' "$main_action" "$local_action"
+  exit 0
+fi
+changed=no
+if [[ $main_action == install || $local_action == install ]]; then
+  run_root /bin/mkdir -p /etc/dovecot
+  if [[ $main_action == install ]]; then
+    install_as_root "$DOVECOT_MAIN" /etc/dovecot/dovecot.conf 0644
+  fi
+  if [[ $local_action == install ]]; then
+    install_as_root "$DOVECOT_LOCAL" /etc/dovecot/local.conf 0644
+  fi
+  changed=yes
+fi
 
 # Self-signed cert if missing (private key stays on host only)
 if [[ ! -f /etc/dovecot/ssl-cert.pem || ! -f /etc/dovecot/ssl-key.pem ]]; then
+  changed=yes
   echo "chezmoi: generating dovecot self-signed TLS material on host ..."
   tmp=$(mktemp -d)
   openssl req -x509 -newkey rsa:4096 -sha256 -days 3650 -nodes \
@@ -61,7 +120,9 @@ if command -v doveconf >/dev/null 2>&1; then
   doveconf -n >/dev/null
 fi
 
-if systemctl restart dovecot 2>/dev/null; then
+if [[ $changed == no ]] && systemctl is-active --quiet dovecot; then
+  echo "Dovecot is active with the existing configuration."
+elif systemctl restart dovecot 2>/dev/null; then
   systemctl is-active dovecot >/dev/null
   echo "chezmoi: dovecot active"
 else
@@ -73,15 +134,14 @@ fi
 # HI has switched off EWS and IMAP, so it syncs through rg-hi-graph-sync
 # instead of a DavMail bridge.
 systemctl --user daemon-reload 2>/dev/null || true
-for inst in surf; do
-  props="${HOME}/.config/davmail/${inst}.properties"
-  if [[ -f "$props" ]]; then
-    systemctl --user enable --now "davmail@${inst}.service" 2>/dev/null || \
-      echo "chezmoi: enable davmail@${inst} failed (unit or davmail missing?)" >&2
-  else
-    echo "chezmoi: missing $props (run nimvault unseal); skip davmail@${inst}" >&2
-  fi
-done
+inst=surf
+props="${HOME}/.config/davmail/${inst}.properties"
+if [[ -f "$props" ]]; then
+  systemctl --user enable --now "davmail@${inst}.service" 2>/dev/null || \
+    echo "Mail gateway could not start. Check the installed unit." >&2
+else
+  echo "Mail gateway settings are missing. Restore the sealed configuration." >&2
+fi
 
 for unit in rgsurf-mbsync.timer rg-hi-graph-sync.timer rg-gmail-sync.timer \
     rg-ttech-backup.timer comms-archive-index.timer comms-archive-serve.service; do
