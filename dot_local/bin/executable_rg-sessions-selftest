@@ -221,6 +221,30 @@ capacity(high="broken")
 same(tool.room()[0], False, "an invalid throttle cannot grant a start")
 
 
+# Rounded totals must still explain the decision at each boundary.
+capacity(ram=14, waiting="4.99", cpu="79.99")
+memory(4.98, 8)
+fits, figures = tool.room(0, mode="standalone")
+same((fits, "short by" in figures), (True, False), "both budgets fit exactly")
+for reading in ("memory wait 4.98%", "group memory wait 4.99%", "group cpu wait 79.99%"):
+    same(reading in figures, True, f"keep the measured hundredths in {reading}")
+memory(1, 8 - 2024 / (1 << 20))
+fits, figures = tool.room(0, mode="standalone")
+same((fits, "8.0 G available" in figures), (False, True), "rounding up cannot grant a start")
+same("host short by 1.98 MiB" in figures, True, "name the desktop shortfall")
+same("resident budget short" in figures, False, "the group still has room")
+memory(1, 8)
+(group / "memory.current").write_text(str((14 << 30) + 4096))
+fits, figures = tool.room(0, mode="standalone")
+same((fits, "resident budget short by under 1 MiB" in figures), (False, True), "one page over")
+same("host short" in figures, False, "the desktop still has room")
+capacity(ram=14)
+fits, figures = tool.room(2 << 20, mode="standalone")
+same(fits, False, "pending starts count against both budgets")
+same("host short by 2.00 MiB" in figures, True, "include the host deficit")
+same("resident budget short by 2.00 MiB" in figures, True, "include the resident deficit")
+
+
 # Opening a burst of windows must not spend the same memory twice.
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
