@@ -193,6 +193,12 @@ rg_grok_configure_node_args() {
 }
 
 rg_grok_ensure_leader_service() {
+    # A separate window cannot use the default service. Management commands
+    # inspect the existing service even when a selector precedes the command.
+    if declare -F rg_session_needs_service >/dev/null; then
+        rg_session_needs_service || return 0
+    fi
+    if [[ ${1-} == --unified ]]; then shift; fi
     rg_grok_shared_daemon_enabled "$@" || return 0
     local arg
     for arg in "$@"; do
