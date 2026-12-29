@@ -4,6 +4,7 @@
 Managed by dotfiles (dot_local/bin/executable_rg-sessions).
 
   rg-sessions [list] [--json]   every window: memory, swap, processor, what it has read
+  rg-sessions pressure [--json] one second of swap traffic, limit events and memory stalls
   rg-sessions room [--notify]   may one more session start here? exit 0 yes, 1 no
       --thin | --standalone     check thin-client (shared leader) or standalone budget
   rg-sessions admit             reserve space before starting a window, waiting in a terminal
@@ -968,6 +969,146 @@ def cmd_room(args: argparse.Namespace) -> int:
     if args.notify:
         check_new_version()
     return 0 if fits else 1
+
+
+# --- pressure -----------------------------------------------------------------
+
+
+def pressure_reading(path: Path) -> dict:
+    """Read one control group without looking up its processes or panes."""
+    identity = path.lstat()
+    if not stat.S_ISDIR(identity.st_mode):
+        raise NotADirectoryError(path.name)
+
+    def read(name):
+        try:
+            return (path / f"memory.{name}").read_text().strip()
+        except (OSError, UnicodeError):
+            return ""
+
+    def number(value):
+        return int(value) if re.fullmatch(r"[0-9]{1,20}", value) else None
+
+    def limit(name):
+        value = read(name)
+        return "max" if value == "max" else number(value)
+
+    def fields(name):
+        rows = (line.split() for line in read(name).splitlines())
+        return {row[0]: number(row[1]) for row in rows if len(row) == 2}
+
+    stats = fields("stat")
+    events = fields("swap.events")
+    stalled = re.search(r"^some .*\btotal=(\d+)(?:\s|$)", read("pressure"), re.M)
+    reading = {
+        "identity": (identity.st_dev, identity.st_ino),
+        "time": time.monotonic(),
+        "swap_in": stats.get("pswpin"),
+        "swap_out": stats.get("pswpout"),
+        "max_events": events.get("max"),
+        "fail_events": events.get("fail"),
+        "stall_us": number(stalled[1]) if stalled else None,
+        "memory_bytes": number(read("current")),
+        "high_bytes": limit("high"),
+        "swap_bytes": number(read("swap.current")),
+        "swap_limit_bytes": limit("swap.max"),
+    }
+    if not os.path.samestat(identity, path.lstat()):
+        raise OSError("group changed during measurement")
+    return reading
+
+
+def pressure_snapshot() -> tuple[dict, dict]:
+    group = group_dir()
+    total = pressure_reading(group)
+    members = {}
+    with os.scandir(group) as entries:
+        for entry in entries:
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    members[entry.name] = pressure_reading(Path(entry.path))
+            except OSError:
+                # A window can close between listing the group and reading it.
+                continue
+    final = group.lstat()
+    if (final.st_dev, final.st_ino) != total["identity"]:
+        raise OSError("group changed during measurement")
+    return total, members
+
+
+def pressure_row(name: str, before: dict | None, after: dict) -> dict:
+    """Never subtract across two lifetimes of the same unit name."""
+    elapsed = None
+    if before and before["identity"] == after["identity"] and after["time"] > before["time"]:
+        elapsed = after["time"] - before["time"]
+
+    def delta(key, unit=1):
+        previous = before.get(key) if before else None
+        current = after[key]
+        if elapsed is None or previous is None or current is None or current < previous:
+            return None
+        return (current - previous) * unit
+
+    page = os.sysconf("SC_PAGE_SIZE")
+    return {
+        "name": name,
+        "seconds": elapsed,
+        "memory_bytes": after["memory_bytes"],
+        "high_bytes": after["high_bytes"],
+        "swap_bytes": after["swap_bytes"],
+        "swap_limit_bytes": after["swap_limit_bytes"],
+        "swap_in_bytes": delta("swap_in", page),
+        "swap_out_bytes": delta("swap_out", page),
+        "max_events": delta("max_events"),
+        "fail_events": delta("fail_events"),
+        "stall_us": delta("stall_us"),
+    }
+
+
+def pressure_line(row: dict) -> str:
+    def field(key, divisor=1):
+        value = row[key]
+        if value is None:
+            return "?"
+        if value == "max" or divisor == 1:
+            return str(value)
+        return f"{value / divisor:.2f}"
+
+    name = json.dumps(row["name"])[1:-1]
+    return (
+        f"{field('memory_bytes', GIB):>6}/{field('high_bytes', GIB):<6} "
+        f"{field('swap_bytes', GIB):>6}/{field('swap_limit_bytes', GIB):<6} "
+        f"{field('swap_in_bytes', 1024):>10} {field('swap_out_bytes', 1024):>10} "
+        f"{field('max_events'):>7} {field('fail_events'):>7} {field('stall_us', 1000):>8}  {name}"
+    )
+
+
+def cmd_pressure(args: argparse.Namespace) -> int:
+    try:
+        start, first = pressure_snapshot()
+        time.sleep(1)
+        end, last = pressure_snapshot()
+    except OSError as error:
+        print(f"rg-sessions: cannot read memory counters: {error}", file=sys.stderr)
+        return 1
+    group = pressure_row(group_dir().name, start, end)
+    if group["seconds"] is None:
+        print("rg-sessions: group changed during measurement", file=sys.stderr)
+        return 1
+    members = [pressure_row(name, first.get(name), last[name]) for name in sorted(last)]
+    members.sort(
+        key=lambda r: (r["max_events"] or 0, r["fail_events"] or 0, r["stall_us"] or 0, r["swap_bytes"] or 0),
+        reverse=True,
+    )
+    if args.json:
+        print(json.dumps({"group": group, "members": members}, indent=2))
+        return 0
+    print(f"Over {group['seconds']:.2f} s. Group totals include the rows below. ? means unavailable.")
+    print(" RAM/HIGH GiB  SWAP/CAP GiB      IN KiB    OUT KiB     MAX    FAIL  WAIT ms  GROUP")
+    for row in [group, *members]:
+        print(pressure_line(row))
+    print("MAX counts swap refusals at a limit. FAIL includes MAX. WAIT measures memory stalls.")
+    return 0
 
 
 # --- list ---------------------------------------------------------------------
@@ -2042,6 +2183,9 @@ def main() -> int:
     show = commands.add_parser("list", help="what every window costs")
     show.add_argument("--json", action="store_true")
     show.set_defaults(run=cmd_list)
+    sample = commands.add_parser("pressure", help="sample group limits and memory stalls for one second")
+    sample.add_argument("--json", action="store_true", help="include exact byte counts and times")
+    sample.set_defaults(run=cmd_pressure)
     ask = commands.add_parser("room", help="may one more session start here?")
     ask.add_argument("--notify", action="store_true", help="also show it on the desktop when there is none")
     ask_mode = ask.add_mutually_exclusive_group()

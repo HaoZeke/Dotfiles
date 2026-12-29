@@ -1642,5 +1642,92 @@ clear_proc(9601)
 switch.unlink(missing_ok=True)
 mcp_settings.unlink(missing_ok=True)
 
+# The group counts include its children. A full member can have a parent with room.
+def pressure_fixture(path, swap, limit, events, pages, wait):
+    path.mkdir(parents=True, exist_ok=True)
+    for name, value in {
+        "current": 2 << 30,
+        "high": "max",
+        "swap.current": swap,
+        "swap.max": limit,
+        "swap.events": f"fail {events + 2}\nhigh 11\nmax {events}",
+        "stat": f"pswpout {pages * 3}\npgfault 45\npswpin {pages}",
+        "pressure": f"some avg10=0 avg60=3.00 avg300=0 total={wait}\nfull avg10=0 total=1",
+    }.items():
+        (path / f"memory.{name}").write_text(f"{value}\n")
+
+
+with patch.object(tool, "ROOT", tmp / "pressure"):
+    shared = tool.group_dir()
+    full = shared / "window.scope"
+    replaced = shared / "reused.scope"
+    quiet = shared / "quiet.service"
+    gone = shared / "gone.scope"
+    pressure_fixture(shared, 45 << 29, 24 << 30, 101, 12, 100)
+    pressure_fixture(full, 4 << 30, 4 << 30, 52, 10, 80)
+    pressure_fixture(quiet, 1 << 30, "max", 8, 1, 5)
+    pressure_fixture(replaced, 0, 0, 4, 10, 5)
+    gone.mkdir()
+    (shared / "alias").symlink_to(full)
+
+    def next_reading():
+        pressure_fixture(shared, 45 << 29, 24 << 30, 104, 17, 4100)
+        pressure_fixture(full, 4 << 30, 4 << 30, 55, 14, 1080)
+        (quiet / "memory.swap.events").write_text("fail 13\nmax 6\n")
+        (quiet / "memory.swap.current").write_text("unknown\n")
+        (quiet / "memory.pressure").write_text("full avg10=0 total=8\n")
+        gone.rename(tmp / "closed")
+        replaced.rename(tmp / "old-unit")
+        pressure_fixture(replaced, 0, 0, 24, 20, 40)
+        (shared / "new.scope").mkdir()
+
+    later.append((clock[0] + 0.5, next_reading))
+    with patch.object(tool, "windows", side_effect=AssertionError("window lookup")):
+        code, text = run(None, "pressure", "--json")
+    same(code, 0, "the report reads only kernel counters")
+    report = json.loads(text)
+    total = report["group"]
+    rows = {row["name"]: row for row in report["members"]}
+    same(set(rows), {"window.scope", "quiet.service", "reused.scope", "new.scope"}, "live groups once each")
+    same(report["members"][0]["name"], "window.scope", "show the limit events first")
+    same(total["seconds"], 1.0, "the interval follows the clock")
+    same((total["swap_bytes"], total["swap_limit_bytes"]), (45 << 29, 24 << 30), "parent swap and limit")
+    same((total["max_events"], total["fail_events"], total["stall_us"]), (3, 3, 4000), "no double count")
+    member = rows["window.scope"]
+    same((member["swap_bytes"], member["swap_limit_bytes"]), (4 << 30, 4 << 30), "member at its own limit")
+    same((member["max_events"], member["fail_events"], member["stall_us"]), (3, 3, 1000), "member events")
+    page = os.sysconf("SC_PAGE_SIZE")
+    same((total["swap_in_bytes"], total["swap_out_bytes"]), (5 * page, 15 * page), "page accounting")
+    same((member["swap_in_bytes"], member["swap_out_bytes"]), (4 * page, 12 * page), "member traffic")
+    idle = rows["quiet.service"]
+    same((idle["swap_bytes"], idle["swap_limit_bytes"]), (None, "max"), "bad count and unlimited differ")
+    same((idle["max_events"], idle["fail_events"], idle["stall_us"]), (None, 3, None), "reset and missing")
+    same(idle["swap_in_bytes"], 0, "an unchanged counter has a known zero delta")
+    for name in ("reused.scope", "new.scope"):
+        for key in ("seconds", "max_events", "fail_events", "swap_in_bytes", "swap_out_bytes", "stall_us"):
+            same(rows[name][key], None, f"{name} has no first reading for {key}")
+    same(rows["reused.scope"]["swap_limit_bytes"], 0, "disabled swap has a numeric zero limit")
+    code, text = run(None, "pressure")
+    same(code, 0, "the table works without a window manager")
+    same("4.00/4.00" in text and "22.50/24.00" in text, True, "the table separates both limits")
+    same("FAIL includes MAX" in text, True, "the two counters overlap")
+    same("?" in tool.pressure_line(idle), True, "missing counters stay visible")
+    same("\x1b" in tool.pressure_line(dict(idle, name="\x1b[2J")), False, "unit names print as data")
+
+    def replace_group():
+        shared.rename(tmp / "old-group")
+        pressure_fixture(shared, 0, "max", 88, 99, 1234)
+
+    later.append((clock[0] + 0.5, replace_group))
+    with contextlib.redirect_stderr(io.StringIO()) as err:
+        code, text = run(None, "pressure", "--json")
+    same((code, text), (1, ""), "replacing the parent invalidates the report")
+    same("group changed" in err.getvalue(), True, "name the lost observation")
+    shared.rename(tmp / "absent-group")
+    with contextlib.redirect_stderr(io.StringIO()) as err:
+        code, text = run(None, "pressure", "--json")
+    same((code, text), (1, ""), "absent groups have no totals")
+    same("cannot read memory counters" in err.getvalue(), True, "name the missing measurement")
+
 print(f"rg-sessions selftest OK ({checks} checks)")
 PY
