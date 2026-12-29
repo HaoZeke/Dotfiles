@@ -42,7 +42,8 @@ rg -q 'switch --sched' "$script" \
 rg -q 'start --sched' "$script" \
     || fail "sched ladder must start the first scx scheduler"
 
-rg -q 'interactive=scx_lavd' "$asa" || fail "ASA mapping missing interactive expert"
+rg -q 'interactive=scx_bpfland' "$asa" && rg -q 'mixed=scx_p2dq' "$asa" \
+    || fail "ASA mapping missing bpfland/p2dq experts"
 rg -q 'EEVDF is mainline' "$ladder" || fail "ladder must document EEVDF as baseline not ceiling"
 
 python3 - "$repo/dot_config/rg-x1gen11/profiles.json" "$ladder" <<'PY' || fail "sched ladder profile defaults must match profiles.json scx_mode"
@@ -118,14 +119,45 @@ SCX_LOG="$scx_log" \
 rg -q 'loader switch lavd' "$scx_log" || fail "scx_loader fallback must use the short scheduler name"
 rm -rf "$scx_tmp"
 
+# The router is a unit of the system manager; no unit of the session starts it.
+asa_tmp=$(mktemp -d)
+mkdir -p "$asa_tmp/bin" "$asa_tmp/sys/kernel/sched_ext/asa" "$asa_tmp/state"
+cat >"$asa_tmp/bin/systemctl" <<'SH'
+#!/usr/bin/env bash
+case "${1:-}" in
+start) touch "$ASA_TMP/active" ;;
+stop) rm -f "$ASA_TMP/active" ;;
+is-active) [ -e "$ASA_TMP/active" ]; exit ;;
+esac
+printf '%s\n' "$*" >>"$ASA_TMP/log"
+SH
+printf '#!/usr/bin/env bash\nprintf "scxctl %%s\\n" "$*" >>"$ASA_TMP/log"\n' >"$asa_tmp/bin/scxctl"
+chmod +x "$asa_tmp/bin/systemctl" "$asa_tmp/bin/scxctl"
+ladder_in_tmp() {
+    ASA_TMP="$asa_tmp" PATH="$asa_tmp/bin:$PATH" RG_SCHED_LADDER="$ladder" \
+        RG_SCHED_SYSFS_ROOT="$asa_tmp/sys" RG_SCHED_STATE_DIR="$asa_tmp/state" "$script" "$@"
+}
+test "$(ladder_in_tmp current)" = off || fail "no scheduler loaded must read as off"
+ladder_in_tmp switch asa >/dev/null
+test "$(cat "$asa_tmp/log")" = 'start asa-router.service' \
+    || fail "asa must start the system unit and nothing else: $(cat "$asa_tmp/log")"
+test "$(ladder_in_tmp current)" = asa || fail "a running router must read as asa"
+ladder_in_tmp switch off >/dev/null
+rg -q '^stop asa-router.service$' "$asa_tmp/log" || fail "off must stop the router"
+rg -q '^scxctl stop$' "$asa_tmp/log" || fail "off must unload the scheduler"
+mkdir "$asa_tmp/sys/kernel/sched_ext/root"
+printf 'lavd_1.1.5_x86_64_unknown_linux_gnu\n' >"$asa_tmp/sys/kernel/sched_ext/root/ops"
+test "$(ladder_in_tmp current)" = lavd || fail "current must name the scheduler that the kernel runs"
+rm -rf "$asa_tmp"
+
 sys_only=$(mktemp -d)
-mkdir -p "$sys_only/sys/kernel/sched_ext"
-printf 'scx_lavd\n' >"$sys_only/sys/kernel/sched_ext/current"
+mkdir -p "$sys_only/sys/kernel/sched_ext/root"
+printf 'lavd_1.1.5_x86_64_unknown_linux_gnu\n' >"$sys_only/sys/kernel/sched_ext/root/ops"
 RG_SCHED_LADDER_BIN="$sys_only/missing-ladder" \
     RG_SCHED_SYSFS_ROOT="$sys_only/sys" \
     "$wrapper" status >"$sys_only/status.out"
 rg -q '^off$' "$sys_only/status.out" || fail "scx-loader status must stay readable without the ladder binary"
-rg -q 'sched_ext current: scx_lavd' "$sys_only/status.out" \
+rg -q 'sched_ext current: lavd_' "$sys_only/status.out" \
     || fail "scx-loader status must still print sched_ext when the ladder is missing"
 rm -rf "$sys_only"
 

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-expected=${1:-7.0.12-arch1-1-rg}
+# Without an argument: the module tree of the installed linux-rg package.
+expected=${1:-$(grep -lx linux-rg /usr/lib/modules/*/pkgbase | cut -d/ -f5)}
 user_home=${RG_USER_HOME:-/home/rgoswami}
 root=${RG_LINUX_RG_POSTBOOT_ROOT:-}
 allow_nonroot=${RG_LINUX_RG_POSTBOOT_ALLOW_NONROOT:-0}
@@ -92,8 +93,7 @@ df -h / /boot /tmp || true
 printf '\n== ownership sample ==\n'
 required_stat \
   /usr/bin/rgx1gen11-boot-check \
-  /usr/bin/rgx1gen11-dkms-overlay-apply \
-  /usr/bin/linux-rg-module-symvers \
+  /usr/bin/linux-rg-check-lib \
   "/usr/lib/modules/$expected/build/Module.symvers" \
   /boot/vmlinuz-linux-rg \
   /boot/initramfs-linux-rg.img
@@ -103,25 +103,22 @@ show_required_exports
 
 printf '\n== module probes ==\n'
 show_modinfo v4l2loopback
-show_modinfo 88XXau
+show_modinfo rtw88_8812au
 
 printf '\n== dkms status ==\n'
 dkms status -k "$expected" || true
-for spec in \
-  'ddcci/0.4.5' \
-  'evdi/1.14.7' \
-  'rtl88xxau/r1298.b44d288' \
-  'vboxhost/7.2.8_OSE' \
-  'acpi_call/1.2.2'; do
-  if ! dkms status -m "${spec%/*}" -v "${spec#*/}" -k "$expected" | rg -q 'installed'; then
-    record_failure "DKMS module not installed for $expected: $spec"
+for module in evdi vboxhost acpi_call; do
+  if ! dkms status -m "$module" -k "$expected" | rg -q 'installed'; then
+    record_failure "DKMS module not installed for $expected: $module"
   fi
 done
 
-printf '\n== in-tree v4l2loopback ==\n'
-if ! modinfo -k "$expected" v4l2loopback | rg -q '^intree:[[:space:]]+Y$'; then
-  record_failure "v4l2loopback is not the in-tree linux-rg module"
-fi
+printf '\n== in-tree modules ==\n'
+for module in v4l2loopback ddcci; do
+  if ! modinfo -k "$expected" "$module" | rg -q '^intree:[[:space:]]+Y$'; then
+    record_failure "$module is not the in-tree linux-rg module"
+  fi
+done
 
 check 'installed boot contract' rgx1gen11-boot-check --installed
 check 'live boot contract' rgx1gen11-boot-check --live --require-boot-log

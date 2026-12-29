@@ -8,20 +8,16 @@
 set -euo pipefail
 
 STATE_DIR="${RG_SCHED_STATE_DIR:-$HOME/.config/rg-x1gen11}"
-STATE_FILE="$STATE_DIR/active-scheduler"
 LADDER_JSON="${RG_SCHED_LADDER:-$HOME/.config/rg-x1gen11/sched-ladder.json}"
 SOURCE_LADDER="$HOME/.local/share/chezmoi/dot_config/rg-x1gen11/sched-ladder.json"
-ASA_MAPPING="${RG_ASA_MAPPING:-$HOME/.config/rg-x1gen11/asa-mapping.conf}"
-SOURCE_ASA="$HOME/.local/share/chezmoi/dot_config/rg-x1gen11/asa-mapping.conf"
 SCX_CTL=(scxctl)
 SCX_LOADER=(scx_loader)
-ASA_ROUTER=(asa-router)
+# This unit of the linux-rg package runs as root, because the router writes
+# files that belong to root.
+ASA_UNIT=asa-router.service
 
 if [ ! -r "$LADDER_JSON" ] && [ -r "$SOURCE_LADDER" ]; then
     LADDER_JSON="$SOURCE_LADDER"
-fi
-if [ ! -r "$ASA_MAPPING" ] && [ -r "$SOURCE_ASA" ]; then
-    ASA_MAPPING="$SOURCE_ASA"
 fi
 
 usage() {
@@ -125,62 +121,32 @@ raise SystemExit(f"unknown scheduler id: {target}")
 PY
 }
 
-record_scheduler() {
-    local sched_id="$1"
-    mkdir -p "$STATE_DIR"
-    printf '%s\n' "$sched_id" >"$STATE_FILE"
-}
-
+# Ask the kernel. A recorded name outlives its scheduler: none survives a
+# restart of the machine, and each of them can end by itself.
 cmd_current() {
-    if [ -f "$STATE_FILE" ]; then
-        cat "$STATE_FILE"
-        return 0
+    local ops="$SYSFS_ROOT/kernel/sched_ext/root/ops"
+    if systemctl is-active --quiet "$ASA_UNIT"; then
+        printf 'asa\n'
+    elif [ -r "$ops" ]; then
+        # The id is the part before the version, as in lavd_1.1.5_x86_64.
+        sed 's/_[0-9].*//' "$ops"
+    else
+        printf 'off\n'
     fi
-    if command -v scxctl >/dev/null 2>&1; then
-        local info
-        info=$(scxctl get 2>/dev/null || true)
-        case "$info" in
-        *"no scx scheduler running"* | "") printf 'off\n' ;;
-        *"lavd"*) printf 'lavd\n' ;;
-        *"rusty"*) printf 'rusty\n' ;;
-        *"bpfland"*) printf 'bpfland\n' ;;
-        *"p2dq"*) printf 'p2dq\n' ;;
-        *"flash"*) printf 'flash\n' ;;
-        *) printf '%s\n' "$info" | head -n 1 ;;
-        esac
-        return 0
-    fi
-    if [ -r "$SYSFS_ROOT/kernel/sched_ext"/current ]; then
-        local cur
-        cur=$(cat "$SYSFS_ROOT/kernel/sched_ext"/current 2>/dev/null || true)
-        if [ -z "$cur" ] || [ "$cur" = none ]; then
-            printf 'off\n'
-        else
-            printf '%s\n' "${cur#scx_}"
-        fi
-        return 0
-    fi
-    printf 'off\n'
 }
 
 stop_asa() {
-    systemctl --user stop rg-scx-asa-router.service >/dev/null 2>&1 || true
+    if systemctl is-active --quiet "$ASA_UNIT"; then
+        systemctl stop "$ASA_UNIT"
+    fi
 }
 
+# rg-x1gen11-profile starts the unit through its root helper. Called by hand,
+# the system manager asks for the password.
 load_asa() {
     require_sched_ext
     [ -d "$SYSFS_ROOT/kernel/sched_ext"/asa ] || die "ASA sysfs missing (CONFIG_SCHED_ASA?)"
-    command -v asa-router >/dev/null 2>&1 || die "asa-router not installed"
-    if [ -r "$ASA_MAPPING" ]; then
-        while IFS= read -r line || [ -n "$line" ]; do
-            case "$line" in
-            '' | \#*) continue ;;
-            esac
-            printf '%s\n' "$line" >"$SYSFS_ROOT/kernel/sched_ext/asa/mapping"
-        done <"$ASA_MAPPING"
-    fi
-    systemctl --user enable --now rg-scx-asa-router.service >/dev/null 2>&1 \
-        || exec "${ASA_ROUTER[@]}" --enable --mapping "$ASA_MAPPING"
+    systemctl start "$ASA_UNIT"
 }
 
 unload_scx() {
@@ -218,7 +184,6 @@ switch_scheduler() {
     case "$sched_id" in
     off | none | bore | eevdf | eevdf-bore)
         unload_scx
-        record_scheduler off
         printf 'active: EEVDF + BORE (kernel fair class)\n'
         return 0
         ;;
@@ -227,7 +192,6 @@ switch_scheduler() {
         command -v scxctl >/dev/null 2>&1 || command -v scx_loader >/dev/null 2>&1 \
             || die "scx userspace not installed (pacman -S scx-tools scx-scheds)"
         load_asa
-        record_scheduler asa
         printf 'active: ASA router (experts: lavd/rusty/bpfland/p2dq)\n'
         return 0
         ;;
@@ -245,15 +209,14 @@ switch_scheduler() {
     else
         "${SCX_LOADER[@]}" switch "${scx_name#scx_}"
     fi
-    record_scheduler "$sched_id"
 }
 
 cmd_switch() {
     local sched_id=${1:-}
     [ -n "$sched_id" ] || die "switch requires ID"
     switch_scheduler "$sched_id"
-    if [ -r "$SYSFS_ROOT/kernel/sched_ext"/current ]; then
-        printf 'sched_ext current: %s\n' "$(cat "$SYSFS_ROOT/kernel/sched_ext"/current 2>/dev/null || echo none)"
+    if [ -r "$SYSFS_ROOT/kernel/sched_ext"/root/ops ]; then
+        printf 'sched_ext current: %s\n' "$(cat "$SYSFS_ROOT/kernel/sched_ext"/root/ops 2>/dev/null || echo none)"
     fi
 }
 
@@ -262,6 +225,7 @@ cmd_bench() {
     [ -n "$sched_id" ] && [ -n "$seconds" ] || die "bench requires ID SECONDS"
     local prior out
     prior=$(cmd_current)
+    mkdir -p "$STATE_DIR"
     out="$STATE_DIR/bench-${sched_id}-$(date -u +%Y%m%dT%H%M%SZ).csv"
     switch_scheduler "$sched_id"
     if [ -x "$HOME/.local/bin/rg-psi-snapshot" ]; then

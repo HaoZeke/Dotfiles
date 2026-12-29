@@ -640,6 +640,7 @@ values = {
     "iwl": spec["iwlwifi_power_save"],
     "zram_expr": spec["zram_size"],
     "damon": "Y" if spec["damon_reclaim"] else "N",
+    "scx": spec.get("scx_mode", "off"),
 }
 for key, value in values.items():
     print(f"{key}={shlex.quote(str(value))}")
@@ -793,8 +794,29 @@ if [ ! -w /sys/module/iwlwifi/parameters/power_save ] && command -v iw >/dev/nul
         done
     fi
 fi
+# The ASA router of the linux-rg kernel writes files that belong to root, so
+# its unit starts and stops here, with the experts of asa-mapping.conf.
+switch_asa_router() {
+    local unit=asa-router.service asa=/sys/kernel/sched_ext/asa
+    local mapping="${PROFILES_JSON%/*}/asa-mapping.conf" line
+    if [ "$scx" = asa ] && [ -d "$asa" ]; then
+        if [ -r "$mapping" ]; then
+            while IFS= read -r line; do
+                case "$line" in '' | \#*) continue ;; esac
+                write_if_path "$asa/mapping" "$line" "$line"
+            done <"$mapping"
+        fi
+        systemctl start "$unit" || printf '%s did not start\n' "$unit" >&2
+    elif systemctl is-active --quiet "$unit"; then
+        # The scheduler it loaded stays until somebody unloads it.
+        systemctl stop "$unit"
+        scxctl stop || true
+    fi
+}
+
 write_zram
 write_damon
+switch_asa_router
 
 printf "root profile applied: %s\n" "$profile"
 ROOT
@@ -1027,8 +1049,8 @@ doctor() {
     fi
     path=$(sys_path /kernel/sched_ext)
     if [ -d "$path" ]; then
-        if [ -r "$path/current" ]; then
-            printf 'sched_ext current: %s\n' "$(cat "$path/current" 2>/dev/null || echo none)"
+        if [ -r "$path/root/ops" ]; then
+            printf 'sched_ext current: %s\n' "$(cat "$path/root/ops" 2>/dev/null || echo none)"
         fi
         if [ -d "$path/asa" ]; then
             printf 'ASA enabled: %s\n' "$(cat "$path/asa/enabled" 2>/dev/null || echo n/a)"
