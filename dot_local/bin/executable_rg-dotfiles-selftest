@@ -131,6 +131,12 @@ rg -q '^TimeoutStopSec=30$' "$grok_leader_unit" \
     || fail "grok-leader.service must set TimeoutStopSec=30 so wedged restarts recover promptly"
 rg -q '^StartLimitIntervalSec=0$' "$grok_leader_unit" \
     || fail "grok-leader.service must disable start-limit lockout"
+rg -q '^OOMPolicy=continue$' "$grok_leader_unit" \
+    || fail "grok-leader.service must set OOMPolicy=continue so one child kill does not tear down all windows"
+rg -q '^OOMScoreAdjust=-200$' "$grok_leader_unit" \
+    || fail "grok-leader.service must protect the shared leader below per-window scopes with OOMScoreAdjust=-200"
+rg -q -- '--prefer \^\(grok\|grok\\\.real\|.*chromium\|vivaldi-bin\|electron\)\$' "$memory_tmpl" \
+    || fail "earlyoom --prefer must include grok.real, chromium, and vivaldi-bin"
 unset grok_leader_unit
 # Run both names of the launcher with a stand-in for the program: the screen of
 # a window has to start behind its helper, which ananicy puts at 5.
