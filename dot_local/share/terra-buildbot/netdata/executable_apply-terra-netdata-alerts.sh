@@ -60,6 +60,7 @@ HEALTH_FILES=(
   disk-space-buildbot.conf
   file_descriptors.conf
   cpu.conf
+  ram.conf
   btrfs.conf
   swap.conf
   systemdunits.conf
@@ -115,8 +116,14 @@ if command -v curl >/dev/null 2>&1; then
   for expected in \
     terra_kernel_cpu_thrash \
     terra_memory_full_pressure \
+    terra_io_full_pressure \
     terra_non_slab_available_memory \
-    terra_nvme_temperature; do
+    terra_cpu_tctl_temperature \
+    terra_gpu_temperature \
+    terra_nvme_temperature \
+    terra_nvme_available_spare \
+    terra_nvme_media_errors \
+    terra_nvme_smart_failed; do
     if [[ -n "$alarms" ]] && ! grep -q "\"${expected}\"" <<<"$alarms"; then
       printf 'warning: expected alarm %s not found in Netdata API yet\n' "$expected" >&2
     fi
