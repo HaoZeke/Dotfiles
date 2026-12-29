@@ -104,10 +104,13 @@ LEADER_SOCK = Path.home() / ".grok/agent-host/daemon.sock.leader.sock"
 # active shared leader reserve THIN_MIN while keeping FREE_MIN for the desktop
 # and for standalone sessions.
 STALLED_MAX = 5.0
+STALLED_SHORT_MAX = 7.5
 FREE_MIN = 4 * GIB
 THIN_MIN = 512 * MIB
+SWAP_HEADROOM_MIN = 1 * GIB
 # Sustained queueing in four out of five seconds leaves little room for a new window.
 CPU_WAIT_MAX = 80.0
+H2_CLIENT_PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00"
 
 RESTING = ("idle", "done")
 # A heading such as "Subagents 4" above the input box; its rows follow. The last
@@ -413,8 +416,8 @@ def has_writer_held(host: str) -> bool:
 # --- room ---------------------------------------------------------------------
 
 
-def pressure_room(path: Path, limit: float) -> tuple[bool, str]:
-    """Compare the minute average with the limit and show shorter stalls beside it."""
+def pressure_room(path: Path, limit: float, short_limit: float | None = None) -> tuple[bool, str]:
+    """Compare the minute average (and optional 10 s ceiling) against limits."""
     text = path.read_text()
 
     def average(seconds: int) -> float | None:
@@ -430,8 +433,12 @@ def pressure_room(path: Path, limit: float) -> tuple[bool, str]:
     reading = f"{minute:.2f}% over 60 s (limit {limit:.0f}%)"
     short = average(10)
     if short is not None:
-        reading += f", {short:.2f}% over 10 s"
-    return minute < limit, reading
+        if short_limit is not None:
+            reading += f", {short:.2f}% over 10 s (limit {short_limit:g}%)"
+        else:
+            reading += f", {short:.2f}% over 10 s"
+    fits = minute < limit and (short is None or short_limit is None or short < short_limit)
+    return fits, reading
 
 
 def free_memory() -> int:
@@ -445,6 +452,14 @@ def free_memory() -> int:
 def group_dir() -> Path:
     user = f"user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service"
     return ROOT / "sys/fs/cgroup" / user / "agent.slice"
+
+
+def paired_daemon_sock(sock: Path | None = None) -> Path | None:
+    """Return the Node daemon.sock paired with a *.leader.sock path, if applicable."""
+    target = LEADER_SOCK if sock is None else sock
+    if target.name.endswith(".leader.sock"):
+        return target.with_name(target.name[: -len(".leader.sock")])
+    return None
 
 
 def probe_leader_socket(sock: Path | None = None, timeout: float = 0.5) -> bool:
@@ -461,8 +476,60 @@ def probe_leader_socket(sock: Path | None = None, timeout: float = 0.5) -> bool:
         return False
 
 
+def probe_daemon_h2(sock: Path | None = None, timeout: float = 0.5) -> bool:
+    """True when the paired Node daemon.sock answers an HTTP/2 preface with SETTINGS."""
+    target = paired_daemon_sock() if sock is None else sock
+    if target is None:
+        return True
+    try:
+        if not stat.S_ISSOCK(target.stat().st_mode):
+            return False
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(timeout)
+            conn.connect(str(target))
+            conn.sendall(H2_CLIENT_PREFACE)
+            buf = bytearray()
+            deadline = time.perf_counter() + timeout
+            while len(buf) < 9:
+                remaining = deadline - time.perf_counter()
+                if remaining <= 0:
+                    return False
+                conn.settimeout(remaining)
+                chunk = conn.recv(9 - len(buf))
+                if not chunk:
+                    return False
+                buf.extend(chunk)
+        frame_type = buf[3]
+        stream_id = int.from_bytes(buf[5:9], "big") & 0x7FFFFFFF
+        return frame_type == 0x04 and stream_id == 0
+    except OSError:
+        return False
+
+
+def leader_cgroup_healthy(pids: list[str]) -> bool:
+    """Reject a leader cgroup whose node or leader process sits in D, Z, or X state."""
+    saw_stat = False
+    live_non_blocked = False
+    for pid in pids:
+        st = proc(pid, "stat")
+        if not st or ") " not in st:
+            continue
+        saw_stat = True
+        head, _, tail = st.rpartition(") ")
+        comm = head.partition("(")[2]
+        fields = tail.split()
+        if not fields:
+            continue
+        state = fields[0]
+        if comm in ("node", "grok", "grok.real") and state in ("D", "Z", "X"):
+            return False
+        if state not in ("D", "Z", "X"):
+            live_non_blocked = True
+    return (not saw_stat) or live_non_blocked
+
+
 def leader_reachable() -> bool:
-    """True when shared_daemon is configured and grok-leader.service is active and reachable."""
+    """True when shared_daemon is configured and grok-leader.service is active and responsive."""
     if not shared_daemon_configured():
         return False
     procs_file = group_dir() / "grok-leader.service" / "cgroup.procs"
@@ -470,9 +537,11 @@ def leader_reachable() -> bool:
         pids = [tok for tok in procs_file.read_text().split() if tok.isdigit()]
     except OSError:
         return False
-    if not pids:
+    if not pids or not leader_cgroup_healthy(pids):
         return False
-    return probe_leader_socket()
+    if not probe_leader_socket():
+        return False
+    return probe_daemon_h2()
 
 
 def parent_is_thin_grok() -> bool:
@@ -501,8 +570,8 @@ def resolve_start_cost(mode: str | None = None, *, for_admit: bool = False) -> i
     return THIN_MIN if leader_reachable() else FREE_MIN
 
 
-def swap_room(group: Path) -> tuple[bool, str]:
-    """An exhausted pool holds new starts. Idle pages below the limit can stay."""
+def swap_room(group: Path, min_headroom: int = SWAP_HEADROOM_MIN) -> tuple[bool, str]:
+    """An exhausted or nearly full pool holds new starts. Idle pages with headroom can stay."""
     def counter(name: str) -> str | None:
         try:
             return (group / f"memory.swap.{name}").read_text().strip()
@@ -529,6 +598,10 @@ def swap_room(group: Path) -> tuple[bool, str]:
         return False, f"{usage}, group swap limit reached ({size(cap)})"
     left = cap - used
     free = f"{left // MIB} MiB" if left >= MIB else "under 1 MiB"
+    need = min(max(0, min_headroom), cap)
+    if left < need:
+        need_label = f"{need // MIB} MiB" if need < GIB else size(need)
+        return False, f"{usage}, group swap headroom low ({free} left of {size(cap)}, need {need_label})"
     return True, f"{usage} (limit {size(cap)}, {free} left)"
 
 
@@ -539,7 +612,9 @@ def shortfall(amount: int) -> str:
 
 def measure_room(reserved: int, per_start: int | None = None) -> tuple[bool, str]:
     cost = resolve_start_cost() if per_start is None else per_start
-    host_fits, host_wait = pressure_room(ROOT / "proc/pressure/memory", STALLED_MAX)
+    host_fits, host_wait = pressure_room(
+        ROOT / "proc/pressure/memory", STALLED_MAX, STALLED_SHORT_MAX
+    )
     free = free_memory()
     budget = cost + reserved
     per_label = f"{size(cost)} per thin start" if cost < FREE_MIN else f"{size(cost)} per start"
@@ -573,12 +648,15 @@ def measure_room(reserved: int, per_start: int | None = None) -> tuple[bool, str
             if used + budget > limit:
                 fits = False
                 figures.append(f"resident budget short by {shortfall(used + budget - limit)}")
-        swap_fits, swap = swap_room(group)
+        swap_fits, swap = swap_room(group, min(cost, SWAP_HEADROOM_MIN))
         fits = fits and swap_fits
         if swap:
             figures.append(swap)
-        for resource, maximum in (("memory", STALLED_MAX), ("cpu", CPU_WAIT_MAX)):
-            within_limit, reading = pressure_room(group / f"{resource}.pressure", maximum)
+        for resource, maximum, short_cap in (
+            ("memory", STALLED_MAX, STALLED_SHORT_MAX),
+            ("cpu", CPU_WAIT_MAX, None),
+        ):
+            within_limit, reading = pressure_room(group / f"{resource}.pressure", maximum, short_cap)
             fits = fits and within_limit
             figures.append(f"group {resource} wait {reading}")
     return fits, ", ".join(figures)
@@ -1180,18 +1258,54 @@ def span(seconds: float) -> str:
     return f"{seconds:.0f} s"
 
 
+def _agent_group(pid: int) -> str:
+    if pid <= 0:
+        return ""
+    group = proc(pid, "cgroup").strip().rpartition("::/")[2]
+    return group if Path(group).name.startswith("agent-") else ""
+
+
 def locate(window: Window) -> None:
     """Fill in the processes and the control group behind a window."""
     info = api("pane", "process-info", "--pane", window.pane)["process_info"]
     window.shell = info["shell_pid"]
     front = info["foreground_processes"]
     pgid = info.get("foreground_process_group_id")
-    if pgid and any(process.get("pid") == pgid for process in front):
+    front_pids = [int(process["pid"]) for process in front if process.get("pid")]
+
+    if pgid and pgid in front_pids:
+        pgid_group = _agent_group(pgid)
+        if pgid_group:
+            window.pid = pgid
+            window.group = pgid_group
+            return
+
+    program = window.program.removesuffix(".real")
+    candidates: list[tuple[tuple[int, int, int], int, str]] = []
+    for idx, process in enumerate(front):
+        pid = int(process.get("pid") or 0)
+        group = _agent_group(pid)
+        if not group:
+            continue
+        unit = Path(group).name
+        name = str(process.get("name") or proc(pid, "comm").strip()).removesuffix(".real")
+        is_scope_root = int(unit.endswith(f"-{pid}.scope"))
+        matches_program = int(
+            bool(program)
+            and (name == program or unit.startswith(f"agent-{program}-"))
+        )
+        candidates.append(((is_scope_root, matches_program, -idx), pid, group))
+
+    if candidates:
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        _, window.pid, window.group = candidates[0]
+        return
+
+    if pgid and pgid in front_pids:
         window.pid = pgid
     else:
-        window.pid = front[0]["pid"] if front else 0
-    group = proc(window.pid, "cgroup").strip().rpartition("::/")[2]
-    window.group = group if Path(group).name.startswith("agent-") else ""
+        window.pid = front_pids[0] if front_pids else 0
+    window.group = _agent_group(window.pid)
 
 
 def windows() -> list[Window]:

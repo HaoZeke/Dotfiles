@@ -161,10 +161,10 @@ same(tool.on_screen(""), "its input box is not on the screen", "an empty screen"
 
 
 # Room for one more session.
-def memory(some, free_gib):
+def memory(some, free_gib, short=0.0):
     write(
         "proc/pressure/memory",
-        f"some avg10=99.00 avg60={some:.2f} avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n",
+        f"some avg10={short:.2f} avg60={some:.2f} avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n",
     )
     write("proc/meminfo", f"MemTotal: 32000000 kB\nMemAvailable:   {int(free_gib * 1024 * 1024)} kB\n")
 
@@ -172,6 +172,11 @@ def memory(some, free_gib):
 for some, free, fits in ((0.0, 12, True), (4.9, 4, True), (5.0, 12, False), (0.0, 3.9, False)):
     memory(some, free)
     same(tool.room()[0], fits, f"room at {some} % waiting and {free} G free")
+memory(0.0, 12, short=7.49)
+same(tool.room()[0], True, "room permits 10 s memory wait below 7.5%")
+memory(0.0, 12, short=7.50)
+same(tool.room()[0], False, "room holds starts when 10 s memory wait hits 7.5%")
+memory(0.0, 12)
 
 
 tool.DESKTOP_LIMITS.touch()
@@ -252,14 +257,21 @@ write("proc/pressure/memory", "full avg10=8.25 avg60=1\nsome avg60=3.52 avg10=5.
 (group / "memory.pressure").write_text("some avg10=6.41 avg60=3.38 total=9\n")
 (group / "cpu.pressure").write_text("some avg10=19.83 avg60=12.16 total=9\n")
 for cost in (tool.THIN_MIN, tool.FREE_MIN):
-    _, figures = tool.measure_room(0, cost)
+    fits_short, figures = tool.measure_room(0, cost)
+    same(fits_short, True, f"both 60 s and 10 s waits below limits fit for {cost}")
     for reading in (
-        "memory wait 3.52% over 60 s (limit 5%), 5.97% over 10 s",
-        "group memory wait 3.38% over 60 s (limit 5%), 6.41% over 10 s",
+        "memory wait 3.52% over 60 s (limit 5%), 5.97% over 10 s (limit 7.5%)",
+        "group memory wait 3.38% over 60 s (limit 5%), 6.41% over 10 s (limit 7.5%)",
         "group cpu wait 12.16% over 60 s (limit 80%), 19.83% over 10 s",
     ):
         same(reading in figures, True, f"show both windows for {cost} in {reading}")
     same("8.25%" in figures, False, "keep the full stall row separate")
+(group / "memory.pressure").write_text("some avg10=7.50 avg60=1.00 total=9\n")
+same(tool.room(0, mode="standalone")[0], False, "group 10 s memory spike at 7.5% holds starts")
+(group / "memory.pressure").write_text("some avg10=1.00 avg60=1.00 total=9\n")
+(group / "cpu.pressure").write_text("some avg10=99.00 avg60=10.00 total=9\n")
+same(tool.room(0, mode="standalone")[0], True, "short CPU burst alone does not hold starts")
+(group / "cpu.pressure").write_text("some avg10=19.83 avg60=12.16 total=9\n")
 for optional in ("", "avg10=bad ", "avg10=101 "):
     write("proc/pressure/memory", f"some {optional}avg60=5.00 total=2\n")
     fits, figures = tool.room(0, mode="standalone")
@@ -739,6 +751,39 @@ wrap_panes.panes["alt:wrap"]["fg_override"] = (leader, [{"pid": wrap_child}, {"p
 code, text = run(wrap_panes, "list", "--json")
 wrap_row = {w["pane"]: w for w in json.loads(text)}["alt:wrap"]
 same((wrap_row["pid"], wrap_row["age"], wrap_row["outdated"]), (leader, 900.0, True), "locate picks PGID leader over wrapped lower-PID child")
+
+# Absent PGID (e.g. wrapper exited) or non-agent PGID: locate still resolves the agent-*.scope child.
+wrap_panes.add("alt:shwrap", "w2", program="alt", opened=200)
+agent_pid = wrap_panes.panes["alt:shwrap"]["pid"]
+agent_grp = wrap_panes.panes["alt:shwrap"]["group"]
+sh_pid = 2999
+write(f"proc/{sh_pid}/comm", "sh\n")
+write(f"proc/{sh_pid}/cgroup", "0::/user.slice/user-1001.slice/user@1001.service/app.slice/app-herdr.scope\n")
+write(f"proc/{sh_pid}/stat", f"{sh_pid} (sh) S " + " ".join(["0"] * 18) + " 99000 0\n")
+write(f"proc/{sh_pid}/fd/0", "")
+wrap_panes.panes["alt:shwrap"]["fg_override"] = (
+    2998,
+    [{"pid": sh_pid, "name": "sh"}, {"pid": agent_pid, "name": "alt"}],
+)
+code, text = run(wrap_panes, "list", "--json")
+shwrap_row = {w["pane"]: w for w in json.loads(text)}["alt:shwrap"]
+same(
+    (shwrap_row["pid"], shwrap_row["group"], shwrap_row["ram"] > 0),
+    (agent_pid, agent_grp, True),
+    "locate resolves agent-*.scope when foreground PGID is absent and front[0] sits in app.slice",
+)
+# Also when PGID points to the wrapper sh in app.slice while the real agent sits in agent-*.scope.
+wrap_panes.panes["alt:shwrap"]["fg_override"] = (
+    sh_pid,
+    [{"pid": sh_pid, "name": "sh"}, {"pid": agent_pid, "name": "alt"}],
+)
+code, text = run(wrap_panes, "list", "--json")
+shwrap_row2 = {w["pane"]: w for w in json.loads(text)}["alt:shwrap"]
+same(
+    (shwrap_row2["pid"], shwrap_row2["group"]),
+    (agent_pid, agent_grp),
+    "locate prefers agent-*.scope foreground process over wrapper PGID outside agent.slice",
+)
 
 alt_config.unlink()
 notes_sock.unlink()
@@ -1634,6 +1679,78 @@ finally:
 # Unreachable socket falls back to standalone 4.0 G even when --thin is requested.
 same(tool.leader_reachable(), False, "missing leader socket is not reachable")
 same(tool.room(mode="thin")[0], False, "unreachable leader falls back to 4.0 G standalone budget")
+
+# Paired daemon.sock HTTP/2 liveness and D-state detection in leader_reachable().
+saved_leader_sock = tool.LEADER_SOCK
+tool.LEADER_SOCK = tmp / "daemon.sock.leader.sock"
+dsock_path = tmp / "daemon.sock"
+tool.LEADER_SOCK.unlink(missing_ok=True)
+dsock_path.unlink(missing_ok=True)
+_stop_h2 = _threading.Event()
+_h2_answer = [True]
+lsrv2 = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+lsrv2.bind(str(tool.LEADER_SOCK))
+lsrv2.listen(8)
+lsrv2.settimeout(0.05)
+dsrv = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+dsrv.bind(str(dsock_path))
+dsrv.listen(8)
+dsrv.settimeout(0.05)
+
+
+def _h2_loop(sock, stop, answer_flag):
+    conns = []
+    while not stop.is_set():
+        try:
+            conn, _ = sock.accept()
+        except TimeoutError:
+            continue
+        except OSError:
+            break
+        if answer_flag[0]:
+            try:
+                conn.settimeout(0.5)
+                conn.recv(33)
+                conn.sendall(b"\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+            except OSError:
+                pass
+            conn.close()
+        else:
+            # Emulate frozen Node event loop: socket stays queued/accepted without answering.
+            conns.append(conn)
+    for c in conns:
+        c.close()
+
+
+_t_l2 = _threading.Thread(target=_accept_loop, args=(lsrv2, _stop_h2), daemon=True)
+_t_d2 = _threading.Thread(target=_h2_loop, args=(dsrv, _stop_h2, _h2_answer), daemon=True)
+_t_l2.start()
+_t_d2.start()
+try:
+    add_shared_leader(f"{user}/agent.slice/grok-leader.service", leader_pid=9600, host_pid=9601)
+    same(tool.leader_reachable(), True, "paired daemon.sock answering HTTP/2 SETTINGS is reachable")
+    _h2_answer[0] = False
+    same(tool.leader_reachable(), False, "frozen daemon.sock that never answers HTTP/2 SETTINGS fails leader_reachable")
+    _h2_answer[0] = True
+    # Node in uninterruptible D state fails leader_reachable even while sockets listen.
+    orig_node_stat = (root / "proc/9601/stat").read_text()
+    write("proc/9601/stat", orig_node_stat.replace(") S ", ") D ", 1))
+    same(tool.leader_reachable(), False, "node in D state inside grok-leader.service fails leader_reachable")
+    write("proc/9601/stat", orig_node_stat)
+    same(tool.leader_reachable(), True, "leader_reachable recovers once node leaves D state")
+finally:
+    clear_proc(9600)
+    clear_proc(9601)
+    write(f"sys/fs/cgroup/{user}/agent.slice/grok-leader.service/cgroup.procs", "")
+    _stop_h2.set()
+    lsrv2.close()
+    dsrv.close()
+    _t_l2.join(timeout=1.0)
+    _t_d2.join(timeout=1.0)
+    tool.LEADER_SOCK.unlink(missing_ok=True)
+    dsock_path.unlink(missing_ok=True)
+    tool.LEADER_SOCK = saved_leader_sock
+
 for entry in group.iterdir():
     if entry.is_dir():
         for sub in entry.iterdir():
@@ -1798,22 +1915,25 @@ with (
     same(tool.room()[0], True, "a system without swap accounting still checks resident memory")
     limit.write_text(str(cap))
     same(tool.room()[0], False, "a known limit needs a usage reading")
-    for value, ceiling, fits in (
-        (0, 0, True),
-        (4096, 0, False),
-        (cap, "max", True),
-        (cap - 4096, cap, True),
-        (cap, cap, False),
-        (cap + 4096, cap, False),
-        (-1, cap, False),
-        (0, -1, False),
-        (0, "bad", False),
-        ("bad", "max", False),
+    for value, ceiling, thin_fits, std_fits in (
+        (0, 0, True, True),
+        (4096, 0, False, False),
+        (cap, "max", True, True),
+        (cap - 4096, cap, False, False),
+        (cap - (187 << 20), cap, False, False),
+        (cap - (512 << 20), cap, True, False),
+        (cap - (1 << 30), cap, True, True),
+        (cap, cap, False, False),
+        (cap + 4096, cap, False, False),
+        (-1, cap, False, False),
+        (0, -1, False, False),
+        (0, "bad", False, False),
+        ("bad", "max", False, False),
     ):
         used.write_text(str(value))
         limit.write_text(str(ceiling))
-        for mode in ("thin", "standalone"):
-            same(tool.room(mode=mode)[0], fits, f"{mode} swap usage {value}, limit {ceiling}")
+        same(tool.room(mode="thin")[0], thin_fits, f"thin swap usage {value}, limit {ceiling}")
+        same(tool.room(mode="standalone")[0], std_fits, f"standalone swap usage {value}, limit {ceiling}")
     used.write_text(str(cap))
     limit.write_text(str(cap))
     same("group swap limit reached" in tool.room()[1], True, "explain the full pool")
@@ -1823,9 +1943,21 @@ with (
         same(at_gate(True, "once abcdef\n")[0], 0, "one foreground exception can pass")
         same(at_gate(False, "")[0], 75, "the exception covers only one request")
     same(tool.pending_memory(), tool.THIN_MIN, "only the granted request counts")
-    used.write_text(str(cap - 4096))
-    fits, detail = tool.room(mode="standalone")
-    same((fits, "under 1 MiB left" in detail), (True, True), "one free page clears the hold")
+    used.write_text(str(cap - (187 << 20)))
+    fits_low, detail_low = tool.room(mode="thin")
+    same(
+        (fits_low, "group swap headroom low (187 MiB left" in detail_low),
+        (False, True),
+        "187 MiB swap headroom holds thin starts with clear explanation",
+    )
+    used.write_text(str(cap - (512 << 20)))
+    fits_thin_ok, detail_thin_ok = tool.room(mode="thin")
+    fits_std_low, detail_std_low = tool.room(mode="standalone")
+    same((fits_thin_ok, "512 MiB left" in detail_thin_ok), (True, True), "512 MiB swap headroom clears thin hold")
+    same((fits_std_low, "group swap headroom low" in detail_std_low), (False, True), "512 MiB swap headroom still holds standalone starts")
+    used.write_text(str(cap - (1 << 30)))
+    fits_std_ok, detail_std_ok = tool.room(mode="standalone")
+    same((fits_std_ok, "1024 MiB left" in detail_std_ok), (True, True), "1 GiB swap headroom clears standalone hold")
 
 print(f"rg-sessions selftest OK ({checks} checks)")
 PY
