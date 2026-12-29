@@ -245,6 +245,30 @@ same("host short by 2.00 MiB" in figures, True, "include the host deficit")
 same("resident budget short by 2.00 MiB" in figures, True, "include the resident deficit")
 
 
+# Read both averages from the same "some" row, regardless of field order.
+capacity()
+memory(3.52, 9)
+write("proc/pressure/memory", "full avg10=8.25 avg60=1\nsome avg60=3.52 avg10=5.97 total=2\n")
+(group / "memory.pressure").write_text("some avg10=6.41 avg60=3.38 total=9\n")
+(group / "cpu.pressure").write_text("some avg10=19.83 avg60=12.16 total=9\n")
+for cost in (tool.THIN_MIN, tool.FREE_MIN):
+    _, figures = tool.measure_room(0, cost)
+    for reading in (
+        "memory wait 3.52% over 60 s (limit 5%), 5.97% over 10 s",
+        "group memory wait 3.38% over 60 s (limit 5%), 6.41% over 10 s",
+        "group cpu wait 12.16% over 60 s (limit 80%), 19.83% over 10 s",
+    ):
+        same(reading in figures, True, f"show both windows for {cost} in {reading}")
+    same("8.25%" in figures, False, "keep the full stall row separate")
+for optional in ("", "avg10=bad ", "avg10=101 "):
+    write("proc/pressure/memory", f"some {optional}avg60=5.00 total=2\n")
+    fits, figures = tool.room(0, mode="standalone")
+    same(fits, False, f"the minute limit still holds with {optional!r}")
+    same("memory wait 5.00% over 60 s (limit 5%), 9.0 G" in figures, True, "omit unavailable data")
+write("proc/pressure/memory", "some avg10=0.00 total=2\n")
+same(tool.room(0)[0], False, "a quiet short interval cannot replace a missing minute")
+
+
 # Opening a burst of windows must not spend the same memory twice.
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch

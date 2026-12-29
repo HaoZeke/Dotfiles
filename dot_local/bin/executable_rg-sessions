@@ -413,12 +413,25 @@ def has_writer_held(host: str) -> bool:
 # --- room ---------------------------------------------------------------------
 
 
-def wait_share(path: Path) -> float:
-    """Time spent with work stalled over the last complete minute."""
-    value = re.search(r"^some .*avg60=(\d+(?:\.\d+)?)(?:\s|$)", path.read_text(), re.M)
-    if not value or float(value[1]) > 100:
+def pressure_room(path: Path, limit: float) -> tuple[bool, str]:
+    """Compare the minute average with the limit and show shorter stalls beside it."""
+    text = path.read_text()
+
+    def average(seconds: int) -> float | None:
+        value = re.search(rf"^some .*\bavg{seconds}=(\d+(?:\.\d+)?)(?:\s|$)", text, re.M)
+        if not value:
+            return None
+        percent = float(value[1])
+        return percent if percent <= 100 else None
+
+    minute = average(60)
+    if minute is None:
         raise ValueError("invalid pressure measurement")
-    return float(value[1])
+    reading = f"{minute:.2f}% over 60 s (limit {limit:.0f}%)"
+    short = average(10)
+    if short is not None:
+        reading += f", {short:.2f}% over 10 s"
+    return minute < limit, reading
 
 
 def free_memory() -> int:
@@ -526,12 +539,12 @@ def shortfall(amount: int) -> str:
 
 def measure_room(reserved: int, per_start: int | None = None) -> tuple[bool, str]:
     cost = resolve_start_cost() if per_start is None else per_start
-    waited = wait_share(ROOT / "proc/pressure/memory")
+    host_fits, host_wait = pressure_room(ROOT / "proc/pressure/memory", STALLED_MAX)
     free = free_memory()
     budget = cost + reserved
     per_label = f"{size(cost)} per thin start" if cost < FREE_MIN else f"{size(cost)} per start"
     figures = [
-        f"memory wait {waited:.2f}% (limit {STALLED_MAX:.0f}%)",
+        f"memory wait {host_wait}",
         f"{size(free)} available",
         per_label,
     ]
@@ -543,7 +556,7 @@ def measure_room(reserved: int, per_start: int | None = None) -> tuple[bool, str
     # The first window can precede creation of its service group.
     desktop = FREE_MIN if active or DESKTOP_LIMITS.is_file() else 0
     required = budget + desktop
-    fits = waited < STALLED_MAX and free >= required
+    fits = host_fits and free >= required
     if desktop:
         figures.append(f"{size(desktop)} kept for the desktop")
     if free < required:
@@ -565,9 +578,9 @@ def measure_room(reserved: int, per_start: int | None = None) -> tuple[bool, str
         if swap:
             figures.append(swap)
         for resource, maximum in (("memory", STALLED_MAX), ("cpu", CPU_WAIT_MAX)):
-            pressure = wait_share(group / f"{resource}.pressure")
-            fits = fits and pressure < maximum
-            figures.append(f"group {resource} wait {pressure:.2f}% (limit {maximum:.0f}%)")
+            within_limit, reading = pressure_room(group / f"{resource}.pressure", maximum)
+            fits = fits and within_limit
+            figures.append(f"group {resource} wait {reading}")
     return fits, ", ".join(figures)
 
 
