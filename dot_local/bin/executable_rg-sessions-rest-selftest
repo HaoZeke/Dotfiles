@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Exercise idle reclaim with a synthetic cgroup and a private window list.
+set -euo pipefail
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+tool=${1:-$here/rg-sessions-rest}
+if [[ ! -f $tool ]]; then tool=$here/executable_rg-sessions-rest; fi
+test -f "$tool"
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/idle-reclaim.XXXXXXXX")
+trap 'rtrash put -rf -- "$tmp"' EXIT
+uid=$(id -u)
+name=user.slice/user-$uid.slice/user@$uid.service/agent.slice
+group=$tmp/sys/fs/cgroup/$name
+mkdir -p "$tmp/home/.local/bin" "$tmp/proc/pressure" "$group"
+# Redirect only the test copy. A production invocation has no path overrides.
+sed -e 's|/sys/fs/cgroup/|$TEST_ROOT/sys/fs/cgroup/|g' \
+    -e 's|/proc/pressure/|$TEST_ROOT/proc/pressure/|g' \
+    -e 's|/proc/meminfo|$TEST_ROOT/proc/meminfo|g' "$tool" >"$tmp/reclaim"
+grep -Fq 'group=$TEST_ROOT/sys/fs/cgroup/' "$tmp/reclaim"
+cat >"$tmp/home/.local/bin/rg-sessions" <<'END'
+#!/usr/bin/env bash
+set -euo pipefail
+test "$*" = 'list --json'
+echo called >>"$TEST_ROOT/invocations"
+cat "$TEST_ROOT/windows"
+END
+chmod 700 "$tmp/home/.local/bin/rg-sessions"
+run_reclaim() { HOME="$tmp/home" TEST_ROOT="$tmp" bash "$tmp/reclaim" "$@"; }
+mib=$((1024 * 1024))
+count=0
+check() {
+    if ! "$@"; then echo "failed $*" >&2; exit 1; fi
+    count=$((count + 1))
+}
+pressure() {
+    printf 'some avg10=%s avg60=%s avg300=0.00 total=0\nfull avg10=%s avg60=%s avg300=0.00 total=0\n' "$1" "$2" "$1" "$2" >"$3"
+}
+pressure 0.00 0.00 "$group/memory.pressure"
+pressure 0.00 0.00 "$tmp/proc/pressure/memory"
+echo 'SwapFree: 12000000 kB' >"$tmp/proc/meminfo"
+echo $((22 * 1024 * mib)) >"$group/memory.high"
+echo $((21 * 1024 * mib)) >"$group/memory.current"
+echo $((24 * 1024 * mib)) >"$group/memory.swap.max"
+echo $((24 * 1024 * mib)) >"$group/memory.swap.current"
+for who in a b active focused shared; do
+    dir=$group/agent-$who.scope
+    mkdir "$dir"
+    echo $((2048 * mib)) >"$dir/memory.current"
+    : >"$dir/memory.reclaim"
+done
+jq -n --arg group "$name" '
+ [ "active","focused","shared","a","b" ] | map(. as $id | {
+     pane: $id, group: ($group + "/agent-" + $id + ".scope"),
+     state: (if $id=="active" then "running" else "idle" end),
+     focused: ($id=="focused"), private_group: ($id!="shared"), key_age: 1200
+ })' >"$tmp/windows"
+a=$group/agent-a.scope/memory.reclaim
+b=$group/agent-b.scope/memory.reclaim
+run_reclaim
+check test ! -e "$tmp/invocations"
+check test ! -s "$a"
+echo $((23 * 1024 * mib)) >"$group/memory.swap.current"
+run_reclaim
+check test ! -e "$tmp/invocations"
+echo $((20 * 1024 * mib)) >"$group/memory.swap.current"
+pressure 55.00 3.00 "$group/memory.pressure"
+run_reclaim
+check test ! -e "$tmp/invocations"
+pressure 0.00 0.00 "$group/memory.pressure"
+pressure 0.00 5.50 "$tmp/proc/pressure/memory"
+run_reclaim
+check test ! -e "$tmp/invocations"
+echo 'full avg10=broken' >"$tmp/proc/pressure/memory"
+run_reclaim
+check test ! -e "$tmp/invocations"
+pressure 0.00 0.00 "$tmp/proc/pressure/memory"
+echo 'SwapFree: 800 kB' >"$tmp/proc/meminfo"
+run_reclaim
+check test ! -e "$tmp/invocations"
+echo 'SwapFree: 12000000 kB' >"$tmp/proc/meminfo"
+run_reclaim --dry-run
+check test -s "$tmp/invocations"
+check test ! -s "$a"
+run_reclaim
+check test "$(cat "$a")" = "$((128 * mib))"
+# A request that leaves use unchanged must stop the batch.
+check test ! -s "$b"
+for who in active focused shared; do
+    check test ! -s "$group/agent-$who.scope/memory.reclaim"
+done
+: >"$a"
+echo $((23 * 1024 * mib - 48 * mib)) >"$group/memory.swap.current"
+run_reclaim
+check test "$(cat "$a")" = "$((48 * mib))"
+echo "idle reclaim passed $count checks"
