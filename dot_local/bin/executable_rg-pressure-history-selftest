@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# Use a synthetic procfs and cgroup tree. No user processes are inspected.
+set -euo pipefail
+here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+target="${1:-$here/rg-pressure-history}"
+[ -f "$target" ] || target="$here/executable_rg-pressure-history"
+uv run --offline --no-project python - "$target" <<'PY'
+import json
+import os
+from pathlib import Path
+import runpy
+import stat
+import sys
+import tempfile
+import time
+
+m = runpy.run_path(sys.argv[1])
+with tempfile.TemporaryDirectory() as tmp:
+    base = Path(tmp)
+    runtime, groups, proc = [base / name for name in ("run", "groups", "proc")]
+    group = groups / "agent.slice"
+    stamp = runtime / "systemd/timers/stamp-rg-secret.timer"
+    daemon = group / "agent-sensitive-123.scope"
+    def write(path, value):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(str(value))
+    def process(pid, parent, title, start):
+        write(proc / str(pid) / "stat",
+              f"{pid} ({title}) S {parent} " + "0 " * 17 + f"{start} 0 42")
+        write(proc / str(pid) / "io", "read_bytes: 50\nwrite_bytes: 4")
+        write(proc / str(pid) / "cmdline", "sensitive")
+    def fixture(i):
+        write(proc / "vmstat", f"pgscan_direct {i*21}\npswpin 15\npswpout {i*3}")
+        write(proc / "loadavg", "12.0 13.0 14.0 1/20 123")
+        write(proc / "pressure/memory", f"some avg10=14.5 total={i*1000000}")
+        write(proc / "diskstats", f"259 0 nvme0n1 12 3 {i*512} 0 5 4 6 7 8 9 0\n253 0 dm-0 12 3 {i*512} 0 5 4 6 7 8 9 0")
+        write(group / "memory.stat", f"pgscan_direct {i*3}\nworkingset_refault_file {i*7}")
+        write(group / "memory.events", f"high {i*4}\nmax {i}\noom_kill 0")
+        write(group / "memory.swap.events", f"fail {i*9}\nmax 1")
+        write(group / "memory.current", 1500)
+        write(group / "memory.swap.current", 400)
+        write(daemon / "io.stat", f"259:0 rbytes={1000*i} wbytes=0\n253:0 rbytes={1000*i} wbytes=0")
+        write(daemon / "cgroup.procs", "123\n124\n")
+        write(proc / "124/io", f"read_bytes: {i*1000}\nwrite_bytes: 4")
+    process(123, 1, "sh", 40)
+    process(124, 123, "node", 60)
+    write(stamp, "")
+    write(runtime / "rg-health-guard/state.json", json.dumps({
+        "ts": 123, "leader_unhealthy_streak": 0, "last_leader_restart_at": 100,
+        "last_warnings": ["shared service restart deferred: sensitive"],
+        "last_actions": ["sensitive"]}))
+    fixture(1)
+    take = m["collect"]
+    a = take(proc, groups, runtime)
+    fixture(2)
+    b = take(proc, groups, runtime)
+    r = m["report"](a, b, 2)
+    assert r["host"]["read_Bps"] == 131072 and r["host"]["pswpin_ps"] == 0
+    assert r["host"]["pswpout_ps"] == 1.5 and r["host"]["memory_pct"] == 50
+    assert r["host"]["pgscan_direct_ps"] == 10.5
+    assert r["guard"]["held"] and r["guard"]["restart"] == 100
+    assert r["timers"] and r["timers"][0]["kind"] == "other"
+    assert r["private_candidates"] == 1
+    row = next(x for x in r["groups"] if x["kind"] == "pool")
+    assert row["swap_fail_ps"] == 4.5 and row["high_ps"] == 2
+    assert row["workingset_refault_file_ps"] == 3.5 and row["resident"] == 1500
+    assert any(x.get("read_Bps") == 500 for x in r["groups"])
+    assert any(x.get("read_Bps") == 500 and x["kind"] == "runtime" for x in r["classes"])
+    assert "sensitive" not in json.dumps(r) and "node" not in json.dumps(r)
+    persistent = base / "data/systemd/timers"
+    write(persistent / "stamp-rg-system-health-guard.timer", "")
+    timers = take(proc, groups, runtime, timers=persistent)["timers"]
+    assert any(x["kind"] == "guard" for x in timers)
+    assert "sensitive" not in json.dumps(timers)
+    assert m["notable"](r)
+    assert not m["notable"]({"host": {}, "new_private_candidates": 0, "guard": {}})
+    assert m["notable"]({"host": {}, "new_private_candidates": 2, "guard": {}})
+    assert all(k in r["host"] for k in ("group_ms", "task_ms"))
+    # Reused PID and reset counters cannot create a false spike.
+    process(124, 123, "node", 600)
+    fixture(0)
+    c = take(proc, groups, runtime)
+    row = m["report"](b, c, 1)
+    assert not row["host"].get("read_Bps") and not any(x.get("read_Bps") for x in row["classes"])
+    history = runtime / "history"
+    for n in range(5):
+        m["save"](history, dict(r, ts=n), n, 3)
+    assert [x["ts"] for x in m["history"](history)] == [2, 3, 4]
+    assert stat.S_IMODE(history.stat().st_mode) == 0o700
+    assert all(stat.S_IMODE(x.stat().st_mode) == 0o600 for x in history.iterdir())
+    trap = runtime / "link"
+    trap.symlink_to(history)
+    try:
+        m["save"](trap, r, 2)
+        raise AssertionError("followed a symlink")
+    except OSError:
+        pass
+    for n in range(35):
+        leaf = group / f"agent-redacted-{n}.scope"
+        pid = 200+n
+        write(leaf / "cgroup.procs", pid)
+        process(pid, 1, "sensitive", pid)
+        write(leaf / "memory.current", 100)
+    start = time.process_time()
+    for n in range(20):
+        d = take(proc, groups, runtime)
+        r = m["report"](c, d, 10)
+        c = d
+    ms = (time.process_time()-start)*50
+    assert ms < 100, ms
+    assert len(json.dumps(r)) < m["MAX_RECORD"] and "sensitive" not in json.dumps(r)
+    print(f"pressure history OK, 36 scopes in {ms:.2f} ms CPU per sample")
+PY

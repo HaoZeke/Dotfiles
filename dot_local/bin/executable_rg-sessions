@@ -528,11 +528,15 @@ def leader_cgroup_healthy(pids: list[str]) -> bool:
     return (not saw_stat) or live_non_blocked
 
 
+def leader_group() -> Path:
+    return group_dir() / "grok-leader.service"
+
+
 def leader_reachable() -> bool:
     """True when shared_daemon is configured and grok-leader.service is active and responsive."""
     if not shared_daemon_configured():
         return False
-    procs_file = group_dir() / "grok-leader.service" / "cgroup.procs"
+    procs_file = leader_group() / "cgroup.procs"
     try:
         pids = [tok for tok in procs_file.read_text().split() if tok.isdigit()]
     except OSError:
@@ -558,16 +562,17 @@ def parent_is_thin_grok() -> bool:
     return "--no-leader" not in parts
 
 
-def resolve_start_cost(mode: str | None = None, *, for_admit: bool = False) -> int:
-    """Memory charge for one start: thin-client budget on reachable shared leader, else FREE_MIN."""
+def wants_shared(mode: str | None = None, *, for_admit: bool = False) -> bool:
     choice = (mode or os.environ.get("RG_SESSIONS_START_MODE", "")).strip().lower()
     if choice == "standalone":
-        return FREE_MIN
+        return False
     if choice == "thin":
-        return THIN_MIN if leader_reachable() else FREE_MIN
-    if for_admit:
-        return THIN_MIN if parent_is_thin_grok() and leader_reachable() else FREE_MIN
-    return THIN_MIN if leader_reachable() else FREE_MIN
+        return True
+    return parent_is_thin_grok() if for_admit else shared_daemon_configured()
+
+
+def resolve_start_cost(mode: str | None = None, *, for_admit: bool = False) -> int:
+    return THIN_MIN if wants_shared(mode, for_admit=for_admit) and leader_reachable() else FREE_MIN
 
 
 def swap_room(group: Path, min_headroom: int = SWAP_HEADROOM_MIN) -> tuple[bool, str]:
@@ -610,7 +615,30 @@ def shortfall(amount: int) -> str:
     return f"{amount / MIB:,.2f} MiB" if amount >= MIB else "under 1 MiB"
 
 
-def measure_room(reserved: int, per_start: int | None = None) -> tuple[bool, str]:
+def resident_room(group: Path, budget: int, *, child: bool = False) -> tuple[bool, str]:
+    limits = []
+    for name in ("memory.high", "memory.max"):
+        try:
+            value = (group / name).read_text().strip()
+        except FileNotFoundError:
+            if name == "memory.high" and not child:
+                raise
+            continue
+        if value != "max":
+            limits.append(int(value))
+    if not limits:
+        return True, ""
+    used = int((group / "memory.current").read_text())
+    limit = min(limits)
+    if used < 0 or limit <= 0:
+        raise ValueError("invalid group usage")
+    detail = f"resident {size(used)} of {size(limit)}"
+    if used + budget > limit:
+        return False, f"{detail}, resident budget short by {shortfall(used + budget - limit)}"
+    return True, detail
+
+
+def measure_room(reserved: int, per_start: int | None = None, *, shared: bool = False) -> tuple[bool, str]:
     cost = resolve_start_cost() if per_start is None else per_start
     host_fits, host_wait = pressure_room(
         ROOT / "proc/pressure/memory", STALLED_MAX, STALLED_SHORT_MAX
@@ -638,16 +666,10 @@ def measure_room(reserved: int, per_start: int | None = None) -> tuple[bool, str
         figures.append(f"host short by {shortfall(required - free)}")
     if active:
         # Host memory can look plentiful while the group is reclaiming pages.
-        high = (group / "memory.high").read_text().strip()
-        if high != "max":
-            used = int((group / "memory.current").read_text())
-            limit = int(high)
-            if used < 0 or limit <= 0:
-                raise ValueError("invalid group usage")
-            figures.append(f"resident {size(used)} of {size(limit)}")
-            if used + budget > limit:
-                fits = False
-                figures.append(f"resident budget short by {shortfall(used + budget - limit)}")
+        available, detail = resident_room(group, budget)
+        fits = fits and available
+        if detail:
+            figures.append(detail)
         swap_fits, swap = swap_room(group, min(cost, SWAP_HEADROOM_MIN))
         fits = fits and swap_fits
         if swap:
@@ -659,13 +681,41 @@ def measure_room(reserved: int, per_start: int | None = None) -> tuple[bool, str
             within_limit, reading = pressure_room(group / f"{resource}.pressure", maximum, short_cap)
             fits = fits and within_limit
             figures.append(f"group {resource} wait {reading}")
+    if shared and cost == FREE_MIN and shared_daemon_configured():
+        # A live but unresponsive service must not fan out into private hosts.
+        # Only one full reservation may bootstrap an absent service.
+        try:
+            occupied = bool((leader_group() / "cgroup.procs").read_text().strip())
+        except FileNotFoundError:
+            occupied = False
+        if occupied or reserved:
+            fits = False
+            figures.append("shared host is unresponsive" if occupied else "waiting for the first start")
+    if cost == THIN_MIN:
+        leaf = leader_group()
+        for ok, detail in (resident_room(leaf, budget, child=True), swap_room(leaf, cost)):
+            fits = fits and ok
+            if detail:
+                figures.append("shared host " + detail)
+        for resource, maximum, short_cap in (
+            ("memory", STALLED_MAX, STALLED_SHORT_MAX),
+            ("io", 15.0, 15.0),
+        ):
+            try:
+                ok, detail = pressure_room(leaf / f"{resource}.pressure", maximum, short_cap)
+            except FileNotFoundError:
+                continue
+            fits = fits and ok
+            if not ok:
+                figures.append(f"shared host {resource} wait {detail}")
     return fits, ", ".join(figures)
 
 
 def room(reserved: int | None = None, *, mode: str | None = None) -> tuple[bool, str]:
     try:
         cost = resolve_start_cost(mode)
-        return measure_room(pending_memory() if reserved is None else reserved, per_start=cost)
+        return measure_room(pending_memory() if reserved is None else reserved, per_start=cost,
+                            shared=wants_shared(mode))
     except (OSError, ValueError):
         return False, "cannot read the current memory and processor limits"
 
@@ -897,15 +947,16 @@ def pending_memory() -> int:
 
 
 def _reserve_start(
-    once: bool = False, use_allow: bool = False, per_start: int | None = None
+    once: bool = False, use_allow: bool = False, per_start: int | None = None, *, mode: str | None = None
 ) -> tuple[bool, str, str, float]:
     """Check capacity and account for one start under a single lock."""
-    cost = resolve_start_cost(for_admit=True) if per_start is None else per_start
     with start_record(create=True) as file:
         fcntl.flock(file, fcntl.LOCK_EX)
+        shared = wants_shared(mode, for_admit=True)
+        cost = per_start if per_start is not None else (THIN_MIN if shared and leader_reachable() else FREE_MIN)
         now = time.monotonic()
         recent = recent_starts(file, now)
-        fits, reason = measure_room(sum(amount for _, amount in recent), per_start=cost)
+        fits, reason = measure_room(sum(amount for _, amount in recent), per_start=cost, shared=shared)
         source = "room" if fits else ""
         retry_in = 0.0
         if not fits and once:
@@ -940,8 +991,7 @@ def admit(interactive: bool, *, mode: str | None = None) -> int:
     challenge = ""
     while True:
         once = bool(challenge) and answer == challenge
-        cost = resolve_start_cost(mode, for_admit=True)
-        fits, reason, source, retry_in = _reserve_start(once=once, use_allow=interactive, per_start=cost)
+        fits, reason, source, retry_in = _reserve_start(once=once, use_allow=interactive, mode=mode)
         if fits:
             if source == "allow":
                 print("Starting this window under owner allow.", file=sys.stderr)
