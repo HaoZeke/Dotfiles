@@ -22,7 +22,7 @@ VM = {"pgscan_direct", "pgscan_kswapd", "pgmajfault", "pswpin", "pswpout",
       "workingset_refault_anon", "workingset_refault_file", "pgsteal_direct", "zswpin", "zswpout"}
 LEVELS = {"resident", "swap", "blocked", "tasks", "load", "memory10", "io10", "cpu10",
           "anon", "file", "high_limit", "swap_limit", "available_kib", "cpu_ms"}
-HZ = os.sysconf("SC_CLK_TCK")
+LEVELS.update({"task_ms", "group_ms"})
 
 
 def read(path, limit=32768):
@@ -86,20 +86,25 @@ def kind(name):
     return "service" if name.endswith(".service") else "other"
 
 
-def group_row(path, devices):
+def group_row(path, devices, detailed=True):
     row = {"kind": kind(path.name)}
+    stats = read(path / "io.stat")
+    if not detailed and not stats:
+        return row
     for filename, key in (("memory.current", "resident"), ("memory.swap.current", "swap"),
                           ("memory.high", "high_limit"), ("memory.swap.max", "swap_limit")):
         value = read(path / filename, 32).strip()
         if value.isdigit():
             row[key] = int(value)
-    row.update(numbers(read(path / "memory.stat"), VM | {"anon", "file"}))
+    if detailed:
+        row.update(numbers(read(path / "memory.stat"), VM | {"anon", "file"}))
     row.update(numbers(read(path / "memory.events"), {"high", "max", "oom_kill"}))
     for k, v in numbers(read(path / "memory.swap.events"), {"fail", "max", "high"}).items():
         row["swap_" + k] = v
     row.update(numbers(read(path / "cpu.stat"), {"usage_usec", "throttled_usec", "nr_throttled"}))
-    pressure(path, row)
-    for line in read(path / "io.stat").splitlines():
+    if detailed:
+        pressure(path, row)
+    for line in stats.splitlines():
         fields = line.split()
         if not fields or fields[0] not in devices:
             continue
@@ -146,9 +151,9 @@ def decisions(runtime):
         return {}
 
 
-def timer_rows(runtime):
+def timer_rows(directory):
     result = []
-    for path in entries(runtime / "systemd/timers", 128):
+    for path in entries(directory, 128):
         if not path.name.endswith(".timer"):
             continue
         try:
@@ -161,7 +166,7 @@ def timer_rows(runtime):
     return sorted(result, key=lambda x: -x["ts"])[:16]
 
 
-def collect(proc, groups, runtime):
+def collect(proc, groups, runtime, timers=None, hot=None):
     start = time.process_time()
     host = numbers(read(proc / "vmstat"), VM)
     pressure(proc / "pressure", host, True)
@@ -173,6 +178,7 @@ def collect(proc, groups, runtime):
     if avail:
         host["available_kib"] = avail["MemAvailable"]
     rows, tasks, private = {}, {}, set()
+    group_time = task_time = 0.0
     roots = [groups / name for name in FIXED]
     roots += [groups.parent.parent.parent / "system.slice"]
     paths = list(roots)
@@ -184,11 +190,16 @@ def collect(proc, groups, runtime):
             ino = path.stat().st_ino
         except OSError:
             continue
-        row = rows[ino] = group_row(path, devices)
-        ids = [s for s in read(path / "cgroup.procs").split() if s.isdigit() and s != "0"]
-        row["tasks"] = len(ids)
+        before = time.process_time()
+        detailed = (hot is None or ino in hot or path in roots
+                    or kind(path.name) in ("shared", "guard", "backup"))
+        row = rows[ino] = group_row(path, devices, detailed)
+        group_time += time.process_time() - before
         if path == roots[-1] or roots[-1] in path.parents:
             continue
+        before = time.process_time()
+        ids = [s for s in read(path / "cgroup.procs").split() if s.isdigit() and s != "0"]
+        row["tasks"] = len(ids)
         members = {}
         for pid in ids[:MAX_TASKS - len(tasks)]:
             item = task(proc, pid)
@@ -200,10 +211,13 @@ def collect(proc, groups, runtime):
             for pid, x in members.items():
                 if x["kind"] == "runtime" and members.get(x["parent"], {}).get("kind") == "shell":
                     private.add((pid, x["start"]))
+        task_time += time.process_time() - before
+    host["group_ms"] = round(group_time * 1000, 2)
+    host["task_ms"] = round(task_time * 1000, 2)
     host["cpu_ms"] = round((time.process_time() - start) * 1000, 2)
     return {"ts": time.time(), "host": host, "groups": rows, "tasks": tasks, "private": private,
             "partial": len(paths) > MAX_GROUPS or len(tasks) >= MAX_TASKS,
-            "guard": decisions(runtime), "timers": timer_rows(runtime)}
+            "guard": decisions(runtime), "timers": timer_rows(timers or runtime / "systemd/timers")}
 
 
 def rates(old, row, seconds):
@@ -284,16 +298,34 @@ def history(path):
     return sorted(rows, key=lambda r: r["ts"])
 
 
+def notable(row):
+    host = row["host"]
+    guard = row["guard"]
+    return (host.get("memory_pct", 0) >= 7.5 or host.get("io_pct", 0) >= 15
+            or guard.get("held") or guard.get("streak", 0) > 0
+            or row["new_private_candidates"] >= 2)
+
+
 def watch(runtime, directory):
     uid = os.getuid()
     groups = Path(f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service")
     last = None
+    hot = set()
+    timers = Path(os.getenv("XDG_DATA_HOME") or Path.home() / ".local/share") / "systemd/timers"
+    peak_slot = peak_value = -1
     while True:
         now = time.monotonic()
-        current = collect(Path("/proc"), groups, runtime)
+        current = collect(Path("/proc"), groups, runtime, timers, hot)
         if last is not None:
             row = report(last, current, max(0.001, now - tick))
             save(directory, row, int(now / PERIOD))
+            hot = {r["id"] for r in row["groups"][:20]}
+            slot = int(now / 600)
+            value = (row["host"].get("memory_pct", 0) + row["host"].get("io_pct", 0)
+                     + 100 * row["new_private_candidates"])
+            if notable(row) and (peak_slot != slot or value > peak_value):
+                save(directory / "events", row, slot, 72)
+                peak_slot, peak_value = slot, value
         last, tick = current, now
         time.sleep(max(1, PERIOD - (time.monotonic() - now)))
 
@@ -301,6 +333,7 @@ def watch(runtime, directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--watch", action="store_true")
+    parser.add_argument("--events", action="store_true", help="peak samples from the last 72 event slots")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--count", type=int, default=6)
     args = parser.parse_args()
@@ -309,7 +342,9 @@ def main():
     if args.watch:
         watch(runtime, directory)
         return
-    rows = history(directory)[-min(SLOTS, max(1, args.count)):]
+    if args.events:
+        directory = directory / "events"
+    rows = history(directory)[-min(SLOTS, max(1, args.count)):] if directory.exists() else []
     if args.json:
         print(json.dumps(rows))
         return
