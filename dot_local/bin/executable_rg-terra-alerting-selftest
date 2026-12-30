@@ -25,6 +25,7 @@ OOM_TMPL="${REPO}/dot_local/share/terra-observability/bin/executable_terra-oom-w
 OOM_SVC="${REPO}/dot_config/systemd/user/terra-oom-watch.service.tmpl"
 OOM_TMR="${REPO}/dot_config/systemd/user/terra-oom-watch.timer.tmpl"
 REAPER_TMR="${REPO}/dot_config/systemd/user/rg-terra-slurm-reaper.timer"
+HEALTH_SVC="${REPO}/dot_config/systemd/user/rg-system-health-guard.service"
 HEALTH_TMR="${REPO}/dot_config/systemd/user/rg-system-health-guard.timer"
 OBS_HOOK="${REPO}/.chezmoiscripts/run_onchange_linux_terra_observability.sh.tmpl"
 
@@ -168,6 +169,11 @@ for tmr in "$OOM_TMR" "$REAPER_TMR" "$HEALTH_TMR"; do
     fail "${tmr##*/} must not rely on relative OnBootSec=/OnUnitActiveSec= scheduling"
   fi
 done
+[[ -r "$HEALTH_SVC" ]] || fail "missing service unit: $HEALTH_SVC"
+rg -q '^MemoryHigh=512M$' "$HEALTH_SVC" \
+  || fail "rg-system-health-guard.service must set MemoryHigh=512M"
+rg -q '^MemoryMax=1G$' "$HEALTH_SVC" \
+  || fail "rg-system-health-guard.service must set MemoryMax=1G"
 rg -q 'terra-oom-watch\.timer' "$OBS_HOOK" \
   || fail "terra observability hook must enable terra-oom-watch.timer"
 

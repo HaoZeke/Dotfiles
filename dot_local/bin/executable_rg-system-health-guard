@@ -48,6 +48,8 @@ STORAGE_DROP_ALERT_GIB = 3.0
 ALERT_COOLDOWN_S = 900.0
 SWEEP_COOLDOWN_S = 1800.0
 HEAVY_DU_CACHE_S = 1800.0
+HEAVY_DU_SPIKE_DROP_GIB = 1.5
+HEAVY_DU_SPIKE_MIN_CACHE_S = 600.0
 LEADER_PROBE_TIMEOUT_S = 5.0
 LEADER_DAEMON_PROBE_TIMEOUT_S = 2.0
 LEADER_RESTART_COOLDOWN_S = 600.0
@@ -339,7 +341,9 @@ def read_storage(prev_state: dict[str, Any], now: float) -> dict[str, Any]:
     free_gib = root_u.free / GiB
     used_pct = (root_u.used / root_u.total) * 100.0 if root_u.total else 0.0
 
-    # Cached du of known high-churn directories (refreshed every 30 min or on big drop)
+    # Cached du of known high-churn directories (refreshed every 30 min, or at
+    # most every 10 min during sustained storage drops so active builds cannot
+    # pin the 2-minute timer in back-to-back full-tree walks).
     cached = prev_state.get("dir_sizes_gib", {})
     cached_at = float(prev_state.get("dir_sizes_at", 0.0))
 
@@ -363,9 +367,14 @@ def read_storage(prev_state: dict[str, Any], now: float) -> dict[str, Any]:
         "coredumps": Path("/var/lib/systemd/coredump"),
     }
 
+    cache_age = now - cached_at
     if (
-        (now - cached_at >= HEAVY_DU_CACHE_S)
-        or (drop_10m_gib >= 1.5)
+        (cache_age < 0.0)
+        or (cache_age >= HEAVY_DU_CACHE_S)
+        or (
+            drop_10m_gib >= HEAVY_DU_SPIKE_DROP_GIB
+            and cache_age >= HEAVY_DU_SPIKE_MIN_CACHE_S
+        )
         or not cached
         or any(label not in cached for label in targets)
     ):
