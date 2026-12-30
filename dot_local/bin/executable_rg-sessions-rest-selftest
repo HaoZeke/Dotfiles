@@ -12,10 +12,10 @@ name=user.slice/user-$uid.slice/user@$uid.service/agent.slice
 group=$tmp/sys/fs/cgroup/$name
 mkdir -p "$tmp/home/.local/bin" "$tmp/proc/pressure" "$group"
 # Redirect only the test copy. A production invocation has no path overrides.
-sed -e 's|/sys/fs/cgroup/|$TEST_ROOT/sys/fs/cgroup/|g' \
-    -e 's|/proc/pressure/|$TEST_ROOT/proc/pressure/|g' \
-    -e 's|/proc/meminfo|$TEST_ROOT/proc/meminfo|g' "$tool" >"$tmp/reclaim"
-grep -Fq 'group=$TEST_ROOT/sys/fs/cgroup/' "$tmp/reclaim"
+sed -e "s|/sys/fs/cgroup/|\$TEST_ROOT/sys/fs/cgroup/|g" \
+    -e "s|/proc/pressure/|\$TEST_ROOT/proc/pressure/|g" \
+    -e "s|/proc/meminfo|\$TEST_ROOT/proc/meminfo|g" "$tool" >"$tmp/reclaim"
+grep -Fq "group=\$TEST_ROOT/sys/fs/cgroup/" "$tmp/reclaim"
 cat >"$tmp/home/.local/bin/rg-sessions" <<'END'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -91,4 +91,20 @@ done
 echo $((23 * 1024 * mib - 48 * mib)) >"$group/memory.swap.current"
 run_reclaim
 check test "$(cat "$a")" = "$((48 * mib))"
+# An unreadable sample, disabled swap and an idle pool also forbid a request.
+: >"$a"
+echo broken >"$group/memory.swap.current"
+run_reclaim
+check test ! -s "$a"
+echo 0 >"$group/memory.swap.max"
+echo 0 >"$group/memory.swap.current"
+run_reclaim
+check test ! -s "$a"
+echo max >"$group/memory.swap.max"
+echo $((16 * 1024 * mib)) >"$group/memory.current"
+run_reclaim
+check test ! -s "$a"
+echo $((21 * 1024 * mib)) >"$group/memory.current"
+run_reclaim
+check test "$(cat "$a")" = "$((128 * mib))"
 echo "idle reclaim passed $count checks"
