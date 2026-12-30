@@ -483,6 +483,21 @@ case "$dry_cursor" in
     *"11082"*) pass "cursor command auto-selects grund-only door port 11082" ;;
     *) bad "cursor command door selection: $dry_cursor" ;;
 esac
+for non_grund_port in 1089 1091 1092 11081; do
+    out="$(HTTPS_PROXY="http://127.0.0.1:$non_grund_port" ALL_PROXY="socks5h://127.0.0.1:$non_grund_port" \
+        NO_PROXY='*' no_proxy='api2.cursor.sh' RG_AGENT_SANDBOX_DOOR_PORT=11082 \
+        sbx_run --net none -- env 2>&1)"
+    said "door 11082 rewrites non-grund port $non_grund_port and clamps NO_PROXY" "$out" \
+        "HTTPS_PROXY=http://127.0.0.1:11082" \
+        "ALL_PROXY=socks5h://127.0.0.1:11082" \
+        "NO_PROXY=localhost,127.0.0.1,::1" \
+        "no_proxy=localhost,127.0.0.1,::1"
+done
+out="$(HTTPS_PROXY="http://127.0.0.1:$door_test" NO_PROXY='*' no_proxy='example.com' \
+    RG_AGENT_SANDBOX_DOOR_PORT="$door_test" sbx_run --net door -- env 2>&1)"
+said "door: inherited NO_PROXY is clamped to loopback" "$out" \
+    "NO_PROXY=localhost,127.0.0.1,::1" \
+    "no_proxy=localhost,127.0.0.1,::1"
 for cursor_cmd in rg-opencode-cursor rg-hermes-cursor rg-pi-cursor rg-any-cursor rg-smelt-cursor rg-maki-cursor rg-jcode-cursor rg-goose-cursor rg-rpi-cursor rg-pi-rust-cursor rg-crush-cursor rg-cursor-gateway; do
     dry_cmd="$(RG_AGENT_SANDBOX_DRY_RUN=1 sbx_run --net door -- "$cursor_cmd" --help 2>/dev/null || true)"
     case "$dry_cmd" in

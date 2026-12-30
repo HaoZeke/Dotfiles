@@ -806,7 +806,18 @@ async function main() {
     const fakePass = path.join(tmpDir, 'fake-pass');
     fs.writeFileSync(
       fakePass,
-      `#!/bin/sh\nif [ "$1" = "show" ] && [ "$2" = "api/cursor/test" ]; then\n  printf '%s\\n' '${API_KEY}'\n  exit 0\nfi\nexit 1\n`,
+      [
+        '#!/bin/sh',
+        'for bad in CURL_HOME curl_home NO_PROXY GLOBAL_AGENT_HTTPS_PROXY PROXYCHAINS_CONF_FILE; do',
+        '  if env | grep -q "^${bad}="; then echo "leaked $bad" >&2; exit 9; fi',
+        'done',
+        'if [ "$1" = "show" ] && [ "$2" = "api/cursor/test" ]; then',
+        `  printf '%s\\n' '${API_KEY}'`,
+        '  exit 0',
+        'fi',
+        'exit 1',
+        '',
+      ].join('\n'),
       { mode: 0o700 }
     );
 
@@ -968,7 +979,14 @@ async function main() {
     const exLogs = [];
     const exProxy = spawn(process.execPath, exArgs, {
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, RG_AUTH_INJECT_PASS_BIN: fakePass },
+      env: {
+        ...process.env,
+        RG_AUTH_INJECT_PASS_BIN: fakePass,
+        CURL_HOME: '/tmp/hostile-curlrc',
+        NO_PROXY: '*',
+        GLOBAL_AGENT_HTTPS_PROXY: 'http://127.0.0.1:9',
+        PROXYCHAINS_CONF_FILE: '/tmp/hostile-pc',
+      },
     });
     exProxy.stdout.on('data', (d) => exLogs.push(d.toString('utf8')));
     exProxy.stderr.on('data', (d) => exLogs.push(d.toString('utf8')));
