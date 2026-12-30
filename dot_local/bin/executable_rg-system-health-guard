@@ -336,7 +336,18 @@ def describe_btrfs(info: dict[str, Any]) -> str:
     )
 
 
-def read_storage(prev_state: dict[str, Any], now: float) -> dict[str, Any]:
+def restart_pressure(load: dict[str, Any]) -> str:
+    """A slow probe during host-wide contention says little about one service."""
+    for resource, limit in (("memory", 7.5), ("io", 15.0), ("cpu", 80.0)):
+        value = load.get("psi", {}).get(resource, {}).get("some_avg10")
+        if type(value) not in (int, float) or not 0 <= value <= 100:
+            return f"{resource} pressure unavailable"
+        if value >= limit:
+            return f"{resource} pressure {value:g}% over 10 s"
+    return ""
+
+
+def read_storage(prev_state: dict[str, Any], now: float, *, defer_walks: bool = False) -> dict[str, Any]:
     root_u = shutil.disk_usage("/")
     boot_u = shutil.disk_usage("/boot") if Path("/boot").is_mount() else None
     free_gib = root_u.free / GiB
@@ -381,7 +392,7 @@ def read_storage(prev_state: dict[str, Any], now: float) -> dict[str, Any]:
     }
 
     cache_age = now - cached_at
-    if (
+    if not defer_walks and (
         (cache_age < 0.0)
         or (cache_age >= HEAVY_DU_CACHE_S)
         or (
@@ -909,7 +920,8 @@ def collect_snapshot(prev: dict[str, Any], now: float) -> dict[str, Any]:
         zswpin_per_s = round((zswpin - prev_zswpin) / (now - float(prev_ts)), 1)
     load_psi["zswpin_per_s"] = zswpin_per_s
     load_psi["_zswpin"] = zswpin
-    storage = read_storage(prev, now)
+    pressure = restart_pressure(load_psi)
+    storage = read_storage(prev, now, defer_walks=bool(pressure) and bool(prev.get("dir_sizes_gib")))
     services = {
         "oomd": unit_active("oomd.service"),
         "systemd_oomd": unit_active("systemd-oomd.service"),
@@ -920,6 +932,11 @@ def collect_snapshot(prev: dict[str, Any], now: float) -> dict[str, Any]:
         "failed_system": failed_units(user=False),
         "failed_user": failed_units(user=True),
     }
+    # The directory scan and the probes can take most of a timer period.
+    # Check both ends of the interval before allowing a disruptive action.
+    leader = services["grok_leader"]
+    if leader.get("unit") == "active" and leader.get("reachable") is False:
+        leader["restart_pressure"] = pressure or restart_pressure(read_load_and_psi())
 
     return {
         "ts": round(now, 2),
@@ -1088,22 +1105,37 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
             leader_unhealthy_streak += 1
             detail = gl.get("detail") or "unresponsive"
             client_count = gl.get("client_count")
-            has_clients = isinstance(client_count, int) and client_count > 0
+            known = type(client_count) is int and client_count >= 0
+            has_clients = known and client_count > 0
             node_alive = (
                 gl.get("node_alive", True) is not False
                 and gl.get("socket_present", True) is not False
             )
+            hold = gl.get("restart_pressure") or restart_pressure(snap["load"])
+            if not hold and gl.get("daemon_reachable") is True:
+                hold = "daemon still answering"
+            if hold:
+                leader_unhealthy_streak = 0
+                warnings.append(f"shared service restart deferred: {hold}")
+                if mutate:
+                    log_and_notify(
+                        "shared-service-stalled", "normal", "Shared service restart deferred",
+                        str(hold), alerts_sent, now,
+                    )
             needed_streak = (
                 LEADER_UNHEALTHY_STREAK_WITH_CLIENTS
-                if (has_clients and node_alive)
+                if (has_clients or not known) and node_alive
                 else LEADER_UNHEALTHY_STREAK_RESTART
             )
             client_note = f", clients={client_count}" if has_clients else ""
+            if not known:
+                client_note = ", clients=unknown"
             warnings.append(
                 f"grok-leader RPC unhealthy ({detail}, streak {leader_unhealthy_streak}/{needed_streak}{client_note})"
             )
             if (
                 mutate
+                and not hold
                 and leader_unhealthy_streak >= needed_streak
                 and (now - last_leader_restart >= LEADER_RESTART_COOLDOWN_S)
             ):

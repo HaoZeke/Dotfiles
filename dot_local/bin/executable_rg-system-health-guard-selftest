@@ -568,6 +568,18 @@ with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
     warnings, actions, state = evaluate(fixture, {"leader_unhealthy_streak": 3}, True)
     assert not actions and any("late io stall" in w for w in warnings)
     assert state["leader_unhealthy_streak"] == 0
+    unit.pop("restart_pressure")
+    for invalid in (None, float("nan"), -1, 101, True):
+        fixture["load"]["psi"]["memory"]["some_avg10"] = invalid
+        warnings, actions, state = evaluate(fixture, {"leader_unhealthy_streak": 4}, False)
+        assert not actions and state["leader_unhealthy_streak"] == 0
+        assert any("pressure unavailable" in w for w in warnings)
+with patch.dict(guard["read_storage"].__globals__, read_btrfs_root=lambda: None), \
+     patch("subprocess.run") as walk:
+    old = {"dir_sizes_at": 10, "dir_sizes_gib": {"var_scratch": 24}}
+    held = guard["read_storage"](old, 9010, defer_walks=True)
+    assert held["hotspots_gib"] == old["dir_sizes_gib"] and held["_dir_sizes_at"] == 10
+    walk.assert_not_called()
 
 # Trapped host daemons in agent.slice detection and warning.
 with tempfile.TemporaryDirectory() as ttmp:
