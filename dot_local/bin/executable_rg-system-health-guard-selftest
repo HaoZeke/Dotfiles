@@ -478,6 +478,7 @@ with tempfile.TemporaryDirectory() as ltmp:
         h2_thread.join(timeout=1.0)
 
 data["load"].update(load1=1.0, mem_avail_gib=12.0, zswpin_per_s=None, _zswpin=0)
+data["load"]["psi"] = {key: {"some_avg10": 0.0} for key in ("cpu", "memory", "io")}
 data["power"].update(pl1_watts=None)
 data["services"]["grok_leader"] = {
     "unit": "active",
@@ -527,6 +528,46 @@ with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
     wc3, ac3, sc3 = evaluate(data, sc2, True)
     assert any("restarted wedged grok-leader.service" in a for a in ac3), ac3
     assert sc3["leader_unhealthy_streak"] == 0
+
+# A timed-out query has no client count. Host-wide stalls must never
+# accumulate restart credit, even for a process stuck waiting on disk.
+from copy import deepcopy
+fixture = deepcopy(data)
+unit = fixture["services"]["grok_leader"]
+unit.update(client_count=None, daemon_reachable=False, detail="probe timeout")
+with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+     patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run, \
+     patch("shutil.which", return_value=None):
+    for kind, value in (("memory", 49.28), ("io", 86.58), ("cpu", 93.85)):
+        for count in (None, 0, 5):
+            unit.update(client_count=count, node_alive=count != 0)
+            fixture["load"]["psi"][kind]["some_avg10"] = value
+            state = {"leader_unhealthy_streak": 2}
+            run.reset_mock()
+            for _ in range(4):
+                warnings, actions, state = evaluate(fixture, state, True)
+                assert not actions and state["leader_unhealthy_streak"] == 0, (kind, count, actions)
+                assert any("restart deferred" in w and kind in w for w in warnings), warnings
+            assert not any("restart" in c.args[0] for c in run.call_args_list)
+            fixture["load"]["psi"][kind]["some_avg10"] = 0.0
+    unit.update(client_count=None, node_alive=True)
+    warnings, actions, state = evaluate(fixture, state, True)
+    assert not actions and any("streak 1/3, clients=unknown" in w for w in warnings), warnings
+    assert state["last_leader_restart_at"] == 0
+    warnings, actions, state = evaluate(fixture, state, True)
+    assert not actions and state["leader_unhealthy_streak"] == 2
+    unit.update(reachable=True, daemon_reachable=True)
+    assert evaluate(fixture, state, True)[2]["leader_unhealthy_streak"] == 0
+    unit.update(reachable=False)
+    assert not evaluate(fixture, state, True)[1], "a responding daemon is still serving clients"
+    unit.update(node_alive=False, daemon_reachable=False, daemon_socket_present=False)
+    _, actions, state = evaluate(fixture, {}, True)
+    assert not actions and state["leader_unhealthy_streak"] == 1
+    assert evaluate(fixture, state, True)[1], "a missing daemon must recover"
+    unit.update(node_alive=True, daemon_socket_present=True, restart_pressure="late io stall")
+    warnings, actions, state = evaluate(fixture, {"leader_unhealthy_streak": 3}, True)
+    assert not actions and any("late io stall" in w for w in warnings)
+    assert state["leader_unhealthy_streak"] == 0
 
 # Trapped host daemons in agent.slice detection and warning.
 with tempfile.TemporaryDirectory() as ttmp:
