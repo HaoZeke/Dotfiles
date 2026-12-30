@@ -97,7 +97,12 @@ assert pressure["device_unallocated_bytes"] == 1052672
 assert sample(report=None)["device_unallocated_bytes"] is None
 assert sample(report="Device unallocated: 4294967296")["alert"] == "normal"
 values["bytes_used"] = 22*gib
-assert sample()["alert"] is None
+low_unalloc_crit = sample()
+assert low_unalloc_crit["alert"] is None and low_unalloc_crit["unallocated_alert"] == "critical"
+low_unalloc_warn = sample(report="Device unallocated: 3221225472")
+assert low_unalloc_warn["alert"] is None and low_unalloc_warn["unallocated_alert"] == "normal"
+ample_unalloc = sample(report="Device unallocated: 4294967296")
+assert ample_unalloc["alert"] is None and ample_unalloc["unallocated_alert"] is None
 values.update(bytes_may_use=4*gib, bytes_pinned=2*gib, bytes_reserved=2*gib)
 assert sample()["metadata_headroom_bytes"] == 2*gib and sample()["alert"] == "normal"
 values["bytes_readonly"] = 3*gib
@@ -123,6 +128,28 @@ with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
     assert "btrfs-metadata-critical" in run.call_args.kwargs["input"]
     evaluate(data, state, True)
     assert run.call_count == 1
+
+# Low Btrfs device unallocated (< 4 GiB warn, < 1 GiB critical) warns even when metadata headroom is healthy.
+for sample_btrfs, expected_warn, expected_key in (
+    (low_unalloc_warn, "Btrfs low device unallocated:", "btrfs-unallocated-normal"),
+    (low_unalloc_crit, "CRITICAL Btrfs low device unallocated:", "btrfs-unallocated-critical"),
+):
+    data["storage"]["btrfs"] = sample_btrfs
+    with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+         patch("subprocess.run") as run, patch("shutil.which", return_value=None):
+        warnings, actions, _ = evaluate(data, {}, False)
+        assert not actions and any(expected_warn in warning for warning in warnings), warnings
+        run.assert_not_called()
+        _, actions, state = evaluate(data, {}, True)
+        assert not actions and run.call_count == 1
+        assert expected_key in run.call_args.kwargs["input"]
+        evaluate(data, state, True)
+        assert run.call_count == 1
+data["storage"]["btrfs"] = ample_unalloc
+with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+     patch("subprocess.run") as run, patch("shutil.which", return_value=None):
+    warnings, actions, _ = evaluate(data, {}, False)
+    assert not actions and not any("Btrfs" in warning for warning in warnings), warnings
 
 # A boost nobody holds: which level the guard asks for, and what it does when refused.
 data["storage"]["btrfs"] = None

@@ -43,6 +43,8 @@ STORAGE_WARN_FREE_GIB = 22.0
 STORAGE_CRIT_FREE_GIB = 12.0
 BOOT_WARN_FREE_MIB = 64.0
 BOOT_CRIT_FREE_MIB = 32.0
+BTRFS_UNALLOCATED_WARN_BYTES = int(4 * GiB)
+BTRFS_UNALLOCATED_CRIT_BYTES = int(1 * GiB)
 STORAGE_DROP_WINDOW_S = 600.0
 STORAGE_DROP_ALERT_GIB = 3.0
 ALERT_COOLDOWN_S = 900.0
@@ -315,12 +317,19 @@ def read_btrfs_root() -> dict[str, Any] | None:
         alert = "critical" if scarce else "normal"
     elif scarce and headroom * 10 <= total:
         alert = "normal"
+    unallocated_alert = None
+    if unallocated is not None:
+        if unallocated < BTRFS_UNALLOCATED_CRIT_BYTES:
+            unallocated_alert = "critical"
+        elif unallocated < BTRFS_UNALLOCATED_WARN_BYTES:
+            unallocated_alert = "normal"
     return {
         "metadata": counters,
         "metadata_headroom_bytes": headroom,
         "device_unallocated_bytes": unallocated,
         "exclusive_operation": read_text(base.parents[1] / "exclusive_operation"),
         "alert": alert,
+        "unallocated_alert": unallocated_alert,
     }
 
 
@@ -1206,7 +1215,7 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
 
     # 3. Storage threshold & sudden growth spike check
     btrfs = snap["storage"].get("btrfs")
-    if btrfs and ("error" in btrfs or btrfs["alert"]):
+    if btrfs and ("error" in btrfs or btrfs.get("alert")):
         detail = describe_btrfs(btrfs)
         warnings.append(f"Btrfs: {detail}")
         if mutate and btrfs.get("alert"):
@@ -1215,6 +1224,25 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
                 log_and_notify(
                     key, btrfs["alert"], "Btrfs metadata pressure",
                     detail, alerts_sent, now,
+                )
+    elif btrfs and btrfs.get("unallocated_alert"):
+        detail = describe_btrfs(btrfs)
+        unalloc_level = btrfs["unallocated_alert"]
+        unalloc_mib = (btrfs.get("device_unallocated_bytes") or 0) / MiB
+        if unalloc_level == "critical":
+            warnings.append(f"CRITICAL Btrfs low device unallocated: {unalloc_mib:.1f} MiB ({detail})")
+        else:
+            warnings.append(f"Btrfs low device unallocated: {unalloc_mib:.1f} MiB ({detail})")
+        if mutate:
+            key = "btrfs-unallocated-" + unalloc_level
+            if now - alerts_sent.get(key, 0) >= ALERT_COOLDOWN_S:
+                log_and_notify(
+                    key,
+                    unalloc_level,
+                    "Btrfs device unallocated low",
+                    detail,
+                    alerts_sent,
+                    now,
                 )
     if drop_10m >= STORAGE_DROP_ALERT_GIB:
         top = sorted(
