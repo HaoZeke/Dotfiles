@@ -88,7 +88,10 @@ stage_verify() {
     local stage spec src_rel dst unit req src_abs rc=0
     stage="$(mktemp -d)"
 
-    mkdir -p "$stage/etc/systemd/system" "$stage/user"
+    mkdir -p "$stage/etc/systemd/system" "$stage/user" \
+        "$stage/xdg-runtime" "$stage/xdg-config" "$stage/xdg-data" \
+        "$stage/xdg-cache" "$stage/xdg-state"
+    chmod 0700 "$stage/xdg-runtime"
     for spec in "${DROPIN_SPECS[@]}"; do
         IFS='|' read -r src_rel dst unit req <<<"$spec"
         src_abs="$BUNDLE_DIR/$src_rel"
@@ -152,7 +155,15 @@ EOF
         rc=1
     fi
     if [ "$rc" -eq 0 ]; then
-        out="$(systemd-analyze --user verify --man=no --recursive-errors=no "$stage/user/app.slice" 2>&1)" || rc=$?
+        # Provide an isolated XDG environment so `systemd-analyze --user verify`
+        # succeeds under sudo when root has no /run/user/0 or XDG_RUNTIME_DIR.
+        out="$(env \
+            XDG_RUNTIME_DIR="$stage/xdg-runtime" \
+            XDG_CONFIG_HOME="$stage/xdg-config" \
+            XDG_DATA_HOME="$stage/xdg-data" \
+            XDG_CACHE_HOME="$stage/xdg-cache" \
+            XDG_STATE_HOME="$stage/xdg-state" \
+            systemd-analyze --user verify --man=no --recursive-errors=no "$stage/user/app.slice" 2>&1)" || rc=$?
         if [ -n "$out" ]; then
             printf '%s\n' "$out" >&2
             rc=1
