@@ -48,6 +48,7 @@ for key in ("ts", "thermal", "power", "load", "storage", "services", "warnings",
 assert "_rapl_uj" not in data["thermal"], "internal _rapl_uj leaked into JSON output"
 assert "_zswpin" not in data["load"], "internal _zswpin leaked into JSON output"
 assert "_dir_sizes_at" not in data["storage"], "internal _dir_sizes_at leaked into JSON output"
+assert "_dir_timeouts_at" not in data["storage"], "internal _dir_timeouts_at leaked into JSON output"
 assert "pl1_watts" in data["power"], "missing pl1_watts in power telemetry"
 assert "zswpin_per_s" in data["load"], "missing zswpin_per_s in load telemetry"
 assert data["storage"]["root_total_gib"] > 0, "root_total_gib must be positive"
@@ -270,6 +271,86 @@ with patch.dict(guard["read_storage"].__globals__, read_btrfs_root=lambda: None)
     st_back = guard["read_storage"](prev_future, now_ts)
     assert st_back["_dir_sizes_at"] == now_ts
     assert du_run.call_count >= 1
+
+# Per-target du timeout backoff: a single slow tree backs off for 1h without
+# blocking sibling targets from refreshing on schedule.
+import os, tempfile
+from pathlib import Path
+with tempfile.TemporaryDirectory() as bt_tmp:
+    bt_home = Path(bt_tmp)
+    (bt_home / "var/scratch").mkdir(parents=True)
+    (bt_home / ".grok/sessions").mkdir(parents=True)
+    scratch_path = str(bt_home / "var/scratch")
+    sessions_path = str(bt_home / ".grok/sessions")
+    seen: list[str] = []
+    fail_scratch = [True]
+
+    def fake_du(argv, **kwargs):
+        seen.append(argv[-1])
+        if argv[-1] == scratch_path and fail_scratch[0]:
+            raise subprocess.TimeoutExpired(argv, kwargs.get("timeout", 30))
+        return subprocess.CompletedProcess(argv, 0, f"{3 * gib}\t{argv[-1]}\n", "")
+
+    with patch.dict(os.environ, {"HOME": str(bt_home)}), \
+         patch.dict(guard["read_storage"].__globals__, read_btrfs_root=lambda: None), \
+         patch("shutil.disk_usage", return_value=fake_usage), \
+         patch("subprocess.run", side_effect=fake_du):
+        # 1. Timeout records dir_timeouts_at["var_scratch"] and keeps cached value.
+        st_to = guard["read_storage"](
+            {"dir_sizes_gib": {**full_cached, "var_scratch": 880.5}, "dir_sizes_at": 0.0, "free_samples": []},
+            now_ts,
+        )
+        assert st_to["hotspots_gib"]["var_scratch"] == 880.5, st_to
+        assert st_to["hotspots_gib"]["grok_sessions"] == 3.0, st_to
+        assert st_to["_dir_timeouts_at"] == {"var_scratch": round(now_ts, 2)}, st_to["_dir_timeouts_at"]
+        assert scratch_path in seen and sessions_path in seen
+
+        # 2. Next TTL refresh (+1800s < 3600s) skips var_scratch but refreshes grok_sessions.
+        seen.clear()
+        st_skip = guard["read_storage"](
+            {
+                "dir_sizes_gib": st_to["hotspots_gib"],
+                "dir_sizes_at": st_to["_dir_sizes_at"],
+                "dir_timeouts_at": st_to["_dir_timeouts_at"],
+                "free_samples": [],
+            },
+            now_ts + 1800.0,
+        )
+        assert scratch_path not in seen, seen
+        assert sessions_path in seen, seen
+        assert st_skip["hotspots_gib"]["var_scratch"] == 880.5
+        assert st_skip["_dir_timeouts_at"] == {"var_scratch": round(now_ts, 2)}
+
+        # 3. After backoff expires (+3600s), var_scratch retries and clears timeout on success.
+        seen.clear()
+        fail_scratch[0] = False
+        st_retry = guard["read_storage"](
+            {
+                "dir_sizes_gib": st_skip["hotspots_gib"],
+                "dir_sizes_at": st_skip["_dir_sizes_at"],
+                "dir_timeouts_at": st_skip["_dir_timeouts_at"],
+                "free_samples": [],
+            },
+            now_ts + 3600.0,
+        )
+        assert scratch_path in seen, seen
+        assert st_retry["hotspots_gib"]["var_scratch"] == 3.0
+        assert st_retry["_dir_timeouts_at"] == {}, st_retry["_dir_timeouts_at"]
+
+        # 4. Backward clock step (now < timeout_ts) retries immediately instead of wedging.
+        seen.clear()
+        st_clock_back = guard["read_storage"](
+            {
+                "dir_sizes_gib": {**st_retry["hotspots_gib"], "var_scratch": 880.5},
+                "dir_sizes_at": now_ts + 5000.0,
+                "dir_timeouts_at": {"var_scratch": now_ts + 5000.0},
+                "free_samples": [],
+            },
+            now_ts + 4000.0,
+        )
+        assert scratch_path in seen, seen
+        assert st_clock_back["hotspots_gib"]["var_scratch"] == 3.0
+        assert st_clock_back["_dir_timeouts_at"] == {}
 
 # PL1 power clamp and zswap thrash warnings.
 data["storage"]["boot_free_mib"] = 128.0

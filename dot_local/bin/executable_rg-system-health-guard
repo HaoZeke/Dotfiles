@@ -50,6 +50,7 @@ SWEEP_COOLDOWN_S = 1800.0
 HEAVY_DU_CACHE_S = 1800.0
 HEAVY_DU_SPIKE_DROP_GIB = 1.5
 HEAVY_DU_SPIKE_MIN_CACHE_S = 600.0
+HEAVY_DU_TIMEOUT_BACKOFF_S = 3600.0
 LEADER_PROBE_TIMEOUT_S = 5.0
 LEADER_DAEMON_PROBE_TIMEOUT_S = 2.0
 LEADER_RESTART_COOLDOWN_S = 600.0
@@ -343,9 +344,21 @@ def read_storage(prev_state: dict[str, Any], now: float) -> dict[str, Any]:
 
     # Cached du of known high-churn directories (refreshed every 30 min, or at
     # most every 10 min during sustained storage drops so active builds cannot
-    # pin the 2-minute timer in back-to-back full-tree walks).
+    # pin the 2-minute timer in back-to-back full-tree walks). Targets that hit
+    # the 30s du timeout back off individually for HEAVY_DU_TIMEOUT_BACKOFF_S
+    # while sibling targets continue refreshing normally.
     cached = prev_state.get("dir_sizes_gib", {})
     cached_at = float(prev_state.get("dir_sizes_at", 0.0))
+    raw_timeouts = prev_state.get("dir_timeouts_at", {})
+    timeouts_at: dict[str, float] = (
+        {
+            str(k): float(v)
+            for k, v in raw_timeouts.items()
+            if isinstance(v, (int, float))
+        }
+        if isinstance(raw_timeouts, dict)
+        else {}
+    )
 
     samples: list[dict[str, float]] = list(prev_state.get("free_samples", []))
     window_samples = [
@@ -379,9 +392,19 @@ def read_storage(prev_state: dict[str, Any], now: float) -> dict[str, Any]:
         or any(label not in cached for label in targets)
     ):
         fresh: dict[str, float] = {}
+        next_timeouts: dict[str, float] = {}
         for label, path in targets.items():
             if not path.exists():
                 fresh[label] = 0.0
+                continue
+            prev_timeout = timeouts_at.get(label)
+            if (
+                prev_timeout is not None
+                and label in cached
+                and 0.0 <= (now - prev_timeout) < HEAVY_DU_TIMEOUT_BACKOFF_S
+            ):
+                fresh[label] = cached[label]
+                next_timeouts[label] = prev_timeout
                 continue
             try:
                 proc = subprocess.run(
@@ -393,10 +416,14 @@ def read_storage(prev_state: dict[str, Any], now: float) -> dict[str, Any]:
                 )
                 first = (proc.stdout.strip().split() or ["0"])[0]
                 fresh[label] = round(int(first) / GiB, 2) if first.isdigit() else 0.0
+            except subprocess.TimeoutExpired:
+                fresh[label] = cached.get(label, 0.0)
+                next_timeouts[label] = round(now, 2)
             except (subprocess.SubprocessError, OSError, ValueError):
                 fresh[label] = cached.get(label, 0.0)
         cached = fresh
         cached_at = now
+        timeouts_at = next_timeouts
 
     return {
         "root_total_gib": round(root_u.total / GiB, 2),
@@ -408,6 +435,7 @@ def read_storage(prev_state: dict[str, Any], now: float) -> dict[str, Any]:
         "drop_10m_gib": drop_10m_gib,
         "hotspots_gib": cached,
         "_dir_sizes_at": cached_at,
+        "_dir_timeouts_at": timeouts_at,
     }
 
 
@@ -1259,6 +1287,7 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
         "free_samples": samples[-60:],
         "dir_sizes_gib": snap["storage"]["hotspots_gib"],
         "dir_sizes_at": snap["storage"]["_dir_sizes_at"],
+        "dir_timeouts_at": snap["storage"].get("_dir_timeouts_at", {}),
         "last_warnings": warnings,
         "last_actions": actions,
     }
@@ -1337,6 +1366,7 @@ def main() -> int:
     clean_snap["thermal"].pop("_rapl_uj", None)
     clean_snap["load"].pop("_zswpin", None)
     clean_snap["storage"].pop("_dir_sizes_at", None)
+    clean_snap["storage"].pop("_dir_timeouts_at", None)
     clean_snap["warnings"] = warnings
     clean_snap["actions"] = actions
 
