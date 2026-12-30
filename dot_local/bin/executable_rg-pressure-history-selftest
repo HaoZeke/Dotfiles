@@ -67,6 +67,15 @@ with tempfile.TemporaryDirectory() as tmp:
     assert any(x.get("read_Bps") == 500 for x in r["groups"])
     assert any(x.get("read_Bps") == 500 and x["kind"] == "runtime" for x in r["classes"])
     assert "sensitive" not in json.dumps(r) and "node" not in json.dumps(r)
+    persistent = base / "data/systemd/timers"
+    write(persistent / "stamp-rg-system-health-guard.timer", "")
+    timers = take(proc, groups, runtime, timers=persistent)["timers"]
+    assert any(x["kind"] == "guard" for x in timers)
+    assert "sensitive" not in json.dumps(timers)
+    assert m["notable"](r)
+    assert not m["notable"]({"host": {}, "new_private_candidates": 0, "guard": {}})
+    assert m["notable"]({"host": {}, "new_private_candidates": 2, "guard": {}})
+    assert all(k in r["host"] for k in ("group_ms", "task_ms"))
     # Reused PID and reset counters cannot create a false spike.
     process(124, 123, "node", 600)
     fixture(0)
