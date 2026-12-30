@@ -217,6 +217,60 @@ with patch.dict(guard["read_storage"].__globals__, read_btrfs_root=lambda: None)
 assert "grok_agent_host" in refreshed["hotspots_gib"], refreshed["hotspots_gib"]
 assert "ljos_state" in refreshed["hotspots_gib"], refreshed["hotspots_gib"]
 
+# Sustained storage drops must obey HEAVY_DU_SPIKE_MIN_CACHE_S so the 2-minute
+# timer does not re-walk large scratch trees on every tick.
+from types import SimpleNamespace
+fake_usage = SimpleNamespace(total=1000 * gib, used=800 * gib, free=200 * gib)
+full_cached = dict(refreshed["hotspots_gib"])
+spike_samples = [{"ts": now_ts, "free_gib": 215.0}]
+quiet_samples = [{"ts": now_ts, "free_gib": 200.5}]
+with patch.dict(guard["read_storage"].__globals__, read_btrfs_root=lambda: None), \
+     patch("shutil.disk_usage", return_value=fake_usage), \
+     patch("subprocess.run", return_value=subprocess.CompletedProcess(["du"], 0, "2147483648\t/x\n")) as du_run:
+    # Within spike cooldown (120s < 600s): reuse cache without calling du.
+    prev_recent = {"dir_sizes_gib": full_cached, "dir_sizes_at": now_ts, "free_samples": spike_samples}
+    st_cool = guard["read_storage"](prev_recent, now_ts + 120.0)
+    assert st_cool["drop_10m_gib"] == 15.0, st_cool
+    assert st_cool["_dir_sizes_at"] == now_ts, st_cool
+    assert st_cool["hotspots_gib"] == full_cached
+    du_run.assert_not_called()
+
+    # Still within spike cooldown at 599s: no du call.
+    st_edge = guard["read_storage"](prev_recent, now_ts + 599.0)
+    assert st_edge["_dir_sizes_at"] == now_ts
+    du_run.assert_not_called()
+
+    # At spike cooldown boundary (600s) with drop >= 1.5 GiB: refresh du.
+    prev_due = {
+        "dir_sizes_gib": full_cached,
+        "dir_sizes_at": now_ts,
+        "free_samples": [{"ts": now_ts + 540.0, "free_gib": 215.0}],
+    }
+    st_spike = guard["read_storage"](prev_due, now_ts + 600.0)
+    assert st_spike["drop_10m_gib"] == 15.0, st_spike
+    assert st_spike["_dir_sizes_at"] == now_ts + 600.0
+    assert du_run.call_count >= 1
+    du_run.reset_mock()
+
+    # Without a spike (drop 0.5 GiB), 600s (< 1800s) must keep cached sizes.
+    prev_quiet = {"dir_sizes_gib": full_cached, "dir_sizes_at": now_ts, "free_samples": quiet_samples}
+    st_quiet = guard["read_storage"](prev_quiet, now_ts + 600.0)
+    assert st_quiet["drop_10m_gib"] == 0.5, st_quiet
+    assert st_quiet["_dir_sizes_at"] == now_ts
+    du_run.assert_not_called()
+
+    # Full cache TTL (1800s) refreshes even without a spike.
+    st_ttl = guard["read_storage"](prev_quiet, now_ts + 1800.0)
+    assert st_ttl["_dir_sizes_at"] == now_ts + 1800.0
+    assert du_run.call_count >= 1
+    du_run.reset_mock()
+
+    # Backward clock step (cached_at > now) refreshes instead of wedging the cache.
+    prev_future = {"dir_sizes_gib": full_cached, "dir_sizes_at": now_ts + 500.0, "free_samples": quiet_samples}
+    st_back = guard["read_storage"](prev_future, now_ts)
+    assert st_back["_dir_sizes_at"] == now_ts
+    assert du_run.call_count >= 1
+
 # PL1 power clamp and zswap thrash warnings.
 data["storage"]["boot_free_mib"] = 128.0
 data["load"].update(load1=12.0, mem_avail_gib=12.0, zswpin_per_s=2500.0, _zswpin=10000)
