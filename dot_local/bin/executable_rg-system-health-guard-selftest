@@ -648,6 +648,46 @@ with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
     wi, ai, _ = evaluate(data, {}, True)
     assert any("grok-leader is inactive" in w for w in wi), wi
     assert not ai and run.call_count == 1
+
+scratch_check = guard["scratch_size_alert"]
+for bad_val in (None, True, False, 0, -5, float("nan"), float("inf")):
+    assert scratch_check(bad_val, 1862.5) is None
+    assert scratch_check(500.0, bad_val) is None
+assert scratch_check(465.5, 1862.5) is None
+assert scratch_check(465.6, 1862.5) == ("normal", 465.6)
+assert scratch_check(745.0, 1862.5) == ("critical", 745.0)
+assert scratch_check(117.1, 469.0) is None
+assert scratch_check(117.2, 469.0) == ("normal", 117.2)
+assert scratch_check(199.9, 469.0) == ("normal", 117.2)
+assert scratch_check(200.0, 469.0) == ("critical", 200.0)
+assert scratch_check(99.9, 300.0) is None
+assert scratch_check(100.0, 300.0) == ("normal", 100.0)
+
+data["services"]["grok_leader"].update(unit="absent", enabled=False)
+data["storage"]["root_total_gib"] = 1862.5
+for scratch_val, expected_warn, expected_key in (
+    (520.0, "~/var/scratch large: 520.0 GiB (>= 465.6 GiB)", "scratch-warn"),
+    (882.0, "CRITICAL ~/var/scratch large: 882.0 GiB (>= 745.0 GiB)", "scratch-crit"),
+):
+    data["storage"]["hotspots_gib"]["var_scratch"] = scratch_val
+    with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+         patch("subprocess.run") as run, patch("shutil.which", return_value=None):
+        ws, actions, _ = evaluate(data, {}, False)
+        assert not actions and any(expected_warn in w for w in ws), ws
+        run.assert_not_called()
+        ws, actions, state = evaluate(data, {}, True)
+        assert not actions and any(expected_warn in w for w in ws), ws
+        assert run.call_count == 1
+        assert expected_key in run.call_args.kwargs["input"]
+        evaluate(data, state, True)
+        assert run.call_count == 1
+
+data["storage"]["hotspots_gib"]["var_scratch"] = 200.0
+with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+     patch("subprocess.run") as run, patch("shutil.which", return_value=None):
+    ws, actions, _ = evaluate(data, {}, True)
+    assert not actions and not any("var/scratch" in w for w in ws), ws
+    run.assert_not_called()
 PY
 
 printf 'ok\n'

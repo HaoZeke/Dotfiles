@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import math
 import os
 import re
 import shutil
@@ -43,6 +44,10 @@ STORAGE_WARN_FREE_GIB = 22.0
 STORAGE_CRIT_FREE_GIB = 12.0
 BOOT_WARN_FREE_MIB = 64.0
 BOOT_CRIT_FREE_MIB = 32.0
+SCRATCH_WARN_RATIO = 0.25
+SCRATCH_CRIT_RATIO = 0.40
+SCRATCH_WARN_MIN_GIB = 100.0
+SCRATCH_CRIT_MIN_GIB = 200.0
 BTRFS_UNALLOCATED_WARN_BYTES = int(4 * GiB)
 BTRFS_UNALLOCATED_CRIT_BYTES = int(1 * GiB)
 STORAGE_DROP_WINDOW_S = 600.0
@@ -343,6 +348,31 @@ def describe_btrfs(info: dict[str, Any]) -> str:
         f"of {info['metadata']['total_bytes'] / MiB:.1f} MiB, device unallocated {device}, "
         f"exclusive operation {info['exclusive_operation'] or 'unknown'}"
     )
+
+
+def scratch_size_alert(
+    scratch_gib: float | int | None,
+    root_total_gib: float | int | None,
+) -> tuple[str, float] | None:
+    """Return (urgency, threshold_gib) when ~/var/scratch exceeds its share of root."""
+    if (
+        isinstance(scratch_gib, bool)
+        or isinstance(root_total_gib, bool)
+        or not isinstance(scratch_gib, (int, float))
+        or not isinstance(root_total_gib, (int, float))
+        or not math.isfinite(scratch_gib)
+        or not math.isfinite(root_total_gib)
+        or scratch_gib <= 0.0
+        or root_total_gib <= 0.0
+    ):
+        return None
+    warn_gib = max(SCRATCH_WARN_MIN_GIB, round(root_total_gib * SCRATCH_WARN_RATIO, 1))
+    crit_gib = max(SCRATCH_CRIT_MIN_GIB, round(root_total_gib * SCRATCH_CRIT_RATIO, 1))
+    if scratch_gib >= crit_gib:
+        return "critical", crit_gib
+    if scratch_gib >= warn_gib:
+        return "normal", warn_gib
+    return None
 
 
 def restart_pressure(load: dict[str, Any]) -> str:
@@ -1313,6 +1343,31 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
                     alerts_sent,
                     now,
                 )
+
+    scratch_gib = snap["storage"]["hotspots_gib"].get("var_scratch")
+    root_total_gib = snap["storage"].get("root_total_gib")
+    scratch_alert = scratch_size_alert(scratch_gib, root_total_gib)
+    if scratch_alert is not None:
+        urgency, threshold_gib = scratch_alert
+        if urgency == "critical":
+            warnings.append(
+                f"CRITICAL ~/var/scratch large: {scratch_gib} GiB (>= {threshold_gib} GiB)"
+            )
+            key = "scratch-crit"
+            title = f"~/var/scratch critically large: {scratch_gib} GiB"
+        else:
+            warnings.append(f"~/var/scratch large: {scratch_gib} GiB (>= {threshold_gib} GiB)")
+            key = "scratch-warn"
+            title = f"~/var/scratch large: {scratch_gib} GiB"
+        if mutate and now - alerts_sent.get(key, 0.0) >= ALERT_COOLDOWN_S:
+            log_and_notify(
+                key,
+                urgency,
+                title,
+                f"Threshold {threshold_gib} GiB on {root_total_gib} GiB root (free {free_gib} GiB)",
+                alerts_sent,
+                now,
+            )
 
     if mutate and free_gib < STORAGE_SWEEP_FREE_GIB and (now - last_sweep >= SWEEP_COOLDOWN_S):
         try:
