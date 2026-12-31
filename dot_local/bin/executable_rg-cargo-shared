@@ -1,0 +1,249 @@
+#!/usr/bin/env bash
+# Derive a deterministic shared Cargo build-dir (`CARGO_BUILD_BUILD_DIR`, Cargo
+# 1.100+) and Slurm singleton job name across all worktrees and clones of the
+# same repository, and support Btrfs CoW reflink seeding for parallel builds.
+#
+# Usage:
+#   rg-cargo-shared dir [PATH]
+#   rg-cargo-shared job-name [PATH]
+#   rg-cargo-shared sbatch-args [PATH]
+#   rg-cargo-shared env [PATH]
+#   rg-cargo-shared reflink-seed [--require-reflink] SRC_DIR DST_DIR
+#   rg-cargo-shared exec [--force] -- <cargo args...>
+set -euo pipefail
+
+usage() {
+    cat <<'EOF'
+Usage:
+  rg-cargo-shared dir [PATH]
+  rg-cargo-shared job-name [PATH]
+  rg-cargo-shared sbatch-args [PATH]
+  rg-cargo-shared env [PATH]
+  rg-cargo-shared reflink-seed [--require-reflink] SRC_DIR DST_DIR
+  rg-cargo-shared exec [--force] -- <cargo args...>
+EOF
+}
+
+normalize_remote_url() {
+    local url="$1"
+    # Strip scheme (ssh://, https://, http://, git://, file://).
+    url="${url#*://}"
+    # Strip user[:password]@ authority prefix before the first slash so
+    # credentials never enter the hash or split SSH vs HTTPS clones.
+    local host_and_rest="$url"
+    local first_seg="${host_and_rest%%/*}"
+    if [[ "$first_seg" == *@* ]]; then
+        host_and_rest="${host_and_rest#*@}"
+    fi
+    # Convert SCP-style host:org/repo to host/org/repo (only the first colon
+    # before any slash, avoiding ports in already-slashed paths).
+    if [[ "$host_and_rest" != */*:* && "$host_and_rest" == *:* ]]; then
+        local before_colon="${host_and_rest%%:*}"
+        if [[ "$before_colon" != */* ]]; then
+            host_and_rest="${before_colon}/${host_and_rest#*:}"
+        fi
+    fi
+    # Strip trailing slashes and optional .git suffix, then lowercase.
+    while [[ "$host_and_rest" == */ ]]; do
+        host_and_rest="${host_and_rest%/}"
+    done
+    host_and_rest="${host_and_rest%.git}"
+    printf '%s' "$host_and_rest" | tr '[:upper:]' '[:lower:]'
+}
+
+sanitize_slug() {
+    local raw="$1"
+    local clean
+    clean="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9._-' '-')"
+    clean="${clean#-}"
+    clean="${clean%-}"
+    if [ -z "$clean" ]; then
+        clean="repo"
+    fi
+    printf '%s' "${clean:0:32}"
+}
+
+resolve_repo_identity() {
+    local target="${1:-$PWD}"
+    local abs_target
+    abs_target="$(realpath -m -- "$target")"
+    local key=""
+    local name=""
+
+    if git -C "$abs_target" rev-parse --git-common-dir >/dev/null 2>&1; then
+        local remote_url
+        remote_url="$(git -C "$abs_target" remote get-url origin 2>/dev/null || true)"
+        if [ -n "$remote_url" ]; then
+            key="$(normalize_remote_url "$remote_url")"
+            name="$(basename -- "$key")"
+        else
+            local common_dir
+            common_dir="$(git -C "$abs_target" rev-parse --git-common-dir)"
+            if [[ "$common_dir" != /* ]]; then
+                common_dir="$abs_target/$common_dir"
+            fi
+            common_dir="$(realpath -m -- "$common_dir")"
+            key="git:${common_dir}"
+            if [ "$(basename -- "$common_dir")" = ".git" ]; then
+                name="$(basename -- "$(dirname -- "$common_dir")")"
+            else
+                name="$(basename -- "$common_dir")"
+            fi
+        fi
+    else
+        key="path:${abs_target}"
+        name="$(basename -- "$abs_target")"
+    fi
+
+    local hash
+    hash="$(printf '%s' "$key" | sha256sum | awk '{print $1}')"
+    local slug
+    slug="$(sanitize_slug "$name")"
+    printf '%s\t%s\n' "$slug" "$hash"
+}
+
+cmd_dir() {
+    local root="${RG_CARGO_BUILD_ROOT:-$HOME/.cache/cargo-build}"
+    local slug hash
+    IFS=$'\t' read -r slug hash < <(resolve_repo_identity "${1:-$PWD}")
+    printf '%s/%s-%s\n' "${root%/}" "$slug" "${hash:0:12}"
+}
+
+cmd_job_name() {
+    local slug hash
+    IFS=$'\t' read -r slug hash < <(resolve_repo_identity "${1:-$PWD}")
+    printf 'cargo-%s-%s\n' "${slug:0:20}" "${hash:0:6}"
+}
+
+cmd_sbatch_args() {
+    local jname
+    jname="$(cmd_job_name "${1:-$PWD}")"
+    printf -- '--job-name=%s --dependency=singleton\n' "$jname"
+}
+
+cmd_env() {
+    local bdir jname
+    bdir="$(cmd_dir "${1:-$PWD}")"
+    jname="$(cmd_job_name "${1:-$PWD}")"
+    printf 'export CARGO_BUILD_BUILD_DIR=%q\n' "$bdir"
+    printf 'export RG_CARGO_SINGLETON_JOB=%q\n' "$jname"
+}
+
+check_unlocked() {
+    local src="$1"
+    local lock
+    while IFS= read -r -d '' lock; do
+        if ! flock -n "$lock" true 2>/dev/null; then
+            printf 'rg-cargo-shared: refusing reflink seed while Cargo holds lock %s\n' "$lock" >&2
+            return 1
+        fi
+    done < <(find "$src" -maxdepth 3 -type f \( -name '.cargo-lock' -o -name '.cargo-build-lock' -o -name '.cargo-artifact-lock' \) -print0 2>/dev/null)
+}
+
+cmd_reflink_seed() {
+    local mode="auto"
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --require-reflink)
+                mode="always"
+                shift
+                ;;
+            --)
+                shift
+                break
+                ;;
+            -*)
+                printf 'rg-cargo-shared: unknown option %s\n' "$1" >&2
+                return 2
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+    if [ "$#" -ne 2 ]; then
+        printf 'Usage: rg-cargo-shared reflink-seed [--require-reflink] SRC_DIR DST_DIR\n' >&2
+        return 2
+    fi
+    local src="$1"
+    local dst="$2"
+    if [ ! -d "$src" ]; then
+        printf 'rg-cargo-shared: seed source does not exist: %s\n' "$src" >&2
+        return 1
+    fi
+    if [ -e "$dst" ]; then
+        if [ ! -d "$dst" ] || [ -n "$(ls -A "$dst" 2>/dev/null)" ]; then
+            printf 'rg-cargo-shared: refusing to overwrite non-empty destination: %s\n' "$dst" >&2
+            return 1
+        fi
+        rmdir "$dst"
+    fi
+    check_unlocked "$src"
+    mkdir -p "$(dirname -- "$dst")"
+    cp -a "--reflink=${mode}" -- "$src" "$dst"
+}
+
+cmd_exec() {
+    local force=0
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --force)
+                force=1
+                shift
+                ;;
+            --)
+                shift
+                break
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+    if [ "$#" -eq 0 ]; then
+        printf 'rg-cargo-shared exec: missing cargo arguments\n' >&2
+        return 2
+    fi
+    if [ "$force" -eq 1 ] || [ -z "${CARGO_BUILD_BUILD_DIR:-}" ]; then
+        CARGO_BUILD_BUILD_DIR="$(cmd_dir "$PWD")"
+        export CARGO_BUILD_BUILD_DIR
+    fi
+    mkdir -p "$CARGO_BUILD_BUILD_DIR"
+    exec cargo "$@"
+}
+
+if [ "$#" -lt 1 ]; then
+    usage >&2
+    exit 2
+fi
+
+sub="$1"
+shift
+case "$sub" in
+    -h|--help)
+        usage
+        ;;
+    dir)
+        cmd_dir "${1:-$PWD}"
+        ;;
+    job-name)
+        cmd_job_name "${1:-$PWD}"
+        ;;
+    sbatch-args)
+        cmd_sbatch_args "${1:-$PWD}"
+        ;;
+    env)
+        cmd_env "${1:-$PWD}"
+        ;;
+    reflink-seed)
+        cmd_reflink_seed "$@"
+        ;;
+    exec)
+        cmd_exec "$@"
+        ;;
+    *)
+        printf 'rg-cargo-shared: unknown subcommand %s\n' "$sub" >&2
+        usage >&2
+        exit 2
+        ;;
+esac
