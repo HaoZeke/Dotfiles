@@ -56,6 +56,12 @@ Secrets: `~/.config/borgmatic/config.yaml` via **nimvault** (passphrase via `pas
 - Do not clone or copy repositories into `~/var/scratch/` solely to build,
   test, or release them, and do not create per-job or per-commit `target/`,
   `.pixi/`, `.venv/`, or `node_modules/` directories.
+- Do not share one mutable `CARGO_TARGET_DIR` or `CARGO_BUILD_BUILD_DIR` across
+  concurrent divergent Git worktrees of the same repository (Cargo mtime
+  freshness collisions can execute stale artifacts from another branch). Use
+  `slurm-cargo --shared` only for serialized single-repo builds, and use
+  `rg-cargo-shared reflink-seed` to seed isolated `target/` trees for parallel
+  worktrees.
 - Merge related topic branches onto `develop` and run one combined verification
   job instead of maintaining parallel build trees for each branch.
 - Reuse the host's shared caches (`~/.cargo`, `~/.cache/sccache-shared`,
@@ -68,6 +74,27 @@ Secrets: `~/.config/borgmatic/config.yaml` via **nimvault** (passphrase via `pas
   crates.
 - Remove temporary worktrees and scratch build outputs with `rtrash` once logs
   and artifacts are preserved.
+
+## Job logging and provenance
+
+- Wrap Slurm workloads with `rg-job-log` (or `bless` + `rfc9162-sidecar`
+  directly) instead of leaving uncompressed `slurm-*.out` files scattered
+  across scratch.
+- `bless` writes a timestamped `.log.gz` and an unpacked binary Cap'n Proto
+  `RunReceipt` (`*.capnp.bin`) recording `SlurmMeta`, child `MaxRSS`, exit code
+  or signal, duration, redacted env var names, and FIPS 180-4 SHA-256 log
+  digests, while forwarding `SIGTERM` to the child process group. Inspect
+  receipts with `bless receipt <path.capnp.bin>` and logs with `bless ls` /
+  `bless fetch`.
+- `rfc9162-sidecar` (from `stackhands/rfc9162`) appends each finalized log and
+  receipt into a content-addressed append-only RFC 9162 Merkle log
+  (`<log-dir>/.sidecar/pack`) and signs a C2SP Ed25519 checkpoint when
+  `~/.config/rfc9162/host.pem` is initialized via `rg-job-log keygen`. Verify
+  anti-rollback extension with `rg-job-log verify --dir <dir> --since <note>`
+  and export standalone proof packets with `rg-job-log prove`.
+- For EasyBuild pipelines, pair `eb` with `eb-keep-logs failed` (captures
+  failing session, command, and meson logs with `0600` `.licensed-logs`
+  protection) and `eb-keep-logs rotate` to keep log trees bounded.
 
 ## Reclaiming space
 
