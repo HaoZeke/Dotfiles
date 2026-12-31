@@ -7,6 +7,8 @@
 # drop-in 60: {{ include "dot_config/systemd/user/rg-space-sweep.service.d/60-trash-limit.conf" | sha256sum }}
 # drop-in 65: {{ include "dot_config/systemd/user/rg-space-sweep.service.d/65-trash-build-output.conf" | sha256sum }}
 # drop-in 70: {{ include "dot_config/systemd/user/rg-space-sweep.service.d/70-keep-caches.conf" | sha256sum }}
+# trash-floor service: {{ include "dot_config/systemd/user/rg-trash-floor.service.tmpl" | sha256sum }}
+# trash-floor timer: {{ include "dot_config/systemd/user/rg-trash-floor.timer.tmpl" | sha256sum }}
 {{- end }}
 
 set -euo pipefail
@@ -23,9 +25,16 @@ fi
 systemctl --user daemon-reload
 # The install script provides the binary; arming the timer before it exists
 # only queues failed runs.
-if [ ! -x "$HOME/.local/bin/rg-space-sweep" ]; then
+if [ -x "$HOME/.local/bin/rg-space-sweep" ]; then
+    systemctl --user enable --now rg-space-sweep.timer
+else
     echo "chezmoi: rg-space-sweep not installed yet; timer not armed." >&2
-    exit 0
 fi
-systemctl --user enable --now rg-space-sweep.timer
+{{- if eq .chezmoi.hostname "rgam5terra" }}
+if [ -x "$HOME/.local/bin/rtrash" ]; then
+    systemctl --user enable --now rg-trash-floor.timer
+else
+    echo "chezmoi: rtrash not installed yet; rg-trash-floor.timer not armed." >&2
+fi
+{{- end }}
 {{- end }}
