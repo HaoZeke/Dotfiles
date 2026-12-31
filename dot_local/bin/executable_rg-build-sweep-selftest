@@ -516,8 +516,158 @@ def run_replaced_checks():
     return bad
 
 
+def run_scratch_checks():
+    top = Path(tempfile.mkdtemp(prefix="scratchsweep-", dir="/tmp"))
+    home, bin_dir = top / "home", top / "bin"
+    helpers, bad = [], []
+    old_env = dict(os.environ)
+    real_disk_usage = shutil.disk_usage
+
+    def check(what, fine):
+        print("ok  " if fine else "FAIL", what)
+        if not fine:
+            bad.append(what)
+
+    def put(path, text=None, mode=None, size=KB64):
+        full = home / path
+        full.parent.mkdir(parents=True, exist_ok=True)
+        full.write_bytes(text.encode() if text is not None else os.urandom(size))
+        if mode:
+            full.chmod(mode)
+        return full
+
+    def tool(name, body):
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        (bin_dir / name).write_text("#!/bin/bash\n" + body)
+        (bin_dir / name).chmod(0o755)
+
+    def run_sweep(*args, free_gib):
+        shutil.disk_usage = lambda _: type("U", (), {"free": free_gib * 2**30})()
+        loader = importlib.machinery.SourceFileLoader("sweep_scratch", SCRIPT)
+        module = importlib.util.module_from_spec(
+            importlib.util.spec_from_loader("sweep_scratch", loader)
+        )
+        loader.exec_module(module)
+        module.LIMITS = (60 / 3600, 120 / 3600, 24)
+        module.LOW_LIMITS = (60 / 3600, 120 / 3600, 24)
+        module.SCRATCH_LOW_LIMIT = 3 / 3600
+        module.SCRATCH_FLOOR = 20_000
+        module.CARGO_FLOOR = module.OTHER_FLOOR = 20_000
+        module.RTRASH = RTRASH
+        sys.argv = ["rg-build-sweep", *args]
+        out, code = io.TextIOWrapper(io.BytesIO(), encoding="utf-8"), 0
+        with contextlib.redirect_stdout(out):
+            try:
+                module.main()
+            except SystemExit as exc:
+                code = exc.code
+        out.flush()
+        return out.buffer.getvalue().decode(), code
+
+    try:
+        os.environ.update(
+            HOME=str(home),
+            PATH=f"{bin_dir}:/usr/local/bin:/usr/bin",
+            GIT_CONFIG_GLOBAL="/dev/null",
+        )
+        home.mkdir()
+        h = str(home)
+        put("var/scratch/2026-12/idle-plain/data.bin")
+        put("var/scratch/2026-12/idle-self-cmake/src/CMakeLists.txt", "project(x)\n")
+        put(
+            "var/scratch/2026-12/idle-self-cmake/build/CMakeCache.txt",
+            f"CMAKE_CACHEFILE_DIR:INTERNAL={h}/var/scratch/2026-12/idle-self-cmake/build\n"
+            f"CMAKE_HOME_DIRECTORY:INTERNAL={h}/var/scratch/2026-12/idle-self-cmake/src\n",
+        )
+        put("var/scratch/2026-12/idle-self-cmake/build/libx.a")
+        put("var/scratch/2026-11/past-month/artifact.bin")
+        put("var/scratch/2026-12/job-dir/run.bin")
+        put("var/scratch/2026-12/job-script-ref/weights.bin")
+        put("var/scratch/2026-12/open-proc/state.bin")
+        put("var/scratch/2026-12/kept-scratch/notes.bin")
+        put("var/scratch/2026-12/served-scratch/srv.bin")
+        put("var/scratch/2026-12/ext-linked/lib/mod.bin")
+        put("env/lib/python3.14/site-packages/ext.pth", f"{h}/var/scratch/2026-12/ext-linked/lib\n")
+        put("var/scratch/not-a-month/old/keep.bin")
+        put("var/scratch/2026-12/tiny/small.txt", "x")
+        put("symlink-target/data.bin")
+        (home / "var/scratch/2026-12/symlink-dir").symlink_to(home / "symlink-target")
+        put(".config/rg-build-sweep/keep", "var/scratch/2026-12/kept-scratch\n")
+        put(
+            ".config/systemd/user/scratch.service",
+            "[Service]\nExecStart=%h/var/scratch/2026-12/served-scratch/srv.bin\n",
+        )
+        tool("squeue", "echo 201\necho 202\necho 203\n")
+        tool(
+            "scontrol",
+            f'''case "$1 $2 $3" in
+"show job 201") printf 'JobId=201\\n   Command=(null)\\n   WorkDir={h}/var/scratch/2026-12/job-dir\\n' ;;
+"show job 202") printf 'JobId=202\\n   Command=(null)\\n   WorkDir={h}\\n' ;;
+"show job 203") printf 'JobId=203\\n   Command=(null)\\n   WorkDir={h}/var/scratch/2026-12\\n' ;;
+"write batch_script 202") echo 'cat "$HOME/var/scratch/2026-12/job-script-ref/weights.bin"' ;;
+*) exit 1 ;;
+esac
+''',
+        )
+        tool("podman", "exit 1\n")
+        tool("docker", "exit 1\n")
+        tool("crontab", "exit 1\n")
+        helpers.append(subprocess.Popen(["sleep", "600"], cwd=home / "var/scratch/2026-12/open-proc"))
+
+        time.sleep(4)
+        put("var/scratch/2026-12/fresh-dir/recent.bin")
+
+        out_high, code_high = run_sweep(free_gib=500)
+        check("above 250 GiB free leaves scratch untouched", code_high == 0 and "scratch" not in out_high and (home / "var/scratch/2026-12/idle-plain").exists())
+
+        out_dry, code_dry = run_sweep("--dry-run", free_gib=100)
+        check("low-free dry run succeeds", code_dry == 0)
+        dry_lines = out_dry.splitlines()
+        for slug in ("2026-12/idle-plain", "2026-12/idle-self-cmake", "2026-11/past-month"):
+            marked = any(
+                line.startswith("would go") and "scratch" in line and f"~/var/scratch/{slug}" in line and "staged to XDG Trash" in line
+                for line in dry_lines
+            )
+            check(f"dry run marks {slug} as would go", marked)
+            check(f"dry run keeps {slug} on disk", (home / "var/scratch" / slug).exists())
+
+        out_low, code_low = run_sweep(free_gib=100)
+        check("low-free scratch sweep succeeds", code_low == 0 and "trashed" in out_low)
+        for slug in ("2026-12/idle-plain", "2026-12/idle-self-cmake", "2026-11/past-month"):
+            check(f"swept scratch {slug} removed from ~/var/scratch", not (home / "var/scratch" / slug).exists())
+        trash_files = sorted(p.name for p in (home / ".local/share/Trash/files").iterdir()) if (home / ".local/share/Trash/files").is_dir() else []
+        trash_info = sorted(p.name for p in (home / ".local/share/Trash/info").iterdir()) if (home / ".local/share/Trash/info").is_dir() else []
+        check("swept scratch trees staged in XDG Trash files", all(any(name.startswith(want) for name in trash_files) for want in ("idle-plain", "idle-self-cmake", "past-month")))
+        check("swept scratch trees recorded in XDG Trash info", len(trash_info) == 3)
+        private_trash = home / ".local/state/rg-build-sweep/trash/files"
+        check("private build-sweep trash stayed empty", not private_trash.exists() or not any(private_trash.iterdir()))
+
+        for kept in (
+            "var/scratch/2026-12/fresh-dir",
+            "var/scratch/2026-12/job-dir",
+            "var/scratch/2026-12/job-script-ref",
+            "var/scratch/2026-12/open-proc",
+            "var/scratch/2026-12/kept-scratch",
+            "var/scratch/2026-12/served-scratch",
+            "var/scratch/2026-12/ext-linked",
+            "var/scratch/not-a-month/old",
+            "var/scratch/2026-12/tiny",
+            "var/scratch/2026-12/symlink-dir",
+        ):
+            check(f"protected scratch stayed: {kept}", os.path.lexists(home / kept))
+    finally:
+        shutil.disk_usage = real_disk_usage
+        os.environ.clear()
+        os.environ.update(old_env)
+        for process in helpers:
+            process.kill()
+            process.wait()
+        shutil.rmtree(top)
+    return bad
+
+
 def main():
-    bad = run_end_to_end() + run_replaced_checks()
+    bad = run_end_to_end() + run_replaced_checks() + run_scratch_checks()
     print(f"\n{len(bad)} failed")
     for what in bad:
         print("  ", what)

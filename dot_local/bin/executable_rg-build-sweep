@@ -12,6 +12,11 @@ One goes when nothing in it has changed for this long:
   Cargo debug, doc     48 h        12 h
   everything else      168 h       72 h
 
+Below 250 GiB free, ~/var/scratch/YYYY-MM/<slug> folders at least 100 MiB and
+unchanged for 168 h are staged into ~/.local/share/Trash via rtrash instead of
+immediate deletion, under the same keep, process, Slurm, service, and external
+link guards.
+
 A Cargo folder that is still in use keeps every part that a later build has
 replaced. Those parts go after 12 hours, or after 3 below 250 GiB free, unless
 a part that stays was built from them.
@@ -50,6 +55,7 @@ import time
 HOME = os.path.realpath(os.environ["HOME"])
 STATE = f"{HOME}/.local/state/rg-build-sweep"
 TRASH = f"{STATE}/trash"
+XDG_TRASH = f"{HOME}/.local/share/Trash"
 KEEP = f"{HOME}/.config/rg-build-sweep/keep"
 RTRASH = shutil.which("rtrash") or f"{HOME}/.local/bin/rtrash"
 GIB = 2**30
@@ -59,6 +65,9 @@ LIMITS = (48, 168, 12)
 LOW_LIMITS = (12, 72, 3)
 ROUND = 3  # hours; lints and tests of one round keep variants of a crate side by side
 LOW_FREE = 250 * GIB
+SCRATCH_LOW_LIMIT = 168
+SCRATCH_FLOOR = GIB // 10
+MONTH_DIR = re.compile(r"^\d{4}-\d{2}$")
 CARGO_FLOOR, OTHER_FLOOR = GIB // 10, GIB
 SLACK = 60  # seconds between a build and files that are not part of it
 QUICK = ("cargo debug", "cargo doc")
@@ -257,11 +266,18 @@ def discover():
     for folder in sorted(found, key=lambda p: p.split("/")):
         if not folder.startswith(last + "/"):
             trees[folder], last = found[folder], folder
-    links = set()
+    links, link_edges = set(), []
     for path in settings:
         own = holder(path, trees)
-        links |= {p for p in paths_in(small_text(path, 5_000_000)) if not own or not f"{p}/".startswith(f"{own}/")}
-    return trees, Paths(links)
+        targets = {
+            p
+            for p in paths_in(small_text(path, 5_000_000))
+            if not own or not f"{p}/".startswith(f"{own}/")
+        }
+        if targets:
+            links |= targets
+            link_edges.append((path, Paths(targets)))
+    return trees, Paths(links), link_edges
 
 
 def source_of(folder, kind):
@@ -427,10 +443,11 @@ class Sweep:
     def __init__(self, dry_run, jobs):
         self.dry_run = dry_run
         self.count, self.size = 0, 0
-        self.limits = LOW_LIMITS if shutil.disk_usage(HOME).free < LOW_FREE else LIMITS
+        self.free = shutil.disk_usage(HOME).free
+        self.limits = LOW_LIMITS if self.free < LOW_FREE else LIMITS
         self.open, self.jobs, self.standing = open_paths(), jobs, standing_paths()
         self.working = {p for p in jobs.all if not BROAD.fullmatch(p)}
-        self.trees, self.links = discover()
+        self.trees, self.links, self.link_edges = discover()
         lines = (line.split("#")[0].strip().strip("/") for line in small_text(KEEP).splitlines())
         self.keep = [f"{HOME}/{line}".split("/") for line in lines if line]
 
@@ -439,7 +456,15 @@ class Sweep:
         parts = folder.split("/")
         return any(all(map(fnmatch.fnmatchcase, parts, pattern)) for pattern in self.keep)
 
-    def in_use(self, folder, project, programs):
+    def external_link_in(self, folder):
+        """Another build or Python environment outside folder points into it."""
+        prefix = folder + "/"
+        return any(
+            not src.startswith(prefix) and targets.inside(folder)
+            for src, targets in self.link_edges
+        )
+
+    def in_use(self, folder, project, programs, *, external_links_only=False):
         """Why a folder must stay, or None. programs: it holds what people run."""
         if self.kept(folder):
             return "on the keep list"
@@ -449,7 +474,8 @@ class Sweep:
             return "used by a queued or running job"
         if self.standing.inside(folder) or (programs and self.standing.inside(project)):
             return "used by a service, container or command"
-        if self.links.inside(folder):
+        linked = self.external_link_in(folder) if external_links_only else self.links.inside(folder)
+        if linked:
             return "another build or a Python environment points to it"
         return None
 
@@ -516,6 +542,49 @@ class Sweep:
         put = [RTRASH, "put", "--trash-dir", TRASH, "--json", "-rf", "--", *paths]
         return "failed" if subprocess.run(put, stdout=subprocess.DEVNULL, check=False).returncode else "removed"
 
+    def stage_trash(self, paths):
+        """Move paths to standard XDG Trash for recoverable retention."""
+        if self.dry_run:
+            return "would go"
+        put = [RTRASH, "put", "--trash-dir", XDG_TRASH, "--json", "-rf", "--", *paths]
+        return "failed" if subprocess.run(put, stdout=subprocess.DEVNULL, check=False).returncode else "trashed"
+
+    def sweep_scratch(self):
+        """Stage idle ~/var/scratch/YYYY-MM/<slug> trees to XDG Trash below LOW_FREE."""
+        if self.free >= LOW_FREE:
+            return
+        root = f"{HOME}/var/scratch"
+        for month in sorted(listing(root), key=lambda entry: entry.name):
+            if not MONTH_DIR.fullmatch(month.name) or not month.is_dir(follow_symlinks=False):
+                continue
+            for entry in sorted(listing(month.path), key=lambda item: item.name):
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                folder = entry.path
+                try:
+                    idle, size = measure(folder)
+                except OSError as problem:
+                    print(f"skipped {folder}: {problem.strerror}")
+                    continue
+                if size < SCRATCH_FLOOR:
+                    continue
+                why = (
+                    f"changed within {SCRATCH_LOW_LIMIT} h"
+                    if idle < SCRATCH_LOW_LIMIT
+                    else self.in_use(folder, folder, programs=True, external_links_only=True)
+                )
+                if why is None:
+                    if self.dry_run or not open_paths().inside(folder):
+                        word = self.stage_trash([folder])
+                        self.report(word, folder, "scratch", idle, size, "staged to XDG Trash")
+                        if word != "failed":
+                            self.count += 1
+                            self.size += size
+                        continue
+                    why = "in use by a process"
+                if self.dry_run:
+                    self.report("kept", folder, "scratch", idle, size, why)
+
     def cargo(self, root, project):
         for entry in listing(root):
             if entry.name == "package" or not entry.is_dir(follow_symlinks=False):
@@ -530,7 +599,10 @@ class Sweep:
                             self.trim(profile.path, project, f"cargo {profile.name}")
 
     def sweep(self):
+        self.sweep_scratch()
         for folder, (kind, project) in self.trees.items():
+            if not os.path.exists(folder):
+                continue
             try:
                 if kind == "cargo":
                     self.cargo(folder, project)
