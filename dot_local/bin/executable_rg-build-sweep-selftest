@@ -13,6 +13,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,26 @@ import time
 from pathlib import Path
 
 sys.dont_write_bytecode = True
+
+
+def spawn_helper(cmd, **kwargs):
+    return subprocess.Popen(
+        cmd,
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        **kwargs,
+    )
+
+
+def kill_helpers(helpers):
+    for process in helpers:
+        with contextlib.suppress(ProcessLookupError, OSError):
+            os.killpg(process.pid, signal.SIGKILL)
+        with contextlib.suppress(OSError):
+            process.kill()
+        with contextlib.suppress(OSError):
+            process.wait(timeout=5)
 
 
 def resolve_script():
@@ -290,13 +311,13 @@ esac
         put(".local/bin/served-debug", "#!/bin/sh\nexec ~/served-debug/target/debug/foo\n", 0o755)
         (home / ".local/bin/linked").symlink_to(home / "linked/target/debug/foo")
         args = [sys.executable, "-c", "import time; time.sleep(600)"]
-        helpers.append(subprocess.Popen(["sleep", "600"], cwd=home / "open-cwd/target/debug/build"))
+        helpers.append(spawn_helper(["sleep", "600"], cwd=home / "open-cwd/target/debug/build"))
         open_fh = open(home / "open-file/target/debug/foo")
-        helpers.append(subprocess.Popen(["sleep", "600"], stdin=open_fh))
+        helpers.append(spawn_helper(["sleep", "600"], stdin=open_fh))
         open_fh.close()
-        helpers.append(subprocess.Popen([*args, f"--dir={h}/open-args/target/debug"]))
+        helpers.append(spawn_helper([*args, f"--dir={h}/open-args/target/debug"]))
         shutil.copy("/usr/bin/sleep", home / "open-exe/target/debug/foo")
-        helpers.append(subprocess.Popen([home / "open-exe/target/debug/foo", "600"]))
+        helpers.append(spawn_helper([home / "open-exe/target/debug/foo", "600"]))
 
     def load():
         loader = importlib.machinery.SourceFileLoader("sweep", SCRIPT)
@@ -396,7 +417,7 @@ esac
         module = load()
         module.HOME = str(home)
         folder = str(home / "fresh/target/debug")
-        holder = subprocess.Popen(["flock", f"{folder}/.cargo-build-lock", "sleep", "600"])
+        holder = spawn_helper(["flock", f"{folder}/.cargo-build-lock", "sleep", "600"])
         helpers.append(holder)
         time.sleep(0.5)
         with module.locked(folder) as free:
@@ -418,9 +439,7 @@ esac
         shutil.disk_usage = real_disk_usage
         os.environ.clear()
         os.environ.update(old_env)
-        for process in helpers:
-            process.kill()
-            process.wait()
+        kill_helpers(helpers)
         for folder, folders, _ in os.walk(top):
             for name in folders:
                 with contextlib.suppress(OSError):
@@ -612,7 +631,7 @@ esac
         tool("podman", "exit 1\n")
         tool("docker", "exit 1\n")
         tool("crontab", "exit 1\n")
-        helpers.append(subprocess.Popen(["sleep", "600"], cwd=home / "var/scratch/2026-12/open-proc"))
+        helpers.append(spawn_helper(["sleep", "600"], cwd=home / "var/scratch/2026-12/open-proc"))
 
         time.sleep(4)
         put("var/scratch/2026-12/fresh-dir/recent.bin")
@@ -659,9 +678,7 @@ esac
         shutil.disk_usage = real_disk_usage
         os.environ.clear()
         os.environ.update(old_env)
-        for process in helpers:
-            process.kill()
-            process.wait()
+        kill_helpers(helpers)
         shutil.rmtree(top)
     return bad
 
