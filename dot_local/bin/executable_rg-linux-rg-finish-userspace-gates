@@ -6,8 +6,6 @@ set -euo pipefail
 effective_euid=${RG_FINISH_EUID:-$EUID}
 user_name=${RG_FINISH_USER:-${SUDO_USER:-rgoswami}}
 target_root=${RG_FINISH_ROOT:-}
-repo=${RG_FINISH_REPO:-/home/rgoswami/Git/Github/Tools/linux-rg}
-chezmoi=${RG_FINISH_CHEZMOI:-/home/rgoswami/.local/share/chezmoi}
 
 if [[ -n ${RG_FINISH_USER_HOME:-} ]]; then
     user_home=$RG_FINISH_USER_HOME
@@ -15,9 +13,12 @@ else
     user_home=$(getent passwd "$user_name" | cut -d: -f6)
     if [[ -z $user_home || ! -d $user_home ]]; then
         user_name=rgoswami
-        user_home=/home/rgoswami
+        user_home="/home/$user_name"
     fi
 fi
+
+repo=${RG_FINISH_REPO:-$user_home/Git/Github/Tools/linux-rg}
+dotfiles_root=${RG_FINISH_DOTFILES:-$user_home/.local/share/chezmoi}
 
 root_setup=$user_home/.local/bin/rg-linux-rg-userspace-root-setup
 postboot=$user_home/.local/bin/rg-linux-rg-postboot-check
@@ -155,15 +156,14 @@ verify_icon_alpha "$(target_path "$package_icon")"
 verify_icon_alpha "$(target_path "$boot_icon")"
 
 printf '\n== sync managed helpers ==\n'
-install_user_helper "$chezmoi/dot_local/bin/executable_rg-linux-rg-userspace-root-setup" "$root_setup"
-install_user_helper "$chezmoi/dot_local/bin/executable_rg-linux-rg-cool-sync" "$user_home/.local/bin/rg-linux-rg-cool-sync"
+install_user_helper "$dotfiles_root/dot_local/bin/executable_rg-linux-rg-userspace-root-setup" "$root_setup"
+install_user_helper "$dotfiles_root/dot_local/bin/executable_rg-linux-rg-cool-sync" "$user_home/.local/bin/rg-linux-rg-cool-sync"
 install_user_helper "$repo/rgx1gen11-live-check" "$user_home/.local/bin/rgx1gen11-live-check"
 for helper in \
     rg-memory-sysctl-check \
     rg-pipewire-rt-check \
     rg-oomd-policy-check \
     rg-ksm-policy \
-    rg-storage-trim-check \
     rg-zswap-tune \
     rg-thermal-stack-check \
     rg-x1gen11-profile \
@@ -173,10 +173,10 @@ for helper in \
     rg-psi-snapshot \
     rg-psi-top \
     rg-hfi-status; do
-    install_user_helper "$chezmoi/dot_local/bin/executable_$helper" "$user_home/.local/bin/$helper"
+    install_user_helper "$dotfiles_root/dot_local/bin/executable_$helper" "$user_home/.local/bin/$helper"
 done
-install_user_helper "$chezmoi/dot_local/bin/executable_rg-linux-rg-postboot-check" "$postboot"
-install_user_helper "$chezmoi/dot_local/bin/executable_rg-bench-matrix" "$bench_matrix"
+install_user_helper "$dotfiles_root/dot_local/bin/executable_rg-linux-rg-postboot-check" "$postboot"
+install_user_helper "$dotfiles_root/dot_local/bin/executable_rg-bench-matrix" "$bench_matrix"
 
 printf '\n== userspace root setup ==\n'
 "$root_setup"

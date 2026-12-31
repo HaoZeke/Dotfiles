@@ -21,7 +21,7 @@ fake_root="$tmpdir/root"
 fake_bin="$tmpdir/bin"
 fake_linux_rg="$tmpdir/linux-rg"
 bad_linux_rg="$tmpdir/bad-linux-rg"
-fake_chezmoi="$tmpdir/chezmoi"
+fake_dotfiles="$tmpdir/dotfiles"
 log="$tmpdir/commands.log"
 
 mkdir -p \
@@ -31,7 +31,7 @@ mkdir -p \
     "$fake_bin" \
     "$fake_linux_rg" \
     "$bad_linux_rg" \
-    "$fake_chezmoi/dot_local/bin"
+    "$fake_dotfiles/dot_local/bin"
 
 base64 -d >"$fake_linux_rg/os_linux_rg.png" <<'EOF'
 iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAIGNIUk0AAHomAACAhAAA+gAAAIDoAAB1MAAA6mAAADqYAAAXcJy6UTwAAAAGYktHRAD/AP8A/6C9p5MAAAAldEVYdGRhdGU6Y3JlYXRlADIwMjYtMDYtMjFUMjM6MDI6NDMrMDA6MDB0FloOAAAAJXRFWHRkYXRlOm1vZGlmeQAyMDI2LTA2LTIxVDIzOjAyOjQzKzAwOjAwBUvisgAAACh0RVh0ZGF0ZTp0aW1lc3RhbXAAMjAyNi0wNi0yMVQyMzowMjo0MyswMDowMFJew20AAAALSURBVAjXY2AAAgAABQAB4iYFmwAAAABJRU5ErkJggg==
@@ -56,7 +56,6 @@ for helper in \
     executable_rg-pipewire-rt-check \
     executable_rg-oomd-policy-check \
     executable_rg-ksm-policy \
-    executable_rg-storage-trim-check \
     executable_rg-zswap-tune \
     executable_rg-thermal-stack-check \
     executable_rg-x1gen11-profile \
@@ -68,7 +67,7 @@ for helper in \
     executable_rg-hfi-status \
     executable_rg-linux-rg-postboot-check \
     executable_rg-bench-matrix; do
-    cat >"$fake_chezmoi/dot_local/bin/$helper" <<'SH'
+    cat >"$fake_dotfiles/dot_local/bin/$helper" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s %s\n' "$(basename "$0")" "$*" >>"${RG_TEST_LOG:?}"
@@ -105,7 +104,7 @@ EOF
     ;;
 esac
 SH
-    chmod +x "$fake_chezmoi/dot_local/bin/$helper"
+    chmod +x "$fake_dotfiles/dot_local/bin/$helper"
 done
 
 cat >"$fake_bin/pacman" <<'SH'
@@ -177,7 +176,7 @@ RG_FINISH_USER=rgoswami \
 RG_FINISH_USER_HOME="$fake_home" \
 RG_FINISH_ROOT="$fake_root" \
 RG_FINISH_REPO="$fake_linux_rg" \
-RG_FINISH_CHEZMOI="$fake_chezmoi" \
+RG_FINISH_DOTFILES="$fake_dotfiles" \
 RG_FINISH_EUID=0 \
     "$script" >"$tmpdir/out" 2>&1 || {
     sed -n '1,220p' "$tmpdir/out" >&2
@@ -198,8 +197,6 @@ test -x "$fake_home/.local/bin/rg-oomd-policy-check" \
     || fail "finish helper must install OOMD checker into user bin"
 test -x "$fake_home/.local/bin/rg-ksm-policy" \
     || fail "finish helper must install KSM checker into user bin"
-test -x "$fake_home/.local/bin/rg-storage-trim-check" \
-    || fail "finish helper must install storage trim checker into user bin"
 test -x "$fake_home/.local/bin/rg-zswap-tune" \
     || fail "finish helper must install zswap checker into user bin"
 test -x "$fake_home/.local/bin/rg-thermal-stack-check" \
@@ -241,7 +238,7 @@ if PATH="$fake_bin:$PATH" \
     RG_FINISH_USER_HOME="$fake_home" \
     RG_FINISH_ROOT="$fake_root" \
     RG_FINISH_REPO="$bad_linux_rg" \
-    RG_FINISH_CHEZMOI="$fake_chezmoi" \
+    RG_FINISH_DOTFILES="$fake_dotfiles" \
     RG_FINISH_EUID=0 \
     "$script" >"$tmpdir/bad-icon.out" 2>&1; then
     fail "finish helper must reject an opaque RGBA rEFInd icon without identify"
