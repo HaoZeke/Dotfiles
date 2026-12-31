@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+repo=${1:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}
+caps="$repo/dot_local/bin/executable_rg-terra-caps"
+installer="$repo/.chezmoiscripts/run_onchange_linux_terra_caps.sh.tmpl"
+buildbot_installer="$repo/.chezmoiscripts/run_onchange_linux_terra_buildbot.sh.tmpl"
+buildbot_tmpfiles="$repo/dot_local/share/terra-buildbot/infra/buildbot-tmpfiles.conf"
+user_slice_src="$repo/dot_local/share/terra-slurm/etc/user-slice-memory.conf"
+
+fail() {
+    printf 'FAIL: %s\n' "$*" >&2
+    exit 1
+}
+
+test -r "$caps" || fail "missing $caps"
+test -r "$installer" || fail "missing $installer"
+test -r "$buildbot_installer" || fail "missing $buildbot_installer"
+test -r "$buildbot_tmpfiles" || fail "missing $buildbot_tmpfiles"
+test -r "$user_slice_src" || fail "missing $user_slice_src"
+
+rg -q 'hostname "rgam5terra"' "$installer" \
+    || fail "terra caps installer must be gated to rgam5terra"
+rg -q 'caps-sha256:.*executable_rg-terra-caps' "$installer" \
+    || fail "terra caps installer must hash rg-terra-caps"
+rg -q 'user-slice-sha256:.*user-slice-memory\.conf' "$installer" \
+    || fail "terra caps installer must hash user-slice-memory.conf"
+rg -q 'template "sudo-or-skip\.sh" "run_onchange_linux_terra_caps\.sh\.tmpl"' "$installer" \
+    || fail "terra caps installer must use sudo-or-skip.sh with its exact filename"
+rg -q '/usr/local/sbin/rg-terra-caps apply' "$installer" \
+    || fail "terra caps installer must run /usr/local/sbin/rg-terra-caps apply"
+
+rg -q '^d /var/lib/builds 0755 ' "$buildbot_tmpfiles" \
+    || fail "buildbot-tmpfiles.conf must enforce 0755 on /var/lib/builds"
+rg -q '^d /var/lib/builds/tmp 1700 ' "$buildbot_tmpfiles" \
+    || fail "buildbot-tmpfiles.conf must enforce 1700 on /var/lib/builds/tmp"
+rg -q 'buildbot-tmpfiles\.conf' "$buildbot_installer" \
+    || fail "terra buildbot installer must hash buildbot-tmpfiles.conf"
+rg -q 'template "sudo-or-skip\.sh" "run_onchange_linux_terra_buildbot\.sh\.tmpl"' "$buildbot_installer" \
+    || fail "terra buildbot installer must use sudo-or-skip.sh with its exact filename"
+
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+root="$tmpdir/root"
+
+mkdir -p \
+    "$root/etc/systemd/coredump.conf.d" \
+    "$root/etc/systemd/journald.conf.d" \
+    "$root/etc/systemd/system/user.slice.d" \
+    "$root/usr/local/lib/hzlinux"
+
+printf '[Coredump]\nMaxUse=512M\n' >"$root/etc/systemd/coredump.conf.d/00-cap.conf"
+printf '[Journal]\nSystemMaxUse=2G\n' >"$root/etc/systemd/journald.conf.d/00-buildbot.conf"
+printf '[Journal]\nSystemMaxUse=200M\n' >"$root/etc/systemd/journald.conf.d/00-cap.conf"
+printf '[Slice]\nMemoryHigh=18G\nMemoryMax=20G\n' >"$root/etc/systemd/system/user.slice.d/50-terra-memory.conf"
+printf '[Slice]\nMemoryHigh=18G\n' >"$root/etc/systemd/system/user.slice.d/50-terra-memory.conf.before-2026-12-24"
+printf '#!/bin/bash\njournalctl --vacuum-size=500M\n' >"$root/usr/local/lib/hzlinux/disk-emergency.sh"
+
+if bash "$caps" check --root "$root" >"$tmpdir/check-dirty.out" 2>&1; then
+    fail "dirty root must fail rg-terra-caps check"
+fi
+
+out1=$(bash "$caps" apply --root "$root" --user-slice-src "$user_slice_src" --no-reload)
+rg -q 'changed=11' <<<"$out1" \
+    || fail "first apply on dirty root expected changed=11, got: $out1"
+
+out2=$(bash "$caps" apply --root "$root" --user-slice-src "$user_slice_src" --no-reload)
+rg -q 'changed=0' <<<"$out2" \
+    || fail "second apply must be idempotent (changed=0), got: $out2"
+
+bash "$caps" check --root "$root" --user-slice-src "$user_slice_src" >"$tmpdir/check-ok.out" 2>&1 || {
+    cat "$tmpdir/check-ok.out" >&2
+    fail "converged root must pass check with --user-slice-src"
+}
+bash "$caps" check --root "$root" >"$tmpdir/check-ok-default.out" 2>&1 || {
+    cat "$tmpdir/check-ok-default.out" >&2
+    fail "converged root must pass default check"
+}
+
+for legacy in \
+    /etc/systemd/coredump.conf.d/00-cap.conf \
+    /etc/systemd/journald.conf.d/00-buildbot.conf \
+    /etc/systemd/journald.conf.d/00-cap.conf \
+    /etc/systemd/system/user.slice.d/50-terra-memory.conf.before-2026-12-24; do
+    [ ! -e "$root$legacy" ] || fail "legacy file was not retired: $legacy"
+done
+
+cmp -s "$user_slice_src" "$root/etc/systemd/system/user.slice.d/50-terra-memory.conf" \
+    || fail "50-terra-memory.conf must match authoritative user-slice-memory.conf"
+bash -n "$root/usr/local/lib/hzlinux/disk-emergency.sh" \
+    || fail "installed disk-emergency.sh failed bash -n"
+[ "$(stat -c '%04a' "$root/usr/local/lib/hzlinux/disk-emergency.sh")" = "0755" ] \
+    || fail "disk-emergency.sh must have mode 0755"
+rg -q 'journalctl --vacuum-size=200M' "$root/usr/local/lib/hzlinux/disk-emergency.sh" \
+    || fail "disk-emergency.sh must vacuum default journal to 200M"
+rg -q 'journalctl --namespace=netdata --vacuum-size=200M' "$root/usr/local/lib/hzlinux/disk-emergency.sh" \
+    || fail "disk-emergency.sh must vacuum netdata journal to 200M"
+rg -q 'ProcessSizeMax=2G' "$root/etc/systemd/coredump.conf.d/50-rg-bounds.conf" \
+    || fail "coredump bounds drop-in missing ProcessSizeMax=2G"
+rg -q 'su slurm slurm' "$root/etc/logrotate.d/slurm" \
+    || fail "slurm logrotate config missing su slurm slurm"
+rg -q 'copytruncate' "$root/etc/logrotate.d/slurm" \
+    || fail "slurm logrotate config missing copytruncate"
+
+if command -v logrotate >/dev/null 2>&1; then
+    mkdir -p "$tmpdir/var/log/slurm"
+    printf 'job=1\n' >"$tmpdir/var/log/slurm/jobcomp.log"
+    sed -e "s|/var/log/slurm/\*\.log|$tmpdir/var/log/slurm/*.log|" \
+        -e "s|su slurm slurm|su $(id -un) $(id -gn)|" \
+        "$root/etc/logrotate.d/slurm" >"$tmpdir/slurm.logrotate"
+    logrotate -d -s "$tmpdir/lr.status" "$tmpdir/slurm.logrotate" >"$tmpdir/lr.out" 2>&1 || {
+        cat "$tmpdir/lr.out" >&2
+        fail "logrotate dry-run failed on generated slurm rule"
+    }
+fi
+
+chmod 0644 "$root/usr/local/lib/hzlinux/disk-emergency.sh"
+if bash "$caps" check --root "$root" >"$tmpdir/check-mode.out" 2>&1; then
+    fail "wrong mode on disk-emergency.sh must fail check"
+fi
+chmod 0755 "$root/usr/local/lib/hzlinux/disk-emergency.sh"
+
+printf 'drift\n' >>"$root/etc/logrotate.d/slurm"
+if bash "$caps" check --root "$root" >"$tmpdir/check-drift.out" 2>&1; then
+    fail "modified slurm logrotate rule must fail check"
+fi
+bash "$caps" apply --root "$root" --user-slice-src "$user_slice_src" --no-reload >/dev/null
+
+ln -sf /tmp/evil "$root/etc/systemd/journald@netdata.conf"
+if bash "$caps" check --root "$root" >"$tmpdir/check-link.out" 2>&1; then
+    fail "symlinked managed file must fail check"
+fi
+bash "$caps" apply --root "$root" --user-slice-src "$user_slice_src" --no-reload >/dev/null
+[ ! -L "$root/etc/systemd/journald@netdata.conf" ] \
+    || fail "apply must replace symlinked managed file with a regular file"
+
+printf '[Slice]\nMemoryHigh=18G\nMemoryMax=20G\n' >"$root/etc/systemd/system/user.slice.d/50-terra-memory.conf"
+if bash "$caps" check --root "$root" >"$tmpdir/check-slice.out" 2>&1; then
+    fail "drifted user.slice drop-in must fail check"
+fi
+bash "$caps" apply --root "$root" --no-reload >/dev/null
+bash "$caps" check --root "$root" >"$tmpdir/check-slice-ok.out" 2>&1 \
+    || fail "apply without --user-slice-src must restore valid 50-terra-memory.conf"
+
+set +e
+bash "$caps" --no-such-cmd >"$tmpdir/bad-cmd.out" 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 2 ] || fail "unknown command must exit 2, got $rc"
+
+printf 'rg-terra-caps-selftest: ok\n'
