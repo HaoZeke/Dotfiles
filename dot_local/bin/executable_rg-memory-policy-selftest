@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+# Managed by chezmoi (dot_local/bin/executable_rg-memory-policy-selftest).
+
+set -euo pipefail
+
+repo=${1:-"$HOME/.local/share/chezmoi"}
+
+fail() {
+    printf 'FAIL: %s\n' "$*" >&2
+    exit 1
+}
+
+x1="$repo/.chezmoiscripts/run_onchange_linux_memory_tuning.sh.tmpl"
+terra="$repo/.chezmoiscripts/run_onchange_linux_rgam5terra_memory.sh.tmpl"
+surf="$repo/.chezmoiscripts/run_onchange_linux_rgsurflat_memory.sh.tmpl"
+surf_system="$repo/.chezmoiscripts/run_onchange_linux_rgsurflat_system.sh.tmpl"
+tune="$repo/dot_local/bin/executable_rg-zswap-tune"
+ksm="$repo/.chezmoiscripts/run_onchange_linux_ksm.sh.tmpl"
+
+test -r "$x1" || fail "missing x1 memory script"
+test -r "$terra" || fail "missing terra memory script"
+test -r "$surf" || fail "missing surf memory script"
+
+# The tmpfiles write is the live policy. Comments may name the retired compressor.
+if rg -q '^w /sys/module/zswap/parameters/compressor .* lz4$' "$x1"; then
+    fail "zswap tmpfiles still writes lz4"
+fi
+rg -q '^w /sys/module/zswap/parameters/compressor .* zstd$' "$x1" \
+    || fail "zswap tmpfiles must write zstd"
+rg -q '^w /sys/module/zswap/parameters/max_pool_percent .* 10$' "$x1" \
+    || fail "zswap pool percent must be 10"
+rg -q 'swap-priority = 0' "$x1" || fail "zram must stay behind the hibernation swap files"
+rg -q 'zram-size = ram / 2' "$x1" || fail "32 GiB zram size must stay half of RAM"
+rg -q 'vm.swappiness = 100' "$x1" || fail "32 GiB swappiness must stay 100"
+rg -q 'vm.dirty_ratio = 10' "$x1" || fail "32 GiB dirty ratio missing"
+rg -q 'vm.dirty_background_ratio = 5' "$x1" || fail "32 GiB dirty background missing"
+rg -q 'vm.watermark_scale_factor = 50' "$x1" || fail "32 GiB watermark scale missing"
+rg -q 'vm.min_free_kbytes = 262144' "$x1" || fail "32 GiB min free missing"
+if rg -q 'vm.swappiness = 200' "$x1" "$terra" "$surf"; then
+    fail "swappiness must not be 200"
+fi
+
+rg -q 'vm.defrag_mode = 0' "$terra" || fail "defrag_mode must stay 0"
+rg -q '^# vm.defrag_mode = 1$' "$terra" || fail "defrag_mode opt-in line missing"
+if rg -q '^vm.defrag_mode = 1$' "$terra"; then
+    fail "defrag_mode opt-in must stay commented"
+fi
+rg -q 'v7.4-23' "$terra" || fail "opt-in must name the kernel that carries the watermark pair"
+rg -q -F 'zram-size = min(ram / 2, 24576)' "$terra" || fail "48 GiB zram cap missing"
+rg -q 'compression-algorithm = zstd' "$terra" || fail "terra zram must use zstd"
+rg -q 'vm.dirty_bytes = 2147483648' "$terra" || fail "48 GiB dirty cap missing"
+rg -q 'vm.dirty_background_bytes = 1073741824' "$terra" || fail "48 GiB background cap missing"
+rg -q 'vm.min_free_kbytes = 524288' "$terra" || fail "48 GiB min free missing"
+rg -q 'vm.swappiness = 100' "$terra" || fail "48 GiB swappiness missing"
+if rg -q 'vm.laptop_mode' "$terra"; then
+    fail "desktop must not set laptop_mode"
+fi
+if rg -q '/sys/kernel/mm/ksm/run|damon_reclaim' "$terra" "$surf"; then
+    fail "new memory policy must not enable KSM or DAMON reclaim"
+fi
+
+rg -q 'zram-size = ram$' "$surf_system" || fail "16 GiB zram must be sized to RAM"
+rg -q 'compression-algorithm = zstd' "$surf_system" || fail "16 GiB zram must use zstd"
+rg -q 'swap-priority = 100' "$surf_system" || fail "16 GiB zram priority missing"
+if rg -q 'zram-size' "$surf"; then
+    fail "rgSURFLat zram stays owned by the system script"
+fi
+for key in \
+    'vm.swappiness = 100' \
+    'vm.page-cluster = 0' \
+    'vm.vfs_cache_pressure = 100' \
+    'vm.watermark_scale_factor = 50' \
+    'vm.compaction_proactiveness = 0' \
+    'vm.min_free_kbytes = 262144' \
+    'vm.dirty_ratio = 10' \
+    'vm.dirty_background_ratio = 5' \
+    'vm.dirty_expire_centisecs = 3000' \
+    'vm.dirty_writeback_centisecs = 1500' \
+    'vm.laptop_mode = 5'
+do
+    rg -q -F "$key" "$surf" || fail "16 GiB policy missing $key"
+    rg -q -F "$key" "$x1" || fail "shared laptop policy missing $key"
+done
+
+# The existing KSM helper stays on the two hosts that already opted in.
+rg -q 'rgx1gen11' "$ksm" || fail "existing KSM helper host gate changed"
+rg -q 'rglat5340' "$ksm" || fail "existing KSM helper host gate changed"
+if rg -q 'rgam5terra|rgSURFLat' "$ksm"; then
+    fail "KSM helper must not gain a new host"
+fi
+
+rg -q 'compressor=zstd' "$tune" || fail "zswap tune must select zstd"
+rg -q 'max_pool_percent=10' "$tune" || fail "zswap tune must use the reviewed pool"
+if rg -q 'compressor=lz4' "$tune"; then
+    fail "zswap tune still selects lz4"
+fi
+
+python3 - "$terra" "$surf" "$surf_system" <<'PY' || fail "sysctl or zram config is not valid"
+import ast
+import configparser
+import re
+import sys
+
+terra_path, surf_mem, surf_sys = sys.argv[1:4]
+
+def heredoc(path, name):
+    text = open(path, encoding="utf-8").read()
+    match = re.search(rf"{name}='(.*?)'\n", text, re.S)
+    if not match:
+        raise SystemExit(f"missing {name} in {path}")
+    return match.group(1)
+
+def check_sysctl(body, integers):
+    for raw in body.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            raise SystemExit(f"not a sysctl: {line}")
+        key, value = (part.strip() for part in line.split("=", 1))
+        if not re.fullmatch(r"[a-z][a-z0-9_.-]*", key):
+            raise SystemExit(f"bad sysctl key: {key}")
+        if key in integers:
+            if not re.fullmatch(r"[0-9]+", value):
+                raise SystemExit(f"bad integer for {key}: {value}")
+
+def check_zram(body, ram_mib, expect):
+    parser = configparser.ConfigParser()
+    parser.read_string(body)
+    if "zram0" not in parser:
+        raise SystemExit("zram0 section missing")
+    section = parser["zram0"]
+    expr = section.get("zram-size", "")
+    if section.get("compression-algorithm") != "zstd":
+        raise SystemExit("zram compressor is not zstd")
+    if section.get("fs-type") != "swap":
+        raise SystemExit("zram fs-type is not swap")
+    priority = int(section.get("swap-priority", "100"))
+    if not -1 <= priority <= 32767:
+        raise SystemExit("swap priority out of range")
+    size = eval_expr(expr, ram_mib)
+    if size != expect:
+        raise SystemExit(f"{expr} at {ram_mib} MiB is {size}, want {expect}")
+
+def eval_expr(expr, ram):
+    def walk(node):
+        if isinstance(node, ast.Expression):
+            return walk(node.body)
+        if isinstance(node, ast.Name) and node.id == "ram":
+            return ram
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return node.value
+        if isinstance(node, ast.BinOp) and type(node.op) in {ast.Add, ast.Sub, ast.Mult, ast.Div}:
+            left = walk(node.left)
+            right = walk(node.right)
+            if isinstance(node.op, ast.Add):
+                return left + right
+            if isinstance(node.op, ast.Sub):
+                return left - right
+            if isinstance(node.op, ast.Mult):
+                return left * right
+            return left / right
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"min", "max"}:
+            args = [walk(arg) for arg in node.args]
+            return min(args) if node.func.id == "min" else max(args)
+        raise SystemExit(f"zram expression not allowed: {expr}")
+    return walk(ast.parse(expr, mode="eval"))
+
+terra_vm = {
+    "vm.swappiness",
+    "vm.page-cluster",
+    "vm.vfs_cache_pressure",
+    "vm.watermark_scale_factor",
+    "vm.compaction_proactiveness",
+    "vm.min_free_kbytes",
+    "vm.dirty_bytes",
+    "vm.dirty_background_bytes",
+    "vm.dirty_expire_centisecs",
+    "vm.dirty_writeback_centisecs",
+    "vm.defrag_mode",
+}
+surf_vm = {
+    "vm.swappiness",
+    "vm.page-cluster",
+    "vm.vfs_cache_pressure",
+    "vm.watermark_scale_factor",
+    "vm.compaction_proactiveness",
+    "vm.min_free_kbytes",
+    "vm.dirty_ratio",
+    "vm.dirty_background_ratio",
+    "vm.dirty_expire_centisecs",
+    "vm.dirty_writeback_centisecs",
+    "vm.laptop_mode",
+}
+check_sysctl(heredoc(terra_path, "SYSCTL_CONTENT"), terra_vm)
+check_sysctl(heredoc(surf_mem, "SYSCTL_CONTENT"), surf_vm)
+check_zram(heredoc(terra_path, "ZRAM_CONTENT"), 48 * 1024, 24576)
+check_zram(heredoc(surf_sys, "ZRAM_HOST"), 16 * 1024, 16 * 1024)
+PY
+
+printf 'ok\n'
