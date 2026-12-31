@@ -47,6 +47,28 @@ Secrets: `~/.config/borgmatic/config.yaml` via **nimvault** (passphrase via `pas
   output names such as `target`, `build`, and `.venv` inside the checkout.
   Put the purpose of an additional checkout in its branch name.
 
+## Build-tree and cache reuse
+
+- Reuse the canonical checkout under `~/Git/Github` and its build tree across
+  branch runs. Add a Git worktree under `~/wt/<repo>/<branch>` only when
+  parallel runs need isolated trees, and remove it with `git worktree remove`
+  once the branch lands.
+- Do not clone or copy repositories into `~/var/scratch/` solely to build,
+  test, or release them, and do not create per-job or per-commit `target/`,
+  `.pixi/`, `.venv/`, or `node_modules/` directories.
+- Merge related topic branches onto `develop` and run one combined verification
+  job instead of maintaining parallel build trees for each branch.
+- Reuse the host's shared caches (`~/.cargo`, `~/.cache/sccache-shared`,
+  `~/.cache/uv`, `~/.cache/rattler`, `~/.npm`). Do not set `UV_CACHE_DIR`,
+  `PIXI_CACHE_DIR`, `RATTLER_CACHE_DIR`, `CARGO_HOME`, or `npm_config_cache`
+  inside `~/var/scratch/`.
+- Keep incremental compilation enabled for iterative builds in a canonical
+  checkout. Set `CARGO_INCREMENTAL=0` on one-shot Slurm, release, or scratch
+  builds so `target/*/incremental` is skipped and `sccache` caches workspace
+  crates.
+- Remove temporary worktrees and scratch build outputs with `rtrash` once logs
+  and artifacts are preserved.
+
 ## Reclaiming space
 
 The hourly `rg-space-sweep.timer` logs a cleanup preview below 250 GiB free.
