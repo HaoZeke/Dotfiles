@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# Self-test for rg-job-log (bless Cap'n Proto receipts + rfc9162-sidecar).
+set -euo pipefail
+
+SCRIPT="${1:-$(dirname "$0")/executable_rg-job-log}"
+if [ -d "$SCRIPT" ]; then
+    SCRIPT="$SCRIPT/dot_local/bin/executable_rg-job-log"
+fi
+
+[ -x "$SCRIPT" ] || { echo "FAIL: missing executable $SCRIPT" >&2; exit 1; }
+command -v openssl >/dev/null 2>&1 || { echo "FAIL: openssl not found" >&2; exit 1; }
+command -v python3 >/dev/null 2>&1 || { echo "FAIL: python3 not found" >&2; exit 1; }
+
+tmp="$(mktemp -d /tmp/rg-job-log-test-XXXXXX)"
+trap 'rm -rf "$tmp"' EXIT
+
+fail=0
+check() {
+    local msg="$1"
+    shift
+    local out
+    if out="$("$@" 2>&1)"; then
+        printf 'ok   %s\n' "$msg"
+    else
+        printf 'FAIL %s\n%s\n' "$msg" "$out" >&2
+        fail=$((fail + 1))
+    fi
+}
+
+check_fail() {
+    local msg="$1"
+    shift
+    if "$@" >/dev/null 2>&1; then
+        printf 'FAIL %s (unexpectedly succeeded)\n' "$msg" >&2
+        fail=$((fail + 1))
+    else
+        printf 'ok   %s\n' "$msg"
+    fi
+}
+
+matches_regex() {
+    [[ "$1" =~ $2 ]]
+}
+
+contains_all() {
+    local haystack="$1"
+    shift
+    local needle
+    for needle in "$@"; do
+        [[ "$haystack" == *"$needle"* ]] || return 1
+    done
+}
+
+gz_contains() {
+    grep -Fq "$2" <(gzip -dc "$1")
+}
+
+gz_not_contains() {
+    ! grep -Fq "$2" <(gzip -dc "$1")
+}
+
+key_pem="$tmp/keys/host.pem"
+key_pub="$tmp/keys/host.pub"
+origin="selftest.local/logs"
+
+# 1. keygen produces a 0600 Ed25519 PKCS#8 PEM and a valid C2SP verifier line, and refuses overwrite.
+check "keygen creates key and verifier" \
+    "$SCRIPT" keygen --key "$key_pem" --pub "$key_pub" --origin "$origin"
+check "key mode is 0600" test "$(stat -c '%a' "$key_pem")" = "600"
+trusted="$(head -n 1 "$key_pub")"
+check "verifier line matches C2SP name+hex8+base64 format" \
+    matches_regex "$trusted" '^selftest\.local/logs\+[0-9a-f]{8}\+[A-Za-z0-9+/=]+$'
+check_fail "keygen refuses to overwrite existing key" \
+    "$SCRIPT" keygen --key "$key_pem" --pub "$key_pub" --origin "$origin"
+
+# 2. --dry-run prints bless, sidecar sync, and snapshot with auto-redaction without modifying disk.
+dry_dir="$tmp/dry-runs"
+dry_out="$(
+    GITHUB_TOKEN="secret_token_never_log_123" \
+    SLURM_JOB_ID="4242" \
+    "$SCRIPT" --label "Demo Job" --dir "$dry_dir" --key "$key_pem" --dry-run -- echo hi
+)"
+check "dry-run does not create log directory" test ! -e "$dry_dir"
+check "dry-run invokes bless with sanitized label and receipt" \
+    contains_all "$dry_out" "bless --label Demo-Job" "--receipt " ".capnp.bin"
+check "dry-run auto-redacts set GITHUB_TOKEN" \
+    contains_all "$dry_out" "--redact-env GITHUB_TOKEN"
+check "dry-run invokes rfc9162-sidecar sync and snapshot with origin from pub" \
+    contains_all "$dry_out" "rfc9162-sidecar sync" "rfc9162-sidecar snapshot" "--origin selftest.local/logs"
+
+# 3. End-to-end verification against live bless and rfc9162-sidecar when installed.
+if command -v bless >/dev/null 2>&1 && command -v rfc9162-sidecar >/dev/null 2>&1; then
+    run_dir="$tmp/runs"
+    rcpt1="$run_dir/job-101.capnp.bin"
+    secret="SUPER_SECRET_TOKEN_987654"
+    probe_sh="$tmp/probe.sh"
+    cat > "$probe_sh" <<'EOF'
+#!/usr/bin/env bash
+printf 'hello %s\n' "$GITHUB_TOKEN"
+printf 'warn line\n' >&2
+EOF
+    chmod +x "$probe_sh"
+
+    check "live wrap run exits 0" \
+        env GITHUB_TOKEN="$secret" SLURM_JOB_ID="101" \
+        "$SCRIPT" --label "smoke" --dir "$run_dir" --receipt "$rcpt1" --key "$key_pem" --meta "suite=selftest" \
+        -- "$probe_sh"
+
+    check "binary Cap'n Proto receipt exists" test -s "$rcpt1"
+    decoded="$(bless receipt "$rcpt1")"
+    check "bless receipt decodes label and exit_code 0" \
+        contains_all "$decoded" "smoke" "0"
+
+    gz_log="$(find "$run_dir" -maxdepth 1 -name 'smoke_*.log.gz' | head -n 1)"
+    check "gzipped log created" test -s "$gz_log"
+    check "secret redacted from gzipped log" gz_not_contains "$gz_log" "$secret"
+    check "stdout line captured in gzipped log" gz_contains "$gz_log" "hello "
+
+    check "rfc9162-sidecar verify succeeds on receipt" \
+        "$SCRIPT" verify --dir "$run_dir" --pub "$key_pub" --path "job-101.capnp.bin"
+
+    proof1="$tmp/proof1.json"
+    check "rg-job-log prove exports standalone JSON proof" \
+        "$SCRIPT" prove --dir "$run_dir" --path "job-101.capnp.bin" --out "$proof1"
+    check "rfc9162-sidecar verify-proof verifies blob against proof" \
+        rfc9162-sidecar verify-proof --proof "$proof1" --trusted "$trusted" --blob-file "$rcpt1"
+
+    # Extract checkpoint note from proof1 to test anti-rollback --since extension after a failing run.
+    note1="$tmp/note1.txt"
+    python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["checkpoint"], end="")' "$proof1" > "$note1"
+
+    fail_sh="$tmp/fail.sh"
+    cat > "$fail_sh" <<'EOF'
+#!/usr/bin/env bash
+echo failing >&2
+exit 7
+EOF
+    chmod +x "$fail_sh"
+
+    rcpt2="$run_dir/job-102.capnp.bin"
+    set +e
+    SLURM_JOB_ID="102" "$SCRIPT" --label "failcase" --dir "$run_dir" --receipt "$rcpt2" --key "$key_pem" \
+        -- "$fail_sh" >/dev/null 2>&1
+    fail_rc=$?
+    set -e
+    check "failing wrapped command preserves exact exit code 7" test "$fail_rc" -eq 7
+    check "failing run still wrote receipt" test -s "$rcpt2"
+    check "rfc9162-sidecar verify --since proves monotonic extension" \
+        "$SCRIPT" verify --dir "$run_dir" --pub "$key_pub" --path "job-102.capnp.bin" --since "$note1"
+else
+    printf 'skip live bless/rfc9162-sidecar checks (binaries not on PATH)\n'
+fi
+
+if [ "$fail" -ne 0 ]; then
+    printf '%d check(s) failed\n' "$fail" >&2
+    exit 1
+fi
+printf 'rg-job-log-selftest: all checks passed\n'

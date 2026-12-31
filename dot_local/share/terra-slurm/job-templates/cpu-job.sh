@@ -8,8 +8,11 @@
 #SBATCH --time=00:30:00
 #SBATCH --output=%x-%j.out
 # All jobs share about 34 GB, so memory runs out long before cores do.
-# rg-job-peak ends with the --mem to ask for next time.
+# rg-job-log wraps the workload in `bless` (.log.gz + binary Cap'n Proto
+# RunReceipt) and records it in a `rfc9162-sidecar` Merkle log; rg-job-peak
+# ends with the --mem to ask for next time.
 set -euo pipefail
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 echo "host=$(hostname) job=$SLURM_JOB_ID cpus=$SLURM_CPUS_PER_TASK"
 # insert workload; take parallelism from the job: -j "$SLURM_CPUS_PER_TASK"
-rg-job-peak sleep 1
+rg-job-log --label "${SLURM_JOB_NAME:-terra-cpu}" -- rg-job-peak sleep 1
