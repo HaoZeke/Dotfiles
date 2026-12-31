@@ -43,8 +43,9 @@ import subprocess
 from unittest.mock import patch
 
 data = json.loads(sys.argv[1])
-for key in ("ts", "thermal", "power", "load", "storage", "services", "warnings", "actions"):
+for key in ("ts", "thermal", "power", "load", "storage", "services", "backups", "warnings", "actions"):
     assert key in data, f"missing top-level key {key}"
+assert data["backups"]["configured"] is False, data["backups"]
 assert "_rapl_uj" not in data["thermal"], "internal _rapl_uj leaked into JSON output"
 assert "_zswpin" not in data["load"], "internal _zswpin leaked into JSON output"
 assert "_dir_sizes_at" not in data["storage"], "internal _dir_sizes_at leaked into JSON output"
@@ -688,6 +689,78 @@ with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
     ws, actions, _ = evaluate(data, {}, True)
     assert not actions and not any("var/scratch" in w for w in ws), ws
     run.assert_not_called()
+
+# Workstation backup freshness, recovery manifest age, and timer health monitoring.
+assert "backup  :" not in guard["format_human"](data, [], [])
+with tempfile.TemporaryDirectory() as btmp:
+    bhome = Path(btmp)
+    (bhome / ".config/ttech-backup").mkdir(parents=True)
+    (bhome / ".config/ttech-backup/workstation.toml").write_text(
+        "version = 1\nenabled = true\nmax_age_hours = 36\n"
+    )
+    lv_path = bhome / ".local/state/ttech-backup/.workstation/last-verified.json"
+    lv_path.parent.mkdir(parents=True)
+    lv_path.write_text("{}\n")
+    mf_path = bhome / ".local/state/rg-recovery-manifest/MANIFEST.sha256"
+    mf_path.parent.mkdir(parents=True)
+    mf_path.write_text("abc  host-meta.json\n")
+    now_b = 1_800_000_000.0
+    os.utime(lv_path, (now_b - 5 * 3600, now_b - 5 * 3600))
+    os.utime(mf_path, (now_b - 6 * 3600, now_b - 6 * 3600))
+
+    read_bk = guard["read_backups"]
+    ok_status = json.dumps({"handoffs": 0, "policy": "deadbeef", "sources": 4, "verified": True})
+    with patch.dict(os.environ, {"HOME": str(bhome)}), \
+         patch.dict(
+             read_bk.__globals__,
+             ttech_backup_binary=lambda: "/usr/bin/ttech-backup",
+             unit_active=lambda u, user=False: "active",
+             unit_enabled=lambda u, user=False: False,
+         ), \
+         patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, ok_status, "")):
+        bk_ok = read_bk(now_b)
+    assert bk_ok["configured"] is True and bk_ok["verified"] is True, bk_ok
+    assert bk_ok["sources"] == 4 and bk_ok["last_verified_age_hours"] == 5.0, bk_ok
+    assert bk_ok["manifest_age_hours"] == 6.0, bk_ok
+    data["backups"] = bk_ok
+    assert "backup  : verified=ok (4 sources, 5.0h ago, max 36h)" in guard["format_human"](data, [], [])
+    with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+         patch("subprocess.run") as run, patch("shutil.which", return_value=None):
+        wb, ab, _ = evaluate(data, {}, True)
+        assert not wb and not ab, (wb, ab)
+        run.assert_not_called()
+
+    # Stale verified receipt + stale manifest + failed timer emit warnings and notifications with cooldown.
+    data["backups"] = {
+        "configured": True,
+        "enabled": True,
+        "max_age_hours": 36.0,
+        "verified": False,
+        "sources": 4,
+        "handoffs": 0,
+        "last_verified_age_hours": 80.0,
+        "manifest_age_hours": 40.0,
+        "timers": {
+            "btrbk.timer": "active",
+            "rg-recovery-manifest.timer": "failed",
+            "ttech-workstation-archive.timer": "inactive",
+        },
+        "detail": "unverified",
+    }
+    assert "backup  : verified=fail" in guard["format_human"](data, [], [])
+    with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+         patch("subprocess.run") as run, patch("shutil.which", return_value="/usr/bin/notify-send"):
+        wb, ab, sb = evaluate(data, {}, True)
+        assert not ab
+        assert any("backup unverified: unverified" in w for w in wb), wb
+        assert any("recovery manifest stale: 40.0h old" in w for w in wb), wb
+        assert any("backup timer rg-recovery-manifest.timer is failed" in w for w in wb), wb
+        assert any("backup timer ttech-workstation-archive.timer is inactive" in w for w in wb), wb
+        first_calls = run.call_count
+        assert first_calls == 8  # 4 alerts * (systemd-cat + notify-send)
+        evaluate(data, sb, True)
+        assert run.call_count == first_calls + 4  # cooldown suppresses repeat notify-send
+data["backups"] = {"configured": False}
 PY
 
 printf 'ok\n'

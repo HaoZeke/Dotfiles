@@ -23,6 +23,7 @@ import stat
 import subprocess
 import sys
 import time
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -63,6 +64,8 @@ LEADER_DAEMON_PROBE_TIMEOUT_S = 2.0
 LEADER_RESTART_COOLDOWN_S = 600.0
 LEADER_UNHEALTHY_STREAK_RESTART = 2
 LEADER_UNHEALTHY_STREAK_WITH_CLIENTS = 3
+BACKUP_PROBE_TIMEOUT_S = 5.0
+BACKUP_DEFAULT_MAX_AGE_HOURS = 36.0
 H2_CLIENT_PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00"
 TRAPPED_HOST_DAEMONS = frozenset({"gpg-agent", "scdaemon", "adb"})
 
@@ -826,6 +829,115 @@ def read_grok_leader() -> dict[str, Any]:
     }
 
 
+def ttech_backup_binary() -> str | None:
+    for candidate in (
+        Path.home() / ".local/libexec/ttech-workstation/ttech-backup",
+        Path.home() / ".local/bin/ttech-backup",
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return shutil.which("ttech-backup")
+
+
+def file_age_hours(path: Path, now: float) -> float | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return round(max(0.0, (now - st.st_mtime) / 3600.0), 2)
+
+
+def read_backups(now: float) -> dict[str, Any]:
+    """Probe workstation backup freshness, recovery manifest age, and timer states."""
+    home = Path.home()
+    profile = home / ".config/ttech-backup/workstation.toml"
+    if not profile.is_file():
+        return {"configured": False}
+
+    enabled = True
+    max_age_hours = BACKUP_DEFAULT_MAX_AGE_HOURS
+    try:
+        cfg = tomllib.loads(profile.read_text(encoding="utf-8", errors="replace"))
+        if isinstance(cfg.get("enabled"), bool):
+            enabled = cfg["enabled"]
+        raw_max = cfg.get("max_age_hours")
+        if isinstance(raw_max, (int, float)) and not isinstance(raw_max, bool) and raw_max > 0:
+            max_age_hours = float(raw_max)
+    except (OSError, ValueError):
+        pass
+
+    last_verified_age_hours = file_age_hours(
+        home / ".local/state/ttech-backup/.workstation/last-verified.json",
+        now,
+    )
+    manifest_age_hours = file_age_hours(
+        home / ".local/state/rg-recovery-manifest/MANIFEST.sha256",
+        now,
+    )
+
+    timers: dict[str, str] = {
+        "rg-recovery-manifest.timer": unit_active("rg-recovery-manifest.timer", user=True),
+        "ttech-workstation-archive.timer": unit_active("ttech-workstation-archive.timer", user=True),
+        "btrbk.timer": unit_active("btrbk.timer", user=False),
+    }
+    if Path("/etc/systemd/system/ttech-host-archive.timer").is_file() or unit_enabled(
+        "ttech-host-archive.timer", user=False
+    ):
+        timers["ttech-host-archive.timer"] = unit_active("ttech-host-archive.timer", user=False)
+
+    verified: bool | None = None
+    sources: int | None = None
+    handoffs: int | None = None
+    detail = "ok"
+    bin_path = ttech_backup_binary()
+    if not enabled:
+        detail = "disabled"
+    elif not bin_path:
+        detail = "ttech-backup binary not found"
+    else:
+        try:
+            res = subprocess.run(
+                [bin_path, "workstation", "--profile", str(profile), "status"],
+                capture_output=True,
+                text=True,
+                timeout=BACKUP_PROBE_TIMEOUT_S,
+                check=False,
+            )
+            if res.returncode == 0:
+                payload = json.loads(res.stdout)
+                raw_verified = payload.get("verified")
+                if isinstance(raw_verified, bool):
+                    verified = raw_verified
+                raw_sources = payload.get("sources")
+                if isinstance(raw_sources, int):
+                    sources = raw_sources
+                raw_handoffs = payload.get("handoffs")
+                if isinstance(raw_handoffs, int):
+                    handoffs = raw_handoffs
+                detail = "verified" if verified else "unverified"
+            else:
+                lines = (res.stderr or res.stdout).strip().splitlines()
+                detail = lines[-1] if lines else f"status exit {res.returncode}"
+                verified = False
+        except subprocess.TimeoutExpired:
+            detail = f"status timeout after {int(BACKUP_PROBE_TIMEOUT_S)}s"
+        except (subprocess.SubprocessError, OSError, ValueError) as exc:
+            detail = str(exc)
+
+    return {
+        "configured": True,
+        "enabled": enabled,
+        "max_age_hours": max_age_hours,
+        "verified": verified,
+        "sources": sources,
+        "handoffs": handoffs,
+        "last_verified_age_hours": last_verified_age_hours,
+        "manifest_age_hours": manifest_age_hours,
+        "timers": timers,
+        "detail": detail,
+    }
+
+
 def has_active_build_lease() -> bool:
     try:
         proc = subprocess.run(
@@ -991,6 +1103,7 @@ def collect_snapshot(prev: dict[str, Any], now: float) -> dict[str, Any]:
         "load": load_psi,
         "storage": storage,
         "services": services,
+        "backups": read_backups(now),
     }
 
 
@@ -1243,6 +1356,63 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
             f"failed units: sys={snap['services']['failed_system']} user={snap['services']['failed_user']}"
         )
 
+    # 2b. Workstation backup freshness and timer checks
+    backups = snap.get("backups") or {}
+    if backups.get("configured") and backups.get("enabled", True):
+        max_age = float(backups.get("max_age_hours") or BACKUP_DEFAULT_MAX_AGE_HOURS)
+        lv_age = backups.get("last_verified_age_hours")
+        mf_age = backups.get("manifest_age_hours")
+        b_verified = backups.get("verified")
+        b_detail = backups.get("detail") or "unknown"
+        if b_verified is not True:
+            age_note = f" (last verified {lv_age}h ago, max {max_age:g}h)" if lv_age is not None else ""
+            warnings.append(f"backup unverified: {b_detail}{age_note}")
+            if mutate:
+                urgency = "critical" if (lv_age is not None and lv_age > max_age * 2.0) else "normal"
+                log_and_notify(
+                    "backup-unverified",
+                    urgency,
+                    "Workstation backup unverified",
+                    f"{b_detail}{age_note}",
+                    alerts_sent,
+                    now,
+                )
+        elif lv_age is not None and lv_age > max_age:
+            warnings.append(f"backup stale: last verified {lv_age}h ago (> {max_age:g}h)")
+            if mutate:
+                urgency = "critical" if lv_age > max_age * 2.0 else "normal"
+                log_and_notify(
+                    "backup-stale",
+                    urgency,
+                    "Workstation backup stale",
+                    f"Last verified {lv_age}h ago (max {max_age:g}h)",
+                    alerts_sent,
+                    now,
+                )
+        if mf_age is not None and mf_age > max_age:
+            warnings.append(f"recovery manifest stale: {mf_age}h old (> {max_age:g}h)")
+            if mutate:
+                log_and_notify(
+                    "backup-manifest-stale",
+                    "normal",
+                    "Recovery manifest stale",
+                    f"MANIFEST.sha256 is {mf_age}h old (max {max_age:g}h)",
+                    alerts_sent,
+                    now,
+                )
+        for timer_name, timer_state in sorted((backups.get("timers") or {}).items()):
+            if timer_state != "active":
+                warnings.append(f"backup timer {timer_name} is {timer_state}")
+                if mutate:
+                    log_and_notify(
+                        f"backup-timer-{timer_name}",
+                        "critical" if timer_state == "failed" else "normal",
+                        f"Backup timer {timer_name} {timer_state}",
+                        f"State: {timer_state}",
+                        alerts_sent,
+                        now,
+                    )
+
     # 3. Storage threshold & sudden growth spike check
     btrfs = snap["storage"].get("btrfs")
     if btrfs and ("error" in btrfs or btrfs.get("alert")):
@@ -1452,6 +1622,32 @@ def format_human(snap: dict[str, Any], warnings: list[str], actions: list[str]) 
     ]
     if s.get("btrfs"):
         lines.append("btrfs   : " + describe_btrfs(s["btrfs"]))
+    backups = snap.get("backups") or {}
+    if backups.get("configured"):
+        if not backups.get("enabled", True):
+            lines.append("backup  : disabled")
+        else:
+            b_state = (
+                "ok"
+                if backups.get("verified") is True
+                else ("fail" if backups.get("verified") is False else "unknown")
+            )
+            parts: list[str] = []
+            if backups.get("sources") is not None:
+                parts.append(f"{backups['sources']} sources")
+            if backups.get("last_verified_age_hours") is not None:
+                parts.append(f"{backups['last_verified_age_hours']}h ago")
+            max_age = backups.get("max_age_hours")
+            if max_age is not None:
+                parts.append(f"max {max_age:g}h")
+            meta_s = f" ({', '.join(parts)})" if parts else ""
+            timers = backups.get("timers") or {}
+            timer_labels = [
+                f"{name.removesuffix('.timer').replace('rg-recovery-', '').replace('ttech-', '').replace('-archive', '')}={state}"
+                for name, state in sorted(timers.items())
+            ]
+            timer_s = f" | timers: {' '.join(timer_labels)}" if timer_labels else ""
+            lines.append(f"backup  : verified={b_state}{meta_s}{timer_s}")
     if actions:
         lines.append("actions : " + "; ".join(actions))
     if warnings:
