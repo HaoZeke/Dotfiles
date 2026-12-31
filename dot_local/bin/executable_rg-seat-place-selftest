@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# Managed by chezmoi (dot_local/bin/executable_rg-seat-place-selftest).
+
+set -euo pipefail
+
+repo=${1:-"$HOME/.local/share/chezmoi"}
+script="$repo/dot_local/bin/executable_rg-seat-place"
+preset="$repo/.chezmoiscripts/run_onchange_linux_seat_place.sh.tmpl"
+preset_file="$repo/dot_local/share/rg-sched/80-linux-rg-seat.preset"
+
+fail() {
+    printf 'FAIL: %s\n' "$*" >&2
+    exit 1
+}
+
+test -x "$script" || chmod +x "$script"
+test -r "$preset" || fail "missing seat installer"
+test -r "$preset_file" || fail "missing seat preset"
+
+rg -q 'sudo-or-skip.sh' "$preset" || fail "preset installer must skip when sudo would prompt"
+rg -q 'rgam5terra' "$preset" || fail "preset installer must be limited to the desktop"
+rg -q '80-linux-rg-seat.preset' "$preset" || fail "preset installer must install the seat preset"
+rg -q '^disable asa-router.service$' "$preset_file" || fail "terra preset must disable the ASA router"
+rg -q '^disable asa-router-sleep.service$' "$preset_file" || fail "terra preset must disable the ASA sleep unit"
+if rg -q 'enable asa-router' "$preset" "$preset_file"; then
+    fail "preset installer must not enable the ASA router"
+fi
+unit="$repo/dot_config/systemd/user/rg-seat-place.service"
+rg -q '^Wants=linux-rg-herdr.slice$' "$unit" || fail "service must start linux-rg-herdr.slice"
+rg -q '^After=linux-rg-herdr.slice$' "$unit" || fail "service must order after linux-rg-herdr.slice"
+snapshots=$(rg -c 'mapfile -t pids <"\$procs_file"' "$script" || true)
+[[ $snapshots -eq 2 ]] || fail "both pid walks must snapshot cgroup.procs before moving"
+rg -q 'rg-seat-return-\$\{pid\}-\$\{stamp\}' "$script" || fail "return scope names need a timestamp suffix"
+if rg -q 'Slice=linux-rg-seat.slice' "$repo/dot_config/systemd/user"; then
+    fail "PipeWire must stay in the slice its unit already uses"
+fi
+python3 - "$preset" <<'PY' || fail "ASA disable must run only when the package preset is absent"
+import sys
+text = open(sys.argv[1], encoding="utf-8").read()
+start = text.find("if [[ ! -f /usr/lib/systemd/system-preset/80-linux-rg.preset ]]")
+if start < 0:
+    raise SystemExit("package preset test missing")
+end = text.find("\nfi", start)
+block = text[start:end]
+if "systemctl disable asa-router.service" not in block:
+    raise SystemExit("disable is outside the package-preset test")
+PY
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+root=$tmp/cgroup
+proc=$tmp/proc
+herdr=$root/linux.slice/linux-rg.slice/linux-rg-herdr.slice
+agent=$root/agent.slice
+pkg_agent=$root/linux.slice/linux-rg.slice/linux-rg-agent.slice
+app=$root/app.slice
+mkdir -p "$herdr" "$agent" "$pkg_agent" "$app"
+
+add() {
+    local dir=$1 pid=$2 comm=$3
+    printf '%s\n' "$pid" >>"$dir/cgroup.procs"
+    mkdir -p "$proc/$pid"
+    printf '%s\n' "$comm" >"$proc/$pid/comm"
+}
+
+add "$app" 10 sway
+add "$app" 11 firefox
+add "$app" 12 herdr
+add "$app" 13 worker
+add "$agent" 14 herdr
+add "$pkg_agent" 15 herdr
+add "$app" 16 pipewire
+add "$pkg_agent" 17 chrome
+cp "$agent/cgroup.procs" "$tmp/agent.before"
+cp "$pkg_agent/cgroup.procs" "$tmp/pkg-agent.before"
+cp "$app/cgroup.procs" "$tmp/app.before"
+
+RG_SEAT_CGROUP_ROOT="$root" RG_SEAT_PROC_ROOT="$proc" "$script" >"$tmp/out"
+
+rg -q -F 'herdr 14' "$tmp/out" || fail "herdr in agent.slice was left there"
+rg -q -F 'herdr 15' "$tmp/out" || fail "herdr in linux-rg-agent.slice was left there"
+if rg -q -F 'herdr 12' "$tmp/out"; then
+    fail "herdr outside an agent slice must stay where it is"
+fi
+if rg -q -F 'seat ' "$tmp/out"; then
+    fail "the placer must not move compositor, browser, or PipeWire"
+fi
+cmp -s "$agent/cgroup.procs" "$tmp/agent.before" || fail "agent.slice was written"
+cmp -s "$pkg_agent/cgroup.procs" "$tmp/pkg-agent.before" || fail "linux-rg-agent.slice was written"
+cmp -s "$app/cgroup.procs" "$tmp/app.before" || fail "source cgroup was rewritten"
+rg -q '^14$' "$herdr/cgroup.procs" || fail "herdr 14 did not reach the herdr slice"
+rg -q '^15$' "$herdr/cgroup.procs" || fail "herdr 15 did not reach the herdr slice"
+if rg -q '^12$' "$herdr/cgroup.procs"; then
+    fail "herdr outside an agent slice was moved"
+fi
+if rg -q '^17$' "$herdr/cgroup.procs"; then
+    fail "a browser in an agent slice must stay there"
+fi
+
+chmod 000 "$herdr/cgroup.procs"
+if ! RG_SEAT_CGROUP_ROOT="$root" RG_SEAT_PROC_ROOT="$proc" "$script" >/dev/null 2>&1; then
+    fail "a herdr slice that rejects the write must not fail the placer"
+fi
+chmod 644 "$herdr/cgroup.procs"
+
+# S9. agent.slice already holds a child scope, which is the case that
+# makes a write to agent.slice/cgroup.procs return EBUSY. The child of
+# herdr must land in a leaf under agent.slice. herdr stays.
+add "$herdr" 21 herdr
+add "$herdr" 20 worker
+add "$herdr" 23 worker
+add "$herdr" 24 worker
+add "$herdr" 25 worker
+add "$herdr" 26 worker
+add "$herdr" 27 worker
+mkdir -p "$agent/already.scope"
+printf '%s\n' 30 >>"$agent/already.scope/cgroup.procs"
+printf 'memory cpu\n' >"$agent/cgroup.subtree_control"
+cp "$agent/cgroup.procs" "$tmp/agent.s9"
+cp "$pkg_agent/cgroup.procs" "$tmp/pkg.s9"
+cp "$agent/already.scope/cgroup.procs" "$tmp/already.before"
+RG_SEAT_CGROUP_ROOT="$root" RG_SEAT_PROC_ROOT="$proc" "$script" >"$tmp/s9out"
+for worker in 20 23 24 25 26 27; do
+    rg -q -F "return $worker" "$tmp/s9out" || fail "non-herdr child $worker was left in the herdr slice"
+    rg -q "^${worker}$" "$agent/rg-seat-return.scope/cgroup.procs" || fail "child $worker did not reach a leaf under agent.slice"
+done
+if rg -q -F 'return 21' "$tmp/s9out"; then
+    fail "herdr must stay in linux-rg-herdr.slice"
+fi
+if rg -q -F 'return 14' "$tmp/s9out" || rg -q -F 'return 15' "$tmp/s9out"; then
+    fail "herdr must stay in linux-rg-herdr.slice"
+fi
+if [[ -f $agent/cgroup.procs ]] && rg -q '^20$' "$agent/cgroup.procs"; then
+    fail "child was written to agent.slice itself"
+fi
+cmp -s "$agent/cgroup.procs" "$tmp/agent.s9" || fail "agent.slice was written during the sweep"
+cmp -s "$pkg_agent/cgroup.procs" "$tmp/pkg.s9" || fail "linux-rg-agent.slice was written during the sweep"
+cmp -s "$agent/already.scope/cgroup.procs" "$tmp/already.before" || fail "existing agent scope was rewritten"
+if rg -q '^21$' "$agent/rg-seat-return.scope/cgroup.procs"; then
+    fail "herdr was swept out of linux-rg-herdr.slice"
+fi
+if rg -q '^14$' "$agent/rg-seat-return.scope/cgroup.procs" || rg -q '^15$' "$agent/rg-seat-return.scope/cgroup.procs"; then
+    fail "herdr was swept out of linux-rg-herdr.slice"
+fi
+
+chmod 000 "$agent/rg-seat-return.scope/cgroup.procs"
+add "$herdr" 22 worker
+if ! RG_SEAT_CGROUP_ROOT="$root" RG_SEAT_PROC_ROOT="$proc" "$script" >"$tmp/s9fail" 2>"$tmp/s9fail.err"; then
+    fail "a failed return write must not fail the placer"
+fi
+rg -q -F 'skip return 22' "$tmp/s9fail.err" || fail "a failed return write must be skipped"
+
+printf 'ok\n'

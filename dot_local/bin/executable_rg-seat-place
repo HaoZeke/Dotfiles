@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# Managed by chezmoi (dot_local/bin/executable_rg-seat-place).
+#
+# If the herdr server pid is in an agent slice, move that one pid into
+# linux-rg-herdr.slice. Any other pid in that slice goes back under
+# agent.slice, into a leaf scope. The agent slice cgroup itself is not
+# written: when it already holds a child unit, cgroup v2 rejects that
+# write with EBUSY. herdr stays in the herdr slice. Compositor, browser,
+# and PipeWire processes stay where their own units put them. A failed
+# write is skipped.
+#
+# cgroup.procs is a kernel seq_file. Reading it line by line while moving
+# pids out of that same file shifts the remaining entries past the read
+# offset, so about half of them are skipped. Snapshot the list first.
+
+set -euo pipefail
+
+proc_root=${RG_SEAT_PROC_ROOT:-/proc}
+cgroup_root=${RG_SEAT_CGROUP_ROOT:-}
+
+discover_root() {
+    local rel
+    if [[ -n $cgroup_root ]]; then
+        printf '%s\n' "$cgroup_root"
+        return 0
+    fi
+    rel=$(sed -n 's/^0:://p' "$proc_root/self/cgroup" | head -n 1)
+    if [[ $rel =~ (/user\.slice/user-[0-9]+\.slice/user@[0-9]+\.service) ]]; then
+        printf '/sys/fs/cgroup%s\n' "${BASH_REMATCH[1]}"
+        return 0
+    fi
+    return 1
+}
+
+is_agent_file() {
+    case $1 in
+        */linux-rg-agent.slice|*/linux-rg-agent.slice/*|*/agent.slice|*/agent.slice/*)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+return_to_agent() {
+    local pid=$1
+    local leaf stamp scope
+    if [[ -n $cgroup_root ]]; then
+        if [[ ! -d $root/agent.slice ]]; then
+            printf 'skip return %s\n' "$pid" >&2
+            return 0
+        fi
+        leaf=$root/agent.slice/rg-seat-return.scope
+        mkdir -p "$leaf" 2>/dev/null || {
+            printf 'skip return %s\n' "$pid" >&2
+            return 0
+        }
+        if printf '%s\n' "$pid" >>"$leaf/cgroup.procs"; then
+            printf 'return %s\n' "$pid"
+        else
+            printf 'skip return %s\n' "$pid" >&2
+        fi
+        return 0
+    fi
+    if ! command -v busctl >/dev/null 2>&1; then
+        printf 'skip return %s\n' "$pid" >&2
+        return 0
+    fi
+    # A transient scope is a leaf under agent.slice. StartTransientUnit
+    # moves the pid there. The name carries the pid and a timestamp so a
+    # reused pid does not collide with an older scope that still holds
+    # some other process. KillMode=none keeps a later stop from
+    # signalling the process.
+    stamp=$(date +%s%N)
+    scope="rg-seat-return-${pid}-${stamp}.scope"
+    if busctl --user --quiet call \
+        org.freedesktop.systemd1 \
+        /org/freedesktop/systemd1 \
+        org.freedesktop.systemd1.Manager \
+        StartTransientUnit \
+        'ssa(sv)a(sa(sv))' \
+        "$scope" \
+        fail \
+        3 \
+        Slice s agent.slice \
+        PIDs au 1 "$pid" \
+        KillMode s none \
+        0
+    then
+        printf 'return %s\n' "$pid"
+    else
+        printf 'skip return %s\n' "$pid" >&2
+    fi
+}
+
+sweep_escaped() {
+    local procs_file pid comm
+    local -a pids
+    [[ -d $herdr_dir ]] || return 0
+    while IFS= read -r procs_file; do
+        [[ -r $procs_file ]] || continue
+        case $procs_file in
+            "$herdr_dir"/cgroup.procs|"$herdr_dir"/*)
+                ;;
+            *)
+                continue
+                ;;
+        esac
+        mapfile -t pids <"$procs_file" || continue
+        for pid in "${pids[@]}"; do
+            [[ $pid =~ ^[0-9]+$ ]] || continue
+            [[ $pid -eq $$ ]] && continue
+            [[ -r $proc_root/$pid/comm ]] || continue
+            comm=$(tr -d '[:space:]' <"$proc_root/$pid/comm")
+            [[ $comm == herdr ]] && continue
+            return_to_agent "$pid" || true
+        done
+    done < <(find "$herdr_dir" -name cgroup.procs -type f | sort)
+}
+
+root=$(discover_root) || {
+    printf 'skip cgroup root\n'
+    exit 0
+}
+herdr_dir=$root/linux.slice/linux-rg.slice/linux-rg-herdr.slice
+
+if [[ ! -d $herdr_dir ]]; then
+    printf 'skip herdr slice\n'
+    exit 0
+fi
+
+declare -A seen=()
+declare -a pids=()
+while IFS= read -r procs_file; do
+    [[ -r $procs_file ]] || continue
+    is_agent_file "$procs_file" || continue
+    mapfile -t pids <"$procs_file" || continue
+    for pid in "${pids[@]}"; do
+        [[ $pid =~ ^[0-9]+$ ]] || continue
+        [[ -n ${seen[$pid]:-} ]] && continue
+        seen[$pid]=1
+        [[ $pid -eq $$ ]] && continue
+        [[ -r $proc_root/$pid/comm ]] || continue
+        comm=$(tr -d '[:space:]' <"$proc_root/$pid/comm")
+        [[ $comm == herdr ]] || continue
+        if printf '%s\n' "$pid" >>"$herdr_dir/cgroup.procs"; then
+            printf 'herdr %s\n' "$pid"
+        else
+            printf 'skip herdr %s\n' "$pid" >&2
+        fi
+    done
+done < <(find "$root" -name cgroup.procs -type f | sort)
+
+sweep_escaped
