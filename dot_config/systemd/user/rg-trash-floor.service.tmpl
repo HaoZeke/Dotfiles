@@ -1,0 +1,22 @@
+{{- if eq .chezmoi.hostname "rgam5terra" -}}
+[Unit]
+Description=Keep build-host root free space above 80 GiB by purging aged and oldest Trash items
+Documentation=https://github.com/HaoZeke/dotfiles
+ConditionPathExists=%h/.local/bin/rtrash
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+MemoryAccounting=yes
+MemoryHigh=512M
+MemoryMax=1G
+# Purge build outputs from Trash after 1 hour before touching non-build items.
+ExecStartPre=-%h/.local/bin/rg-storage trash-sweep sweep 1
+# Purge oldest Trash items across root, builds, and /tmp until 80 GiB is free.
+# Exit 1 means Trash was emptied while the filesystem remained below 80 GiB;
+# option or usage errors still exit 2 and fail the unit.
+ExecStart=%h/.local/bin/rtrash empty --plain --force --until-free=80G -v --trash-dir=%h/.local/share/Trash --trash-dir=/var/lib/builds/.Trash-1000 --trash-dir=/tmp/.Trash-1000
+SuccessExitStatus=0 1
+{{ end -}}
