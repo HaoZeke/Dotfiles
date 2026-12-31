@@ -24,6 +24,9 @@ usage() {
     cat <<'USAGE'
 usage: rg-sched-ladder COMMAND [ARGS...]
 
+scx-eevdf starts a stopped bench unit. Daily profiles stay on the fair
+class. switch off stops the bench unit.
+
 Commands:
   ladder               Print the full scheduler ladder (EEVDF baseline -> scx -> ASA).
   list                 One scheduler id per line (all tiers).
@@ -97,11 +100,22 @@ for tier in data["tiers"]:
     for sched in tier["schedulers"]:
         print(sched["id"])
 PY
+    printf 'scx-eevdf\n'
 }
 
 cmd_describe() {
     local sched_id=${1:-}
     [ -n "$sched_id" ] || die "describe requires ID"
+    if [ "$sched_id" = scx-eevdf ]; then
+        printf '%s\n' \
+            'id: scx-eevdf' \
+            'tier: bench (opt-in)' \
+            'label: scx_eevdf bench' \
+            'scx_name: scx_eevdf' \
+            'use_when: a stopped bench unit; daily mode stays on the fair class' \
+            'hybrid_note: honours cpu.weight and cpu.max'
+        return 0
+    fi
     require_python
     python3 - "$LADDER_JSON" "$sched_id" <<'PY'
 import json, sys
@@ -125,8 +139,10 @@ PY
 # restart of the machine, and each of them can end by itself.
 cmd_current() {
     local ops="$SYSFS_ROOT/kernel/sched_ext/root/ops"
-    if systemctl is-active --quiet "$ASA_UNIT"; then
+    if systemctl is-active --quiet "$ASA_UNIT" 2>/dev/null; then
         printf 'asa\n'
+    elif systemctl is-active --quiet rg-scx-eevdf.service 2>/dev/null; then
+        printf 'scx-eevdf\n'
     elif [ -r "$ops" ]; then
         # The id is the part before the version, as in lavd_1.1.5_x86_64.
         sed 's/_[0-9].*//' "$ops"
@@ -135,10 +151,19 @@ cmd_current() {
     fi
 }
 
-stop_asa() {
-    if systemctl is-active --quiet "$ASA_UNIT"; then
-        systemctl stop "$ASA_UNIT"
+stop_unit_if_active() {
+    local unit=$1
+    if systemctl is-active --quiet "$unit" 2>/dev/null; then
+        systemctl stop "$unit" 2>/dev/null || true
     fi
+}
+
+stop_asa() {
+    stop_unit_if_active "$ASA_UNIT"
+}
+
+stop_eevdf() {
+    stop_unit_if_active rg-scx-eevdf.service
 }
 
 # rg-x1gen11-profile starts the unit through its root helper. Called by hand,
@@ -151,11 +176,42 @@ load_asa() {
 
 unload_scx() {
     stop_asa
+    stop_eevdf
     if command -v scxctl >/dev/null 2>&1; then
         scxctl stop 2>/dev/null || true
     elif command -v scx_loader >/dev/null 2>&1; then
         scx_loader unload 2>/dev/null || true
     fi
+}
+
+# scxctl stop returns before the old scheduler has left. asa-router polls
+# for 15s. A missing state file means the kernel is already on the fair class.
+wait_sched_ext_disabled() {
+    local state="$SYSFS_ROOT/kernel/sched_ext/state"
+    local i=0 got
+    [ -f "$state" ] || return 0
+    while [ "$i" -lt 150 ]; do
+        got=$(cat "$state" 2>/dev/null || true)
+        [ "$got" = disabled ] && return 0
+        sleep 0.1
+        i=$((i + 1))
+    done
+    return 1
+}
+
+# Type=simple returns before the scheduler is attached. A load can take
+# more than a second, so this waits the same 15s as the disable poll.
+eevdf_is_active() {
+    local ops="$SYSFS_ROOT/kernel/sched_ext/root/ops"
+    local i=0
+    while [ "$i" -lt 150 ]; do
+        if [ -r "$ops" ] && grep -q '^eevdf' "$ops"; then
+            return 0
+        fi
+        sleep 0.1
+        i=$((i + 1))
+    done
+    return 1
 }
 
 scxctl_load_sched() {
@@ -187,7 +243,20 @@ switch_scheduler() {
         printf 'active: EEVDF + BORE (kernel fair class)\n'
         return 0
         ;;
+    scx-eevdf)
+        require_sched_ext
+        unload_scx
+        wait_sched_ext_disabled || die "sched_ext did not disable"
+        systemctl start rg-scx-eevdf.service
+        if ! eevdf_is_active; then
+            systemctl stop rg-scx-eevdf.service 2>/dev/null || true
+            die "scx_eevdf is not the active scheduler"
+        fi
+        printf 'active: scx_eevdf bench (daily mode stays on the fair class)\n'
+        return 0
+        ;;
     asa)
+        stop_eevdf
         require_sched_ext
         command -v scxctl >/dev/null 2>&1 || command -v scx_loader >/dev/null 2>&1 \
             || die "scx userspace not installed (pacman -S scx-tools scx-scheds)"
@@ -203,6 +272,7 @@ switch_scheduler() {
     command -v scxctl >/dev/null 2>&1 || command -v scx_loader >/dev/null 2>&1 \
         || die "scx userspace not installed (pacman -S scx-tools scx-scheds)"
     stop_asa
+    stop_eevdf
     printf 'loading %s\n' "$scx_name"
     if command -v scxctl >/dev/null 2>&1; then
         scxctl_load_sched "${scx_name#scx_}"

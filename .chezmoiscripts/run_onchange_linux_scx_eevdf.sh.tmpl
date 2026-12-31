@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+{{- if and (eq .chezmoi.os "linux") (has .chezmoi.hostname (list "rgx1gen11" "rglat5340" "rgSURFLat" "rgam5terra")) }}
+# Install the sched_ext bench unit and leave it stopped.
+# unit {{ include "dot_local/share/rg-sched/rg-scx-eevdf.service" | sha256sum }}
+
+set -euo pipefail
+
+write_if_diff() {
+    local dst="$1" content="$2"
+    local tmp
+    tmp=$(mktemp)
+    printf '%s' "$content" >"$tmp"
+    if ! sudo test -f "$dst" || ! sudo cmp -s "$tmp" "$dst"; then
+        echo "chezmoi: updating $dst"
+        sudo install -D -m 0644 -o root -g root "$tmp" "$dst"
+        rm -f "$tmp"
+        return 0
+    fi
+    rm -f "$tmp"
+    return 1
+}
+
+UNIT_CONTENT='{{ include "dot_local/share/rg-sched/rg-scx-eevdf.service" }}'
+
+PRESET_CONTENT='# The bench unit stays disabled. systemctl start is the opt-in.
+disable rg-scx-eevdf.service
+'
+
+CHANGED=0
+write_if_diff /etc/systemd/system/rg-scx-eevdf.service "$UNIT_CONTENT" && CHANGED=1 || true
+write_if_diff /etc/systemd/system-preset/90-rg-scx-eevdf.preset "$PRESET_CONTENT" && CHANGED=1 || true
+
+if [ "$CHANGED" = "1" ]; then
+    sudo systemctl daemon-reload
+fi
+# disable without --now, so a bench that is already running is left alone.
+sudo systemctl disable rg-scx-eevdf.service >/dev/null 2>&1 || true
+{{- end }}
