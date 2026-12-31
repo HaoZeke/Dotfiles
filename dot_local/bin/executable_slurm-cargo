@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# Run any cargo subcommand (build, test, clippy, publish, ...) inside a Slurm step.
+# Usage:
+#   slurm-cargo [-c CPUS] [-m MEM] [-t TIME] [-J NAME] [--shared]
+#               [--no-singleton] [--reflink-from DIR] [--dry-run] -- <cargo args...>
+set -euo pipefail
+
+c=8
+m=16G
+t=01:00:00
+job_name=""
+shared=0
+singleton=1
+reflink_from=""
+dry_run=0
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -c) c="$2"; shift 2 ;;
+        -m) m="$2"; shift 2 ;;
+        -t) t="$2"; shift 2 ;;
+        -J) job_name="$2"; shift 2 ;;
+        --shared) shared=1; shift ;;
+        --no-singleton) singleton=0; shift ;;
+        --reflink-from) reflink_from="$2"; shift 2 ;;
+        --dry-run) dry_run=1; shift ;;
+        -h|--help)
+            sed -n '2,6p' "$0"
+            exit 0
+            ;;
+        --) shift; break ;;
+        *) break ;;
+    esac
+done
+
+if [ "$#" -eq 0 ]; then
+    printf 'slurm-cargo: missing cargo arguments\n' >&2
+    exit 2
+fi
+
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+export CARGO_BUILD_JOBS="$c"
+
+srun_args=(-p cpu -c "$c" --mem="$m" -t "$t" "--chdir=$PWD")
+
+if [ "$shared" -eq 1 ]; then
+    if [ -z "${CARGO_BUILD_BUILD_DIR:-}" ]; then
+        CARGO_BUILD_BUILD_DIR="$(rg-cargo-shared dir "$PWD")"
+        export CARGO_BUILD_BUILD_DIR
+    fi
+    if [ "$dry_run" -eq 0 ]; then
+        mkdir -p "$CARGO_BUILD_BUILD_DIR"
+    fi
+    if [ -z "$job_name" ]; then
+        job_name="$(rg-cargo-shared job-name "$PWD")"
+    fi
+    srun_args+=("--job-name=$job_name")
+    if [ "$singleton" -eq 1 ]; then
+        srun_args+=("--dependency=singleton")
+    fi
+elif [ -n "$job_name" ]; then
+    srun_args+=("--job-name=$job_name")
+fi
+
+if [ -n "$reflink_from" ]; then
+    dst="${CARGO_BUILD_BUILD_DIR:-$PWD/target}"
+    if [ ! -d "$dst" ] || [ -z "$(ls -A "$dst" 2>/dev/null)" ]; then
+        if [ "$dry_run" -eq 1 ]; then
+            printf 'rg-cargo-shared reflink-seed %q %q\n' "$reflink_from" "$dst"
+        else
+            rg-cargo-shared reflink-seed "$reflink_from" "$dst"
+        fi
+    fi
+fi
+
+if [ "$dry_run" -eq 1 ]; then
+    if [ -n "${CARGO_BUILD_BUILD_DIR:-}" ]; then
+        printf 'CARGO_BUILD_BUILD_DIR=%q ' "$CARGO_BUILD_BUILD_DIR"
+    fi
+    printf 'srun'
+    printf ' %q' "${srun_args[@]}" cargo "$@"
+    printf '\n'
+    exit 0
+fi
+
+exec srun "${srun_args[@]}" cargo "$@"

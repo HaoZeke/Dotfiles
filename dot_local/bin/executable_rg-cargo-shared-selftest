@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# Self-test for rg-cargo-shared and slurm-cargo.
+set -euo pipefail
+
+SCRIPT="${1:-$(dirname "$0")/executable_rg-cargo-shared}"
+if [ -d "$SCRIPT" ]; then
+    REPO="$SCRIPT"
+    SCRIPT="$REPO/dot_local/bin/executable_rg-cargo-shared"
+    SLURM_CARGO="$REPO/dot_local/bin/executable_slurm-cargo"
+else
+    SLURM_CARGO="$(dirname "$SCRIPT")/executable_slurm-cargo"
+fi
+
+[ -x "$SCRIPT" ] || { echo "FAIL: missing executable $SCRIPT" >&2; exit 1; }
+[ -x "$SLURM_CARGO" ] || { echo "FAIL: missing executable $SLURM_CARGO" >&2; exit 1; }
+
+tmp="$(mktemp -d /tmp/rg-cargo-shared-test-XXXXXX)"
+trap 'rm -rf "$tmp"' EXIT
+
+export RG_CARGO_BUILD_ROOT="$tmp/cache/cargo-build"
+export GIT_AUTHOR_NAME="Test"
+export GIT_AUTHOR_EMAIL="test@example.com"
+export GIT_COMMITTER_NAME="Test"
+export GIT_COMMITTER_EMAIL="test@example.com"
+export GIT_CONFIG_GLOBAL="/dev/null"
+
+fail=0
+check() {
+    local msg="$1"
+    shift
+    if "$@"; then
+        printf 'ok   %s\n' "$msg"
+    else
+        printf 'FAIL %s\n' "$msg" >&2
+        fail=$((fail + 1))
+    fi
+}
+
+# 1. Create a repo with SSH origin, a worktree, and a separate HTTPS+token clone.
+git init -q -b main "$tmp/repo-ssh"
+printf 'hello\n' > "$tmp/repo-ssh/README"
+git -C "$tmp/repo-ssh" add README
+git -C "$tmp/repo-ssh" commit -q -m "init"
+git -C "$tmp/repo-ssh" remote add origin "git@github.com:ExampleOrg/DemoRepo.git"
+git -C "$tmp/repo-ssh" worktree add -q -b feat-a "$tmp/wt-a" main
+
+git clone -q "$tmp/repo-ssh" "$tmp/clone-https"
+git -C "$tmp/clone-https" remote set-url origin "https://oauth2:SECRET_TOKEN_XYZ@github.com/exampleorg/demorepo.git/"
+
+d_ssh="$("$SCRIPT" dir "$tmp/repo-ssh")"
+d_wt="$("$SCRIPT" dir "$tmp/wt-a")"
+d_https="$("$SCRIPT" dir "$tmp/clone-https")"
+j_ssh="$("$SCRIPT" job-name "$tmp/repo-ssh")"
+j_https="$("$SCRIPT" job-name "$tmp/clone-https")"
+
+check "main checkout and worktree share CARGO_BUILD_BUILD_DIR" test "$d_ssh" = "$d_wt"
+check "SSH and credentialed HTTPS clones share CARGO_BUILD_BUILD_DIR" test "$d_ssh" = "$d_https"
+check "job-name matches across clones" test "$j_ssh" = "$j_https"
+check "credentials never appear in dir or job-name" bash -c '[[ "$1" != *SECRET_TOKEN_XYZ* && "$2" != *SECRET_TOKEN_XYZ* ]]' _ "$d_https" "$j_https"
+check "dir lives under RG_CARGO_BUILD_ROOT" bash -c '[[ "$1" == "$2"/demorepo-* ]]' _ "$d_ssh" "$RG_CARGO_BUILD_ROOT"
+
+# 2. Local repo without origin shares build-dir across worktrees, distinct from another repo.
+git init -q -b main "$tmp/local-a"
+printf 'a\n' > "$tmp/local-a/f"
+git -C "$tmp/local-a" add f
+git -C "$tmp/local-a" commit -q -m "init"
+git -C "$tmp/local-a" worktree add -q -b b1 "$tmp/local-a-wt" main
+
+git init -q -b main "$tmp/local-b"
+printf 'b\n' > "$tmp/local-b/f"
+git -C "$tmp/local-b" add f
+git -C "$tmp/local-b" commit -q -m "init"
+
+d_la="$("$SCRIPT" dir "$tmp/local-a")"
+d_lawt="$("$SCRIPT" dir "$tmp/local-a-wt")"
+d_lb="$("$SCRIPT" dir "$tmp/local-b")"
+check "origin-less repo and worktree share build-dir" test "$d_la" = "$d_lawt"
+check "unrelated local repos get distinct build-dirs" test "$d_la" != "$d_lb"
+
+# 3. env and sbatch-args output.
+env_out="$("$SCRIPT" env "$tmp/wt-a")"
+eval "$env_out"
+check "eval env sets CARGO_BUILD_BUILD_DIR" test "$CARGO_BUILD_BUILD_DIR" = "$d_ssh"
+check "eval env sets RG_CARGO_SINGLETON_JOB" test "$RG_CARGO_SINGLETON_JOB" = "$j_ssh"
+sb_args="$("$SCRIPT" sbatch-args "$tmp/wt-a")"
+check "sbatch-args includes --dependency=singleton" bash -c '[[ "$1" == "--job-name=$2 --dependency=singleton" ]]' _ "$sb_args" "$j_ssh"
+
+# 4. reflink-seed copies cleanly, refuses overwrite, and respects active Cargo flock.
+mkdir -p "$tmp/seed-src/debug/build/demo/0001/out"
+printf 'payload\n' > "$tmp/seed-src/debug/build/demo/0001/out/lib.rlib"
+: > "$tmp/seed-src/debug/.cargo-build-lock"
+
+check "reflink-seed copies clean build dir" "$SCRIPT" reflink-seed "$tmp/seed-src" "$tmp/seed-dst"
+check "reflink-seed preserved artifact" test -f "$tmp/seed-dst/debug/build/demo/0001/out/lib.rlib"
+check "reflink-seed refuses non-empty destination" bash -c '! "$1" reflink-seed "$2" "$3" 2>/dev/null' _ "$SCRIPT" "$tmp/seed-src" "$tmp/seed-dst"
+
+(
+    exec 9>"$tmp/seed-src/debug/.cargo-build-lock"
+    flock -x 9
+    if "$SCRIPT" reflink-seed "$tmp/seed-src" "$tmp/seed-locked" 2>/dev/null; then
+        exit 1
+    fi
+    exit 0
+)
+check "reflink-seed refuses while .cargo-build-lock is held" test "$?" -eq 0
+
+# 5. slurm-cargo --shared --dry-run sets CARGO_BUILD_BUILD_DIR and singleton args.
+mkdir -p "$tmp/bin"
+ln -s "$SCRIPT" "$tmp/bin/rg-cargo-shared"
+dry_out="$(cd "$tmp/wt-a" && unset CARGO_BUILD_BUILD_DIR && PATH="$tmp/bin:$PATH" "$SLURM_CARGO" -c 4 -m 8G -t 00:30:00 --shared --dry-run -- test --workspace)"
+check "slurm-cargo --shared injects CARGO_BUILD_BUILD_DIR" bash -c '[[ "$1" == *"CARGO_BUILD_BUILD_DIR=$2"* ]]' _ "$dry_out" "$d_ssh"
+check "slurm-cargo --shared injects --dependency=singleton" bash -c '[[ "$1" == *"--job-name=$2"*"--dependency=singleton"* ]]' _ "$dry_out" "$j_ssh"
+
+if [ "$fail" -ne 0 ]; then
+    printf '%d check(s) failed\n' "$fail" >&2
+    exit 1
+fi
+printf 'rg-cargo-shared-selftest: all checks passed\n'
