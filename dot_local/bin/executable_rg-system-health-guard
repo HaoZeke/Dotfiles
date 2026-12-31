@@ -59,6 +59,8 @@ HEAVY_DU_CACHE_S = 1800.0
 HEAVY_DU_SPIKE_DROP_GIB = 1.5
 HEAVY_DU_SPIKE_MIN_CACHE_S = 600.0
 HEAVY_DU_TIMEOUT_BACKOFF_S = 3600.0
+STORAGE_FREE_JUMP_INVALIDATE_GIB = 10.0
+RG_STORAGE_WALK_BUDGET_MS = 15000
 LEADER_PROBE_TIMEOUT_S = 5.0
 LEADER_DAEMON_PROBE_TIMEOUT_S = 2.0
 LEADER_RESTART_COOLDOWN_S = 600.0
@@ -389,17 +391,130 @@ def restart_pressure(load: dict[str, Any]) -> str:
     return ""
 
 
+def rg_storage_binary() -> str | None:
+    cand = Path.home() / ".local/bin/rg-storage"
+    if cand.is_file() and os.access(cand, os.X_OK):
+        return str(cand)
+    return shutil.which("rg-storage")
+
+
+def measure_hotspots_rg_storage(
+    targets: dict[str, Path],
+) -> tuple[dict[str, float], dict[str, bool]] | None:
+    """Measure hotspot directories via `rg-storage metrics --json` (squota + bounded walk)."""
+    bin_path = rg_storage_binary()
+    if not bin_path:
+        return None
+    argv = [
+        bin_path,
+        "metrics",
+        "--json",
+        "--walk-budget-ms",
+        str(RG_STORAGE_WALK_BUDGET_MS),
+    ]
+    sizes: dict[str, float] = {}
+    complete: dict[str, bool] = {}
+    asked = 0
+    for label, path in targets.items():
+        if not path.exists():
+            sizes[label] = 0.0
+            complete[label] = True
+            continue
+        argv.extend(["--hotspot", f"{label}={path}"])
+        asked += 1
+    if asked == 0:
+        return sizes, complete
+    try:
+        proc = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=max(35, int((RG_STORAGE_WALK_BUDGET_MS * asked) / 1000) + 10),
+            check=False,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    try:
+        payload = json.loads(proc.stdout)
+    except ValueError:
+        return None
+    if not isinstance(payload, dict) or "schema_version" not in payload:
+        return None
+    hotspots = payload.get("hotspots")
+    if not isinstance(hotspots, dict):
+        return None
+    for label in targets:
+        if label in sizes:
+            continue
+        entry = hotspots.get(label)
+        if not isinstance(entry, dict):
+            return None
+        raw_bytes = entry.get("bytes")
+        is_complete = entry.get("complete")
+        if not isinstance(raw_bytes, (int, float)) or isinstance(raw_bytes, bool):
+            return None
+        sizes[label] = round(float(raw_bytes) / GiB, 2)
+        complete[label] = bool(is_complete)
+    return sizes, complete
+
+
+def du_tree_bytes(path: Path, *, per_child_fallback: bool = False) -> tuple[int | None, bool]:
+    """Return (bytes, timed_out) for path, splitting var_scratch by child on whole-tree timeout."""
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/du", "-xsB1", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        first = (proc.stdout.strip().split() or ["0"])[0]
+        return (int(first) if first.isdigit() else 0), False
+    except subprocess.TimeoutExpired:
+        if not per_child_fallback:
+            return None, True
+        try:
+            children = sorted(path.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return None, True
+        if not children:
+            return None, True
+        total = 0
+        any_timeout = False
+        for child in children:
+            try:
+                cproc = subprocess.run(
+                    ["/usr/bin/du", "-xsB1", str(child)],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                cfirst = (cproc.stdout.strip().split() or ["0"])[0]
+                if cfirst.isdigit():
+                    total += int(cfirst)
+            except subprocess.TimeoutExpired:
+                any_timeout = True
+            except (subprocess.SubprocessError, OSError, ValueError):
+                continue
+        return (total if total > 0 or not any_timeout else None), any_timeout
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return None, False
+
+
 def read_storage(prev_state: dict[str, Any], now: float, *, defer_walks: bool = False) -> dict[str, Any]:
     root_u = shutil.disk_usage("/")
     boot_u = shutil.disk_usage("/boot") if Path("/boot").is_mount() else None
     free_gib = root_u.free / GiB
     used_pct = (root_u.used / root_u.total) * 100.0 if root_u.total else 0.0
 
-    # Cached du of known high-churn directories (refreshed every 30 min, or at
-    # most every 10 min during sustained storage drops so active builds cannot
-    # pin the 2-minute timer in back-to-back full-tree walks). Targets that hit
-    # the 30s du timeout back off individually for HEAVY_DU_TIMEOUT_BACKOFF_S
-    # while sibling targets continue refreshing normally.
+    # Cached hotspot sizing: prefer `rg-storage metrics --json` (O(1) Btrfs
+    # squota + bounded Zig walk) and fall back to `/usr/bin/du -xsB1`.
+    # Large free-space increases (>= 10 GiB, e.g. after a sweep or rtrash)
+    # clear per-target timeout backoff and force a fresh pass so stale high
+    # var_scratch totals cannot fire persistent false CRITICAL alerts.
     cached = prev_state.get("dir_sizes_gib", {})
     cached_at = float(prev_state.get("dir_sizes_at", 0.0))
     raw_timeouts = prev_state.get("dir_timeouts_at", {})
@@ -417,10 +532,18 @@ def read_storage(prev_state: dict[str, Any], now: float, *, defer_walks: bool = 
     window_samples = [
         s for s in samples if now - float(s.get("ts", 0.0)) <= STORAGE_DROP_WINDOW_S
     ]
-    max_recent_free = max(
-        [float(s["free_gib"]) for s in window_samples] + [free_gib]
-    )
+    recent_free_vals = [float(s["free_gib"]) for s in window_samples]
+    max_recent_free = max(recent_free_vals + [free_gib])
     drop_10m_gib = round(max_recent_free - free_gib, 2)
+
+    baseline_free_vals = list(recent_free_vals)
+    prev_root_free = prev_state.get("root_free_gib")
+    if isinstance(prev_root_free, (int, float)) and not isinstance(prev_root_free, bool):
+        baseline_free_vals.append(float(prev_root_free))
+    min_prior_free = min(baseline_free_vals) if baseline_free_vals else free_gib
+    free_jump_up = (free_gib - min_prior_free) >= STORAGE_FREE_JUMP_INVALIDATE_GIB
+    if free_jump_up:
+        timeouts_at = {}
 
     targets = {
         "grok_agent_host": Path.home() / ".grok/agent-host",
@@ -431,11 +554,14 @@ def read_storage(prev_state: dict[str, Any], now: float, *, defer_walks: bool = 
         "var_scratch": Path.home() / "var/scratch",
         "worktrees_wt": Path.home() / "wt",
         "coredumps": Path("/var/lib/systemd/coredump"),
+        "nix_store": Path("/nix/store"),
+        "var_lib_builds": Path("/var/lib/builds"),
     }
 
     cache_age = now - cached_at
     if not defer_walks and (
-        (cache_age < 0.0)
+        free_jump_up
+        or (cache_age < 0.0)
         or (cache_age >= HEAVY_DU_CACHE_S)
         or (
             drop_10m_gib >= HEAVY_DU_SPIKE_DROP_GIB
@@ -446,6 +572,7 @@ def read_storage(prev_state: dict[str, Any], now: float, *, defer_walks: bool = 
     ):
         fresh: dict[str, float] = {}
         next_timeouts: dict[str, float] = {}
+        to_measure: dict[str, Path] = {}
         for label, path in targets.items():
             if not path.exists():
                 fresh[label] = 0.0
@@ -459,21 +586,33 @@ def read_storage(prev_state: dict[str, Any], now: float, *, defer_walks: bool = 
                 fresh[label] = cached[label]
                 next_timeouts[label] = prev_timeout
                 continue
-            try:
-                proc = subprocess.run(
-                    ["/usr/bin/du", "-xsB1", str(path)],
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                    check=False,
+            to_measure[label] = path
+
+        rg_res = measure_hotspots_rg_storage(to_measure) if to_measure else ({}, {})
+        if rg_res is not None:
+            rg_sizes, rg_complete = rg_res
+            for label in to_measure:
+                if rg_complete.get(label, False):
+                    fresh[label] = rg_sizes[label]
+                else:
+                    next_timeouts[label] = round(now, 2)
+                    if free_jump_up or label not in cached:
+                        fresh[label] = rg_sizes[label]
+                    else:
+                        fresh[label] = cached.get(label, rg_sizes[label])
+        else:
+            for label, path in to_measure.items():
+                got_bytes, timed_out = du_tree_bytes(
+                    path, per_child_fallback=(label == "var_scratch")
                 )
-                first = (proc.stdout.strip().split() or ["0"])[0]
-                fresh[label] = round(int(first) / GiB, 2) if first.isdigit() else 0.0
-            except subprocess.TimeoutExpired:
-                fresh[label] = cached.get(label, 0.0)
-                next_timeouts[label] = round(now, 2)
-            except (subprocess.SubprocessError, OSError, ValueError):
-                fresh[label] = cached.get(label, 0.0)
+                if timed_out:
+                    next_timeouts[label] = round(now, 2)
+                if got_bytes is not None and not timed_out:
+                    fresh[label] = round(got_bytes / GiB, 2)
+                elif got_bytes is not None and (free_jump_up or label not in cached):
+                    fresh[label] = round(got_bytes / GiB, 2)
+                else:
+                    fresh[label] = cached.get(label, 0.0)
         cached = fresh
         cached_at = now
         timeouts_at = next_timeouts
@@ -1569,6 +1708,7 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
         "leader_unhealthy_streak": leader_unhealthy_streak,
         "last_leader_restart_at": last_leader_restart,
         "alerts_sent": alerts_sent,
+        "root_free_gib": snap["storage"]["root_free_gib"],
         "free_samples": samples[-60:],
         "dir_sizes_gib": snap["storage"]["hotspots_gib"],
         "dir_sizes_at": snap["storage"]["_dir_sizes_at"],

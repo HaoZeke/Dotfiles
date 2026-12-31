@@ -57,7 +57,13 @@ assert data["load"]["mem_total_gib"] > 0, "mem_total_gib must be positive"
 assert "btrfs" in data["storage"]
 assert "grok_agent_host" in data["storage"]["hotspots_gib"], "missing grok_agent_host hotspot"
 assert "ljos_state" in data["storage"]["hotspots_gib"], "missing ljos_state hotspot"
-sizes = {name: size for name, size in data["storage"]["hotspots_gib"].items() if name != "coredumps"}
+assert "nix_store" in data["storage"]["hotspots_gib"], "missing nix_store hotspot"
+assert "var_lib_builds" in data["storage"]["hotspots_gib"], "missing var_lib_builds hotspot"
+sizes = {
+    name: size
+    for name, size in data["storage"]["hotspots_gib"].items()
+    if name not in ("coredumps", "nix_store", "var_lib_builds")
+}
 assert sizes.pop("grok_sessions") == 0.02 and not any(sizes.values()), (
     f"not the sizes of the home that the test made: {data['storage']['hotspots_gib']}")
 
@@ -240,7 +246,7 @@ with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
 # Partial cached hotspots (e.g. after adding a new target) must trigger immediate refresh.
 now_ts = data["ts"]
 partial_prev = {"dir_sizes_gib": {"grok_sessions": 1.0}, "dir_sizes_at": now_ts, "free_samples": []}
-with patch.dict(guard["read_storage"].__globals__, read_btrfs_root=lambda: None), \
+with patch.dict(guard["read_storage"].__globals__, read_btrfs_root=lambda: None, rg_storage_binary=lambda: None), \
      patch("subprocess.run", return_value=subprocess.CompletedProcess(["du"], 0, "1073741824\t/x\n")):
     refreshed = guard["read_storage"](partial_prev, now_ts + 1.0)
 assert "grok_agent_host" in refreshed["hotspots_gib"], refreshed["hotspots_gib"]
@@ -253,7 +259,7 @@ fake_usage = SimpleNamespace(total=1000 * gib, used=800 * gib, free=200 * gib)
 full_cached = dict(refreshed["hotspots_gib"])
 spike_samples = [{"ts": now_ts, "free_gib": 215.0}]
 quiet_samples = [{"ts": now_ts, "free_gib": 200.5}]
-with patch.dict(guard["read_storage"].__globals__, read_btrfs_root=lambda: None), \
+with patch.dict(guard["read_storage"].__globals__, read_btrfs_root=lambda: None, rg_storage_binary=lambda: None), \
      patch("shutil.disk_usage", return_value=fake_usage), \
      patch("subprocess.run", return_value=subprocess.CompletedProcess(["du"], 0, "2147483648\t/x\n")) as du_run:
     # Within spike cooldown (120s < 600s): reuse cache without calling du.
@@ -320,7 +326,7 @@ with tempfile.TemporaryDirectory() as bt_tmp:
         return subprocess.CompletedProcess(argv, 0, f"{3 * gib}\t{argv[-1]}\n", "")
 
     with patch.dict(os.environ, {"HOME": str(bt_home)}), \
-         patch.dict(guard["read_storage"].__globals__, read_btrfs_root=lambda: None), \
+         patch.dict(guard["read_storage"].__globals__, read_btrfs_root=lambda: None, rg_storage_binary=lambda: None), \
          patch("shutil.disk_usage", return_value=fake_usage), \
          patch("subprocess.run", side_effect=fake_du):
         # 1. Timeout records dir_timeouts_at["var_scratch"] and keeps cached value.
@@ -379,6 +385,81 @@ with tempfile.TemporaryDirectory() as bt_tmp:
         assert scratch_path in seen, seen
         assert st_clock_back["hotspots_gib"]["var_scratch"] == 3.0
         assert st_clock_back["_dir_timeouts_at"] == {}
+
+        # 5. Large free-space jump up (>= 10 GiB) clears timeout backoff immediately
+        # and refreshes stale var_scratch (880.5 -> 3.0 GiB).
+        seen.clear()
+        jump_usage = SimpleNamespace(total=1000 * gib, used=500 * gib, free=500 * gib)
+        with patch("shutil.disk_usage", return_value=jump_usage):
+            st_jump = guard["read_storage"](
+                {
+                    "root_free_gib": 200.0,
+                    "dir_sizes_gib": {**full_cached, "var_scratch": 880.5},
+                    "dir_sizes_at": now_ts,
+                    "dir_timeouts_at": {"var_scratch": now_ts},
+                    "free_samples": [{"ts": now_ts, "free_gib": 200.0}],
+                },
+                now_ts + 60.0,
+            )
+        assert scratch_path in seen, seen
+        assert st_jump["hotspots_gib"]["var_scratch"] == 3.0, st_jump
+        assert st_jump["_dir_timeouts_at"] == {}, st_jump["_dir_timeouts_at"]
+
+        # 6. Per-child du fallback for var_scratch when whole-tree du times out.
+        (bt_home / "var/scratch/2026-11").mkdir(parents=True)
+        (bt_home / "var/scratch/2026-12").mkdir(parents=True)
+        child_calls = []
+
+        def fake_du_split(argv, **kwargs):
+            child_calls.append(argv[-1])
+            if argv[-1] == scratch_path:
+                raise subprocess.TimeoutExpired(argv, kwargs.get("timeout", 30))
+            if argv[-1].endswith("2026-11"):
+                return subprocess.CompletedProcess(argv, 0, f"{200 * gib}\t{argv[-1]}\n", "")
+            if argv[-1].endswith("2026-12"):
+                return subprocess.CompletedProcess(argv, 0, f"{399 * gib}\t{argv[-1]}\n", "")
+            return subprocess.CompletedProcess(argv, 0, f"{1 * gib}\t{argv[-1]}\n", "")
+
+        with patch("subprocess.run", side_effect=fake_du_split):
+            st_split = guard["read_storage"](
+                {
+                    "dir_sizes_gib": {**full_cached, "var_scratch": 880.5},
+                    "dir_sizes_at": 0.0,
+                    "free_samples": [],
+                },
+                now_ts,
+            )
+        assert st_split["hotspots_gib"]["var_scratch"] == 599.0, st_split
+        assert st_split["_dir_timeouts_at"] == {}, st_split["_dir_timeouts_at"]
+        assert any(p.endswith("2026-11") for p in child_calls) and any(p.endswith("2026-12") for p in child_calls)
+
+    # 7. rg-storage metrics --json path measures hotspots without spawning du.
+    rg_calls = []
+
+    def fake_rg_storage(argv, **kwargs):
+        rg_calls.append(argv)
+        assert argv[0] == "/fake/rg-storage" and argv[1] == "metrics" and "--json" in argv
+        hotspots = {}
+        for idx, tok in enumerate(argv):
+            if tok == "--hotspot" and idx + 1 < len(argv):
+                lbl = argv[idx + 1].split("=", 1)[0]
+                if lbl == "var_scratch":
+                    hotspots[lbl] = {"bytes": 599 * gib, "complete": True, "source": "walk"}
+                else:
+                    hotspots[lbl] = {"bytes": 2 * gib, "complete": True, "source": "squota"}
+        return subprocess.CompletedProcess(
+            argv, 0, json.dumps({"schema_version": 1, "hotspots": hotspots}), ""
+        )
+
+    with patch.dict(os.environ, {"HOME": str(bt_home)}), \
+         patch.dict(guard["read_storage"].__globals__, read_btrfs_root=lambda: None, rg_storage_binary=lambda: "/fake/rg-storage"), \
+         patch("shutil.disk_usage", return_value=fake_usage), \
+         patch("subprocess.run", side_effect=fake_rg_storage):
+        st_rg = guard["read_storage"]({"dir_sizes_gib": {}, "dir_sizes_at": 0.0, "free_samples": []}, now_ts)
+    assert len(rg_calls) == 1, rg_calls
+    assert st_rg["hotspots_gib"]["var_scratch"] == 599.0, st_rg
+    assert st_rg["hotspots_gib"]["grok_sessions"] == 2.0, st_rg
+    assert st_rg["_dir_timeouts_at"] == {}, st_rg["_dir_timeouts_at"]
 
 # PL1 power clamp and zswap thrash warnings.
 data["storage"]["boot_free_mib"] = 128.0
