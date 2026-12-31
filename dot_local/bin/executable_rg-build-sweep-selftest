@@ -329,8 +329,12 @@ esac
         module.SLACK = 3
         return module
 
+    run_now = None
+
     def start(*args, **changes):
         module = load()
+        if run_now is not None and "NOW" not in changes:
+            module.NOW = run_now
         for name, value in changes.items():
             setattr(module, name, value)
         sys.argv = ["rg-build-sweep", *args]
@@ -366,6 +370,8 @@ esac
         mid_things()
         time.sleep(FAST + 1.5)
         fresh_things()
+        time.sleep(0.1)
+        run_now = time.time()
         print(f"made the old part in {old_done - began:.1f} s; {len(go)} folders should go, {len(stay)} should stay")
 
         before = snapshot()
@@ -560,6 +566,8 @@ def run_scratch_checks():
         (bin_dir / name).write_text("#!/bin/bash\n" + body)
         (bin_dir / name).chmod(0o755)
 
+    scratch_now = None
+
     def run_sweep(*args, free_gib):
         shutil.disk_usage = lambda _: type("U", (), {"free": free_gib * 2**30})()
         loader = importlib.machinery.SourceFileLoader("sweep_scratch", SCRIPT)
@@ -567,6 +575,8 @@ def run_scratch_checks():
             importlib.util.spec_from_loader("sweep_scratch", loader)
         )
         loader.exec_module(module)
+        if scratch_now is not None:
+            module.NOW = scratch_now
         module.LIMITS = (60 / 3600, 120 / 3600, 24)
         module.LOW_LIMITS = (60 / 3600, 120 / 3600, 24)
         module.SCRATCH_LOW_LIMIT = 3 / 3600
@@ -635,6 +645,8 @@ esac
 
         time.sleep(4)
         put("var/scratch/2026-12/fresh-dir/recent.bin")
+        time.sleep(0.1)
+        scratch_now = time.time()
 
         out_high, code_high = run_sweep(free_gib=500)
         check("above 250 GiB free leaves scratch untouched", code_high == 0 and "scratch" not in out_high and (home / "var/scratch/2026-12/idle-plain").exists())
