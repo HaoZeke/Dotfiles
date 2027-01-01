@@ -318,20 +318,37 @@ site_configuration = {{
 # ---------------------------------------------------------------------------
 
 
-def parse_bless_summary(stderr_text: str) -> dict[str, Any]:
-    """Extract duration/RSS/exit fields from bless output when available."""
-    info: dict[str, Any] = {}
-    for line in stderr_text.splitlines():
-        m = re.search(r"max_rss_kib=(\d+)", line)
-        if m:
-            info["max_rss_kib"] = int(m.group(1))
-        m = re.search(r"duration_ms=(\d+)", line)
-        if m:
-            info["duration_ms"] = int(m.group(1))
-        m = re.search(r"exit_code=(-?\d+)", line)
-        if m:
-            info["exit_code"] = int(m.group(1))
-    return info
+def decode_bless_receipt(receipt_path: Path, bless_bin: str | None) -> dict[str, Any]:
+    """Decode Cap'n Proto RunReceipt JSON via `bless receipt --json`."""
+    if not bless_bin or not receipt_path.is_file():
+        return {}
+    proc = subprocess.run(
+        [bless_bin, "receipt", "--json", str(receipt_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return {}
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for src, dst in (
+        ("max_rss_kib", "max_rss_kib"),
+        ("maxRssKib", "max_rss_kib"),
+        ("duration_ms", "duration_ms"),
+        ("durationMs", "duration_ms"),
+        ("exit_code", "exit_code"),
+        ("exitCode", "exit_code"),
+    ):
+        val = data.get(src)
+        if isinstance(val, int):
+            out[dst] = val
+    return out
 
 
 def parse_reframe_report(report_path: Path) -> list[dict[str, Any]]:
@@ -547,7 +564,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         proc = subprocess.run(run_cmd, capture_output=True, text=True, check=False)
         wall_ms = int((time.monotonic() - t0) * 1000)
 
-        bless_info = parse_bless_summary(proc.stderr)
+        bless_info = decode_bless_receipt(receipt_path, bless_bin)
         if "max_rss_kib" in bless_info:
             max_rss_kib = bless_info["max_rss_kib"]
         if receipt_path.is_file():
