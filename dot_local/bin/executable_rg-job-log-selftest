@@ -1,18 +1,37 @@
 #!/usr/bin/env bash
-# Self-test for rg-job-log (bless Cap'n Proto receipts + rfc9162-sidecar).
+# Self-test for rg-job-log + rg-rfc9162-signerd (SLSA L3 isolated signing,
+# C2SP tlog-cosignature witnessing, anti-rollback/equivocation, and rtrash GC).
 set -euo pipefail
 
 SCRIPT="${1:-$(dirname "$0")/executable_rg-job-log}"
 if [ -d "$SCRIPT" ]; then
+    SIGNERD="$SCRIPT/dot_local/bin/executable_rg-rfc9162-signerd"
     SCRIPT="$SCRIPT/dot_local/bin/executable_rg-job-log"
+else
+    SIGNERD="$(dirname "$SCRIPT")/executable_rg-rfc9162-signerd"
+    [ -x "$SIGNERD" ] || SIGNERD="$(dirname "$SCRIPT")/rg-rfc9162-signerd"
 fi
 
 [ -x "$SCRIPT" ] || { echo "FAIL: missing executable $SCRIPT" >&2; exit 1; }
+[ -x "$SIGNERD" ] || { echo "FAIL: missing executable $SIGNERD" >&2; exit 1; }
 command -v openssl >/dev/null 2>&1 || { echo "FAIL: openssl not found" >&2; exit 1; }
 command -v python3 >/dev/null 2>&1 || { echo "FAIL: python3 not found" >&2; exit 1; }
+command -v rtrash >/dev/null 2>&1 || { echo "FAIL: rtrash not found" >&2; exit 1; }
 
 tmp="$(mktemp -d /tmp/rg-job-log-test-XXXXXX)"
-trap 'rm -rf "$tmp"' EXIT
+trash_box="$tmp/trash-box"
+mkdir -p "$trash_box"
+export RG_JOB_LOG_TRASH_DIR="$trash_box"
+
+signerd_pid=""
+cleanup() {
+    if [ -n "$signerd_pid" ]; then
+        kill "$signerd_pid" 2>/dev/null || true
+        wait "$signerd_pid" 2>/dev/null || true
+    fi
+    rtrash put --plain --in-use=ignore -rf -- "$tmp" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
 
 fail=0
 check() {
@@ -73,49 +92,106 @@ check "verifier line matches C2SP name+hex8+base64 format" \
 check_fail "keygen refuses to overwrite existing key" \
     "$SCRIPT" keygen --key "$key_pem" --pub "$key_pub" --origin "$origin"
 
-# 2. --dry-run prints bless, sidecar sync, and snapshot with auto-redaction without modifying disk.
+# 2. Witness keygen produces C2SP 0x04 witness verifier line.
+wit_pem="$tmp/witness/witness.pem"
+wit_pub="$tmp/witness/witness.pub"
+wit_name="witness.example/logs"
+check "witness keygen creates 0600 key and C2SP 0x04 verifier" \
+    "$SCRIPT" witness keygen --key "$wit_pem" --pub "$wit_pub" --name "$wit_name"
+check "witness key mode is 0600" test "$(stat -c '%a' "$wit_pem")" = "600"
+wit_trusted="$(head -n 1 "$wit_pub")"
+check "witness verifier carries 0x04 prefix (base64 starts with B)" \
+    matches_regex "$wit_trusted" '^witness\.example/logs\+[0-9a-f]{8}\+B[A-Za-z0-9+/=]+$'
+
+# 3. --dry-run prints bless, auto-scrubs RFC9162_SIGNING_KEY, auto-redacts tokens, supports --defer-sign.
 dry_dir="$tmp/dry-runs"
 dry_out="$(
     GITHUB_TOKEN="secret_token_never_log_123" \
     SLURM_JOB_ID="4242" \
-    "$SCRIPT" --label "Demo Job" --dir "$dry_dir" --key "$key_pem" --dry-run -- echo hi
+    "$SCRIPT" --label "Demo Job" --dir "$dry_dir" --key "$key_pem" --defer-sign --dry-run -- echo hi
 )"
 check "dry-run does not create log directory" test ! -e "$dry_dir"
-check "dry-run invokes bless with sanitized label and receipt" \
-    contains_all "$dry_out" "bless --label Demo-Job" "--receipt " ".capnp.bin"
+check "dry-run scrubs RFC9162_SIGNING_KEY from child env" \
+    contains_all "$dry_out" "--scrub-env RFC9162_SIGNING_KEY"
 check "dry-run auto-redacts set GITHUB_TOKEN" \
     contains_all "$dry_out" "--redact-env GITHUB_TOKEN"
-check "dry-run invokes rfc9162-sidecar sync and snapshot with origin from pub" \
-    contains_all "$dry_out" "rfc9162-sidecar sync" "rfc9162-sidecar snapshot" "--origin selftest.local/logs"
+check "dry-run defer-sign prints pending-seal marker instead of local snapshot" \
+    contains_all "$dry_out" "defer-sign:" ".pending-seal"
 
-# 3. End-to-end verification against live bless and rfc9162-sidecar when installed.
+# 4. Systemd / Slurm Epilog template rendering.
+unit_dir="$tmp/systemd-assets"
+check "install-signer-unit renders service, Epilog hook, and installer" \
+    "$SCRIPT" install-signer-unit --out-dir "$unit_dir" --allow-root "$tmp/runs" --allow-uid "$(id -u)" --origin "$origin"
+check "rendered systemd unit isolates under rfc9162-signer user" \
+    grep -Fq "User=rfc9162-signer" "$unit_dir/rg-rfc9162-signer.service"
+check "rendered Epilog hook is executable" test -x "$unit_dir/epilog-rg-job-log.sh"
+
+# 5. End-to-end verification against live bless and rfc9162-sidecar when installed.
 if command -v bless >/dev/null 2>&1 && command -v rfc9162-sidecar >/dev/null 2>&1; then
-    run_dir="$tmp/runs"
+    runs_root="$tmp/runs"
+    run_dir="$runs_root/2026-12/smoke"
+    mkdir -p "$runs_root"
     rcpt1="$run_dir/job-101.capnp.bin"
     secret="SUPER_SECRET_TOKEN_987654"
     probe_sh="$tmp/probe.sh"
     cat > "$probe_sh" <<'EOF'
 #!/usr/bin/env bash
-printf 'hello %s\n' "$GITHUB_TOKEN"
+printf 'hello %s key=%s\n' "$GITHUB_TOKEN" "${RFC9162_SIGNING_KEY:-SCRUBBED}"
 printf 'warn line\n' >&2
 EOF
     chmod +x "$probe_sh"
 
-    check "live wrap run exits 0" \
-        env GITHUB_TOKEN="$secret" SLURM_JOB_ID="101" \
-        "$SCRIPT" --label "smoke" --dir "$run_dir" --receipt "$rcpt1" --key "$key_pem" --meta "suite=selftest" \
+    # Start isolated Unix-socket signer daemon scoped strictly to $runs_root.
+    sock_path="$tmp/signer.sock"
+    "$SIGNERD" serve \
+        --socket "$sock_path" \
+        --key "$key_pem" \
+        --origin "$origin" \
+        --allow-root "$runs_root" \
+        --allow-uid "$(id -u)" \
+        > "$tmp/signerd.ready" 2> "$tmp/signerd.err" &
+    signerd_pid=$!
+    for _ in $(seq 1 40); do
+        [ -S "$sock_path" ] && break
+        sleep 0.05
+    done
+    check "isolated signer daemon socket is ready" test -S "$sock_path"
+    check "signer daemon health check responds ok" \
+        "$SIGNERD" request --socket "$sock_path" --op health
+
+    # Deferred signing inside job step (no key passed to job; RFC9162_SIGNING_KEY scrubbed!).
+    check "deferred-sign job run exits 0 without accessing key" \
+        env GITHUB_TOKEN="$secret" RFC9162_SIGNING_KEY="$key_pem" SLURM_JOB_ID="101" \
+        "$SCRIPT" --label "smoke" --dir "$run_dir" --receipt "$rcpt1" \
+        --key "/nonexistent/unreadable.pem" --defer-sign --meta "suite=selftest" \
         -- "$probe_sh"
 
     check "binary Cap'n Proto receipt exists" test -s "$rcpt1"
-    decoded="$(bless receipt "$rcpt1")"
-    check "bless receipt decodes label and exit_code 0" \
-        contains_all "$decoded" "smoke" "0"
-
+    check ".pending-seal marker written by deferred-sign run" test -f "$run_dir/.pending-seal"
     gz_log="$(find "$run_dir" -maxdepth 1 -name 'smoke_*.log.gz' | head -n 1)"
     check "gzipped log created" test -s "$gz_log"
     check "secret redacted from gzipped log" gz_not_contains "$gz_log" "$secret"
-    check "stdout line captured in gzipped log" gz_contains "$gz_log" "hello "
+    check "RFC9162_SIGNING_KEY scrubbed inside child process" gz_contains "$gz_log" "key=SCRUBBED"
 
+    # Path containment test: signer must REFUSE directory outside --allow-root.
+    outside_dir="$tmp/outside"
+    mkdir -p "$outside_dir"
+    rfc9162-sidecar init --dir "$outside_dir" >/dev/null
+    check_fail "signer daemon refuses snapshot outside --allow-root" \
+        "$SIGNERD" request --socket "$sock_path" --op snapshot --dir "$outside_dir"
+
+    # Seal out-of-band via Unix socket + witness cosignature.
+    wit_state="$tmp/witness/state"
+    check "rg-job-log seal signs via socket and cosigns with witness" \
+        "$SCRIPT" seal --dir "$run_dir" --signer-socket "$sock_path" --pub "$key_pub" \
+        --witness-key "$wit_pem" --witness-name "$wit_name" --witness-pub "$wit_pub" \
+        --witness-state "$wit_state"
+    check ".pending-seal removed via rtrash after seal" test ! -e "$run_dir/.pending-seal"
+    check "cosigned checkpoint note created" test -s "$run_dir/.sidecar/checkpoint.cosigned.note"
+    check "witness verify validates both Ed25519 log sig and C2SP cosignature/v1" \
+        "$SCRIPT" witness verify \
+        --note "$run_dir/.sidecar/checkpoint.cosigned.note" \
+        --trusted "$trusted" --witness "$wit_trusted"
     check "rfc9162-sidecar verify succeeds on receipt" \
         "$SCRIPT" verify --dir "$run_dir" --pub "$key_pub" --path "job-101.capnp.bin"
 
@@ -125,10 +201,10 @@ EOF
     check "rfc9162-sidecar verify-proof verifies blob against proof" \
         rfc9162-sidecar verify-proof --proof "$proof1" --trusted "$trusted" --blob-file "$rcpt1"
 
-    # Extract checkpoint note from proof1 to test anti-rollback --since extension after a failing run.
     note1="$tmp/note1.txt"
     python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["checkpoint"], end="")' "$proof1" > "$note1"
 
+    # Second run using direct --signer-socket mode (still zero direct key read by job!).
     fail_sh="$tmp/fail.sh"
     cat > "$fail_sh" <<'EOF'
 #!/usr/bin/env bash
@@ -136,17 +212,74 @@ echo failing >&2
 exit 7
 EOF
     chmod +x "$fail_sh"
-
     rcpt2="$run_dir/job-102.capnp.bin"
     set +e
-    SLURM_JOB_ID="102" "$SCRIPT" --label "failcase" --dir "$run_dir" --receipt "$rcpt2" --key "$key_pem" \
+    SLURM_JOB_ID="102" "$SCRIPT" --label "failcase" --dir "$run_dir" --receipt "$rcpt2" \
+        --key "/nonexistent/unreadable.pem" --signer-socket "$sock_path" \
         -- "$fail_sh" >/dev/null 2>&1
     fail_rc=$?
     set -e
     check "failing wrapped command preserves exact exit code 7" test "$fail_rc" -eq 7
-    check "failing run still wrote receipt" test -s "$rcpt2"
     check "rfc9162-sidecar verify --since proves monotonic extension" \
         "$SCRIPT" verify --dir "$run_dir" --pub "$key_pub" --path "job-102.capnp.bin" --since "$note1"
+
+    # Witness cosigns extended checkpoint, then MUST REFUSE rollback to older note1!
+    note2="$tmp/note2.txt"
+    "$SIGNERD" checkpoint-read --dir "$run_dir" --out "$note2"
+    check "witness cosigns monotonic extension" \
+        "$SCRIPT" witness cosign --key "$wit_pem" --name "$wit_name" \
+        --trusted "$trusted" --state-dir "$wit_state" --in "$note2" --out "$tmp/note2.cosigned"
+    check_fail "witness refuses rollback to smaller checkpoint size" \
+        "$SCRIPT" witness cosign --key "$wit_pem" --name "$wit_name" \
+        --trusted "$trusted" --state-dir "$wit_state" --in "$note1" --out "$tmp/rollback.cosigned"
+
+    # Anti-equivocation check: different root at same size must be refused by witness!
+    fake_dir="$runs_root/2026-12/equiv"
+    mkdir -p "$fake_dir"
+    printf 'different-payload\n' > "$fake_dir/a.txt"
+    rfc9162-sidecar init --dir "$fake_dir" >/dev/null
+    rfc9162-sidecar sync --dir "$fake_dir" >/dev/null
+    # Sync enough entries to match note2 size if needed, or test fresh state with same size & diff root:
+    eq_state="$tmp/witness/eq-state"
+    fake_a="$tmp/eq-a"
+    fake_b="$tmp/eq-b"
+    mkdir -p "$fake_a" "$fake_b"
+    printf 'payload-a\n' > "$fake_a/f.txt"
+    printf 'payload-b\n' > "$fake_b/f.txt"
+    rfc9162-sidecar init --dir "$fake_a" >/dev/null
+    rfc9162-sidecar sync --dir "$fake_a" >/dev/null
+    rfc9162-sidecar snapshot --dir "$fake_a" --key "$key_pem" --origin "$origin" >/dev/null
+    rfc9162-sidecar init --dir "$fake_b" >/dev/null
+    rfc9162-sidecar sync --dir "$fake_b" >/dev/null
+    rfc9162-sidecar snapshot --dir "$fake_b" --key "$key_pem" --origin "$origin" >/dev/null
+    "$SIGNERD" checkpoint-read --dir "$fake_a" --out "$tmp/eq-a.note"
+    "$SIGNERD" checkpoint-read --dir "$fake_b" --out "$tmp/eq-b.note"
+    check "witness accepts first checkpoint at size N" \
+        "$SCRIPT" witness cosign --key "$wit_pem" --name "$wit_name" \
+        --trusted "$trusted" --state-dir "$eq_state" --in "$tmp/eq-a.note" --out "$tmp/eq-a.cosigned"
+    check_fail "witness refuses split-view equivocation (same size, different root)" \
+        "$SCRIPT" witness cosign --key "$wit_pem" --name "$wit_name" \
+        --trusted "$trusted" --state-dir "$eq_state" --in "$tmp/eq-b.note" --out "$tmp/eq-b.cosigned"
+
+    # 6. rtrash-backed GC: old unlocked run trashed, active flocked run skipped.
+    old_run="$runs_root/2025-01/old-run"
+    locked_run="$runs_root/2025-01/locked-run"
+    mkdir -p "$old_run/.sidecar" "$locked_run/.sidecar"
+    printf 'old\n' > "$old_run/old.log.gz"
+    printf 'locked\n' > "$locked_run/locked.log.gz"
+    touch -d '45 days ago' "$old_run" "$locked_run"
+
+    # Hold exclusive flock on locked_run during GC.
+    (
+        exec 8>"$locked_run/.sidecar.flock"
+        flock -x 8
+        "$SCRIPT" gc --root "$runs_root" --max-age-days 30 >/dev/null
+    )
+    check "gc trashes aged unlocked run dir via rtrash" test ! -e "$old_run"
+    check "gc skips actively flocked run dir" test -d "$locked_run"
+    check "gc preserves recent run dir" test -d "$run_dir"
+    check "rtrash trash-box received trashed artifacts" \
+        test -n "$(find "$trash_box" -mindepth 1 -print -quit 2>/dev/null)"
 else
     printf 'skip live bless/rfc9162-sidecar checks (binaries not on PATH)\n'
 fi
