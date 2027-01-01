@@ -181,13 +181,20 @@ EOF
     check_fail "signer daemon refuses snapshot outside --allow-root" \
         "$SIGNERD" request --socket "$sock_path" --op snapshot --dir "$outside_dir"
 
-    # Seal out-of-band via Unix socket + witness cosignature.
+    # Seal out-of-band via Unix socket + witness cosignature + SCITT provenance + host-ledger.
     wit_state="$tmp/witness/state"
-    check "rg-job-log seal signs via socket and cosigns with witness" \
-        "$SCRIPT" seal --dir "$run_dir" --signer-socket "$sock_path" --pub "$key_pub" \
+    host_ledger="$runs_root/host-ledger"
+    check "rg-job-log seal signs via socket, emits SCITT provenance, appends host-ledger, and cosigns with witness" \
+        env RG_HOST_LEDGER_DIR="$host_ledger" "$SCRIPT" seal --dir "$run_dir" --signer-socket "$sock_path" --pub "$key_pub" \
         --witness-key "$wit_pem" --witness-name "$wit_name" --witness-pub "$wit_pub" \
         --witness-state "$wit_state"
     check ".pending-seal removed via rtrash after seal" test ! -e "$run_dir/.pending-seal"
+    check "SCITT/SLSA v1.2 provenance bundle created" test -s "$run_dir/.sidecar/provenance-slsa.scitt.json"
+    check "rfc9162-sidecar verify-scitt validates emitted provenance bundle" \
+        rfc9162-sidecar verify-scitt --receipt "$run_dir/.sidecar/provenance-slsa.scitt.json" --trusted "$trusted"
+    check "monotonic host-ledger received job-seal summary and checkpoint" test -s "$host_ledger/.sidecar/checkpoint.note"
+    check "host-ledger verifies against trusted log key" \
+        "$SCRIPT" verify --dir "$host_ledger" --pub "$key_pub"
     check "cosigned checkpoint note created" test -s "$run_dir/.sidecar/checkpoint.cosigned.note"
     check "witness verify validates both Ed25519 log sig and C2SP cosignature/v1" \
         "$SCRIPT" witness verify \

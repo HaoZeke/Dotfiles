@@ -1,0 +1,437 @@
+#!/usr/bin/env bash
+# Auditable, idempotent root installer for the 5-layer SOTA CI/Slurm/cache/
+# provenance architecture. Never overwrites live Slurm tuning or secrets.
+#
+# Usage:
+#   terra-5layer-root-setup.sh --check [--user USER] [--laptop-journald]
+#   terra-5layer-root-setup.sh --dry-run [--user USER] [--only COMP] [--laptop-journald]
+#   sudo terra-5layer-root-setup.sh --apply [--user USER] [--only COMP] [--laptop-journald]
+#
+# Build-host components (--only accepts one of):
+#   slurm-hooks      Install /etc/slurm-llnl/rg-slurm-{prolog,epilog}.sh and
+#                    idempotently insert Prolog=/Epilog= lines into live
+#                    /etc/slurm-llnl/slurm.conf (preserving RealMemory,
+#                    OverSubscribe, SchedulerParameters), then scontrol reconfigure.
+#   rfc9162-signer   Provision separate-UID rfc9162-signer system account,
+#                    install /usr/local/bin/{rg-rfc9162-signerd,rfc9162-sidecar},
+#                    copy mode-0400 signing key into /etc/rg-rfc9162-signer/host.pem,
+#                    add build user to rfc9162-signer group, enable
+#                    rg-rfc9162-signer.service (/run/rg-rfc9162-signer/signer.sock).
+#   btrfs-subvols    Enable simple Btrfs quotas and migrate system paths via
+#                    rg-storage (/var/lib/systemd/coredump +C 2GiB, /tmp +C 32GiB,
+#                    /var/cache/ccache CoW no-+C 16GiB), then audit.
+#   nix-hook         If nix-scheduler-hook (nsh) is installed, safely add
+#                    build-hook = <nsh> to /etc/nix/nix.conf (without altering
+#                    existing settings or tokens) and write /etc/nix/nsh.toml.
+#
+# Workstation component (--laptop-journald):
+#   laptop-journald  Install /etc/systemd/journald.conf.d/95-rg-size-cap.conf
+#                    (SystemMaxUse=512M, SystemKeepFree=4G, MaxRetentionSec=14day),
+#                    reload systemd-journald, and vacuum to 512M.
+set -euo pipefail
+
+MODE="check"
+ONLY="all"
+LAPTOP_JOURNALD=0
+TARGET_USER="${SUDO_USER:-$(id -un)}"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+SHARE_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+
+usage() {
+    sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+die() {
+    printf 'terra-5layer-root-setup: %s\n' "$*" >&2
+    exit 1
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --check) MODE="check"; shift ;;
+        --dry-run) MODE="dry-run"; shift ;;
+        --apply) MODE="apply"; shift ;;
+        --only) ONLY="$2"; shift 2 ;;
+        --user) TARGET_USER="$2"; shift 2 ;;
+        --laptop-journald) LAPTOP_JOURNALD=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) die "unknown option: $1" ;;
+    esac
+done
+
+if [ "$MODE" = "apply" ] && [ "$(id -u)" -ne 0 ]; then
+    die "--apply must be run as root (review first with --check / --dry-run, then run with sudo)"
+fi
+
+TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6 || true)"
+TARGET_UID="$(getent passwd "$TARGET_USER" | cut -d: -f3 || true)"
+[ -n "$TARGET_HOME" ] && [ -d "$TARGET_HOME" ] || die "cannot resolve home directory for user $TARGET_USER"
+
+SLURM_CONF="/etc/slurm-llnl/slurm.conf"
+PROLOG_SRC="$SHARE_DIR/etc/rg-slurm-prolog.sh"
+EPILOG_SRC="$SHARE_DIR/etc/rg-slurm-epilog.sh"
+PROLOG_DST="/etc/slurm-llnl/rg-slurm-prolog.sh"
+EPILOG_DST="/etc/slurm-llnl/rg-slurm-epilog.sh"
+
+SIGNER_USER="rfc9162-signer"
+SIGNER_GROUP="rfc9162-signer"
+SIGNER_KEY_DIR="/etc/rg-rfc9162-signer"
+SIGNER_KEY="$SIGNER_KEY_DIR/host.pem"
+SIGNER_PUB="$SIGNER_KEY_DIR/host.pub"
+SIGNER_UNIT="/etc/systemd/system/rg-rfc9162-signer.service"
+
+JOURNALD_DROPIN="/etc/systemd/journald.conf.d/95-rg-size-cap.conf"
+
+NEEDS_APPLY=0
+
+report() {
+    local status="$1" comp="$2" msg="$3"
+    printf '[%-16s] %-16s %s\n' "$status" "$comp" "$msg"
+    if [ "$status" = "NEEDS-ROOT-APPLY" ]; then
+        NEEDS_APPLY=$((NEEDS_APPLY + 1))
+    fi
+}
+
+run_cmd() {
+    if [ "$MODE" = "dry-run" ]; then
+        printf '  DRY-RUN: %s\n' "$*"
+    else
+        "$@"
+    fi
+}
+
+should_run() {
+    [ "$ONLY" = "all" ] || [ "$ONLY" = "$1" ]
+}
+
+# ---------------------------------------------------------------------------
+# Component 1: slurm-hooks
+# ---------------------------------------------------------------------------
+handle_slurm_hooks() {
+    [ -f "$SLURM_CONF" ] || { report "SKIP" "slurm-hooks" "$SLURM_CONF absent on this host"; return 0; }
+    [ -f "$PROLOG_SRC" ] || die "missing template $PROLOG_SRC"
+    [ -f "$EPILOG_SRC" ] || die "missing template $EPILOG_SRC"
+
+    local prolog_ok=0 epilog_ok=0 conf_ok=0
+    [ -x "$PROLOG_DST" ] && cmp -s "$PROLOG_SRC" "$PROLOG_DST" && prolog_ok=1
+    [ -x "$EPILOG_DST" ] && cmp -s "$EPILOG_SRC" "$EPILOG_DST" && epilog_ok=1
+    if grep -Eq "^[[:space:]]*Prolog=${PROLOG_DST}[[:space:]]*$" "$SLURM_CONF" \
+       && grep -Eq "^[[:space:]]*Epilog=${EPILOG_DST}[[:space:]]*$" "$SLURM_CONF"; then
+        conf_ok=1
+    fi
+
+    if [ "$prolog_ok" -eq 1 ] && [ "$epilog_ok" -eq 1 ] && [ "$conf_ok" -eq 1 ]; then
+        report "PASS" "slurm-hooks" "Prolog/Epilog scripts installed and wired in $SLURM_CONF"
+        return 0
+    fi
+
+    if [ "$MODE" = "check" ]; then
+        report "NEEDS-ROOT-APPLY" "slurm-hooks" "install $PROLOG_DST & $EPILOG_DST and wire into $SLURM_CONF (preserving live tuning)"
+        return 0
+    fi
+
+    report "PLAN" "slurm-hooks" "install Prolog/Epilog and update $SLURM_CONF without modifying RealMemory/OverSubscribe"
+    run_cmd install -m 0755 -o root -g root "$PROLOG_SRC" "$PROLOG_DST"
+    run_cmd install -m 0755 -o root -g root "$EPILOG_SRC" "$EPILOG_DST"
+
+    if [ "$conf_ok" -eq 0 ]; then
+        local bak="${SLURM_CONF}.bak.$(date -u +%Y%m%dT%H%M%SZ)"
+        if [ "$MODE" = "dry-run" ]; then
+            printf '  DRY-RUN: cp -a %s %s\n' "$SLURM_CONF" "$bak"
+            printf '  DRY-RUN: set Prolog=%s and Epilog=%s in %s\n' "$PROLOG_DST" "$EPILOG_DST" "$SLURM_CONF"
+            printf '  DRY-RUN: scontrol reconfigure\n'
+        else
+            cp -a "$SLURM_CONF" "$bak"
+            python3 - "$SLURM_CONF" "$PROLOG_DST" "$EPILOG_DST" <<'PY'
+import re, sys
+from pathlib import Path
+
+conf_path = Path(sys.argv[1])
+prolog = sys.argv[2]
+epilog = sys.argv[3]
+lines = conf_path.read_text(encoding="utf-8").splitlines()
+out = []
+saw_p = False
+saw_e = False
+for line in lines:
+    if re.match(r"^\s*Prolog\s*=", line):
+        out.append(f"Prolog={prolog}")
+        saw_p = True
+    elif re.match(r"^\s*Epilog\s*=", line):
+        out.append(f"Epilog={epilog}")
+        saw_e = True
+    else:
+        out.append(line)
+if not saw_p:
+    out.append(f"Prolog={prolog}")
+if not saw_e:
+    out.append(f"Epilog={epilog}")
+tmp = conf_path.with_suffix(".conf.tmp")
+tmp.write_text("\n".join(out) + "\n", encoding="utf-8")
+tmp.chmod(0o644)
+tmp.replace(conf_path)
+PY
+            scontrol reconfigure
+        fi
+    fi
+    report "APPLIED" "slurm-hooks" "Prolog/Epilog installed and Slurm reconfigured"
+}
+
+# ---------------------------------------------------------------------------
+# Component 2: separate-UID rfc9162-signer (SLSA L3)
+# ---------------------------------------------------------------------------
+handle_rfc9162_signer() {
+    local src_signerd="$TARGET_HOME/.local/bin/rg-rfc9162-signerd"
+    local src_sidecar="$TARGET_HOME/.local/bin/rfc9162-sidecar"
+    local src_key="$TARGET_HOME/.config/rfc9162/host.pem"
+    local src_pub="$TARGET_HOME/.config/rfc9162/host.pub"
+
+    local active=0
+    if systemctl is-active --quiet rg-rfc9162-signer.service 2>/dev/null \
+       && [ -S /run/rg-rfc9162-signer/signer.sock ] \
+       && id "$SIGNER_USER" >/dev/null 2>&1; then
+        active=1
+    fi
+
+    if [ "$active" -eq 1 ]; then
+        report "PASS" "rfc9162-signer" "separate-UID rg-rfc9162-signer.service active at /run/rg-rfc9162-signer/signer.sock"
+        return 0
+    fi
+
+    if [ "$MODE" = "check" ]; then
+        report "NEEDS-ROOT-APPLY" "rfc9162-signer" "provision system user $SIGNER_USER, mode-0400 $SIGNER_KEY, and enable rg-rfc9162-signer.service"
+        return 0
+    fi
+
+    [ -x "$src_signerd" ] || die "missing $src_signerd"
+    [ -x "$src_sidecar" ] || die "missing $src_sidecar"
+
+    report "PLAN" "rfc9162-signer" "provision separate-UID SLSA L3 signer daemon for user $TARGET_USER (uid=$TARGET_UID)"
+    if [ "$MODE" = "dry-run" ]; then
+        printf '  DRY-RUN: groupadd/useradd --system %s; usermod -aG %s %s\n' "$SIGNER_USER" "$SIGNER_GROUP" "$TARGET_USER"
+        printf '  DRY-RUN: install /usr/local/bin/{rg-rfc9162-signerd,rfc9162-sidecar}\n'
+        printf '  DRY-RUN: install -m 0400 -o %s -g %s %s %s\n' "$SIGNER_USER" "$SIGNER_GROUP" "$src_key" "$SIGNER_KEY"
+        printf '  DRY-RUN: write %s && systemctl daemon-reload && systemctl enable --now rg-rfc9162-signer.service\n' "$SIGNER_UNIT"
+        return 0
+    fi
+
+    getent group "$SIGNER_GROUP" >/dev/null 2>&1 || groupadd --system "$SIGNER_GROUP"
+    id "$SIGNER_USER" >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin -g "$SIGNER_GROUP" "$SIGNER_USER"
+    id -nG "$TARGET_USER" | tr ' ' '\n' | grep -Fxq "$SIGNER_GROUP" || usermod -aG "$SIGNER_GROUP" "$TARGET_USER"
+
+    install -m 0755 -o root -g root "$src_signerd" /usr/local/bin/rg-rfc9162-signerd
+    install -m 0755 -o root -g root "$src_sidecar" /usr/local/bin/rfc9162-sidecar
+
+    install -d -m 0750 -o "$SIGNER_USER" -g "$SIGNER_GROUP" "$SIGNER_KEY_DIR"
+    if [ ! -e "$SIGNER_KEY" ] && [ -r "$src_key" ]; then
+        install -m 0400 -o "$SIGNER_USER" -g "$SIGNER_GROUP" "$src_key" "$SIGNER_KEY"
+    elif [ -e "$SIGNER_KEY" ]; then
+        chown "$SIGNER_USER:$SIGNER_GROUP" "$SIGNER_KEY"
+        chmod 0400 "$SIGNER_KEY"
+    else
+        die "signing key absent at both $SIGNER_KEY and $src_key (generate via rg-job-log keygen first)"
+    fi
+    if [ -r "$src_pub" ]; then
+        install -m 0644 -o root -g root "$src_pub" "$SIGNER_PUB"
+    fi
+
+    local allow_roots=(
+        "$TARGET_HOME/logs/runs"
+        "$TARGET_HOME/.local/state/rg-job-log"
+        "$TARGET_HOME/.local/state/rg-reframe-cicb"
+        "$TARGET_HOME/.local/state/rg-kache"
+        "$TARGET_HOME/.cache/kache"
+        "$TARGET_HOME/.cache/reframe-cicb"
+    )
+    local root_flags=""
+    for r in "${allow_roots[@]}"; do
+        install -d -m 0775 -o "$TARGET_USER" -g "$SIGNER_GROUP" "$r"
+        root_flags+=" --allow-root $r"
+    done
+
+    cat >"$SIGNER_UNIT" <<EOF
+[Unit]
+Description=Isolated RFC 9162 / C2SP Checkpoint & SCITT Provenance Signer Daemon (SLSA L3)
+After=local-fs.target
+
+[Service]
+Type=simple
+User=${SIGNER_USER}
+Group=${SIGNER_GROUP}
+RuntimeDirectory=rg-rfc9162-signer
+RuntimeDirectoryMode=0750
+ExecStart=/usr/local/bin/rg-rfc9162-signerd serve \\
+  --socket /run/rg-rfc9162-signer/signer.sock \\
+  --socket-mode 0660 \\
+  --key ${SIGNER_KEY} \\
+  --origin auto \\
+  --allow-uid ${TARGET_UID} \\
+  --allow-uid 0 \\
+  ${root_flags}
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=${allow_roots[*]} /run/rg-rfc9162-signer
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallFilter=@system-service
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    chmod 0644 "$SIGNER_UNIT"
+    systemctl daemon-reload
+    systemctl enable --now rg-rfc9162-signer.service
+    sleep 1
+    /usr/local/bin/rg-rfc9162-signerd request --socket /run/rg-rfc9162-signer/signer.sock --op health >/dev/null
+    report "APPLIED" "rfc9162-signer" "active at /run/rg-rfc9162-signer/signer.sock (re-login $TARGET_USER for group membership)"
+}
+
+# ---------------------------------------------------------------------------
+# Component 3: system Btrfs subvolumes (Layer 4)
+# ---------------------------------------------------------------------------
+handle_btrfs_subvols() {
+    if [ "$(findmnt -no FSTYPE --target / 2>/dev/null || true)" != "btrfs" ]; then
+        report "SKIP" "btrfs-subvols" "root filesystem is not Btrfs"
+        return 0
+    fi
+    local rg_storage
+    rg_storage="$(command -v rg-storage || echo "$TARGET_HOME/.local/bin/rg-storage")"
+    if [ ! -x "$rg_storage" ]; then
+        report "WARN" "btrfs-subvols" "rg-storage binary not found"
+        return 0
+    fi
+
+    if "$rg_storage" subvol audit \
+        --reflink-path /var/cache/ccache \
+        --nodatacow-path /var/lib/systemd/coredump \
+        --nodatacow-path /tmp >/dev/null 2>&1; then
+        report "PASS" "btrfs-subvols" "/var/cache/ccache (CoW), /var/lib/systemd/coredump (+C), /tmp (+C) audited clean"
+        return 0
+    fi
+
+    if [ "$MODE" = "check" ]; then
+        report "NEEDS-ROOT-APPLY" "btrfs-subvols" "migrate /var/lib/systemd/coredump (+C 2GiB), /tmp (+C 32GiB), /var/cache/ccache (CoW 16GiB)"
+        return 0
+    fi
+
+    report "PLAN" "btrfs-subvols" "configure system Btrfs squotas and CoW/NoCOW subvolumes via rg-storage"
+    run_cmd "$rg_storage" btrfs quota enable --simple /
+    run_cmd "$rg_storage" subvol migrate --copy-mode=alloc --nodatacow --limit 2GiB /var/lib/systemd/coredump
+    run_cmd "$rg_storage" subvol migrate --copy-mode=alloc --nodatacow --limit 32GiB /tmp
+    if [ -d /var/cache/ccache ]; then
+        run_cmd "$rg_storage" subvol migrate --copy-mode=alloc --require-cow --limit 16GiB /var/cache/ccache
+    else
+        run_cmd "$rg_storage" subvol ensure --require-cow --limit 16GiB /var/cache/ccache
+    fi
+    if [ "$MODE" = "apply" ]; then
+        "$rg_storage" subvol audit \
+            --reflink-path /var/cache/ccache \
+            --nodatacow-path /var/lib/systemd/coredump \
+            --nodatacow-path /tmp
+    fi
+    report "APPLIED" "btrfs-subvols" "system Btrfs subvolumes migrated and audited"
+}
+
+# ---------------------------------------------------------------------------
+# Component 4: Nix build-hook (nix-scheduler-hook / nsh)
+# ---------------------------------------------------------------------------
+handle_nix_hook() {
+    [ -f /etc/nix/nix.conf ] || { report "SKIP" "nix-hook" "/etc/nix/nix.conf absent"; return 0; }
+    local nsh_bin=""
+    for cand in /usr/local/bin/nix-scheduler-hook /usr/bin/nix-scheduler-hook "$TARGET_HOME/.local/bin/nix-scheduler-hook" "$TARGET_HOME/.nix-profile/bin/nix-scheduler-hook"; do
+        if [ -x "$cand" ]; then
+            nsh_bin="$cand"
+            break
+        fi
+    done
+
+    if grep -Eq '^[[:space:]]*build-hook[[:space:]]*=' /etc/nix/nix.conf; then
+        report "PASS" "nix-hook" "build-hook already configured in /etc/nix/nix.conf"
+        return 0
+    fi
+
+    if [ -z "$nsh_bin" ]; then
+        report "INFO" "nix-hook" "nix-scheduler-hook binary not installed yet (use rg-nix-slurm run, or install nsh then re-run --only nix-hook)"
+        return 0
+    fi
+
+    if [ "$MODE" = "check" ]; then
+        report "NEEDS-ROOT-APPLY" "nix-hook" "append build-hook = $nsh_bin to /etc/nix/nix.conf and write /etc/nix/nsh.toml"
+        return 0
+    fi
+
+    report "PLAN" "nix-hook" "wire build-hook = $nsh_bin into /etc/nix/nix.conf preserving all existing entries"
+    if [ "$MODE" = "dry-run" ]; then
+        printf '  DRY-RUN: backup /etc/nix/nix.conf, append build-hook = %s, write /etc/nix/nsh.toml, restart nix-daemon\n' "$nsh_bin"
+        return 0
+    fi
+    cp -a /etc/nix/nix.conf "/etc/nix/nix.conf.bak.$(date -u +%Y%m%dT%H%M%SZ)"
+    printf '\n# Slurm-scheduled Nix derivation hook (added by terra-5layer-root-setup)\nbuild-hook = %s\n' "$nsh_bin" >> /etc/nix/nix.conf
+    if [ ! -f /etc/nix/nsh.toml ]; then
+        cat >/etc/nix/nsh.toml <<'EOF'
+[slurm]
+partition = "cpu"
+default_cpus = 4
+default_memory = "8G"
+job_name_prefix = "nix-drv"
+EOF
+        chmod 0644 /etc/nix/nsh.toml
+    fi
+    systemctl restart nix-daemon.service
+    report "APPLIED" "nix-hook" "configured build-hook = $nsh_bin and restarted nix-daemon"
+}
+
+# ---------------------------------------------------------------------------
+# Component 5: Laptop systemd-journald size cap (--laptop-journald)
+# ---------------------------------------------------------------------------
+handle_laptop_journald() {
+    local desired="[Journal]
+SystemMaxUse=512M
+SystemKeepFree=4G
+MaxRetentionSec=14day
+"
+    if [ -f "$JOURNALD_DROPIN" ] && [ "$(cat "$JOURNALD_DROPIN")" = "${desired%$'\n'}" ]; then
+        report "PASS" "laptop-journald" "$JOURNALD_DROPIN present (512M cap)"
+        return 0
+    fi
+
+    if [ "$MODE" = "check" ]; then
+        local usage_str
+        usage_str="$(journalctl --disk-usage 2>/dev/null || echo 'unknown')"
+        report "NEEDS-ROOT-APPLY" "laptop-journald" "install $JOURNALD_DROPIN (512M cap; current: $usage_str)"
+        return 0
+    fi
+
+    report "PLAN" "laptop-journald" "write $JOURNALD_DROPIN, reload systemd-journald, vacuum to 512M"
+    if [ "$MODE" = "dry-run" ]; then
+        printf '  DRY-RUN: write %s && systemctl restart systemd-journald && journalctl --vacuum-size=512M\n' "$JOURNALD_DROPIN"
+        return 0
+    fi
+    install -d -m 0755 /etc/systemd/journald.conf.d
+    printf '%s' "$desired" > "$JOURNALD_DROPIN"
+    chmod 0644 "$JOURNALD_DROPIN"
+    systemctl restart systemd-journald.service
+    journalctl --vacuum-size=512M
+    report "APPLIED" "laptop-journald" "journald capped at 512M and vacuumed"
+}
+
+if [ "$LAPTOP_JOURNALD" -eq 1 ]; then
+    handle_laptop_journald
+else
+    should_run "slurm-hooks" && handle_slurm_hooks
+    should_run "rfc9162-signer" && handle_rfc9162_signer
+    should_run "btrfs-subvols" && handle_btrfs_subvols
+    should_run "nix-hook" && handle_nix_hook
+fi
+
+if [ "$MODE" = "check" ] && [ "$NEEDS_APPLY" -gt 0 ]; then
+    printf '\nSummary: %d component(s) need root --apply (inspect with --dry-run first).\n' "$NEEDS_APPLY"
+    exit 10
+fi
+exit 0

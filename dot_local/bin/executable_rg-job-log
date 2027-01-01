@@ -45,8 +45,37 @@ DEFAULT_KEY="${RFC9162_SIGNING_KEY:-$HOME/.config/rfc9162/host.pem}"
 DEFAULT_PUB="${RFC9162_TRUSTED_PUB:-${DEFAULT_KEY%.pem}.pub}"
 DEFAULT_SIGNER_SOCKET="${RFC9162_SIGNER_SOCKET:-}"
 DEFAULT_DEFER_SIGN="${RG_JOB_LOG_DEFER_SIGN:-0}"
+DEFAULT_HOST_LEDGER="${RG_HOST_LEDGER_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/rg-job-log/host-ledger}"
 
 DEFAULT_REDACT_PATTERN='(_TOKEN|_SECRET|_API_KEY|_PASSWORD|_PASSPHRASE|_ACCESS_KEY|_APPLICATION_KEY)$'
+
+discover_signer_socket() {
+    if [ -n "${DEFAULT_SIGNER_SOCKET:-}" ] && [ -S "$DEFAULT_SIGNER_SOCKET" ]; then
+        printf '%s' "$DEFAULT_SIGNER_SOCKET"
+        return 0
+    fi
+    if [ -S "/run/rg-rfc9162-signer/signer.sock" ] && [ -w "/run/rg-rfc9162-signer/signer.sock" ]; then
+        printf '%s' "/run/rg-rfc9162-signer/signer.sock"
+        return 0
+    fi
+    local runtime_dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+    if [ -S "$runtime_dir/rg-rfc9162-signerd.sock" ]; then
+        printf '%s' "$runtime_dir/rg-rfc9162-signerd.sock"
+        return 0
+    fi
+    return 0
+}
+
+default_builder_id() {
+    if [ -n "${RG_BUILDER_ID:-}" ]; then
+        printf '%s' "$RG_BUILDER_ID"
+        return 0
+    fi
+    local host_short
+    host_short="$(hostname -s 2>/dev/null || hostname 2>/dev/null || printf 'host')"
+    host_short="$(printf '%s' "$host_short" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9.-' '-')"
+    printf 'https://%s.local/slurm-builder/v1' "${host_short:-host}"
+}
 
 usage() {
     sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'
@@ -194,8 +223,14 @@ cmd_seal() {
     local dir=""
     local signer_sock="$DEFAULT_SIGNER_SOCKET"
     local key_path="$DEFAULT_KEY"
+    local key_explicit=0
     local pub_path="$DEFAULT_PUB"
     local origin=""
+    local builder_id=""
+    local emit_provenance=1
+    local host_ledger="$DEFAULT_HOST_LEDGER"
+    local use_host_ledger=1
+    [ "${RG_HOST_LEDGER_DISABLE:-0}" = "1" ] && use_host_ledger=0
     local witness_host="${RFC9162_WITNESS_HOST:-}"
     local witness_key="${RFC9162_WITNESS_KEY:-}"
     local witness_name="${RFC9162_WITNESS_NAME:-}"
@@ -208,9 +243,13 @@ cmd_seal() {
         case "$1" in
             --dir) dir="$2"; shift 2 ;;
             --signer-socket) signer_sock="$2"; shift 2 ;;
-            --key) key_path="$2"; shift 2 ;;
+            --key) key_path="$2"; key_explicit=1; shift 2 ;;
             --pub) pub_path="$2"; shift 2 ;;
             --origin) origin="$2"; shift 2 ;;
+            --builder-id) builder_id="$2"; shift 2 ;;
+            --no-provenance) emit_provenance=0; shift ;;
+            --host-ledger) host_ledger="$2"; shift 2 ;;
+            --no-host-ledger) use_host_ledger=0; shift ;;
             --meta) meta_args+=("$2"); shift 2 ;;
             --witness-host) witness_host="$2"; shift 2 ;;
             --witness-key) witness_key="$2"; shift 2 ;;
@@ -224,8 +263,14 @@ cmd_seal() {
     done
     [ -n "$dir" ] || { printf 'rg-job-log seal: --dir is required\n' >&2; exit 2; }
     [ -d "$dir" ] || { printf 'rg-job-log seal: directory does not exist: %s\n' "$dir" >&2; exit 1; }
+    if [ -z "$signer_sock" ] && [ "$key_explicit" -eq 0 ]; then
+        signer_sock="$(discover_signer_socket)"
+    fi
     if [ -z "$origin" ]; then
         origin="$(default_origin "$pub_path")"
+    fi
+    if [ -z "$builder_id" ]; then
+        builder_id="$(default_builder_id)"
     fi
 
     local signerd
@@ -253,22 +298,148 @@ cmd_seal() {
     )
 
     local seal_mode=""
+    local snap_line=""
     if [ -n "$signer_sock" ]; then
-        "$signerd" request --socket "$signer_sock" --op snapshot --dir "$dir" >/dev/null
+        snap_line="$("$signerd" request --socket "$signer_sock" --op snapshot --dir "$dir")"
         seal_mode="socket($signer_sock)"
     elif [ -r "$key_path" ]; then
-        (
+        snap_line="$(
             exec 9>"$dir/.sidecar.flock"
             if command -v flock >/dev/null 2>&1; then
                 flock -w 30 9
             fi
-            rfc9162-sidecar snapshot --dir "$dir" --key "$key_path" --origin "$origin" >/dev/null
-        )
+            rfc9162-sidecar snapshot --dir "$dir" --key "$key_path" --origin "$origin"
+        )"
         "$signerd" checkpoint-read --dir "$dir" --out "$dir/.sidecar/checkpoint.note" >/dev/null || true
         seal_mode="key($origin)"
     else
         printf 'rg-job-log seal: neither --signer-socket nor readable --key available\n' >&2
         exit 1
+    fi
+
+    # Emit and verify RFC 8785/8949/9052 SCITT + SLSA v1.2 provenance bundle.
+    local prov_note="skipped"
+    local subject_rel=""
+    local prov_file="$dir/.sidecar/provenance-slsa.scitt.json"
+    if [ "$emit_provenance" -eq 1 ]; then
+        subject_rel="$(
+            python3 - "$dir" <<'PY'
+import subprocess, sys
+d = sys.argv[1]
+proc = subprocess.run(["rfc9162-sidecar", "tree", "--dir", d], capture_output=True, text=True, check=False)
+paths = [line.split("\t", 1)[0] for line in proc.stdout.splitlines() if "\t" in line]
+for suffix in (".capnp.bin", ".perf.json", ".log.gz"):
+    matches = [p for p in paths if p.endswith(suffix)]
+    if matches:
+        print(matches[-1])
+        sys.exit(0)
+if paths:
+    print(paths[-1])
+PY
+        )"
+        if [ -n "$subject_rel" ]; then
+            if [ -n "$signer_sock" ]; then
+                "$signerd" request \
+                    --socket "$signer_sock" \
+                    --op provenance-slsa \
+                    --dir "$dir" \
+                    --path "$subject_rel" \
+                    --builder-id "$builder_id" \
+                    --out "$prov_file" >/dev/null
+            elif [ -r "$key_path" ]; then
+                (
+                    exec 9>"$dir/.sidecar.flock"
+                    if command -v flock >/dev/null 2>&1; then
+                        flock -w 30 9
+                    fi
+                    rfc9162-sidecar provenance-slsa \
+                        --dir "$dir" \
+                        --path "$subject_rel" \
+                        --key "$key_path" \
+                        --origin "$origin" \
+                        --builder-id "$builder_id" \
+                        --out "$prov_file" >/dev/null
+                )
+            fi
+            if [ -s "$prov_file" ] && [ -r "$pub_path" ]; then
+                local prov_trusted
+                prov_trusted="$(head -n 1 "$pub_path" | tr -d '\r\n')"
+                rfc9162-sidecar verify-scitt --receipt "$prov_file" --trusted "$prov_trusted" >/dev/null
+                prov_note="verified($subject_rel)"
+            elif [ -s "$prov_file" ]; then
+                prov_note="emitted($subject_rel)"
+            fi
+        fi
+    fi
+
+    # Append compact summary record to the single monotonic host transparency
+    # ledger so a cross-host C2SP witness can cosign one monotonic tree.
+    local host_ledger_note="skipped"
+    if [ "$use_host_ledger" -eq 1 ] && [ -n "$host_ledger" ] && [ "$(realpath -m "$dir")" != "$(realpath -m "$host_ledger")" ]; then
+        local entry_tmp entry_rel
+        entry_tmp="$(mktemp "${TMPDIR:-/tmp}/rg-host-ledger-entry.XXXXXX.json")"
+        entry_rel="$(
+            python3 - "$dir" "$snap_line" "$subject_rel" "$prov_file" "$entry_tmp" <<'PY'
+import datetime, hashlib, json, os, re, sys
+from pathlib import Path
+
+d = str(Path(sys.argv[1]).resolve())
+snap = sys.argv[2].strip()
+subject_rel = sys.argv[3]
+prov_file = Path(sys.argv[4])
+out_path = Path(sys.argv[5])
+
+m = re.match(r"^snapshot\s+(\S+)\s+size\s+(\d+)\s+root\s+([0-9a-f]{64})$", snap)
+origin = m.group(1) if m else ""
+size = int(m.group(2)) if m else 0
+root = m.group(3) if m else ""
+prov_sha = hashlib.sha256(prov_file.read_bytes()).hexdigest() if prov_file.is_file() else None
+now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+tag = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(d).name).strip("-") or "job"
+digest_short = hashlib.sha256(f"{d}:{size}:{root}".encode("utf-8")).hexdigest()[:12]
+record = {
+    "schema": "rg-host-ledger/v1",
+    "kind": "job-seal",
+    "sealed_at_utc": now,
+    "job_dir": d,
+    "origin": origin,
+    "tree_size": size,
+    "tree_root": root,
+    "subject_path": subject_rel or None,
+    "provenance_sha256": prov_sha,
+}
+out_path.write_text(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+print(f"entries/jobs/{now}-{tag[:32]}-{digest_short}.json")
+PY
+        )"
+        if [ -n "$signer_sock" ]; then
+            if "$signerd" request \
+                --socket "$signer_sock" \
+                --op append-ledger \
+                --dir "$host_ledger" \
+                --rel-path "$entry_rel" \
+                --content-file "$entry_tmp" \
+                --meta "kind=job-seal" >/dev/null 2>&1; then
+                host_ledger_note="socket($host_ledger)"
+            else
+                host_ledger_note="skipped(outside-allow-root)"
+            fi
+        elif [ -r "$key_path" ]; then
+            mkdir -p "$host_ledger/$(dirname "$entry_rel")"
+            cp "$entry_tmp" "$host_ledger/$entry_rel"
+            (
+                exec 9>"$host_ledger/.sidecar.flock"
+                if command -v flock >/dev/null 2>&1; then
+                    flock -w 30 9
+                fi
+                [ -e "$host_ledger/.sidecar/pack" ] || rfc9162-sidecar init --dir "$host_ledger" >/dev/null
+                rfc9162-sidecar sync --dir "$host_ledger" --skip .sidecar.flock --skip .pending-seal --meta "kind=job-seal" >/dev/null
+                rfc9162-sidecar snapshot --dir "$host_ledger" --key "$key_path" --origin "$origin" >/dev/null
+            )
+            "$signerd" checkpoint-read --dir "$host_ledger" --out "$host_ledger/.sidecar/checkpoint.note" >/dev/null || true
+            host_ledger_note="key($host_ledger)"
+        fi
+        trash_target "$entry_tmp" ignore || true
     fi
 
     # Optional C2SP witness cosignature (remote SSH witness or local witness key).
@@ -325,7 +496,8 @@ cmd_seal() {
         done < <(find "$dir" -maxdepth 1 -type f \( -name '*.log' -o -name '*.log.gz' -o -name '*.tmp' \) -print0)
     fi
 
-    printf 'rg-job-log seal: dir=%s mode=%s witness=%s\n' "$dir" "$seal_mode" "$witness_note"
+    printf 'rg-job-log seal: dir=%s mode=%s provenance=%s host_ledger=%s witness=%s\n' \
+        "$dir" "$seal_mode" "$prov_note" "$host_ledger_note" "$witness_note"
 }
 
 cmd_gc() {
@@ -504,6 +676,7 @@ fmt="log"
 no_timestamp=0
 split_streams=0
 key_path="$DEFAULT_KEY"
+key_explicit=0
 signer_sock="$DEFAULT_SIGNER_SOCKET"
 defer_sign="$DEFAULT_DEFER_SIGN"
 origin=""
@@ -526,7 +699,7 @@ while [ "$#" -gt 0 ]; do
         --format) fmt="$2"; shift 2 ;;
         --no-timestamp) no_timestamp=1; shift ;;
         --split) split_streams=1; shift ;;
-        --key) key_path="$2"; shift 2 ;;
+        --key) key_path="$2"; key_explicit=1; shift 2 ;;
         --signer-socket) signer_sock="$2"; shift 2 ;;
         --defer-sign) defer_sign=1; shift ;;
         --origin) origin="$2"; shift 2 ;;
@@ -539,6 +712,10 @@ while [ "$#" -gt 0 ]; do
         *) break ;;
     esac
 done
+
+if [ -z "$signer_sock" ] && [ "$key_explicit" -eq 0 ] && [ "$defer_sign" -eq 0 ]; then
+    signer_sock="$(discover_signer_socket)"
+fi
 
 if [ "$#" -eq 0 ]; then
     printf 'rg-job-log: missing command after --\n' >&2

@@ -97,4 +97,30 @@ grep -q "SOURCE_DATE_EPOCH=" <<<"$sc_out" || fail "slurm-cargo --kache missing S
 grep -q -- "--remap-path-prefix=" <<<"$sc_out" || fail "slurm-cargo --trim-paths missing remap-path-prefix"
 ok "slurm-cargo --kache --trim-paths emits reproducible kache invocation"
 
+# 6. admit ingests miss events into RFC 9162 / SCITT cache admission log idempotently
+if command -v rfc9162-sidecar >/dev/null 2>&1 && [ -x "$BIN_DIR/executable_rg-job-log" -o -x "$BIN_DIR/rg-job-log" ]; then
+  JOB_LOG_BIN="$BIN_DIR/executable_rg-job-log"
+  [ -x "$JOB_LOG_BIN" ] || JOB_LOG_BIN="$BIN_DIR/rg-job-log"
+  "$JOB_LOG_BIN" keygen --key "$TMP_ROOT/work/kache.pem" --pub "$TMP_ROOT/work/kache.pub" --origin "kachetest.local/logs" >/dev/null
+  printf 'demo-rlib' > "$TMP_ROOT/work/demo.rmeta"
+  cat > "$TMP_ROOT/work/cache/events.jsonl" <<EOF
+{"ts":"2027-01-01T00:00:01Z","crate_name":"demo","version":"2.6.1","result":"miss","size":9,"cache_key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","store_reflinked_bytes":9,"rebuilt_paths":["$TMP_ROOT/work/demo.rmeta"],"key_fields":{"crate":"1111"}}
+{"ts":"2027-01-01T00:00:02Z","crate_name":"demo","version":"2.6.1","result":"local_hit","size":9,"cache_key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+EOF
+  admit_out1=$(RG_HOST_LEDGER_DISABLE=1 "$RG_KACHE" admit \
+    --dir "$TMP_ROOT/work/cache" \
+    --ledger-dir "$TMP_ROOT/work/admit-ledger" \
+    --key "$TMP_ROOT/work/kache.pem" \
+    --pub "$TMP_ROOT/work/kache.pub")
+  grep -q "admitted=1" <<<"$admit_out1" || fail "admit did not admit 1 miss event: $admit_out1"
+  [ -s "$TMP_ROOT/work/admit-ledger/.sidecar/last-admit.scitt.json" ] || fail "admit missing SCITT receipt"
+  admit_out2=$(RG_HOST_LEDGER_DISABLE=1 "$RG_KACHE" admit \
+    --dir "$TMP_ROOT/work/cache" \
+    --ledger-dir "$TMP_ROOT/work/admit-ledger" \
+    --key "$TMP_ROOT/work/kache.pem" \
+    --pub "$TMP_ROOT/work/kache.pub")
+  grep -q "admitted=0" <<<"$admit_out2" || fail "second admit was not idempotent: $admit_out2"
+  ok "admit emits & verifies SCITT cache-admit receipts and advances cursor idempotently"
+fi
+
 printf 'rg-kache-selftest: %d checks passed\n' "$pass"
