@@ -23,6 +23,9 @@
 #   nix-hook         If nix-scheduler-hook (nsh) is installed, safely add
 #                    build-hook = <nsh> to /etc/nix/nix.conf (without altering
 #                    existing settings or tokens) and write /etc/nix/nsh.toml.
+#   slurm-node-gate  Install /usr/local/sbin/rg-terra-node-gate and a narrow
+#                    sudoers rule allowing rg-terra-slurm-reaper to DRAIN and
+#                    RESUME the node ONLY with reason "heavy work outside Slurm:".
 #
 # Workstation component (--laptop-journald):
 #   laptop-journald  Install /etc/systemd/journald.conf.d/95-rg-size-cap.conf
@@ -388,7 +391,89 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
-# Component 5: Laptop systemd-journald size cap (--laptop-journald)
+# Component 5: Narrow Slurm node gate for heavy non-Slurm work
+# ---------------------------------------------------------------------------
+handle_slurm_node_gate() {
+    [ -f "$SLURM_CONF" ] || { report "SKIP" "slurm-node-gate" "$SLURM_CONF absent on this host"; return 0; }
+    local gate_bin="/usr/local/sbin/rg-terra-node-gate"
+    local sudoers_file="/etc/sudoers.d/90-rg-terra-node-gate"
+
+    if [ -x "$gate_bin" ] && [ -f "$sudoers_file" ]; then
+        report "PASS" "slurm-node-gate" "$gate_bin and $sudoers_file installed"
+        return 0
+    fi
+
+    if [ "$MODE" = "check" ]; then
+        report "NEEDS-ROOT-APPLY" "slurm-node-gate" "install $gate_bin and narrow NOPASSWD sudoers rule for $TARGET_USER (heavy work outside Slurm drain/resume only)"
+        return 0
+    fi
+
+    report "PLAN" "slurm-node-gate" "install $gate_bin and $sudoers_file validated with visudo"
+    if [ "$MODE" = "dry-run" ]; then
+        printf '  DRY-RUN: install 0755 root:root %s\n' "$gate_bin"
+        printf '  DRY-RUN: install 0440 root:root %s (visudo -cf verified)\n' "$sudoers_file"
+        return 0
+    fi
+
+    cat >"$gate_bin" <<'EOF'
+#!/usr/bin/env bash
+# Narrow root helper for rg-terra-slurm-reaper.
+# Permits ONLY draining/resuming a Slurm node when the reason starts with
+# "heavy work outside Slurm:". Never alters unrelated admin drain states.
+set -euo pipefail
+export SLURM_CONF=${SLURM_CONF:-/etc/slurm-llnl/slurm.conf}
+PREFIX="heavy work outside Slurm:"
+
+action="${1:-}"
+node="${2:-}"
+reason="${3:-}"
+[[ "$node" =~ ^[A-Za-z0-9._-]+$ ]] || { printf 'invalid node name\n' >&2; exit 2; }
+
+cur_line="$(scontrol -o show node "$node" 2>/dev/null | head -1 || true)"
+cur_reason="$(sed -n 's/.* Reason=\(.*\)/\1/p' <<<"$cur_line" | sed 's/ [A-Z][A-Za-z0-9_]*=.*//' || true)"
+cur_state="$(grep -oE '(^| )State=[^ ]+' <<<"$cur_line" | head -1 | cut -d= -f2 || true)"
+
+case "$action" in
+    drain)
+        [[ "$reason" == "$PREFIX"* ]] || { printf 'refusing drain without required prefix\n' >&2; exit 2; }
+        if [[ "$cur_state" == *DRAIN* ]] && [[ -n "$cur_reason" ]] && [[ "$cur_reason" != "$PREFIX"* ]]; then
+            printf 'refusing to overwrite unrelated admin drain reason: %s\n' "$cur_reason" >&2
+            exit 3
+        fi
+        exec scontrol update "NodeName=$node" State=DRAIN "Reason=$reason"
+        ;;
+    resume)
+        if [[ "$cur_state" != *DRAIN* ]]; then
+            exit 0
+        fi
+        if [[ "$cur_reason" != "$PREFIX"* ]]; then
+            printf 'refusing to resume node with unrelated drain reason: %s\n' "$cur_reason" >&2
+            exit 3
+        fi
+        exec scontrol update "NodeName=$node" State=RESUME
+        ;;
+    *)
+        printf 'usage: %s drain <node> "heavy work outside Slurm: ..." | resume <node>\n' "$0" >&2
+        exit 2
+        ;;
+esac
+EOF
+    chown root:root "$gate_bin"
+    chmod 0755 "$gate_bin"
+
+    local sudo_rule
+    sudo_rule="$(printf '%s ALL=(root) NOPASSWD: %s\n' "$TARGET_USER" "$gate_bin")"
+    printf '%s\n' "$sudo_rule" | visudo -cf -
+    install -d -m 0750 -o root -g root /etc/sudoers.d
+    printf '%s\n' "$sudo_rule" >"$sudoers_file"
+    chown root:root "$sudoers_file"
+    chmod 0440 "$sudoers_file"
+    visudo -cf "$sudoers_file"
+    report "APPLIED" "slurm-node-gate" "installed $gate_bin and validated $sudoers_file"
+}
+
+# ---------------------------------------------------------------------------
+# Component 6: Laptop systemd-journald size cap (--laptop-journald)
 # ---------------------------------------------------------------------------
 handle_laptop_journald() {
     local desired="[Journal]
@@ -428,6 +513,7 @@ else
     should_run "rfc9162-signer" && handle_rfc9162_signer
     should_run "btrfs-subvols" && handle_btrfs_subvols
     should_run "nix-hook" && handle_nix_hook
+    should_run "slurm-node-gate" && handle_slurm_node_gate
 fi
 
 if [ "$MODE" = "check" ] && [ "$NEEDS_APPLY" -gt 0 ]; then

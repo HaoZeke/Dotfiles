@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+# Managed by dotfiles (dot_local/bin/executable_rg-job-peak-selftest).
+"""Regression tests for rg-job-peak pipe hygiene and exit-status preservation.
+
+Verifies that watch_held closes any inherited stderr pipe and reaps its child
+sleep across both the short (0.1s) and long (1.0s, >5s elapsed) sampling
+intervals so stderr reaches EOF within the 250 ms capture deadline after exit.
+"""
+
+import os
+import selectors
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).parent).resolve()
+TOOL = next(p for p in (HERE / "rg-job-peak", HERE / "executable_rg-job-peak") if p.is_file())
+
+
+def make_fixture(root: Path) -> dict[str, str]:
+    proc = root / "proc"
+    cg = root / "cg"
+    job = cg / "system.slice/slurmstepd.scope/job_42"
+    (proc / "self").mkdir(parents=True)
+    job.mkdir(parents=True)
+    (proc / "self/cgroup").write_text("0::/system.slice/slurmstepd.scope/job_42/step_0/user/task_0\n")
+    (job / "memory.stat").write_text("active_file 0\ninactive_file 1048576\nslab_reclaimable 0\n")
+    (job / "memory.current").write_text(str(65 * 1024 * 1024) + "\n")
+    (job / "memory.peak").write_text(str(96 * 1024 * 1024) + "\n")
+    (job / "memory.max").write_text(str(1024 * 1024 * 1024) + "\n")
+    (job / "memory.events").write_text("oom_kill 0\n")
+    (job / "cpu.stat").write_text("usage_usec 250000\n")
+    env = dict(os.environ)
+    env["RG_JOB_PEAK_PROC"] = str(proc)
+    env["RG_JOB_PEAK_CGROUP_ROOT"] = str(cg)
+    env["SLURM_CPUS_ON_NODE"] = "2"
+    return env
+
+
+def run_and_measure(env: dict[str, str], cmd: list[str], expected_rc: int, label: str) -> None:
+    proc = subprocess.Popen(
+        ["bash", str(TOOL), *cmd],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    sel = selectors.DefaultSelector()
+    assert proc.stdout is not None and proc.stderr is not None
+    sel.register(proc.stdout, selectors.EVENT_READ, "stdout")
+    sel.register(proc.stderr, selectors.EVENT_READ, "stderr")
+    bufs = {"stdout": bytearray(), "stderr": bytearray()}
+    eof_at: dict[str, float] = {}
+    while sel.get_map():
+        for key, _ in sel.select(timeout=15):
+            chunk = os.read(key.fileobj.fileno(), 4096)
+            if not chunk:
+                eof_at[key.data] = time.monotonic()
+                sel.unregister(key.fileobj)
+                key.fileobj.close()
+            else:
+                bufs[key.data].extend(chunk)
+    rc = proc.wait(timeout=5)
+    stderr_text = bufs["stderr"].decode("utf-8", "replace")
+    stdout_text = bufs["stdout"].decode("utf-8", "replace")
+    lag_ms = abs(eof_at["stderr"] - eof_at["stdout"]) * 1000.0
+    if rc != expected_rc:
+        sys.exit(f"FAIL [{label}]: expected rc={expected_rc}, got {rc}\nstderr={stderr_text!r}")
+    if "rg-job-peak: programs held up to 64 MiB" not in stderr_text:
+        sys.exit(f"FAIL [{label}]: missing memory diagnostic in stderr:\n{stderr_text}")
+    if "rg-job-peak: next time --mem=" not in stderr_text:
+        sys.exit(f"FAIL [{label}]: missing advice line in stderr:\n{stderr_text}")
+    if lag_ms >= 250.0:
+        sys.exit(
+            f"FAIL [{label}]: stderr EOF lagged stdout EOF by {lag_ms:.1f} ms (>= 250 ms)\n"
+            f"stdout={stdout_text!r}\nstderr={stderr_text!r}"
+        )
+    print(f"PASS [{label}]: rc={rc} eof_lag_ms={lag_ms:.1f}")
+
+
+def main() -> int:
+    tmp = Path(tempfile.mkdtemp(prefix="rg-job-peak-selftest."))
+    try:
+        env = make_fixture(tmp)
+        # 1. Short interval (<5s, 0.1s sleep loop) + non-zero exit propagation.
+        run_and_measure(env, ["bash", "-c", "echo short-ok; sleep 0.25; exit 42"], 42, "short-interval")
+        # 2. Long interval (>5.5s, crosses reads >= 50 into 1.0s sleep loop).
+        run_and_measure(env, ["bash", "-c", "echo long-ok; sleep 5.6; exit 0"], 0, "long-interval")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("rg-job-peak-selftest: all checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

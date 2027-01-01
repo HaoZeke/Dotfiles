@@ -58,11 +58,12 @@ assert "btrfs" in data["storage"]
 assert "grok_agent_host" in data["storage"]["hotspots_gib"], "missing grok_agent_host hotspot"
 assert "ljos_state" in data["storage"]["hotspots_gib"], "missing ljos_state hotspot"
 assert "nix_store" in data["storage"]["hotspots_gib"], "missing nix_store hotspot"
+assert "journal" in data["storage"]["hotspots_gib"], "missing journal hotspot"
 assert "var_lib_builds" in data["storage"]["hotspots_gib"], "missing var_lib_builds hotspot"
 sizes = {
     name: size
     for name, size in data["storage"]["hotspots_gib"].items()
-    if name not in ("coredumps", "nix_store", "var_lib_builds")
+    if name not in ("coredumps", "journal", "nix_store", "var_lib_builds")
 }
 assert sizes.pop("grok_sessions") == 0.02 and not any(sizes.values()), (
     f"not the sizes of the home that the test made: {data['storage']['hotspots_gib']}")
@@ -842,6 +843,21 @@ with tempfile.TemporaryDirectory() as btmp:
         evaluate(data, sb, True)
         assert run.call_count == first_calls + 4  # cooldown suppresses repeat notify-send
 data["backups"] = {"configured": False}
+
+# Failed systemd user/system units emit warnings and notifications with cooldown.
+data["services"]["failed_user"] = ["finance-daily.service"]
+with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+     patch("subprocess.run") as run, patch("shutil.which", return_value="/usr/bin/notify-send"):
+    wf, af, _ = evaluate(data, {}, False)
+    assert not af and any("failed units:" in w and "finance-daily.service" in w for w in wf), wf
+    run.assert_not_called()
+    wf, af, sf = evaluate(data, {}, True)
+    assert not af and any("failed units:" in w for w in wf)
+    assert run.call_count == 2  # systemd-cat + notify-send
+    assert any("failed-units" in str(c) for c in run.call_args_list)
+    evaluate(data, sf, True)
+    assert run.call_count == 3  # cooldown suppresses repeat notify-send
+data["services"]["failed_user"] = []
 PY
 
 printf 'ok\n'

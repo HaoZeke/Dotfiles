@@ -1,11 +1,52 @@
 #!/usr/bin/env bash
-# srun and sbatch, with one line of advice from the record of past jobs.
+# srun and sbatch, with advice from the record of past jobs and per-repo
+# serialization for concurrent sbatch builds.
 #
 # ~/.local/bin/srun and ~/.local/bin/sbatch are links to this file. Whatever
-# happens to the advice, the real program runs with the same arguments, the same
-# input and its own exit status. Inside a job there is nothing to advise.
+# happens to the advice or serialization lookup, the real program runs with its
+# own input and exit status. Pass --allow-concurrent (or set
+# RG_SLURM_ALLOW_CONCURRENT=1) on sbatch to bypass same-repo serialization.
+# Inside a job there is nothing to advise or serialize.
 name=${0##*/}
-if [ -z "${SLURM_JOB_ID-}" ]; then
-    timeout 2 "${0%/*}/rg-jobs" advise "$@" </dev/null >&2 2>/dev/null || :
+allow_concurrent=0
+if [ "${RG_SLURM_ALLOW_CONCURRENT:-0}" = "1" ]; then
+    allow_concurrent=1
 fi
-exec "${RG_SLURM_BIN:-/usr/bin}/$name" "$@"
+args=()
+if [ "$name" = "sbatch" ]; then
+    seen_dd=0
+    for a in "$@"; do
+        if [ "$seen_dd" -eq 0 ] && [ "$a" = "--" ]; then
+            seen_dd=1
+            args+=("$a")
+        elif [ "$seen_dd" -eq 0 ] && [ "$a" = "--allow-concurrent" ]; then
+            allow_concurrent=1
+        else
+            args+=("$a")
+        fi
+    done
+else
+    args=("$@")
+fi
+
+dep=
+if [ -z "${SLURM_JOB_ID-}" ]; then
+    timeout 2 "${0%/*}/rg-jobs" advise "${args[@]}" </dev/null >&2 2>/dev/null || :
+    if [ "$name" = "sbatch" ] && [ "$allow_concurrent" -eq 0 ]; then
+        cand=$(timeout 3 "${0%/*}/rg-jobs" serialize "${args[@]}" </dev/null 2>/dev/null) && {
+            case $cand in
+            afterany:[0-9]*)
+                if [[ $cand =~ ^afterany:[0-9]+(_[0-9]+)?(:[0-9]+(_[0-9]+)?)*$ ]]; then
+                    dep=$cand
+                fi
+                ;;
+            esac
+        } || :
+    fi
+fi
+
+if [ -n "$dep" ]; then
+    printf 'rg-slurm-front: serializing behind same-repo Slurm job(s) %s (pass --allow-concurrent to opt out)\n' "${dep#afterany:}" >&2
+    exec "${RG_SLURM_BIN:-/usr/bin}/$name" -d "$dep" "${args[@]}"
+fi
+exec "${RG_SLURM_BIN:-/usr/bin}/$name" "${args[@]}"

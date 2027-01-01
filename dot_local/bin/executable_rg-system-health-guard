@@ -554,6 +554,7 @@ def read_storage(prev_state: dict[str, Any], now: float, *, defer_walks: bool = 
         "var_scratch": Path.home() / "var/scratch",
         "worktrees_wt": Path.home() / "wt",
         "coredumps": Path("/var/lib/systemd/coredump"),
+        "journal": Path("/var/log/journal"),
         "nix_store": Path("/nix/store"),
         "var_lib_builds": Path("/var/lib/builds"),
     }
@@ -1490,10 +1491,20 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
                 now,
             )
 
-    if snap["services"]["failed_system"] or snap["services"]["failed_user"]:
-        warnings.append(
-            f"failed units: sys={snap['services']['failed_system']} user={snap['services']['failed_user']}"
-        )
+    failed_sys = snap["services"]["failed_system"]
+    failed_usr = snap["services"]["failed_user"]
+    if failed_sys or failed_usr:
+        summary = f"sys={failed_sys} user={failed_usr}"
+        warnings.append(f"failed units: {summary}")
+        if mutate:
+            log_and_notify(
+                "failed-units",
+                "normal",
+                "Failed systemd unit(s)",
+                summary,
+                alerts_sent,
+                now,
+            )
 
     # 2b. Workstation backup freshness and timer checks
     backups = snap.get("backups") or {}
