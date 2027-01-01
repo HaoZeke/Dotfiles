@@ -40,6 +40,11 @@ EOF
 }
 
 trash_path() {
+    local in_use="warn"
+    if [ "${1:-}" = "--ignore-in-use" ]; then
+        in_use="ignore"
+        shift
+    fi
     local target="$1"
     if [ ! -e "$target" ] && [ ! -L "$target" ]; then
         return 0
@@ -48,7 +53,7 @@ trash_path() {
         printf 'rg-cargo-shared: rtrash not found on PATH; refusing destructive delete of %s\n' "$target" >&2
         return 1
     fi
-    local args=(put --plain --in-use=refuse -rf)
+    local args=(put --plain "--in-use=${in_use}" -rf)
     if [ -n "${RG_CARGO_TRASH_DIR:-}" ]; then
         args+=("--trash-dir=${RG_CARGO_TRASH_DIR}")
     fi
@@ -507,8 +512,8 @@ cmd_reflink_seed() {
     mkdir -p "$(dirname -- "$dst")"
     cp -a "--reflink=${mode}" -- "$src" "$dst"
     # Drop shared-owner metadata inside the seeded private target directory.
-    trash_path "$dst/$META_NAME"
-    trash_path "$dst/$FLOCK_NAME"
+    trash_path --ignore-in-use "$dst/$META_NAME"
+    trash_path --ignore-in-use "$dst/$FLOCK_NAME"
 }
 
 cmd_exec() {
