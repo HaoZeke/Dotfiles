@@ -981,17 +981,23 @@ def ttech_backup_binary() -> str | None:
 
 def file_age_hours(path: Path, now: float) -> float | None:
     try:
-        st = path.stat()
+        st = path.lstat()
     except OSError:
         return None
-    return round(max(0.0, (now - st.st_mtime) / 3600.0), 2)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size == 0:
+        return None
+    if st.st_mtime > now + BACKUP_PROBE_TIMEOUT_S:
+        return None
+    # Round up so that one second past the allowed age trips the alert.
+    return math.ceil(max(0.0, now - st.st_mtime) / 36.0) / 100.0
 
 
 def read_backups(now: float) -> dict[str, Any]:
     """Probe workstation backup freshness, recovery manifest age, and timer states."""
     home = Path.home()
     profile = home / ".config/ttech-backup/workstation.toml"
-    if not profile.is_file():
+    receipt = home / ".local/state/ttech-backup/.workstation/last-verified.json"
+    if not profile.is_file() and not receipt.exists():
         return {"configured": False}
 
     enabled = True
@@ -1001,15 +1007,12 @@ def read_backups(now: float) -> dict[str, Any]:
         if isinstance(cfg.get("enabled"), bool):
             enabled = cfg["enabled"]
         raw_max = cfg.get("max_age_hours")
-        if isinstance(raw_max, (int, float)) and not isinstance(raw_max, bool) and raw_max > 0:
+        if type(raw_max) is int and 1 <= raw_max <= 168:
             max_age_hours = float(raw_max)
     except (OSError, ValueError):
         pass
 
-    last_verified_age_hours = file_age_hours(
-        home / ".local/state/ttech-backup/.workstation/last-verified.json",
-        now,
-    )
+    last_verified_age_hours = file_age_hours(receipt, now)
     manifest_age_hours = file_age_hours(
         home / ".local/state/rg-recovery-manifest/MANIFEST.sha256",
         now,
@@ -1032,37 +1035,40 @@ def read_backups(now: float) -> dict[str, Any]:
     bin_path = ttech_backup_binary()
     if not enabled:
         detail = "disabled"
+    elif not profile.is_file():
+        detail = "profile unavailable"
     elif not bin_path:
         detail = "ttech-backup binary not found"
     else:
         try:
             res = subprocess.run(
                 [bin_path, "workstation", "--profile", str(profile), "status"],
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
                 text=True,
                 timeout=BACKUP_PROBE_TIMEOUT_S,
                 check=False,
             )
             if res.returncode == 0:
                 payload = json.loads(res.stdout)
-                raw_verified = payload.get("verified")
-                if isinstance(raw_verified, bool):
-                    verified = raw_verified
-                raw_sources = payload.get("sources")
-                if isinstance(raw_sources, int):
-                    sources = raw_sources
-                raw_handoffs = payload.get("handoffs")
-                if isinstance(raw_handoffs, int):
-                    handoffs = raw_handoffs
+                if not isinstance(payload, dict):
+                    raise ValueError
+                sources = payload.get("sources")
+                handoffs = payload.get("handoffs")
+                if (type(sources) is not int or type(handoffs) is not int
+                        or min(sources, handoffs) < 0 or sources + handoffs == 0):
+                    sources = handoffs = None
+                    raise ValueError
+                verified = payload.get("verified") is True
                 detail = "verified" if verified else "unverified"
             else:
-                lines = (res.stderr or res.stdout).strip().splitlines()
-                detail = lines[-1] if lines else f"status exit {res.returncode}"
+                # The diagnostic may contain paths. Keep the result code only.
+                detail = f"status exit {res.returncode}"
                 verified = False
         except subprocess.TimeoutExpired:
             detail = f"status timeout after {int(BACKUP_PROBE_TIMEOUT_S)}s"
-        except (subprocess.SubprocessError, OSError, ValueError) as exc:
-            detail = str(exc)
+        except (subprocess.SubprocessError, OSError, ValueError, RecursionError):
+            detail = "status unavailable"
 
     return {
         "configured": True,
@@ -1115,6 +1121,18 @@ def log_and_notify(
     if now - last < ALERT_COOLDOWN_S:
         return False
     alerts_sent[key] = now
+    if key.startswith("backup-") and os.environ.get("RG_BACKUP_NOTIFY") == "ntfy":
+        relay = shutil.which("rg-ntfy")
+        if relay:
+            # Send a fixed summary only. Keep service details on the desktop.
+            try:
+                subprocess.run(
+                    [relay, "send", "-T", "Backup warning", "Check local recovery status."],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=4, check=False,
+                )
+            except (subprocess.SubprocessError, OSError):
+                pass
     notify = shutil.which("notify-send")
     if notify:
         try:
@@ -1514,6 +1532,17 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
         mf_age = backups.get("manifest_age_hours")
         b_verified = backups.get("verified")
         b_detail = backups.get("detail") or "unknown"
+        for key, label, age in (
+            ("backup-receipt-missing", "verified receipt", lv_age),
+            ("backup-manifest-missing", "recovery manifest", mf_age),
+        ):
+            if age is None:
+                warnings.append(f"{label} unavailable")
+                if mutate:
+                    log_and_notify(
+                        key, "critical", "Backup evidence missing",
+                        f"The {label} is missing or invalid.", alerts_sent, now,
+                    )
         if b_verified is not True:
             age_note = f" (last verified {lv_age}h ago, max {max_age:g}h)" if lv_age is not None else ""
             warnings.append(f"backup unverified: {b_detail}{age_note}")
