@@ -41,19 +41,20 @@ installs() {
 }
 
 refuses() {
-    local before
+    local before place=$checkout
+    [ "$1" != --source ] || place=$2
     before=$(cat "$home/.installed" "$config")
     ! dotfiles "$@" || fail "an outdated checkout can run '$*'"
-    grep -q "^chezmoi: .* is refused.*: $checkout\$" "$work/out" \
+    grep -q "^chezmoi: .* is refused.*: $place\$" "$work/out" \
         || fail "'$*' stops for another reason: $(cat "$work/out")"
     [ "$(cat "$home/.installed" "$config")" = "$before" ] \
         || fail "'$*' changes files before it is refused"
 }
 
 mkdir -p "$work/bin" "$home"
-ln -s "$(type -P true)" "$work/bin/emacsclient"
+for name in emacsclient nvim; do ln -s "$(type -P true)" "$work/bin/$name"; done
 
-sandboxed git init -q -b main "$origin"
+sandboxed git init -q -b landed "$origin"
 : >"$origin/$config_template"
 commit "$origin" old
 sandboxed git -C "$origin" branch old
@@ -77,21 +78,41 @@ refuses init
 refuses init --apply
 refuses update
 refuses update --init
+refuses merge "$home/.installed"
+refuses merge-all
 set_by_a_hook=("GIT_DIR=$origin/.git")
 refuses apply
 set_by_a_hook=()
 dotfiles diff --no-pager || fail "an outdated checkout cannot be compared: $(cat "$work/out")"
 grep -qx '+old' "$work/out" || fail "the comparison leaves out what is outdated"
 
-sandboxed git -C "$checkout" checkout -q main
+sandboxed git -C "$checkout" checkout -q landed
 commit "$origin" newer
 sandboxed git -C "$checkout" fetch -q
 refuses apply
+refuses init
+refuses edit --apply "$home/.installed"
 installs newer update
+commit "$origin" newest
+printf 'edited\n' >"$checkout/dot_installed"
+refuses update
+sandboxed git -C "$checkout" reset -q --hard
+sandboxed git -C "$checkout" stash drop -q
+installs newest apply
+
+sandboxed git -C "$checkout" worktree add -q "$work/worktree" old
+refuses --source "$work/worktree" apply
+commit "$work/worktree" diverged
+refuses --source "$work/worktree" apply
 
 sandboxed git -C "$checkout" checkout -q -b topic
 commit "$checkout" topic
 installs topic apply
+
+! sandboxed git -C "$checkout" rebase -q --onto landed old topic >/dev/null 2>&1 \
+    || fail "the rebase meets no conflict"
+refuses apply
+sandboxed git -C "$checkout" rebase --abort
 
 sandboxed git -C "$checkout" remote set-head origin --delete
 refuses apply
