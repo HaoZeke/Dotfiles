@@ -124,25 +124,24 @@ cmd_run() {
     [ "$#" -gt 0 ] || die "run: command required after --"
 
     mkdir -p "$ROOTS_DIR_DEFAULT" "$TMP_ROOT_DEFAULT"
-    local run_tmp
-    run_tmp="$(mktemp -d "$TMP_ROOT_DEFAULT/run.XXXXXX")"
+    _RG_NIX_RUN_TMP="$(mktemp -d "$TMP_ROOT_DEFAULT/run.XXXXXX")"
     cleanup_run() {
-        trash_path "$run_tmp" ignore || true
+        [ -n "${_RG_NIX_RUN_TMP:-}" ] && trash_path "$_RG_NIX_RUN_TMP" ignore || true
     }
     trap cleanup_run EXIT INT TERM
 
     if [ -n "${SLURM_JOB_ID:-}" ]; then
         # Already inside a Slurm cgroup allocation: bound Nix cores directly.
-        TMPDIR="$run_tmp" NIX_BUILD_CORES="$cpus" "$@"
+        TMPDIR="$_RG_NIX_RUN_TMP" NIX_BUILD_CORES="$cpus" "$@"
     else
         command -v srun >/dev/null 2>&1 || die "srun not found on PATH"
-        TMPDIR="$run_tmp" srun \
+        TMPDIR="$_RG_NIX_RUN_TMP" srun \
             --job-name="$job_name" \
             --partition="$partition" \
             --cpus-per-task="$cpus" \
             --mem="$mem" \
             --time="$time_limit" \
-            -- env TMPDIR="$run_tmp" NIX_BUILD_CORES="$cpus" "$@"
+            -- env TMPDIR="$_RG_NIX_RUN_TMP" NIX_BUILD_CORES="$cpus" "$@"
     fi
 }
 
