@@ -1,0 +1,385 @@
+#!/usr/bin/env python3
+"""Audit and safely prune merged Git branches and stale worktrees.
+
+Usage:
+  rg-git-hygiene audit [--root DIR ...] [--min-age-hours N] [--json]
+  rg-git-hygiene prune [--root DIR ...] [--dry-run] [--include-remote]
+                       [--remote-owner PREFIX ...] [--min-age-hours N] [--json]
+
+Safety invariants:
+  - Never removes a primary repository checkout.
+  - Never removes a dirty worktree (any modified or untracked file).
+  - Never deletes protected branches (main, develop, master, gh-pages, or the
+    repository's origin/HEAD default branch) or any branch checked out in a
+    primary checkout or kept worktree.
+  - Never deletes a freshly created branch sitting at the base tip younger than
+    --min-age-hours (default 24).
+  - Never deletes an unmerged branch (any patch not strictly in base or
+    patch-equivalent via git cherry).
+  - Deletes remote branches only when --include-remote is passed AND the origin
+    URL matches an allowed --remote-owner prefix.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+PROTECTED_BRANCHES = frozenset({"main", "develop", "master", "gh-pages"})
+DEFAULT_REMOTE_OWNERS = ("TurtleTech-ehf/", "HaoZeke/", "rgoswami/")
+MAX_CHERRY_AHEAD = 40
+MAX_CHERRY_BEHIND = 500
+
+
+def protected_branches_for_repo(repo: Path) -> set[str]:
+    protected = set(PROTECTED_BRANCHES)
+    sym = run_git(repo, ["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"]).stdout.strip()
+    if sym.startswith("origin/"):
+        protected.add(sym.removeprefix("origin/"))
+    return protected
+
+
+@dataclass
+class RepoReport:
+    repo: str
+    base: str
+    strict_local: list[str] = field(default_factory=list)
+    cherry_local: list[str] = field(default_factory=list)
+    unmerged_local: list[str] = field(default_factory=list)
+    strict_remote: list[str] = field(default_factory=list)
+    cherry_remote: list[str] = field(default_factory=list)
+    prunable_worktrees: list[str] = field(default_factory=list)
+    clean_merged_worktrees: list[str] = field(default_factory=list)
+    dirty_worktrees: list[str] = field(default_factory=list)
+    removed_worktrees: list[str] = field(default_factory=list)
+    deleted_local: list[str] = field(default_factory=list)
+    deleted_remote: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+
+def run_git(repo: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def discover_repos(roots: list[Path]) -> list[Path]:
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for root in roots:
+        resolved = root.expanduser().resolve()
+        if not resolved.exists():
+            continue
+        if (resolved / ".git").exists():
+            if resolved not in seen:
+                seen.add(resolved)
+                found.append(resolved)
+            continue
+        if not resolved.is_dir():
+            continue
+        for child in sorted(resolved.iterdir()):
+            if child.is_dir() and (child / ".git").is_dir():
+                r = child.resolve()
+                if r not in seen:
+                    seen.add(r)
+                    found.append(r)
+    return found
+
+
+def default_roots() -> list[Path]:
+    env = os.environ.get("RG_GIT_HYGIENE_ROOTS", "").strip()
+    if env:
+        return [Path(p) for p in env.split(":") if p]
+    home = Path.home()
+    candidates = [
+        home / "Git" / "Github" / "TurtleTech-ehf",
+        home / "Git" / "Github" / "HaoZeke",
+        home / "Git" / "Github" / "Tools",
+    ]
+    return [c for c in candidates if c.is_dir()]
+
+
+def detect_base_ref(repo: Path) -> str | None:
+    for ref in ("origin/develop", "origin/main", "origin/master", "develop", "main", "master"):
+        if run_git(repo, ["rev-parse", "--verify", "-q", ref]).returncode == 0:
+            return ref
+    return None
+
+
+def parse_worktrees(repo: Path) -> list[dict[str, str | bool | None]]:
+    out = run_git(repo, ["worktree", "list", "--porcelain"]).stdout
+    entries: list[dict[str, str | bool | None]] = []
+    cur: dict[str, str | bool | None] | None = None
+    for line in out.splitlines() + [""]:
+        if line.startswith("worktree "):
+            cur = {"path": line.split(" ", 1)[1], "head": None, "branch": None, "prunable": False}
+        elif cur is not None:
+            if line.startswith("HEAD "):
+                cur["head"] = line.split(" ", 1)[1]
+            elif line.startswith("branch refs/heads/"):
+                cur["branch"] = line[len("branch refs/heads/") :]
+            elif line.startswith("prunable"):
+                cur["prunable"] = True
+            elif line == "":
+                entries.append(cur)
+                cur = None
+    return entries
+
+
+def classify_ref(
+    repo: Path,
+    ref: str,
+    base: str,
+    base_sha: str,
+    now: float,
+    min_age_hours: float,
+) -> tuple[str, str, float]:
+    sha = run_git(repo, ["rev-parse", ref]).stdout.strip()
+    ct_raw = run_git(repo, ["log", "-1", "--format=%ct", ref]).stdout.strip()
+    ct = int(ct_raw) if ct_raw.isdigit() else 0
+    age_h = (now - ct) / 3600.0 if ct else 1e9
+
+    is_anc = run_git(repo, ["merge-base", "--is-ancestor", ref, base]).returncode == 0
+    if not is_anc and base == "origin/develop":
+        is_anc = run_git(repo, ["merge-base", "--is-ancestor", ref, "origin/main"]).returncode == 0
+    if is_anc:
+        if sha == base_sha and age_h < min_age_hours:
+            return ("fresh_at_base", sha, age_h)
+        return ("strict", sha, age_h)
+
+    cnt = run_git(repo, ["rev-list", "--left-right", "--count", f"{base}...{ref}"]).stdout.split()
+    if len(cnt) == 2 and cnt[0].isdigit() and cnt[1].isdigit():
+        behind, ahead = int(cnt[0]), int(cnt[1])
+        if ahead == 0:
+            if sha == base_sha and age_h < min_age_hours:
+                return ("fresh_at_base", sha, age_h)
+            return ("strict", sha, age_h)
+        if ahead <= MAX_CHERRY_AHEAD and behind <= MAX_CHERRY_BEHIND:
+            ch = run_git(repo, ["cherry", base, ref]).stdout.splitlines()
+            if not ch or all(line.startswith("-") for line in ch):
+                return ("cherry", sha, age_h)
+    return ("unmerged", sha, age_h)
+
+
+def process_repo(
+    repo: Path,
+    *,
+    prune: bool,
+    dry_run: bool,
+    include_remote: bool,
+    remote_owners: tuple[str, ...],
+    min_age_hours: float,
+) -> RepoReport | None:
+    base = detect_base_ref(repo)
+    if base is None:
+        return None
+    base_sha = run_git(repo, ["rev-parse", base]).stdout.strip()
+    protected = protected_branches_for_repo(repo)
+    now = time.time()
+    report = RepoReport(repo=str(repo), base=base)
+
+    worktrees = parse_worktrees(repo)
+    kept_branches: set[str] = set()
+    if worktrees and isinstance(worktrees[0]["branch"], str):
+        kept_branches.add(worktrees[0]["branch"])
+
+    # 1. Inspect and optionally prune extra worktrees
+    for wt in worktrees[1:]:
+        wt_path = str(wt["path"])
+        wt_br = wt["branch"] if isinstance(wt["branch"], str) else None
+        wt_head = wt["head"] if isinstance(wt["head"], str) else None
+        is_prunable = bool(wt["prunable"]) or not os.path.exists(wt_path)
+
+        if is_prunable:
+            report.prunable_worktrees.append(wt_path)
+            continue
+
+        dirty = bool(run_git(Path(wt_path), ["status", "--short"]).stdout.strip())
+        if dirty:
+            report.dirty_worktrees.append(wt_path)
+            if wt_br:
+                kept_branches.add(wt_br)
+            continue
+
+        safe_to_remove = False
+        if wt_br is None and wt_head:
+            cls, _, age_h = classify_ref(repo, wt_head, base, base_sha, now, min_age_hours)
+            if cls in ("strict", "cherry") and age_h >= min_age_hours:
+                safe_to_remove = True
+        elif wt_br and wt_br not in protected:
+            cls, _, _ = classify_ref(repo, wt_br, base, base_sha, now, min_age_hours)
+            if cls in ("strict", "cherry"):
+                safe_to_remove = True
+
+        if safe_to_remove:
+            report.clean_merged_worktrees.append(wt_path)
+            if prune and not dry_run:
+                res = run_git(repo, ["worktree", "remove", wt_path])
+                if res.returncode == 0:
+                    report.removed_worktrees.append(wt_path)
+                else:
+                    report.errors.append(f"worktree remove {wt_path}: {res.stderr.strip()}")
+                    if wt_br:
+                        kept_branches.add(wt_br)
+            elif not prune:
+                if wt_br:
+                    kept_branches.add(wt_br)
+        else:
+            if wt_br:
+                kept_branches.add(wt_br)
+
+    if prune and not dry_run and (report.prunable_worktrees or report.removed_worktrees):
+        run_git(repo, ["worktree", "prune"])
+
+    # 2. Local topic branches
+    loc_refs = [
+        b
+        for b in run_git(repo, ["for-each-ref", "--format=%(refname:short)", "refs/heads"]).stdout.splitlines()
+        if b and b not in protected
+    ]
+    for br in loc_refs:
+        cls, _, _ = classify_ref(repo, br, base, base_sha, now, min_age_hours)
+        if cls == "strict":
+            report.strict_local.append(br)
+        elif cls == "cherry":
+            report.cherry_local.append(br)
+        elif cls == "unmerged":
+            report.unmerged_local.append(br)
+
+        if prune and not dry_run and cls in ("strict", "cherry") and br not in kept_branches:
+            flag = "-d" if cls == "strict" else "-D"
+            res = run_git(repo, ["branch", flag, br])
+            if res.returncode != 0 and cls == "strict":
+                res = run_git(repo, ["branch", "-D", br])
+            if res.returncode == 0:
+                report.deleted_local.append(br)
+            else:
+                report.errors.append(f"branch {flag} {br}: {res.stderr.strip()}")
+
+    # 3. Remote topic branches on origin (owner orgs only)
+    url = run_git(repo, ["remote", "get-url", "origin"]).stdout.strip()
+    owner_match = bool(url) and any(owner in url for owner in remote_owners)
+    rem_refs = [
+        b
+        for b in run_git(repo, ["for-each-ref", "--format=%(refname:short)", "refs/remotes/origin"]).stdout.splitlines()
+        if b and b not in ("origin", "origin/HEAD") and b.removeprefix("origin/") not in protected
+    ]
+    to_delete_remote: list[str] = []
+    for rref in rem_refs:
+        rbr = rref.removeprefix("origin/")
+        if rbr in kept_branches:
+            continue
+        cls, sha, age_h = classify_ref(repo, rref, base, base_sha, now, min_age_hours)
+        if cls == "strict" and sha != base_sha and age_h >= min_age_hours:
+            report.strict_remote.append(rbr)
+            to_delete_remote.append(rbr)
+        elif cls == "cherry" and age_h >= min_age_hours:
+            report.cherry_remote.append(rbr)
+            to_delete_remote.append(rbr)
+
+    if prune and include_remote and owner_match and not dry_run and to_delete_remote:
+        res = run_git(repo, ["push", "origin", "--delete", *to_delete_remote])
+        if res.returncode == 0:
+            report.deleted_remote.extend(to_delete_remote)
+        else:
+            for rbr in to_delete_remote:
+                r2 = run_git(repo, ["push", "origin", "--delete", rbr])
+                if r2.returncode == 0:
+                    report.deleted_remote.append(rbr)
+                else:
+                    report.errors.append(f"push --delete {rbr}: {r2.stderr.strip()}")
+        run_git(repo, ["fetch", "--prune", "origin"])
+
+    return report
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="rg-git-hygiene",
+        description="Audit and safely prune merged Git branches and stale worktrees.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in ("audit", "prune"):
+        p = sub.add_parser(name)
+        p.add_argument("--root", action="append", default=[], help="Repository or parent directory to scan")
+        p.add_argument("--min-age-hours", type=float, default=24.0, help="Grace window for fresh branches")
+        p.add_argument("--json", action="store_true", help="Emit JSON output")
+        if name == "prune":
+            p.add_argument("--dry-run", action="store_true", help="Report actions without modifying repos")
+            p.add_argument("--include-remote", action="store_true", help="Delete merged remote branches on origin")
+            p.add_argument(
+                "--remote-owner",
+                action="append",
+                default=[],
+                help="Substring that origin URL must contain for remote branch deletion",
+            )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str]) -> int:
+    args = parse_args(argv)
+    roots = [Path(r) for r in args.root] if args.root else default_roots()
+    repos = discover_repos(roots)
+
+    if args.command == "prune" and args.remote_owner:
+        remote_owners = tuple(args.remote_owner)
+    else:
+        env_owners = os.environ.get("RG_GIT_HYGIENE_REMOTE_OWNERS", "").strip()
+        remote_owners = (
+            tuple(o.strip() for o in env_owners.split(",") if o.strip())
+            if env_owners
+            else DEFAULT_REMOTE_OWNERS
+        )
+
+    reports: list[RepoReport] = []
+    for repo in repos:
+        rep = process_repo(
+            repo,
+            prune=(args.command == "prune"),
+            dry_run=getattr(args, "dry_run", False),
+            include_remote=getattr(args, "include_remote", False),
+            remote_owners=remote_owners,
+            min_age_hours=args.min_age_hours,
+        )
+        if rep is not None:
+            reports.append(rep)
+
+    if args.json:
+        print(json.dumps([asdict(r) for r in reports], indent=2))
+    else:
+        tot_loc = tot_rem = tot_wt = tot_err = 0
+        for r in reports:
+            loc_n = len(r.strict_local) + len(r.cherry_local)
+            rem_n = len(r.strict_remote) + len(r.cherry_remote)
+            wt_n = len(r.prunable_worktrees) + len(r.clean_merged_worktrees)
+            tot_loc += loc_n
+            tot_rem += rem_n
+            tot_wt += wt_n
+            tot_err += len(r.errors)
+            if loc_n or rem_n or wt_n or r.errors:
+                tag = "PRUNED" if (args.command == "prune" and not args.dry_run) else "STALE "
+                print(
+                    f"[{tag}] {r.repo} "
+                    f"(local={loc_n} remote={rem_n} wt={wt_n} dirty_wt={len(r.dirty_worktrees)})"
+                )
+                for err in r.errors:
+                    print(f"  ERROR: {err}", file=sys.stderr)
+        print(
+            f"Summary: repos={len(reports)} stale_local={tot_loc} "
+            f"stale_remote={tot_rem} stale_wt={tot_wt} errors={tot_err}"
+        )
+
+    return 1 if any(r.errors for r in reports) else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
