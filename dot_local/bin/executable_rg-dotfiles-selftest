@@ -637,8 +637,20 @@ done
         dot_config/shellrc/posix.d/*.tmpl
     )
 
+    absent_overlay() {
+        local file
+        for file in $(sed -n 's/.*include "\([^"]*\)".*/\1/p' "$1"); do
+            [ -e "$file" ] || ! git check-ignore -q "$file" || printf '%s\n' "$file"
+        done
+    }
+
     template_bin=chez""moi
     for template in "${bash_templates[@]}"; do
+        absent=$(absent_overlay "$template")
+        if [ -n "$absent" ]; then
+            printf '==> skip (overlay absent): %s needs %s\n' "$template" "$absent"
+            continue
+        fi
         out="$tmp_dir/render-$(basename "$template").sh"
         "$template_bin" --source "$REPO" --no-tty --refresh-externals=never execute-template < "$template" > "$out"
         bash -n "$out"
