@@ -19,7 +19,8 @@
 #                    rg-rfc9162-signer.service (/run/rg-rfc9162-signer/signer.sock).
 #   btrfs-subvols    Enable simple Btrfs quotas and migrate system paths via
 #                    rg-storage (/var/lib/systemd/coredump +C 2GiB, /tmp +C 32GiB,
-#                    /var/cache/ccache CoW no-+C 16GiB), then audit.
+#                    /var/cache/ccache CoW no-+C 56GiB), sync /usr/local/sbin/{rg-storage,rtrash},
+#                    then audit.
 #   nix-hook         If nix-scheduler-hook (nsh) is installed, safely add
 #                    build-hook = <nsh> to /etc/nix/nix.conf (without altering
 #                    existing settings or tokens) and write /etc/nix/nsh.toml.
@@ -189,31 +190,57 @@ handle_rfc9162_signer() {
     local src_key="$TARGET_HOME/.config/rfc9162/host.pem"
     local src_pub="$TARGET_HOME/.config/rfc9162/host.pub"
 
-    local active=0
+    local allow_roots=(
+        "$TARGET_HOME/logs/runs"
+        "$TARGET_HOME/.local/state/rg-job-log"
+        "$TARGET_HOME/.local/state/rg-reframe-cicb"
+        "$TARGET_HOME/.local/state/rg-kache"
+        "$TARGET_HOME/.cache/kache"
+        "$TARGET_HOME/.cache/reframe-cicb"
+    )
+
+    local active=0 acl_ok=0
     if systemctl is-active --quiet rg-rfc9162-signer.service 2>/dev/null \
        && [ -S /run/rg-rfc9162-signer/signer.sock ] \
        && id "$SIGNER_USER" >/dev/null 2>&1; then
         active=1
+        if [ "$(id -u)" -eq 0 ] && command -v runuser >/dev/null 2>&1; then
+            if runuser -u "$SIGNER_USER" -- test -w "$TARGET_HOME/.local/state/rg-job-log" 2>/dev/null \
+               && runuser -u "$SIGNER_USER" -- test -w "$TARGET_HOME/logs/runs" 2>/dev/null; then
+                acl_ok=1
+            fi
+        elif command -v getfacl >/dev/null 2>&1; then
+            if getfacl -p "$TARGET_HOME" 2>/dev/null | grep -Eq "^user:${SIGNER_USER}:--x$"; then
+                acl_ok=1
+            fi
+        else
+            acl_ok=1
+        fi
     fi
 
-    if [ "$active" -eq 1 ]; then
+    if [ "$active" -eq 1 ] && [ "$acl_ok" -eq 1 ]; then
         report "PASS" "rfc9162-signer" "separate-UID rg-rfc9162-signer.service active at /run/rg-rfc9162-signer/signer.sock"
         return 0
     fi
 
     if [ "$MODE" = "check" ]; then
-        report "NEEDS-ROOT-APPLY" "rfc9162-signer" "provision system user $SIGNER_USER, mode-0400 $SIGNER_KEY, and enable rg-rfc9162-signer.service"
+        if [ "$active" -eq 1 ]; then
+            report "NEEDS-ROOT-APPLY" "rfc9162-signer" "grant traverse/write POSIX ACLs for $SIGNER_USER on $TARGET_HOME and allowed ledger roots"
+        else
+            report "NEEDS-ROOT-APPLY" "rfc9162-signer" "provision system user $SIGNER_USER, mode-0400 $SIGNER_KEY, and enable rg-rfc9162-signer.service"
+        fi
         return 0
     fi
 
     [ -x "$src_signerd" ] || die "missing $src_signerd"
     [ -x "$src_sidecar" ] || die "missing $src_sidecar"
 
-    report "PLAN" "rfc9162-signer" "provision separate-UID SLSA L3 signer daemon for user $TARGET_USER (uid=$TARGET_UID)"
+    report "PLAN" "rfc9162-signer" "provision separate-UID SLSA L3 signer daemon and ledger ACLs for user $TARGET_USER (uid=$TARGET_UID)"
     if [ "$MODE" = "dry-run" ]; then
         printf '  DRY-RUN: groupadd/useradd --system %s; usermod -aG %s %s\n' "$SIGNER_USER" "$SIGNER_GROUP" "$TARGET_USER"
         printf '  DRY-RUN: install /usr/local/bin/{rg-rfc9162-signerd,rfc9162-sidecar}\n'
         printf '  DRY-RUN: install -m 0400 -o %s -g %s %s %s\n' "$SIGNER_USER" "$SIGNER_GROUP" "$src_key" "$SIGNER_KEY"
+        printf '  DRY-RUN: setfacl u:%s:--x on %s parents and rwX+default on allowed roots\n' "$SIGNER_USER" "$TARGET_HOME"
         printf '  DRY-RUN: write %s && systemctl daemon-reload && systemctl enable --now rg-rfc9162-signer.service\n' "$SIGNER_UNIT"
         return 0
     fi
@@ -238,17 +265,24 @@ handle_rfc9162_signer() {
         install -m 0644 -o root -g root "$src_pub" "$SIGNER_PUB"
     fi
 
-    local allow_roots=(
-        "$TARGET_HOME/logs/runs"
-        "$TARGET_HOME/.local/state/rg-job-log"
-        "$TARGET_HOME/.local/state/rg-reframe-cicb"
-        "$TARGET_HOME/.local/state/rg-kache"
-        "$TARGET_HOME/.cache/kache"
-        "$TARGET_HOME/.cache/reframe-cicb"
-    )
+    if command -v setfacl >/dev/null 2>&1; then
+        for parent_dir in \
+            "$TARGET_HOME" \
+            "$TARGET_HOME/logs" \
+            "$TARGET_HOME/.local" \
+            "$TARGET_HOME/.local/state" \
+            "$TARGET_HOME/.cache"; do
+            [ -d "$parent_dir" ] && setfacl -m "u:${SIGNER_USER}:--x" "$parent_dir"
+        done
+    fi
+
     local root_flags=""
     for r in "${allow_roots[@]}"; do
         install -d -m 0775 -o "$TARGET_USER" -g "$SIGNER_GROUP" "$r"
+        if command -v setfacl >/dev/null 2>&1; then
+            setfacl -R -m "u:${SIGNER_USER}:rwX" "$r"
+            find "$r" -type d -exec setfacl -m "d:u:${SIGNER_USER}:rwX" {} +
+        fi
         root_flags+=" --allow-root $r"
     done
 
@@ -303,14 +337,40 @@ handle_btrfs_subvols() {
         report "SKIP" "btrfs-subvols" "root filesystem is not Btrfs"
         return 0
     fi
-    local rg_storage
-    rg_storage="$(command -v rg-storage || echo "$TARGET_HOME/.local/bin/rg-storage")"
-    if [ ! -x "$rg_storage" ]; then
+    local rg_storage=""
+    if [ -x "$TARGET_HOME/.local/bin/rg-storage" ]; then
+        rg_storage="$TARGET_HOME/.local/bin/rg-storage"
+    else
+        rg_storage="$(command -v rg-storage || true)"
+    fi
+    if [ -z "$rg_storage" ] || [ ! -x "$rg_storage" ]; then
         report "WARN" "btrfs-subvols" "rg-storage binary not found"
         return 0
     fi
 
-    if "$rg_storage" subvol audit \
+    local rtrash_bin=""
+    if [ -x "$TARGET_HOME/.local/bin/rtrash" ]; then
+        rtrash_bin="$TARGET_HOME/.local/bin/rtrash"
+    else
+        rtrash_bin="$(command -v rtrash || true)"
+    fi
+    local rtrash_args=()
+    if [ -n "$rtrash_bin" ] && [ -x "$rtrash_bin" ]; then
+        rtrash_args=(--rtrash "$rtrash_bin")
+    fi
+
+    local sbin_sync_needed=0
+    if [ -x /usr/local/sbin/rg-storage ] && [ -x "$TARGET_HOME/.local/bin/rg-storage" ] \
+       && ! cmp -s "$TARGET_HOME/.local/bin/rg-storage" /usr/local/sbin/rg-storage; then
+        sbin_sync_needed=1
+    fi
+    if [ -x /usr/local/sbin/rtrash ] && [ -x "$TARGET_HOME/.local/bin/rtrash" ] \
+       && ! cmp -s "$TARGET_HOME/.local/bin/rtrash" /usr/local/sbin/rtrash; then
+        sbin_sync_needed=1
+    fi
+
+    if [ "$sbin_sync_needed" -eq 0 ] \
+       && "$rg_storage" subvol audit \
         --reflink-path /var/cache/ccache \
         --nodatacow-path /var/lib/systemd/coredump \
         --nodatacow-path /tmp >/dev/null 2>&1; then
@@ -319,18 +379,26 @@ handle_btrfs_subvols() {
     fi
 
     if [ "$MODE" = "check" ]; then
-        report "NEEDS-ROOT-APPLY" "btrfs-subvols" "migrate /var/lib/systemd/coredump (+C 2GiB), /tmp (+C 32GiB), /var/cache/ccache (CoW 16GiB)"
+        report "NEEDS-ROOT-APPLY" "btrfs-subvols" "migrate /var/lib/systemd/coredump (+C 2GiB), /tmp (+C 32GiB), /var/cache/ccache (CoW 56GiB) and sync /usr/local/sbin/{rg-storage,rtrash}"
         return 0
     fi
 
-    report "PLAN" "btrfs-subvols" "configure system Btrfs squotas and CoW/NoCOW subvolumes via rg-storage"
+    report "PLAN" "btrfs-subvols" "configure system Btrfs squotas and CoW/NoCOW subvolumes via $rg_storage"
+    if [ -x /usr/local/sbin/rg-storage ] && [ -x "$TARGET_HOME/.local/bin/rg-storage" ] \
+       && ! cmp -s "$TARGET_HOME/.local/bin/rg-storage" /usr/local/sbin/rg-storage; then
+        run_cmd install -m 0755 -o root -g root "$TARGET_HOME/.local/bin/rg-storage" /usr/local/sbin/rg-storage
+    fi
+    if [ -x /usr/local/sbin/rtrash ] && [ -x "$TARGET_HOME/.local/bin/rtrash" ] \
+       && ! cmp -s "$TARGET_HOME/.local/bin/rtrash" /usr/local/sbin/rtrash; then
+        run_cmd install -m 0755 -o root -g root "$TARGET_HOME/.local/bin/rtrash" /usr/local/sbin/rtrash
+    fi
     run_cmd "$rg_storage" btrfs quota enable --simple /
-    run_cmd "$rg_storage" subvol migrate --copy-mode=alloc --nodatacow --limit 2GiB /var/lib/systemd/coredump
-    run_cmd "$rg_storage" subvol migrate --copy-mode=alloc --nodatacow --limit 32GiB /tmp
+    run_cmd "$rg_storage" subvol migrate --copy-mode=alloc --nodatacow --limit 2GiB "${rtrash_args[@]}" /var/lib/systemd/coredump
+    run_cmd "$rg_storage" subvol migrate --copy-mode=alloc --nodatacow --limit 32GiB "${rtrash_args[@]}" /tmp
     if [ -d /var/cache/ccache ]; then
-        run_cmd "$rg_storage" subvol migrate --copy-mode=alloc --require-cow --limit 16GiB /var/cache/ccache
+        run_cmd "$rg_storage" subvol migrate --copy-mode=alloc --require-cow --limit 56GiB "${rtrash_args[@]}" /var/cache/ccache
     else
-        run_cmd "$rg_storage" subvol ensure --require-cow --limit 16GiB /var/cache/ccache
+        run_cmd "$rg_storage" subvol ensure --require-cow --limit 56GiB /var/cache/ccache
     fi
     if [ "$MODE" = "apply" ]; then
         "$rg_storage" subvol audit \
