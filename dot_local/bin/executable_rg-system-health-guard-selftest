@@ -812,6 +812,59 @@ with tempfile.TemporaryDirectory() as btmp:
         assert not wb and not ab, (wb, ab)
         run.assert_not_called()
 
+    # Neither service errors nor malformed JSON may leak into the alert body.
+    def report(rc, stdout, stderr=""):
+        with patch.dict(os.environ, {"HOME": str(bhome)}), \
+             patch.dict(read_bk.__globals__,
+                        ttech_backup_binary=lambda: "/usr/bin/ttech-backup",
+                        unit_active=lambda u, user=False: "active",
+                        unit_enabled=lambda u, user=False: False), \
+             patch("subprocess.run", return_value=subprocess.CompletedProcess([], rc, stdout, stderr)):
+            return read_bk(now_b)
+
+    private = "/private/fixture-never-publish"
+    for rc, out in ((2, private), (0, "null"), (0, "[]"), (0, "{}"),
+                    (0, '{"verified":true,"sources":true,"handoffs":0}'),
+                    (0, '{"verified":true,"sources":0,"handoffs":0}')):
+        result = report(rc, out, private)
+        assert result["verified"] is not True and private not in json.dumps(result), result
+
+    with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+         patch("subprocess.run") as run, patch("shutil.which", return_value=None):
+        for path, warning in ((mf_path, "recovery manifest unavailable"),
+                              (lv_path, "verified receipt unavailable")):
+            original = path.read_bytes()
+            path.rename(path.with_suffix(".keep"))
+            for case in ("absent", "link", "empty", "future"):
+                if case == "link":
+                    path.symlink_to(path.with_suffix(".keep"))
+                elif case == "empty":
+                    path.unlink()
+                    path.touch()
+                    os.utime(path, (now_b, now_b))
+                elif case == "future":
+                    path.write_bytes(original)
+                    os.utime(path, (now_b + 600, now_b + 600))
+                data["backups"] = report(0, ok_status)
+                wb, ab, _ = evaluate(data, {}, False)
+                assert not ab and any(warning in w for w in wb), (case, wb)
+            path.with_suffix(".keep").replace(path)
+        run.assert_not_called()
+
+    # Delivery is opt-in. Only a fixed, path-free summary can leave the host.
+    data["backups"] = dict(bk_ok, verified=False, detail=private)
+    with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+         patch.dict(os.environ, {"RG_BACKUP_NOTIFY": "ntfy"}), \
+         patch("subprocess.run") as run, patch("shutil.which", side_effect=lambda n: "/bin/" + n):
+        evaluate(data, {}, False)
+        run.assert_not_called()
+        _, _, alerts = evaluate(data, {}, True)
+        evaluate(data, alerts, True)
+        delivery = [c for c in run.call_args_list if c.args[0][0] == "/bin/rg-ntfy"]
+        assert len(delivery) == 1 and delivery[0].args[0][1] == "send", delivery
+        assert private not in str(delivery) and "backup" in str(delivery).lower(), delivery
+        assert delivery[0].kwargs["timeout"] <= 5
+
     # Stale verified receipt + stale manifest + failed timer emit warnings and notifications with cooldown.
     data["backups"] = {
         "configured": True,
