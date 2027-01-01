@@ -3,6 +3,9 @@ set -euo pipefail
 
 repo=${1:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}
 timer="$repo/dot_config/systemd/user/rg-space-sweep.timer"
+tmp_timer="$repo/dot_config/systemd/user/rg-tmp-sweep.timer"
+uv_dropin="$repo/dot_config/systemd/user/rg-space-sweep.service.d/53-uv-cache-gc.conf"
+trash_limit="$repo/dot_config/systemd/user/rg-space-sweep.service.d/60-trash-limit.conf"
 trash_floor_timer="$repo/dot_config/systemd/user/rg-trash-floor.timer.tmpl"
 trash_floor_service="$repo/dot_config/systemd/user/rg-trash-floor.service.tmpl"
 refresh="$repo/.chezmoiscripts/run_onchange_after_rg-space-sweep-timer.sh.tmpl"
@@ -12,12 +15,21 @@ fail() {
     exit 1
 }
 
-rg -q '^OnCalendar=hourly$' "$timer" \
-    || fail "space sweep timer must use a recurring calendar schedule"
+rg -q '^OnCalendar=\*:0/30$' "$timer" \
+    || fail "space sweep timer must run every 30 minutes on a calendar schedule"
 rg -q '^Persistent=true$' "$timer" \
     || fail "space sweep timer must catch up after missed runs"
 if rg -q '^(OnBootSec|OnUnitActiveSec)=' "$timer"; then
     fail "space sweep timer must not depend on a one-shot relative schedule"
+fi
+rg -q '^OnCalendar=00/4:00:00$' "$tmp_timer" \
+    || fail "tmp sweep timer must run every 4 hours on a calendar schedule"
+rg -q '^Persistent=true$' "$tmp_timer" \
+    || fail "tmp sweep timer must catch up after missed runs"
+rg -q 'uv cache prune --ci' "$uv_dropin" \
+    || fail "53-uv-cache-gc.conf must prune dangling uv caches"
+if rg -q -- '--trash-dir' "$trash_limit"; then
+    fail "60-trash-limit.conf must not restrict rtrash to hardcoded --trash-dir paths (misses nested subvol trashes)"
 fi
 rg -q '^OnCalendar=\*:0/10$' "$trash_floor_timer" \
     || fail "trash floor timer must run every 10 minutes on a calendar schedule"
@@ -28,15 +40,19 @@ if rg -q '^(OnBootSec|OnUnitActiveSec)=' "$trash_floor_timer"; then
 fi
 rg -q '^SuccessExitStatus=0 1$' "$trash_floor_service" \
     || fail "trash floor service must accept exit 1 when Trash is empty below the free-space floor"
-rg -q -- '--until-free=80G' "$trash_floor_service" \
-    || fail "trash floor service must enforce the 80G free-space floor"
-if rg -q -- '--trash-dir[[:space:]]' "$trash_floor_service"; then
-    fail "trash floor service must pass --trash-dir=PATH (rtrash rejects space-separated --trash-dir)"
+rg -q -- '--dangling' "$trash_floor_service" \
+    || fail "trash floor service must clear dangling .trashinfo records"
+rg -q -- '--until-free=120G' "$trash_floor_service" \
+    || fail "trash floor service must enforce the 120G free-space floor"
+if rg -q -- '--trash-dir' "$trash_floor_service"; then
+    fail "trash floor service must let rtrash discover home and all nested subvolume trashes"
 fi
 rg -q 'systemctl --user daemon-reload' "$refresh" \
     || fail "timer deployment must reload the user systemd manager"
 rg -q 'systemctl --user enable --now rg-space-sweep\.timer' "$refresh" \
     || fail "timer deployment must keep the space sweep armed"
+rg -q 'systemctl --user enable --now rg-tmp-sweep\.timer' "$refresh" \
+    || fail "timer deployment must keep the tmp sweep timer armed"
 rg -q 'systemctl --user enable --now rg-trash-floor\.timer' "$refresh" \
     || fail "timer deployment must keep the trash floor timer armed"
 
