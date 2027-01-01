@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# Self-test for `rg-cow-sandbox`: verifies Btrfs CoW snapshots + unprivileged
+# `unshare` canonical-path bind-mount isolation, zero cross-job golden
+# poisoning, OverlayFS fallback, Slurm prolog/epilog lifecycle, stale sandbox
+# GC, and rtrash-only cleanup with zero bare `rm`.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+TOOL="$SCRIPT_DIR/rg-cow-sandbox"
+[ -x "$TOOL" ] || TOOL="$SCRIPT_DIR/executable_rg-cow-sandbox"
+[ -x "$TOOL" ] || { printf 'rg-cow-sandbox binary not found\n' >&2; exit 1; }
+
+command -v rtrash >/dev/null 2>&1 || { printf 'rtrash required for selftest\n' >&2; exit 1; }
+
+PASS=0
+FAIL=0
+check() {
+    local desc="$1"
+    shift
+    if "$@"; then
+        PASS=$((PASS + 1))
+        printf 'PASS: %s\n' "$desc"
+    else
+        FAIL=$((FAIL + 1))
+        printf 'FAIL: %s\n' "$desc" >&2
+    fi
+}
+
+# Prefer a scratch dir under $HOME (Btrfs on build host) so Btrfs CoW snapshot
+# paths are genuinely exercised rather than tmpfs-only.
+BASE_PARENT="${RG_COW_SELFTEST_BASE:-${XDG_CACHE_HOME:-$HOME/.cache}}"
+mkdir -p "$BASE_PARENT"
+BOX="$(mktemp -d "$BASE_PARENT/rg-cow-selftest.XXXXXX")"
+TRASH_DIR="$BOX/trash"
+ROOT_DIR="$BOX/state"
+SRC_DIR="$BOX/src-workspace"
+CANON_DIR="$BOX/canonical-mountpoint"
+mkdir -p "$TRASH_DIR" "$ROOT_DIR" "$SRC_DIR/target" "$CANON_DIR"
+export RG_COW_SANDBOX_TRASH_DIR="$TRASH_DIR"
+
+cleanup() {
+    if [ -d "$ROOT_DIR/sandboxes" ]; then
+        local sb
+        for sb in "$ROOT_DIR/sandboxes"/*; do
+            [ -e "$sb" ] || continue
+            btrfs subvolume delete "$sb" >/dev/null 2>&1 || true
+        done
+    fi
+    if [ -d "$ROOT_DIR/golden" ]; then
+        local g
+        for g in "$ROOT_DIR/golden"/*; do
+            [ -d "$g" ] || continue
+            btrfs subvolume delete "$g" >/dev/null 2>&1 || true
+        done
+    fi
+    rtrash put --plain --in-use=ignore -rf -- "$BOX" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+# 1. Static check: zero bare `rm ` in rg-cow-sandbox.
+check "rg-cow-sandbox contains zero bare rm invocations" \
+    bash -c '! grep -En "(^|[[:space:];|&])rm[[:space:]]" "$1"' -- "$TOOL"
+
+# 2. Audit passes.
+check "rg-cow-sandbox audit succeeds" "$TOOL" audit --root "$ROOT_DIR"
+
+# 3. Seed golden workspace containing canonical-path dep-info artifact.
+printf 'golden-source-v1\n' >"$SRC_DIR/lib.rs"
+printf '%s/lib.rs: warm-dep-info\n' "$CANON_DIR" >"$SRC_DIR/target/dep.d"
+check "seed golden workspace" \
+    "$TOOL" seed --root "$ROOT_DIR" --name demo --src "$SRC_DIR" --canonical "$CANON_DIR"
+
+# 4. Run inside canonical-path mount namespace; mutate files and verify canonical PWD + isolation.
+OUT_FILE="$BOX/run1.out"
+check "run inside canonical-path sandbox sees warm dep-info at exact canonical path" \
+    bash -c '"$1" run --root "$2" --name demo --canonical "$3" --job-id 999001 -- bash -c "
+        set -euo pipefail
+        pwd
+        grep -Fq \"$3/lib.rs: warm-dep-info\" \"$3/target/dep.d\"
+        printf \"poison-from-job-1\\n\" >\"$3/lib.rs\"
+        printf \"ephemeral-artifact\\n\" >\"$3/target/job1.o\"
+    " >"$4"' -- "$TOOL" "$ROOT_DIR" "$CANON_DIR" "$OUT_FILE"
+
+check "canonical path reported as exact PWD inside sandbox" \
+    bash -c '[ "$(cat "$1")" = "$2" ]' -- "$OUT_FILE" "$CANON_DIR"
+
+check "golden workspace remains unpoisoned after job mutation" \
+    bash -c '[ "$(cat "$1/golden/demo/lib.rs")" = "golden-source-v1" ] && [ ! -e "$1/golden/demo/target/job1.o" ]' -- "$ROOT_DIR"
+
+check "host canonical mountpoint remains untouched after job exit" \
+    bash -c '[ ! -e "$1/lib.rs" ] && [ ! -e "$1/target/job1.o" ]' -- "$CANON_DIR"
+
+check "throwaway sandbox self-cleaned completely on exit" \
+    bash -c '[ -z "$(ls -A "$1/sandboxes" 2>/dev/null)" ] && [ -z "$(ls -A "$1/meta" 2>/dev/null)" ]' -- "$ROOT_DIR"
+
+# 5. Explicitly verify OverlayFS backend too.
+check "overlay backend runs isolated canonical-path job and self-cleans via rtrash" \
+    bash -c '"$1" run --root "$2" --name demo --canonical "$3" --backend overlay --job-id 999002 -- bash -c "
+        set -euo pipefail
+        [ \"\$(pwd)\" = \"$3\" ]
+        [ \"\$(cat lib.rs)\" = \"golden-source-v1\" ]
+        printf \"overlay-write\\n\" >lib.rs
+    " && [ "$(cat "$2/golden/demo/lib.rs")" = "golden-source-v1" ] && [ -z "$(ls -A "$2/sandboxes" 2>/dev/null)" ]' \
+    -- "$TOOL" "$ROOT_DIR" "$CANON_DIR"
+
+# 6. Prolog + Epilog lifecycle.
+check "prolog creates job sandbox and epilog tears it down cleanly" \
+    bash -c '
+        out="$("$1" prolog --root "$2" --name demo --canonical "$3" --job-id 999003)"
+        printf "%s\n" "$out" | grep -q "^RG_COW_SANDBOX_ID=demo-job-999003$"
+        [ -d "$2/sandboxes/demo-job-999003" ]
+        "$1" epilog --root "$2" --job-id 999003 | grep -q "removed=1"
+        [ ! -e "$2/sandboxes/demo-job-999003" ]
+        [ ! -e "$2/meta/demo-job-999003.env" ]
+    ' -- "$TOOL" "$ROOT_DIR" "$CANON_DIR"
+
+# 7. Stale sandbox GC sweeps abandoned sandbox whose PID is dead.
+check "gc sweeps abandoned dead-PID sandbox and retires metadata via rtrash" \
+    bash -c '
+        mkdir -p "$2/sandboxes/stale-job"
+        printf "stale\n" >"$2/sandboxes/stale-job/file.txt"
+        cat >"$2/meta/stale-job.env" <<META
+SANDBOX_ID=stale-job
+NAME=demo
+BACKEND=overlay
+CANONICAL_PATH=$3
+SANDBOX_PATH=$2/sandboxes/stale-job
+GOLDEN_PATH=$2/golden/demo
+SLURM_JOB_ID=
+OWNER_PID=99999999
+CREATED_EPOCH=1000
+META
+        "$1" gc --root "$2" --max-age-mins 1 | grep -q "swept=1"
+        [ ! -e "$2/sandboxes/stale-job" ]
+        [ ! -e "$2/meta/stale-job.env" ]
+    ' -- "$TOOL" "$ROOT_DIR" "$CANON_DIR"
+
+# 8. Status JSON output works.
+check "status --json emits valid counts" \
+    bash -c '"$1" status --root "$2" --json | grep -q "\"golden_count\":1"' -- "$TOOL" "$ROOT_DIR"
+
+# 9. Trash box received retired artifacts (proving rtrash path actually ran).
+check "rtrash trash box recorded retired metadata/sandboxes" \
+    bash -c '[ -n "$(ls -A "$1/files" 2>/dev/null)" ]' -- "$TRASH_DIR"
+
+printf '\nSUMMARY: %d passed, %d failed\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]
