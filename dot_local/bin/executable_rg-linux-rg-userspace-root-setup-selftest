@@ -21,7 +21,7 @@ fake_repo="$tmpdir/linux-rg"
 fake_home="$tmpdir/home"
 fake_bin="$tmpdir/bin"
 
-mkdir -p "$fake_root" "$fake_repo/dkms-overlays" "$fake_home/.local/bin" "$fake_bin"
+mkdir -p "$fake_root" "$fake_repo" "$fake_home/.local/bin" "$fake_bin"
 mkdir -p "$fake_home/.config/oomd"
 mkdir -p "$fake_home/.local/share/rgx1gen11" "$fake_home/.local/share/chezmoi/dot_local/share/rgx1gen11"
 # Shared TLP baseline (single source of truth).
@@ -34,8 +34,6 @@ cp "$repo/dot_local/bin/executable_rg-tlp-baseline" \
 chmod +x "$fake_home/.local/bin/rg-tlp-baseline"
 
 for helper in \
-    rgx1gen11-dkms-overlay-apply \
-    linux-rg-module-symvers \
     rgx1gen11-boot-check \
     rgx1gen11-live-check \
     rgx1gen11-sof-check \
@@ -55,10 +53,7 @@ done
 
 touch \
     "$fake_repo/rgx1gen11-hibernate-image-size.service" \
-    "$fake_repo/69-linux-rg-dkms-overlays.hook" \
-    "$fake_repo/dkms-overlays/ddcci-0.4.5-linux-7.0.patch" \
-    "$fake_repo/dkms-overlays/evdi-1.14.7-linux-7.0.patch" \
-    "$fake_repo/dkms-overlays/rtl88xxau-r1298-linux-7.0.patch"
+    "$fake_repo/linux-rg-check-lib"
 
 cat >"$fake_home/.config/oomd/oomd-rgx1gen11.json" <<'JSON'
 {
@@ -249,14 +244,12 @@ rg -q 'json' "$fake_root/usr/local/sbin/rg-x1gen11-profile-root" \
     || fail "installed profile root helper must retain JSON parsing"
 test -x "$fake_root/usr/bin/rgx1gen11-boot-check" \
     || fail "setup must install linux-rg package helpers under the fake root"
-test -r "$fake_root/usr/share/linux-rg/dkms-overlays/ddcci-0.4.5-linux-7.0.patch" \
-    || fail "setup must install DKMS overlay patches under the fake root"
+test -r "$fake_root/usr/bin/linux-rg-check-lib" \
+    || fail "setup must install the library that the check programs read"
 rg -q 'profile apply undocked-mixed' "$fake_root/commands.log" \
     || fail "setup must apply the daily laptop profile"
 rg -q 'profile doctor --check' "$fake_root/commands.log" \
     || fail "setup must verify the applied profile"
-rg -q "rgx1gen11-dkms-overlay-apply $kver" "$fake_root/commands.log" \
-    || fail "setup must run the DKMS overlay repair helper"
 rg -q "damon systemd-unit memory-pressure" "$fake_root/commands.log" \
     || fail "setup must generate the memory-pressure DAMON unit"
 rg -q 'mkinitcpio -p linux-rg' "$fake_root/commands.log" \

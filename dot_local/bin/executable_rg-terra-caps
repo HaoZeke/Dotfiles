@@ -1,0 +1,352 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+mode=""
+root_prefix=""
+user_slice_src=""
+no_reload=0
+changed=0
+systemd_changed=0
+journald_changed=0
+failures=0
+
+usage() {
+    cat <<'USAGE'
+usage: rg-terra-caps <apply|check> [OPTIONS]
+
+Enforce or verify rgam5terra host disk caps, Slurm log rotation,
+user.slice memory bounds, and the disk-emergency hook.
+
+Options:
+  --root PREFIX           Stage or check under PREFIX instead of /
+  --user-slice-src FILE   Authoritative user.slice drop-in source file
+  --no-reload             Skip systemctl and journalctl reloads on apply
+  -h, --help              Show this help message
+USAGE
+}
+
+usage_err() {
+    printf 'rg-terra-caps: %s\n' "$*" >&2
+    exit 2
+}
+
+die() {
+    printf 'rg-terra-caps: %s\n' "$*" >&2
+    exit 1
+}
+
+if [ "$#" -lt 1 ]; then
+    usage >&2
+    exit 2
+fi
+
+case "$1" in
+apply | check)
+    mode=$1
+    shift
+    ;;
+-h | --help)
+    usage
+    exit 0
+    ;;
+*)
+    usage_err "unknown command: $1"
+    ;;
+esac
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+    --root)
+        [ "$#" -ge 2 ] || usage_err "--root requires a path"
+        root_prefix=${2%/}
+        shift 2
+        ;;
+    --user-slice-src)
+        [ "$#" -ge 2 ] || usage_err "--user-slice-src requires a path"
+        user_slice_src=$2
+        shift 2
+        ;;
+    --no-reload)
+        no_reload=1
+        shift
+        ;;
+    -h | --help)
+        usage
+        exit 0
+        ;;
+    *)
+        usage_err "unknown argument: $1"
+        ;;
+    esac
+done
+
+if [ -n "$user_slice_src" ] && [ ! -r "$user_slice_src" ]; then
+    die "unreadable --user-slice-src: $user_slice_src"
+fi
+
+if [ "$mode" = "apply" ] && [ -z "$root_prefix" ] && [ "$EUID" -ne 0 ]; then
+    die "live apply must run as root (or pass --root PREFIX)"
+fi
+
+host_path() {
+    printf '%s%s\n' "$root_prefix" "$1"
+}
+
+check_fail() {
+    printf 'fail: %s\n' "$*" >&2
+    failures=$((failures + 1))
+}
+
+check_ok() {
+    printf 'ok: %s\n' "$*"
+}
+
+file_mode_octal() {
+    stat -c '%04a' "$1" 2>/dev/null || true
+}
+
+install_file() {
+    local src=$1 dst=$2 perm=$3
+    if [ -z "$root_prefix" ] && [ "$EUID" -eq 0 ]; then
+        install -D -m "$perm" -o root -g root "$src" "$dst"
+    else
+        install -D -m "$perm" "$src" "$dst"
+    fi
+}
+
+user_slice_directives_ok() {
+    local path=$1
+    [ -f "$path" ] && [ ! -L "$path" ] \
+        && grep -qx 'MemoryHigh=10G' "$path" \
+        && grep -qx 'MemoryMax=12G' "$path" \
+        && grep -qx 'ManagedOOMMemoryPressure=kill' "$path"
+}
+
+manage_file() {
+    local rel=$1 perm=$2 group=$3 src=$4
+    local dst current_mode
+    dst=$(host_path "$rel")
+
+    if [ "$mode" = "check" ]; then
+        if [ -L "$dst" ]; then
+            check_fail "$rel must not be a symlink"
+        elif [ ! -f "$dst" ]; then
+            check_fail "missing $rel"
+        else
+            current_mode=$(file_mode_octal "$dst")
+            if [ "$current_mode" != "$perm" ]; then
+                check_fail "$rel mode is $current_mode expected $perm"
+            elif ! cmp -s "$src" "$dst"; then
+                check_fail "$rel content differs from policy"
+            else
+                check_ok "$rel ($perm)"
+            fi
+        fi
+        return 0
+    fi
+
+    current_mode=$(file_mode_octal "$dst")
+    if [ -L "$dst" ] || [ ! -f "$dst" ] || [ "$current_mode" != "$perm" ] || ! cmp -s "$src" "$dst"; then
+        [ ! -L "$dst" ] || unlink "$dst"
+        install_file "$src" "$dst" "$perm"
+        printf 'updated: %s\n' "$rel"
+        changed=$((changed + 1))
+        case "$group" in
+        systemd) systemd_changed=1 ;;
+        journald) journald_changed=1 ;;
+        esac
+    fi
+}
+
+manage_content() {
+    local rel=$1 perm=$2 group=$3 content=$4
+    local tmp
+    tmp=$(mktemp)
+    printf '%s' "$content" >"$tmp"
+    manage_file "$rel" "$perm" "$group" "$tmp"
+    unlink "$tmp"
+}
+
+manage_user_slice() {
+    local rel="/etc/systemd/system/user.slice.d/50-terra-memory.conf"
+    local perm="0644"
+    local dst current_mode default_content
+    dst=$(host_path "$rel")
+    default_content='[Slice]
+MemoryHigh=10G
+MemoryMax=12G
+ManagedOOMMemoryPressure=kill
+'
+
+    if [ -n "$user_slice_src" ]; then
+        user_slice_directives_ok "$user_slice_src" \
+            || die "--user-slice-src missing required MemoryHigh=10G, MemoryMax=12G, ManagedOOMMemoryPressure=kill"
+        manage_file "$rel" "$perm" "systemd" "$user_slice_src"
+        return 0
+    fi
+
+    if [ "$mode" = "check" ]; then
+        if [ -L "$dst" ]; then
+            check_fail "$rel must not be a symlink"
+        elif [ ! -f "$dst" ]; then
+            check_fail "missing $rel"
+        else
+            current_mode=$(file_mode_octal "$dst")
+            if [ "$current_mode" != "$perm" ]; then
+                check_fail "$rel mode is $current_mode expected $perm"
+            elif ! user_slice_directives_ok "$dst"; then
+                check_fail "$rel missing required MemoryHigh=10G, MemoryMax=12G, or ManagedOOMMemoryPressure=kill"
+            else
+                check_ok "$rel ($perm)"
+            fi
+        fi
+        return 0
+    fi
+
+    current_mode=$(file_mode_octal "$dst")
+    if [ -L "$dst" ] || ! user_slice_directives_ok "$dst" || [ "$current_mode" != "$perm" ]; then
+        manage_content "$rel" "$perm" "systemd" "$default_content"
+    fi
+}
+
+retire_legacy() {
+    local rel=$1 group=$2
+    local dst
+    dst=$(host_path "$rel")
+
+    if [ "$mode" = "check" ]; then
+        if [ -e "$dst" ] || [ -L "$dst" ]; then
+            check_fail "legacy file still present: $rel"
+        else
+            check_ok "absent: $rel"
+        fi
+        return 0
+    fi
+
+    if [ -e "$dst" ] || [ -L "$dst" ]; then
+        unlink "$dst"
+        printf 'removed: %s\n' "$rel"
+        changed=$((changed + 1))
+        case "$group" in
+        systemd) systemd_changed=1 ;;
+        journald) journald_changed=1 ;;
+        esac
+    fi
+}
+
+COREDUMP_CONF='[Coredump]
+ProcessSizeMax=2G
+ExternalSizeMax=2G
+MaxUse=512M
+KeepFree=4G
+'
+
+JOURNALD_CONF='[Journal]
+Storage=persistent
+SystemMaxUse=200M
+SystemKeepFree=4G
+MaxRetentionSec=1month
+'
+
+JOURNALD_NETDATA_CONF='[Journal]
+SystemMaxUse=200M
+MaxRetentionSec=14day
+'
+
+LOGROTATE_SLURM_CONF='/var/log/slurm/*.log {
+    weekly
+    maxsize 20M
+    rotate 6
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    su slurm slurm
+}
+'
+
+BTRFS_BALANCE_DROPIN='[Service]
+ExecStart=
+ExecStart=/usr/bin/btrfs balance start -dusage=50 /
+'
+
+DISK_EMERGENCY_SCRIPT='#!/usr/bin/env bash
+set -euo pipefail
+
+check_pct() {
+    df -P "$1" | awk '\''NR==2 {gsub(/%/, "", $5); print $5}'\''
+}
+
+root_pct=$(check_pct /)
+builds_pct=0
+mountpoint -q /var/lib/builds && builds_pct=$(check_pct /var/lib/builds)
+
+if (( root_pct >= 85 || builds_pct >= 85 )); then
+    logger -t hz-disk-emergency "pressure root=${root_pct}% builds=${builds_pct}%"
+    podman system prune -af --volumes 2>/dev/null || true
+    for cfg in root home; do
+        mapfile -t ids < <(snapper -c "$cfg" list 2>/dev/null | awk '\''NR>2 && $1+0>0 {print $1}'\'')
+        n=${#ids[@]}
+        if (( n > 3 )); then
+            for ((i = 0; i < n - 3; i++)); do
+                snapper -c "$cfg" delete "${ids[i]}" 2>/dev/null || true
+            done
+        fi
+    done
+    if (( root_pct >= 90 )); then
+        SCCACHE_DIR=/var/cache/sccache sccache --stop-server 2>/dev/null || true
+        find /var/cache/sccache -type f -delete 2>/dev/null || true
+    fi
+    shopt -s nullglob
+    for cache_dir in /home/*/.cache/pixi/pkgs /home/*/.cache/conda; do
+        [ -d "$cache_dir" ] || continue
+        find "$cache_dir" -mindepth 1 -delete 2>/dev/null || true
+    done
+    paccache -rk1 2>/dev/null || true
+    journalctl --vacuum-size=200M 2>/dev/null || true
+    journalctl --namespace=netdata --vacuum-size=200M 2>/dev/null || true
+    logger -t hz-disk-emergency "done"
+fi
+'
+
+manage_content /etc/systemd/coredump.conf.d/50-rg-bounds.conf 0644 systemd "$COREDUMP_CONF"
+manage_content /etc/systemd/journald.conf.d/50-rg-cap.conf 0644 journald "$JOURNALD_CONF"
+manage_content /etc/systemd/journald@netdata.conf 0644 journald "$JOURNALD_NETDATA_CONF"
+manage_content /etc/logrotate.d/slurm 0644 none "$LOGROTATE_SLURM_CONF"
+manage_content /etc/systemd/system/hz-btrfs-balance.service.d/50-file-contents-only.conf 0644 systemd "$BTRFS_BALANCE_DROPIN"
+manage_content /usr/local/lib/hzlinux/disk-emergency.sh 0755 none "$DISK_EMERGENCY_SCRIPT"
+manage_user_slice
+
+retire_legacy /etc/systemd/coredump.conf.d/00-cap.conf systemd
+retire_legacy /etc/systemd/journald.conf.d/00-buildbot.conf journald
+retire_legacy /etc/systemd/journald.conf.d/00-cap.conf journald
+retire_legacy /etc/systemd/system/user.slice.d/50-terra-memory.conf.before-2026-12-24 systemd
+
+if [ "$mode" = "check" ]; then
+    if (( failures > 0 )); then
+        printf 'rg-terra-caps: %d issue(s)\n' "$failures" >&2
+        exit 1
+    fi
+    printf 'rg-terra-caps: ok\n'
+    exit 0
+fi
+
+if [ -z "$root_prefix" ] && [ "$no_reload" -eq 0 ]; then
+    if command -v logrotate >/dev/null 2>&1; then
+        logrotate -d /etc/logrotate.d/slurm >/dev/null 2>&1 \
+            || die "logrotate dry-run failed for /etc/logrotate.d/slurm"
+    fi
+    if [ "$systemd_changed" -eq 1 ]; then
+        systemctl daemon-reload
+    fi
+    if [ "$journald_changed" -eq 1 ]; then
+        systemctl restart systemd-journald.service
+        systemctl try-restart systemd-journald@netdata.service || true
+        journalctl --vacuum-size=200M >/dev/null 2>&1 || true
+        journalctl --namespace=netdata --vacuum-size=200M >/dev/null 2>&1 || true
+    fi
+fi
+
+printf 'rg-terra-caps: applied (changed=%d)\n' "$changed"

@@ -1,0 +1,41 @@
+# https://doc.rust-lang.org/cargo/reference/config.html#netgit-fetch-with-cli
+
+# Peak-RSS control for local builds. -j4 keeps rustc from spawning
+# too many parallel processes on the laptop;
+# line-tables-only cuts rustc heap usage substantially with no loss of
+# backtrace line numbers. Without these, a single `cargo check` of a
+# multi-crate workspace can reach 8-16 GB RSS and drive the session
+# into page-cache thrash.
+[build]
+jobs = 4
+{{- if eq .chezmoi.hostname "rgam5terra" }}
+# kache: content-addressed compile cache with zero-copy Btrfs reflinks and
+# target_liveness = true so concurrent worktrees share compiled artifacts
+# without duplicating target/debug bytes. Cache lives at $HOME/.cache/kache,
+# bounded by rg-kache gc (56-kache-gc.conf).
+rustc-wrapper = "{{ .chezmoi.homeDir }}/.local/bin/kache"
+{{- else }}
+# sccache: content-addressed compile cache. Makes `cargo clean;
+# cargo build` a lookup instead of a recompile. Cache lives at
+# $HOME/.cache/sccache, bounded; `sccache --show-stats` for hit rate.
+rustc-wrapper = "sccache"
+{{- end }}
+
+# Keep backtrace line numbers for workspace crates while stripping debug info
+# from external dependencies to reduce test-binary and target directory size.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.test]
+debug = "line-tables-only"
+
+[profile.test.package."*"]
+debug = false
+
+[net]
+retry = 2                   # network retries
+git-fetch-with-cli = true   # use the `git` executable for git operations
+offline = false             # do not access the network

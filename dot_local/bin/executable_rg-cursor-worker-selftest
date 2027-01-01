@@ -95,6 +95,10 @@ exit 2
 SH
 cat >"$tmp/fake-geo" <<'PY'
 import os, sys
+for key in ("CURL_HOME", "curl_home", "NO_PROXY", "no_proxy"):
+    if key in os.environ:
+        sys.stderr.write(f"leaked {key}\n")
+        sys.exit(9)
 raw = os.environ.get("FAKE_GEO_JSON", '{"country":"US","ip":"203.0.113.42"}')
 if raw == "__FAIL__":
     sys.exit(2)
@@ -779,6 +783,8 @@ SH
         "RG_CURSOR_WORKER_UPSTREAM_CA=$up_dir/api.cert.pem" \
         "RG_CURSOR_ALLOW_ANY_US=1" \
         "GROK_HOME=$fake_home/.grok" \
+        "CURL_HOME=$tmp/hostile-curlrc" \
+        "NO_PROXY=*" \
         "CURSOR_API_KEY=leaked_caller_key_should_be_stripped" \
         -- --workdir "$proj" --ro "$ro_dir" "${node_ro_args[@]}" --allow "$rw_extra" \
         --name livingston-test debug 2>&1 || true)"

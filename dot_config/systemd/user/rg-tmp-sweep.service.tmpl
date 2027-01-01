@@ -1,0 +1,19 @@
+[Unit]
+Description=Reclaim RAM held by unused scratch in tmpfs
+Documentation=man:tmpfs(5)
+{{- if eq .chezmoi.hostname "rgam5terra" }}
+OnFailure=terra-notify-failure@%n.service
+{{- end }}
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/bin:/bin
+# Keep current and next month scratch directories as nested Btrfs subvolumes;
+# ignore failure on non-Btrfs hosts.
+ExecStartPre=-%h/.local/bin/rg-storage subvol ensure-month %h/var/scratch
+ExecStart=%h/.local/bin/rg-storage tmp-sweep --apply
+# Walking stale scratch trees and scanning /proc is not urgent and
+# must never compete with a build for the disk.
+Nice=15
+IOSchedulingClass=idle
+TimeoutStartSec=20min

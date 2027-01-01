@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# Managed by chezmoi (dot_local/bin/executable_rg-sof-quantum-selftest).
+
+set -euo pipefail
+
+repo=${1:-"$HOME/.local/share/chezmoi"}
+conf="$repo/dot_config/pipewire/pipewire.conf.d/20-rg-sof-quantum.conf.tmpl"
+audio="$repo/.chezmoiscripts/run_onchange_linux_audio_rt.sh.tmpl"
+
+fail() {
+    printf 'FAIL: %s\n' "$*" >&2
+    exit 1
+}
+
+test -r "$conf" || fail "missing SOF quantum drop-in"
+rg -q '21.3 ms' "$conf" || fail "quantum floor must be stated as 21.3 ms"
+rg -q 'rgSURFLat' "$conf" || fail "quantum drop-in must include the third SOF laptop"
+rg -q 'rgx1gen11' "$conf" || fail "quantum drop-in must include rgx1gen11"
+rg -q 'rglat5340' "$conf" || fail "quantum drop-in must include rglat5340"
+if rg -q 'rgam5terra' "$conf"; then
+    fail "quantum drop-in must not target the desktop"
+fi
+if rg -q 'power_save' "$conf" "$audio"; then
+    fail "SOF quantum must not change HDA power_save"
+fi
+rg -q 'dsp_driver=3' "$audio" || fail "SOF driver selector missing"
+rg -q 'rgSURFLat' "$audio" || fail "SOF driver selector must include the third laptop"
+
+python3 - "$conf" <<'PY' || fail "PipeWire drop-in is not valid SPA JSON"
+import re
+import sys
+
+text = open(sys.argv[1], encoding="utf-8").read()
+text = "\n".join(line for line in text.splitlines() if not line.startswith("{{-"))
+start = text.find("context.properties")
+if start < 0:
+    raise SystemExit("context.properties missing")
+body = text[start:]
+end = body.rfind("}")
+if end < 0:
+    raise SystemExit("unclosed properties")
+body = body[: end + 1]
+if "," in body:
+    raise SystemExit("SPA JSON drop-in uses no commas")
+
+tokens = []
+for match in re.finditer(r"#[^\n]*|[A-Za-z0-9._-]+|[{}=]", body):
+    tok = match.group(0)
+    if tok.startswith("#"):
+        continue
+    tokens.append(tok)
+
+pos = 0
+
+def take(expected=None):
+    global pos
+    if pos >= len(tokens):
+        raise SystemExit("unexpected end")
+    tok = tokens[pos]
+    pos += 1
+    if expected is not None and tok != expected:
+        raise SystemExit(f"want {expected}, got {tok}")
+    return tok
+
+take("context.properties")
+take("=")
+take("{")
+values = {}
+while pos < len(tokens) and tokens[pos] != "}":
+    key = take()
+    take("=")
+    value = take()
+    if not re.fullmatch(r"[0-9]+", value):
+        raise SystemExit(f"bad value for {key}")
+    values[key] = int(value)
+take("}")
+if pos != len(tokens):
+    raise SystemExit("trailing tokens")
+expect = {
+    "default.clock.rate": 48000,
+    "default.clock.quantum": 1024,
+    "default.clock.min-quantum": 1024,
+    "default.clock.max-quantum": 2048,
+}
+if values != expect:
+    raise SystemExit(f"quantum values {values}")
+if values["default.clock.min-quantum"] < 1024:
+    raise SystemExit("floor is small enough to burn efficiency cores")
+PY
+
+printf 'ok\n'

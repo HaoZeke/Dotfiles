@@ -1,26 +1,60 @@
 #!/usr/bin/env bash
-# Move regenerable caches out of the snapshot stream.
+# Move regenerable caches and ephemeral worktrees out of the snapshot stream,
+# while preserving CoW (no chattr +C) so zero-copy Btrfs FICLONE reflinks work
+# across build caches and per-worktree target directories.
 #
-# btrbk snapshots whole subvolumes, so every gigabyte that churns inside @home
-# is frozen into each retained snapshot. Caches churn hardest and are worth
-# nothing after a crash, yet they dominate the pinned space. A nested subvolume
-# is not captured by its parent's snapshot, so converting each cache directory
-# into its own subvolume takes it out of the stream permanently.
+# btrbk/snapper snapshot whole subvolumes, so every gigabyte that churns inside
+# @home is frozen into each retained snapshot. A nested subvolume is not
+# captured by its parent's snapshot, so converting each cache/worktree root into
+# its own subvolume takes it out of the stream permanently.
 #
-# Run from a quiet session: nothing may be writing to a cache while it moves.
-# Dry run by default; pass --apply.
+# Reflink-capable subvolumes MUST NOT carry FS_NOCOW_FL (chattr +C), because
+# nodatacow disables Btrfs FICLONE reflinks. Keep +C + squota caps strictly on
+# non-reflink heavy-rewrite paths (/tmp, /var/lib/systemd/coredump).
+#
+# Retired .subvol-old trees are staged through rtrash (never bare rm -rf).
+#
+# Run from a quiet session: nothing may be writing to a path while it moves.
+# Dry run by default; pass --apply, --audit, or --print-root-script.
 set -euo pipefail
+export PATH="${PATH:-/usr/local/bin:/usr/bin:/bin}:$HOME/.local/bin:$HOME/.cargo/bin"
 
-APPLY=0
-[[ ${1:-} == --apply ]] && APPLY=1
+MODE="dry-run"
+for arg in "$@"; do
+  case "$arg" in
+    --apply) MODE="apply" ;;
+    --audit) MODE="audit" ;;
+    --print-root-script) MODE="print-root-script" ;;
+    -h|--help)
+      cat <<'EOF'
+Usage: rg-cache-subvol [--apply | --audit | --print-root-script]
 
-# Regenerable, high-churn, and safe to lose entirely.
+  (default)             Dry run showing which CoW cache/worktree paths would convert.
+  --apply               Convert idle non-subvolume paths into CoW Btrfs subvolumes
+                        (verifying no chattr +C) and retire .subvol-old via rtrash.
+  --audit               Audit CoW subvolumes for dedicated subvol root and zero +C.
+  --print-root-script   Emit an idempotent root script for system nodatacow/cache
+                        subvolumes (/tmp, /var/lib/systemd/coredump, /var/cache/ccache).
+EOF
+      exit 0
+      ;;
+    *)
+      printf 'rg-cache-subvol: unknown option: %s\n' "$arg" >&2
+      exit 2
+      ;;
+  esac
+done
+
+# Regenerable, high-churn, reflink-capable paths that MUST stay CoW (no +C) and
+# outside @home snapshots.
 CACHES=(
   "${HOME}/.cache"
   "${HOME}/.cargo/registry"
   "${HOME}/.rustup/toolchains"
   "${HOME}/.local/share/uv"
   "${HOME}/.bun/install/cache"
+  "${HOME}/wt"
+  "${HOME}/.local/share/Trash"
 )
 
 log() { printf 'rg-cache-subvol: %s\n' "$*"; }
@@ -28,6 +62,60 @@ die() { printf 'rg-cache-subvol: %s\n' "$*" >&2; exit 1; }
 
 is_subvol() {
   [[ -d $1 ]] && [[ $(stat -c %i "$1") -eq 256 ]]
+}
+
+has_nocow_flag() {
+  local target=$1 attrs
+  if ! command -v lsattr >/dev/null 2>&1; then
+    return 1
+  fi
+  attrs=$(lsattr -d -- "$target" 2>/dev/null | awk '{print $1}') || return 1
+  [[ $attrs == *C* ]]
+}
+
+retire_via_rtrash() {
+  local target=$1
+  command -v rtrash >/dev/null 2>&1 || die "rtrash is required to retire $target safely (never bare rm)"
+  local -a cmd=(rtrash put --plain --in-use=warn -rf)
+  if [[ -n ${RG_CACHE_SUBVOL_TRASH_DIR:-} ]]; then
+    cmd+=("--trash-dir=${RG_CACHE_SUBVOL_TRASH_DIR}")
+  fi
+  cmd+=(-- "$target")
+  "${cmd[@]}"
+}
+
+print_root_script() {
+  cat <<'EOF'
+#!/usr/bin/env bash
+# Idempotent root helper for system Btrfs subvolume CoW/NoCOW and squota policy:
+#   - /var/lib/systemd/coredump : dedicated subvol, chattr +C, 2GiB squota
+#   - /var/cache/ccache         : dedicated CoW subvol (NO +C), 16GiB squota
+#   - /tmp                      : dedicated subvol, chattr +C, 32GiB squota
+#
+# Run as root on a Btrfs host with rg-storage installed.
+set -euo pipefail
+
+RG_STORAGE=${RG_STORAGE:-$(command -v rg-storage || echo /usr/local/sbin/rg-storage)}
+[[ -x $RG_STORAGE ]] || { printf 'missing rg-storage binary: %s\n' "$RG_STORAGE" >&2; exit 1; }
+
+"$RG_STORAGE" btrfs quota enable --simple /
+
+# Non-reflink heavy-rewrite paths: enforce FS_NOCOW_FL (+C) and bounded squotas.
+"$RG_STORAGE" subvol migrate --copy-mode=alloc --nodatacow --limit 2GiB /var/lib/systemd/coredump
+"$RG_STORAGE" subvol migrate --copy-mode=alloc --nodatacow --limit 32GiB /tmp
+
+# Reflink-capable shared compiler cache: keep CoW (no +C) and cap via squota.
+if [[ -d /var/cache/ccache ]]; then
+  "$RG_STORAGE" subvol migrate --copy-mode=alloc --require-cow --limit 16GiB /var/cache/ccache
+else
+  "$RG_STORAGE" subvol ensure --require-cow --limit 16GiB /var/cache/ccache
+fi
+
+"$RG_STORAGE" subvol audit \
+  --reflink-path /var/cache/ccache \
+  --nodatacow-path /var/lib/systemd/coredump \
+  --nodatacow-path /tmp
+EOF
 }
 
 busy() {
@@ -80,25 +168,65 @@ PY
 }
 
 if [[ ${BASH_SOURCE[0]} != "$0" ]]; then
-  return 0 2>/dev/null || true
+  return 0
+fi
+
+if [[ $MODE == print-root-script ]]; then
+  print_root_script
+  exit 0
 fi
 
 command -v btrfs >/dev/null || die "btrfs-progs not installed"
 [[ $(findmnt -no FSTYPE --target "$HOME") == btrfs ]] || die "$HOME is not btrfs"
 
+if [[ $MODE == audit ]]; then
+  if command -v rg-storage >/dev/null 2>&1; then
+    audit_args=()
+    for cache in "${CACHES[@]}"; do
+      [[ -e $cache ]] && audit_args+=(--reflink-path "$cache")
+    done
+    if ((${#audit_args[@]} == 0)); then
+      log "audit: no configured cache paths exist yet"
+      exit 0
+    fi
+    exec rg-storage subvol audit "${audit_args[@]}"
+  fi
+  rc=0
+  for cache in "${CACHES[@]}"; do
+    [[ -e $cache ]] || { log "audit skip $cache (absent)"; continue; }
+    if ! is_subvol "$cache"; then
+      log "AUDIT FAIL: $cache is not a dedicated Btrfs subvolume"
+      rc=1
+    elif has_nocow_flag "$cache"; then
+      log "AUDIT FAIL: $cache has chattr +C (nodatacow disables Btrfs FICLONE reflinks)"
+      rc=1
+    else
+      log "AUDIT OK: $cache (dedicated CoW subvolume, no +C)"
+    fi
+  done
+  exit "$rc"
+fi
+
+APPLY=0
+[[ $MODE == apply ]] && APPLY=1
+
 for cache in "${CACHES[@]}"; do
   [[ -e $cache ]] || { log "skip $cache (absent)"; continue; }
   if is_subvol "$cache"; then
-    log "already a subvolume: $cache"
+    if has_nocow_flag "$cache"; then
+      log "WARNING: $cache is a subvolume with chattr +C (nodatacow disables FICLONE reflinks!)"
+    else
+      log "already a CoW subvolume: $cache"
+    fi
+    continue
+  fi
+  if busy "$cache"; then
+    log "BUSY, skipping: $cache -- close what is using it and re-run"
     continue
   fi
   size=$(du -sh "$cache" 2>/dev/null | cut -f1)
-  if busy "$cache"; then
-    log "BUSY, skipping: $cache ($size) -- close what is using it and re-run"
-    continue
-  fi
   if ((!APPLY)); then
-    log "would convert $cache ($size) into a subvolume"
+    log "would convert $cache ($size) into a CoW subvolume"
     continue
   fi
 
@@ -109,17 +237,23 @@ for cache in "${CACHES[@]}"; do
   fi
   log "converting $cache ($size)"
   btrfs subvolume create "$staging" >/dev/null
+  # Ensure zero-copy FICLONE reflinks remain enabled even if parent carried +C.
+  if has_nocow_flag "$staging"; then
+    command -v chattr >/dev/null 2>&1 || die "cannot clear inherited +C on $staging (chattr missing)"
+    chattr -C -- "$staging"
+    has_nocow_flag "$staging" && die "refusing to migrate $cache into nodatacow staging subvol $staging"
+  fi
   # Reflink where possible so the copy is near-instant and space-neutral.
   cp -a --reflink=auto -- "$cache/." "$staging/"
   mv -T -- "$cache" "$retired"
   mv -T -- "$staging" "$cache"
-  rm -rf -- "$retired"
-  log "done: $cache is now a subvolume"
+  retire_via_rtrash "$retired"
+  log "done: $cache is now a CoW subvolume (retired copy moved to rtrash)"
 done
 
 if ((!APPLY)); then
   log "dry run; pass --apply once the listed paths are idle"
 else
   log "converted. New snapshots will no longer capture these paths."
-  log "Existing snapshots still pin the old copies until btrbk prunes them."
+  log "Existing snapshots still pin the old copies until btrbk/snapper prunes them."
 fi

@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# Offline selftest for rg-kache and slurm-cargo --kache integration.
+# Zero bare rm: cleans up temporary directories through rtrash.
+set -euo pipefail
+
+BIN_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+RG_KACHE="$BIN_DIR/executable_rg-kache"
+SLURM_CARGO="$BIN_DIR/executable_slurm-cargo"
+[ -x "$RG_KACHE" ] || RG_KACHE="$BIN_DIR/rg-kache"
+[ -x "$SLURM_CARGO" ] || SLURM_CARGO="$BIN_DIR/slurm-cargo"
+
+pass=0
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+ok() { printf 'ok   %s\n' "$1"; pass=$((pass + 1)); }
+
+TMP_ROOT="$(mktemp -d)"
+TRASH_BOX="$TMP_ROOT/trash-box"
+mkdir -p "$TRASH_BOX"
+export RG_KACHE_TRASH_DIR="$TRASH_BOX"
+
+cleanup() {
+  if command -v rtrash >/dev/null 2>&1; then
+    rtrash put --plain --in-use=ignore --trash-dir="$TRASH_BOX" -rf -- "$TMP_ROOT/work" "$TMP_ROOT/fakebin" >/dev/null 2>&1 || true
+    rtrash empty --plain --force --trash-dir="$TRASH_BOX" >/dev/null 2>&1 || true
+  fi
+  rmdir "$TRASH_BOX/files" "$TRASH_BOX/info" "$TRASH_BOX" "$TMP_ROOT" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+mkdir -p "$TMP_ROOT/fakebin" "$TMP_ROOT/work/repo" "$TMP_ROOT/work/cache"
+cat > "$TMP_ROOT/fakebin/kache" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ]; then
+  echo "kache 2.6.1"
+  exit 0
+fi
+exit 0
+EOF
+cat > "$TMP_ROOT/fakebin/kache-engine" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+cat > "$TMP_ROOT/fakebin/lsattr" <<'EOF'
+#!/usr/bin/env bash
+if [ "${FAKE_NOCOW:-0}" = "1" ]; then
+  echo "---------------C------ $2"
+else
+  echo "---------------------- $2"
+fi
+EOF
+chmod +x "$TMP_ROOT/fakebin/kache" "$TMP_ROOT/fakebin/kache-engine" "$TMP_ROOT/fakebin/lsattr"
+
+# 1. env output sets KACHE_DIR, RUSTC_WRAPPER, SOURCE_DATE_EPOCH, and remap flags
+env_out=$(PATH="$TMP_ROOT/fakebin:$PATH" "$RG_KACHE" env --repo "$TMP_ROOT/work/repo" --dir "$TMP_ROOT/work/cache" --trim-paths --source-date-epoch 1700000000)
+grep -q "export KACHE_DIR=" <<<"$env_out" || fail "env missing KACHE_DIR"
+grep -q "export RUSTC_WRAPPER=" <<<"$env_out" || fail "env missing RUSTC_WRAPPER"
+grep -q "export SOURCE_DATE_EPOCH=1700000000" <<<"$env_out" || fail "env missing SOURCE_DATE_EPOCH"
+grep -q -- "--remap-path-prefix=" <<<"$env_out" || fail "env missing remap-path-prefix"
+grep -q "export CARGO_TRIM_PATHS=all" <<<"$env_out" || fail "env missing CARGO_TRIM_PATHS"
+ok "env exports KACHE_DIR, RUSTC_WRAPPER, SOURCE_DATE_EPOCH, and path trimming"
+
+# 2. audit passes when CoW enabled and fails closed when +C (FS_NOCOW_FL) is set
+PATH="$TMP_ROOT/fakebin:$PATH" FAKE_NOCOW=0 "$RG_KACHE" audit --dir "$TMP_ROOT/work/cache" >/dev/null || fail "audit failed on CoW dir"
+ok "audit passes on CoW directory without +C"
+
+if PATH="$TMP_ROOT/fakebin:$PATH" FAKE_NOCOW=1 "$RG_KACHE" audit --dir "$TMP_ROOT/work/cache" >/dev/null 2>&1; then
+  fail "audit accepted directory with +C"
+fi
+ok "audit rejects directory with chattr +C"
+
+# 3. gc sweeps stale temp files via rtrash without bare rm
+printf 'stale' > "$TMP_ROOT/work/cache/orphan.tmp"
+touch -d '3 days ago' "$TMP_ROOT/work/cache/orphan.tmp"
+printf 'keep' > "$TMP_ROOT/work/cache/live.rlib"
+PATH="$TMP_ROOT/fakebin:$PATH" "$RG_KACHE" gc --dir "$TMP_ROOT/work/cache" --max-gib 10 >/dev/null
+[ ! -e "$TMP_ROOT/work/cache/orphan.tmp" ] || fail "gc did not trash orphan.tmp"
+[ -e "$TMP_ROOT/work/cache/live.rlib" ] || fail "gc removed live.rlib"
+shopt -s nullglob
+trashed_matches=("$TRASH_BOX/files/"*orphan.tmp*)
+shopt -u nullglob
+[ "${#trashed_matches[@]}" -ge 1 ] || fail "orphan.tmp did not land in rtrash box"
+ok "gc trashes stale temp artifacts via rtrash while keeping live blobs"
+
+# 4. reset requires --yes and retires store via rtrash
+if PATH="$TMP_ROOT/fakebin:$PATH" "$RG_KACHE" reset --dir "$TMP_ROOT/work/cache" >/dev/null 2>&1; then
+  fail "reset succeeded without --yes"
+fi
+PATH="$TMP_ROOT/fakebin:$PATH" "$RG_KACHE" reset --dir "$TMP_ROOT/work/cache" --yes >/dev/null
+[ -d "$TMP_ROOT/work/cache" ] || fail "reset did not recreate cache dir"
+[ ! -e "$TMP_ROOT/work/cache/live.rlib" ] || fail "reset left old blob behind"
+ok "reset requires --yes and retires store via rtrash"
+
+# 5. slurm-cargo --kache --trim-paths --dry-run prints RUSTC_WRAPPER=kache and path remapping
+sc_out=$(cd "$TMP_ROOT/work/repo" && PATH="$TMP_ROOT/fakebin:$PATH" "$SLURM_CARGO" --kache --trim-paths --dry-run -- build)
+grep -q "RUSTC_WRAPPER=" <<<"$sc_out" || fail "slurm-cargo --kache missing RUSTC_WRAPPER"
+grep -q "SOURCE_DATE_EPOCH=" <<<"$sc_out" || fail "slurm-cargo --kache missing SOURCE_DATE_EPOCH"
+grep -q -- "--remap-path-prefix=" <<<"$sc_out" || fail "slurm-cargo --trim-paths missing remap-path-prefix"
+ok "slurm-cargo --kache --trim-paths emits reproducible kache invocation"
+
+# 6. admit ingests miss events into RFC 9162 / SCITT cache admission log idempotently
+if command -v rfc9162-sidecar >/dev/null 2>&1 && [ -x "$BIN_DIR/executable_rg-job-log" -o -x "$BIN_DIR/rg-job-log" ]; then
+  JOB_LOG_BIN="$BIN_DIR/executable_rg-job-log"
+  [ -x "$JOB_LOG_BIN" ] || JOB_LOG_BIN="$BIN_DIR/rg-job-log"
+  "$JOB_LOG_BIN" keygen --key "$TMP_ROOT/work/kache.pem" --pub "$TMP_ROOT/work/kache.pub" --origin "kachetest.local/logs" >/dev/null
+  printf 'demo-rlib' > "$TMP_ROOT/work/demo.rmeta"
+  cat > "$TMP_ROOT/work/cache/events.jsonl" <<EOF
+{"ts":"2027-01-01T00:00:01Z","crate_name":"demo","version":"2.6.1","result":"miss","size":9,"cache_key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","store_reflinked_bytes":9,"rebuilt_paths":["$TMP_ROOT/work/demo.rmeta"],"key_fields":{"crate":"1111"}}
+{"ts":"2027-01-01T00:00:02Z","crate_name":"demo","version":"2.6.1","result":"local_hit","size":9,"cache_key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+EOF
+  admit_out1=$(RG_HOST_LEDGER_DISABLE=1 "$RG_KACHE" admit \
+    --dir "$TMP_ROOT/work/cache" \
+    --ledger-dir "$TMP_ROOT/work/admit-ledger" \
+    --key "$TMP_ROOT/work/kache.pem" \
+    --pub "$TMP_ROOT/work/kache.pub")
+  grep -q "admitted=1" <<<"$admit_out1" || fail "admit did not admit 1 miss event: $admit_out1"
+  [ -s "$TMP_ROOT/work/admit-ledger/.sidecar/last-admit.scitt.json" ] || fail "admit missing SCITT receipt"
+  admit_out2=$(RG_HOST_LEDGER_DISABLE=1 "$RG_KACHE" admit \
+    --dir "$TMP_ROOT/work/cache" \
+    --ledger-dir "$TMP_ROOT/work/admit-ledger" \
+    --key "$TMP_ROOT/work/kache.pem" \
+    --pub "$TMP_ROOT/work/kache.pub")
+  grep -q "admitted=0" <<<"$admit_out2" || fail "second admit was not idempotent: $admit_out2"
+  ok "admit emits & verifies SCITT cache-admit receipts and advances cursor idempotently"
+fi
+
+# 7. gc delegates blob eviction to native kache when index.db is present (does not raw-delete CAS/events)
+mkdir -p "$TMP_ROOT/work/indexed-cache/store"
+printf 'sqlite-placeholder' > "$TMP_ROOT/work/indexed-cache/index.db"
+printf '{"result":"miss"}\n' > "$TMP_ROOT/work/indexed-cache/events.jsonl"
+dd if=/dev/zero of="$TMP_ROOT/work/indexed-cache/store/blob.bin" bs=1024 count=64 2>/dev/null
+gc_idx_out=$(PATH="$TMP_ROOT/fakebin:$PATH" "$RG_KACHE" gc --dir "$TMP_ROOT/work/indexed-cache" --max-gib 1)
+grep -q "indexed=1" <<<"$gc_idx_out" || fail "gc did not detect indexed store: $gc_idx_out"
+[ -f "$TMP_ROOT/work/indexed-cache/events.jsonl" ] || fail "gc removed events.jsonl on indexed store"
+[ -f "$TMP_ROOT/work/indexed-cache/store/blob.bin" ] || fail "gc raw-evicted blob behind index.db"
+ok "gc preserves SQLite-indexed store integrity and delegates blob eviction to native kache gc"
+
+# 8. Stripped systemd PATH (/usr/local/bin:/usr/bin) still resolves ~/.local/bin/rtrash and indexed=1
+printf 'stale-systemd' > "$TMP_ROOT/work/indexed-cache/systemd-orphan.tmp"
+touch -d '3 days ago' "$TMP_ROOT/work/indexed-cache/systemd-orphan.tmp"
+gc_sys_out=$(PATH="/usr/local/bin:/usr/bin" "$RG_KACHE" gc --dir "$TMP_ROOT/work/indexed-cache" --max-gib 1)
+grep -q "indexed=1" <<<"$gc_sys_out" || fail "gc under stripped systemd PATH lost indexed=1: $gc_sys_out"
+[ ! -e "$TMP_ROOT/work/indexed-cache/systemd-orphan.tmp" ] || fail "gc under stripped systemd PATH did not trash temp file"
+[ -f "$TMP_ROOT/work/indexed-cache/store/blob.bin" ] || fail "gc under stripped systemd PATH evicted indexed blob"
+ok "gc under stripped systemd PATH resolves ~/.local/bin/rtrash and preserves indexed store"
+
+printf 'rg-kache-selftest: %d checks passed\n' "$pass"

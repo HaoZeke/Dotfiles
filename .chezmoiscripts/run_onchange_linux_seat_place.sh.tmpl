@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+{{- if and (eq .chezmoi.os "linux") (has .chezmoi.hostname (list "rgx1gen11" "rglat5340" "rgSURFLat" "rgam5terra")) }}
+# Keep the herdr server pid out of an agent slice.
+# On the desktop, install the preset the package skips only when that
+# preset is absent, and disable the ASA units only in that same case.
+# preset {{ include "dot_local/share/rg-sched/80-linux-rg-seat.preset" | sha256sum }}
+
+{{ template "sudo-or-skip.sh" "run_onchange_linux_seat_place.sh.tmpl" }}
+
+set -euo pipefail
+
+write_if_diff() {
+    local dst="$1" content="$2"
+    local tmp
+    tmp=$(mktemp)
+    printf '%s' "$content" >"$tmp"
+    if ! sudo test -f "$dst" || ! sudo cmp -s "$tmp" "$dst"; then
+        echo "chezmoi: updating $dst"
+        sudo install -D -m 0644 -o root -g root "$tmp" "$dst"
+        rm -f "$tmp"
+        return 0
+    fi
+    rm -f "$tmp"
+    return 1
+}
+
+if systemctl --user show-environment >/dev/null 2>&1; then
+    systemctl --user daemon-reload || true
+    systemctl --user enable rg-seat-place.service rg-seat-place.timer >/dev/null 2>&1 || true
+fi
+
+{{- if eq .chezmoi.hostname "rgam5terra" }}
+PRESET_CONTENT='{{ include "dot_local/share/rg-sched/80-linux-rg-seat.preset" }}'
+if [[ ! -f /usr/lib/systemd/system-preset/80-linux-rg.preset ]]; then
+    write_if_diff /etc/systemd/system-preset/80-linux-rg.preset "$PRESET_CONTENT" || true
+    sudo systemctl disable asa-router.service asa-router-sleep.service >/dev/null 2>&1 || true
+fi
+{{- end }}
+{{- end }}

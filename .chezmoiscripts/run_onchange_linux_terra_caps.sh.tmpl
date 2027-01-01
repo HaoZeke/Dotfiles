@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+{{- if and (eq .chezmoi.os "linux") (eq .chezmoi.hostname "rgam5terra") }}
+# caps-sha256: {{ include "dot_local/bin/executable_rg-terra-caps" | sha256sum }}
+# user-slice-sha256: {{ include "dot_local/share/terra-slurm/etc/user-slice-memory.conf" | sha256sum }}
+
+set -euo pipefail
+
+{{ template "sudo-or-skip.sh" "run_onchange_linux_terra_caps.sh.tmpl" }}
+
+CAPS_SRC="$HOME/.local/bin/rg-terra-caps"
+if [ ! -r "$CAPS_SRC" ]; then
+    CAPS_SRC="${CHEZMOI_SOURCE_DIR:-$HOME/.local/share/chezmoi}/dot_local/bin/executable_rg-terra-caps"
+fi
+[ -r "$CAPS_SRC" ] || {
+    echo "dotfiles: ERROR missing rg-terra-caps source at $CAPS_SRC" >&2
+    exit 1
+}
+
+USER_SLICE_SRC="$HOME/.local/share/terra-slurm/etc/user-slice-memory.conf"
+if [ ! -r "$USER_SLICE_SRC" ]; then
+    USER_SLICE_SRC="${CHEZMOI_SOURCE_DIR:-$HOME/.local/share/chezmoi}/dot_local/share/terra-slurm/etc/user-slice-memory.conf"
+fi
+
+if ! sudo test -f /usr/local/sbin/rg-terra-caps \
+    || ! sudo cmp -s "$CAPS_SRC" /usr/local/sbin/rg-terra-caps; then
+    echo "dotfiles: updating /usr/local/sbin/rg-terra-caps"
+    sudo install -D -m 0755 -o root -g root "$CAPS_SRC" /usr/local/sbin/rg-terra-caps
+fi
+
+if [ -r "$USER_SLICE_SRC" ]; then
+    sudo /usr/local/sbin/rg-terra-caps apply --user-slice-src "$USER_SLICE_SRC"
+else
+    sudo /usr/local/sbin/rg-terra-caps apply
+fi
+{{- end }}

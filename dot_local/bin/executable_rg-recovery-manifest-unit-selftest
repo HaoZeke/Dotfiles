@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Render the override in an isolated home with the packaged service.
+set -euo pipefail
+
+template=${1:?pass the worker template}
+unit=${2:?pass the packaged service}
+scratch=$(mktemp -d)
+trap 'rtrash put -rf -- "$scratch"' EXIT
+root="$scratch/home"
+config="$scratch/fixture.toml"
+service="$root/.config/systemd/user/rg-recovery-manifest.service"
+mkdir -p "${config%/*}" "${service%/*}" "$scratch/source"
+function render_workers() {
+    HOME="$root" XDG_CONFIG_HOME="$root/.config" \
+    XDG_CACHE_HOME="$root/.cache" XDG_STATE_HOME="$root/.local/state" \
+    chezmoi --no-tty --refresh-externals=never --config "$config" --source "$scratch/source" execute-template < "$template"
+}
+
+printf '[data]\ndisplay_manager = "desktop"\n' > "$config"
+test -f "$template"
+render_workers > "$scratch/absent"
+test ! -s "$scratch/absent"
+cp -- "$unit" "$service"
+render_workers > "$scratch/present"
+grep -Fxq '[Service]' "$scratch/present"
+grep -Fxq 'Environment=RAYON_NUM_THREADS=1 TOKIO_WORKER_THREADS=1' "$scratch/present"
+test "$(grep -c '^ExecStart=' "$scratch/present")" = 2
+grep -Fxq 'ExecStart=' "$scratch/present"
+grep -Fxq 'ExecStart=%h/.local/bin/rg-recovery-manifest --quiet --workers 1' "$scratch/present"
+if grep -Eq '^(Memory|Tasks|Slice|Timeout|NoNewPrivileges)' "$scratch/present"; then exit 1; fi
+printf 'machine_role = "compute"\n' >> "$config"
+render_workers > "$scratch/compute"
+test ! -s "$scratch/compute"
+printf '[data]\ndisplay_manager = "desktop"\n' > "$config"
+printf '\n[Service]\nEnvironment=EXTRA=1\n' >> "$service"
+render_workers > "$scratch/updated"
+test ! -s "$scratch/updated"
+printf 'ok\n'

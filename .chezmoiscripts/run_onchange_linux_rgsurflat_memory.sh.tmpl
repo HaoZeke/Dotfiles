@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+{{- if and (eq .chezmoi.os "linux") (eq .chezmoi.hostname "rgSURFLat") }}
+# Memory policy for the 16 GiB laptops. The vm values match rglat5340.
+# zram is already owned by run_onchange_linux_rgsurflat_system.sh.tmpl,
+# which writes zram-generator.conf.d/20-rgSURFLat.conf. This script does
+# not write a second zram file. It does not copy the 32 GiB hibernation
+# pool or the ancestor memory floor.
+
+set -euo pipefail
+
+write_if_diff() {
+    local dst="$1" content="$2"
+    local tmp
+    tmp=$(mktemp)
+    printf '%s' "$content" >"$tmp"
+    if ! sudo test -f "$dst" || ! sudo cmp -s "$tmp" "$dst"; then
+        echo "chezmoi: updating $dst"
+        sudo install -D -m 0644 -o root -g root "$tmp" "$dst"
+        rm -f "$tmp"
+        return 0
+    fi
+    rm -f "$tmp"
+    return 1
+}
+
+SYSCTL_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linux_rgsurflat_memory.sh.tmpl)
+# Same vm knobs as the 16 GiB laptop that already has this policy.
+# zram sizing stays in the system script. Swappiness stays 100. It is not 200.
+vm.swappiness = 100
+vm.page-cluster = 0
+vm.vfs_cache_pressure = 100
+vm.watermark_scale_factor = 50
+vm.compaction_proactiveness = 0
+vm.min_free_kbytes = 262144
+vm.dirty_ratio = 10
+vm.dirty_background_ratio = 5
+vm.dirty_expire_centisecs = 3000
+vm.dirty_writeback_centisecs = 1500
+vm.laptop_mode = 5
+'
+
+if write_if_diff /etc/sysctl.d/99-memory.conf "$SYSCTL_CONTENT"; then
+    sudo sysctl -e -p /etc/sysctl.d/99-memory.conf >/dev/null
+fi
+{{- end }}

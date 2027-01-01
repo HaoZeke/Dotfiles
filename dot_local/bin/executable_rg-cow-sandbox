@@ -1,0 +1,654 @@
+#!/usr/bin/env bash
+# Canonical-path Btrfs CoW snapshot + Linux mount-namespace build sandboxes.
+#
+# Maintains a golden warm Btrfs subvolume (source + target/ or build/) and
+# gives each Slurm job an isolated Btrfs CoW snapshot (or unprivileged
+# OverlayFS layer on non-Btrfs filesystems) bind-mounted over the exact same
+# canonical path inside a private Linux mount namespace (`unshare -cm`).
+# Absolute-path incremental caches (rustc incremental, *.d dep-info,
+# compile_commands.json, CMake/Meson) remain warm at 0 B exclusive seed cost
+# with zero cross-job poisoning, and every sandbox tears itself down on exit
+# via `btrfs subvolume delete` (subvolumes) or `rtrash` (non-subvolumes and
+# metadata files) with zero bare `rm`.
+#
+# Usage:
+#   rg-cow-sandbox seed --name NAME --src DIR [--canonical PATH] [--backend auto|btrfs|overlay] [--root BASE]
+#   rg-cow-sandbox run --name NAME [--canonical PATH] [--backend auto|btrfs|overlay] [--job-id ID]
+#                      [--keep-on-fail] [--root BASE] -- <CMD...>
+#   rg-cow-sandbox prolog --job-id ID --name NAME [--canonical PATH] [--backend auto|btrfs|overlay] [--root BASE]
+#   rg-cow-sandbox epilog --job-id ID [--root BASE]
+#   rg-cow-sandbox teardown --id ID [--root BASE]
+#   rg-cow-sandbox gc [--max-age-mins N] [--root BASE] [--dry-run] [--quiet]
+#   rg-cow-sandbox status [--json] [--root BASE]
+#   rg-cow-sandbox audit [--root BASE]
+set -euo pipefail
+
+export PATH="$PATH:$HOME/.local/bin:$HOME/.cargo/bin"
+
+DEFAULT_ROOT="${RG_COW_SANDBOX_ROOT:-${XDG_STATE_HOME:-$HOME/.local/state}/rg-cow-sandbox}"
+
+usage() {
+    sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+die() {
+    printf 'rg-cow-sandbox: %s\n' "$*" >&2
+    exit 1
+}
+
+sanitize_name() {
+    local raw="$1"
+    local clean
+    clean="$(printf '%s' "$raw" | tr -cs 'A-Za-z0-9._-' '-')"
+    clean="${clean#-}"
+    clean="${clean%-}"
+    [ -n "$clean" ] || die "invalid empty name"
+    printf '%s' "$clean"
+}
+
+is_btrfs_fs() {
+    local path="$1"
+    local probe="$path"
+    while [ ! -e "$probe" ] && [ "$probe" != "/" ]; do
+        probe="$(dirname "$probe")"
+    done
+    local fstype
+    fstype="$(stat -f -c %T "$probe" 2>/dev/null || true)"
+    [ "$fstype" = "btrfs" ]
+}
+
+is_btrfs_subvol() {
+    local path="$1"
+    [ -d "$path" ] || return 1
+    is_btrfs_fs "$path" || return 1
+    local ino
+    ino="$(stat -c %i "$path" 2>/dev/null || printf '0')"
+    [ "$ino" = "256" ]
+}
+
+has_nocow_attr() {
+    local path="$1"
+    [ -e "$path" ] || return 1
+    command -v lsattr >/dev/null 2>&1 || return 1
+    local attrs
+    attrs="$(lsattr -d "$path" 2>/dev/null | awk '{print $1}' || true)"
+    [[ "$attrs" == *C* ]]
+}
+
+trash_target() {
+    local target="$1"
+    local mode="${2:-warn}"
+    [ -e "$target" ] || [ -L "$target" ] || return 0
+    command -v rtrash >/dev/null 2>&1 || die "rtrash not found on PATH; refusing bare deletion of $target"
+    local cmd=(rtrash put --plain "--in-use=$mode" -rf)
+    if [ -n "${RG_COW_SANDBOX_TRASH_DIR:-}" ]; then
+        cmd+=("--trash-dir=${RG_COW_SANDBOX_TRASH_DIR}")
+    fi
+    cmd+=(-- "$target")
+    "${cmd[@]}" >/dev/null
+}
+
+retire_tree() {
+    local target="$1"
+    [ -e "$target" ] || [ -L "$target" ] || return 0
+    if is_btrfs_subvol "$target" && command -v btrfs >/dev/null 2>&1; then
+        if btrfs subvolume delete "$target" >/dev/null 2>&1; then
+            return 0
+        fi
+    fi
+    trash_target "$target" warn
+}
+
+ensure_dirs() {
+    local root="$1"
+    mkdir -p "$root/golden" "$root/sandboxes" "$root/meta"
+}
+
+choose_backend() {
+    local requested="$1"
+    local root="$2"
+    case "$requested" in
+        btrfs)
+            is_btrfs_fs "$root" || die "requested backend=btrfs but $root is not on Btrfs"
+            command -v btrfs >/dev/null 2>&1 || die "btrfs command not found"
+            printf 'btrfs'
+            ;;
+        overlay)
+            printf 'overlay'
+            ;;
+        auto|"")
+            if is_btrfs_fs "$root" && command -v btrfs >/dev/null 2>&1; then
+                printf 'btrfs'
+            else
+                printf 'overlay'
+            fi
+            ;;
+        *)
+            die "unknown backend: $requested (expected auto|btrfs|overlay)"
+            ;;
+    esac
+}
+
+detect_unshare_flags() {
+    # `mount(2)` across `exec` inside an unprivileged user namespace requires
+    # mapped root (`-r`) so the exec'd shell retains effective CAP_SYS_ADMIN;
+    # files created inside the bind mount remain owned by the caller's host UID.
+    if unshare -rm --propagation private true >/dev/null 2>&1; then
+        printf '%s' '-rm'
+    else
+        return 1
+    fi
+}
+
+create_sandbox() {
+    local root="$1"
+    local name="$2"
+    local canonical="$3"
+    local requested_backend="$4"
+    local job_id="$5"
+    local sandbox_id="$6"
+
+    ensure_dirs "$root"
+    local golden="$root/golden/$name"
+    [ -d "$golden" ] || die "golden workspace '$name' not found at $golden (run 'rg-cow-sandbox seed' first)"
+
+    if [ -z "$canonical" ] && [ -r "$root/golden/$name.canonical" ]; then
+        canonical="$(head -n 1 "$root/golden/$name.canonical" | tr -d '\r\n')"
+    fi
+    [ -n "$canonical" ] || die "canonical path required (--canonical PATH or seeded default)"
+
+    local backend
+    if [ "$requested_backend" = "auto" ] || [ -z "$requested_backend" ]; then
+        if is_btrfs_subvol "$golden" && command -v btrfs >/dev/null 2>&1; then
+            backend="btrfs"
+        else
+            backend="overlay"
+        fi
+    else
+        backend="$(choose_backend "$requested_backend" "$root")"
+    fi
+
+    local sb_dir="$root/sandboxes/$sandbox_id"
+    if [ "$backend" = "btrfs" ]; then
+        if has_nocow_attr "$golden"; then
+            die "golden subvolume $golden has chattr +C (NOCOW); reflinks/CoW snapshots require CoW"
+        fi
+        btrfs subvolume snapshot "$golden" "$sb_dir" >/dev/null
+    else
+        mkdir -p "$sb_dir/upper" "$sb_dir/work"
+    fi
+
+    local meta="$root/meta/$sandbox_id.env"
+    local now
+    now="$(date +%s)"
+    {
+        printf 'SANDBOX_ID=%q\n' "$sandbox_id"
+        printf 'NAME=%q\n' "$name"
+        printf 'BACKEND=%q\n' "$backend"
+        printf 'CANONICAL_PATH=%q\n' "$canonical"
+        printf 'SANDBOX_PATH=%q\n' "$sb_dir"
+        printf 'GOLDEN_PATH=%q\n' "$golden"
+        printf 'SLURM_JOB_ID=%q\n' "$job_id"
+        printf 'OWNER_PID=%q\n' "$$"
+        printf 'CREATED_EPOCH=%q\n' "$now"
+    } >"$meta"
+}
+
+teardown_by_id() {
+    local root="$1"
+    local id="$2"
+    local meta="$root/meta/$id.env"
+    local sb_dir="$root/sandboxes/$id"
+
+    if [ -r "$meta" ]; then
+        local SANDBOX_PATH=""
+        # shellcheck disable=SC1090
+        source "$meta"
+        if [ -n "$SANDBOX_PATH" ]; then
+            sb_dir="$SANDBOX_PATH"
+        fi
+    fi
+
+    if [ -e "$sb_dir" ] || [ -L "$sb_dir" ]; then
+        retire_tree "$sb_dir"
+    fi
+    if [ -e "$meta" ] || [ -L "$meta" ]; then
+        trash_target "$meta" ignore
+    fi
+}
+
+cmd_seed() {
+    local root="$DEFAULT_ROOT"
+    local name=""
+    local src=""
+    local canonical=""
+    local backend="auto"
+
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --root) root="$2"; shift 2 ;;
+            --name) name="$(sanitize_name "$2")"; shift 2 ;;
+            --src) src="$2"; shift 2 ;;
+            --canonical) canonical="$2"; shift 2 ;;
+            --backend) backend="$2"; shift 2 ;;
+            -h|--help) usage; exit 0 ;;
+            *) die "seed: unknown option: $1" ;;
+        esac
+    done
+
+    [ -n "$name" ] || die "seed: --name NAME is required"
+    [ -n "$src" ] || die "seed: --src DIR is required"
+    [ -d "$src" ] || die "seed: source directory does not exist: $src"
+    src="$(cd -- "$src" && pwd)"
+    if [ -z "$canonical" ]; then
+        canonical="$src"
+    fi
+
+    ensure_dirs "$root"
+    local resolved_backend
+    resolved_backend="$(choose_backend "$backend" "$root")"
+
+    local golden="$root/golden/$name"
+    local staging="$root/golden/.staging-${name}-$$"
+    retire_tree "$staging"
+
+    if [ "$resolved_backend" = "btrfs" ]; then
+        if is_btrfs_subvol "$src" && ! has_nocow_attr "$src"; then
+            btrfs subvolume snapshot "$src" "$staging" >/dev/null
+        else
+            btrfs subvolume create "$staging" >/dev/null
+            if has_nocow_attr "$staging"; then
+                retire_tree "$staging"
+                die "seed: newly created subvolume $staging inherited NOCOW (+C); remove +C from $root/golden"
+            fi
+            cp -a --reflink=auto "$src/." "$staging/"
+        fi
+    else
+        mkdir -p "$staging"
+        cp -a --reflink=auto "$src/." "$staging/"
+    fi
+
+    if [ -e "$golden" ]; then
+        local old="$root/golden/.old-${name}-$$"
+        mv "$golden" "$old"
+        mv "$staging" "$golden"
+        retire_tree "$old"
+    else
+        mv "$staging" "$golden"
+    fi
+
+    printf '%s\n' "$canonical" >"$root/golden/$name.canonical"
+    printf 'seeded name=%s backend=%s golden=%s canonical=%s\n' "$name" "$resolved_backend" "$golden" "$canonical"
+}
+
+cmd_run() {
+    local root="$DEFAULT_ROOT"
+    local name=""
+    local canonical=""
+    local backend="auto"
+    local job_id="${SLURM_JOB_ID:-}"
+    local keep_on_fail=0
+
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --root) root="$2"; shift 2 ;;
+            --name) name="$(sanitize_name "$2")"; shift 2 ;;
+            --canonical) canonical="$2"; shift 2 ;;
+            --backend) backend="$2"; shift 2 ;;
+            --job-id) job_id="$2"; shift 2 ;;
+            --keep-on-fail) keep_on_fail=1; shift ;;
+            --) shift; break ;;
+            -h|--help) usage; exit 0 ;;
+            *) die "run: unknown option: $1 (pass command after --)" ;;
+        esac
+    done
+
+    [ -n "$name" ] || die "run: --name NAME is required"
+    [ "$#" -gt 0 ] || die "run: command is required after --"
+
+    local unshare_flag
+    unshare_flag="$(detect_unshare_flags)" || die "unshare mount+user namespace is not permitted on this host"
+
+    local ts rand sandbox_id
+    ts="$(date +%Y%m%dT%H%M%S)"
+    rand="$(printf '%04x' $((RANDOM % 65536)))"
+    sandbox_id="${name}-${job_id:-local}-${ts}-$$-${rand}"
+
+    create_sandbox "$root" "$name" "$canonical" "$backend" "$job_id" "$sandbox_id"
+
+    local meta="$root/meta/$sandbox_id.env"
+    local BACKEND="" CANONICAL_PATH="" SANDBOX_PATH="" GOLDEN_PATH=""
+    # shellcheck disable=SC1090
+    source "$meta"
+
+    mkdir -p "$CANONICAL_PATH"
+
+    local rc=0
+    cleanup_run() {
+        local status="$?"
+        trap - EXIT INT TERM
+        if [ "$keep_on_fail" -eq 1 ] && [ "$status" -ne 0 ]; then
+            printf 'rg-cow-sandbox: keeping failed sandbox id=%s path=%s\n' "$sandbox_id" "$SANDBOX_PATH" >&2
+        else
+            teardown_by_id "$root" "$sandbox_id"
+        fi
+    }
+    trap cleanup_run EXIT INT TERM
+
+    set +e
+    if [ "$BACKEND" = "btrfs" ]; then
+        RG_COW_SANDBOX_ID="$sandbox_id" \
+        RG_COW_SANDBOX_BACKEND="$BACKEND" \
+        RG_COW_SANDBOX_CANONICAL="$CANONICAL_PATH" \
+        unshare "$unshare_flag" --propagation private \
+            bash -c 'mount --bind "$1" "$2" && cd "$2" && shift 2 && exec "$@"' \
+            -- "$SANDBOX_PATH" "$CANONICAL_PATH" "$@"
+        rc=$?
+    else
+        RG_COW_SANDBOX_ID="$sandbox_id" \
+        RG_COW_SANDBOX_BACKEND="$BACKEND" \
+        RG_COW_SANDBOX_CANONICAL="$CANONICAL_PATH" \
+        unshare "$unshare_flag" --propagation private \
+            bash -c '
+                set -euo pipefail
+                lower="$1"; upper="$2"; work="$3"; target="$4"; shift 4
+                if ! mount -t overlay overlay -o "lowerdir=$lower,upperdir=$upper,workdir=$work,userxattr" "$target" 2>/dev/null; then
+                    mount -t overlay overlay -o "lowerdir=$lower,upperdir=$upper,workdir=$work" "$target"
+                fi
+                cd "$target"
+                exec "$@"
+            ' \
+            -- "$GOLDEN_PATH" "$SANDBOX_PATH/upper" "$SANDBOX_PATH/work" "$CANONICAL_PATH" "$@"
+        rc=$?
+    fi
+    set -e
+
+    if [ "$keep_on_fail" -eq 1 ] && [ "$rc" -ne 0 ]; then
+        trap - EXIT INT TERM
+        printf 'rg-cow-sandbox: keeping failed sandbox id=%s path=%s\n' "$sandbox_id" "$SANDBOX_PATH" >&2
+    else
+        trap - EXIT INT TERM
+        teardown_by_id "$root" "$sandbox_id"
+    fi
+    return "$rc"
+}
+
+cmd_prolog() {
+    local root="$DEFAULT_ROOT"
+    local name=""
+    local canonical=""
+    local backend="auto"
+    local job_id="${SLURM_JOB_ID:-}"
+
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --root) root="$2"; shift 2 ;;
+            --name) name="$(sanitize_name "$2")"; shift 2 ;;
+            --canonical) canonical="$2"; shift 2 ;;
+            --backend) backend="$2"; shift 2 ;;
+            --job-id) job_id="$2"; shift 2 ;;
+            -h|--help) usage; exit 0 ;;
+            *) die "prolog: unknown option: $1" ;;
+        esac
+    done
+
+    [ -n "$job_id" ] || die "prolog: --job-id ID (or SLURM_JOB_ID) is required"
+    [ -n "$name" ] || die "prolog: --name NAME is required"
+
+    local sandbox_id="${name}-job-${job_id}"
+    teardown_by_id "$root" "$sandbox_id"
+    create_sandbox "$root" "$name" "$canonical" "$backend" "$job_id" "$sandbox_id"
+
+    local BACKEND="" CANONICAL_PATH="" SANDBOX_PATH=""
+    # shellcheck disable=SC1090
+    source "$root/meta/$sandbox_id.env"
+    printf 'RG_COW_SANDBOX_ID=%s\nRG_COW_SANDBOX_BACKEND=%s\nRG_COW_SANDBOX_PATH=%s\nRG_COW_SANDBOX_CANONICAL=%s\n' \
+        "$sandbox_id" "$BACKEND" "$SANDBOX_PATH" "$CANONICAL_PATH"
+}
+
+cmd_epilog() {
+    local root="$DEFAULT_ROOT"
+    local job_id="${SLURM_JOB_ID:-}"
+
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --root) root="$2"; shift 2 ;;
+            --job-id) job_id="$2"; shift 2 ;;
+            -h|--help) usage; exit 0 ;;
+            *) die "epilog: unknown option: $1" ;;
+        esac
+    done
+
+    [ -n "$job_id" ] || die "epilog: --job-id ID (or SLURM_JOB_ID) is required"
+    [ -d "$root/meta" ] || return 0
+
+    local removed=0
+    local meta
+    for meta in "$root/meta"/*.env; do
+        [ -r "$meta" ] || continue
+        local SANDBOX_ID="" SLURM_JOB_ID=""
+        # shellcheck disable=SC1090
+        source "$meta"
+        if [ "$SLURM_JOB_ID" = "$job_id" ]; then
+            teardown_by_id "$root" "$SANDBOX_ID"
+            removed=$((removed + 1))
+        fi
+    done
+    printf 'epilog job_id=%s removed=%d\n' "$job_id" "$removed"
+}
+
+cmd_teardown() {
+    local root="$DEFAULT_ROOT"
+    local id=""
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --root) root="$2"; shift 2 ;;
+            --id) id="$2"; shift 2 ;;
+            -h|--help) usage; exit 0 ;;
+            *) die "teardown: unknown option: $1" ;;
+        esac
+    done
+    [ -n "$id" ] || die "teardown: --id ID is required"
+    teardown_by_id "$root" "$id"
+}
+
+slurm_job_active() {
+    local job_id="$1"
+    [ -n "$job_id" ] || return 1
+    command -v squeue >/dev/null 2>&1 || return 1
+    local st
+    st="$(squeue -h -j "$job_id" -o '%t' 2>/dev/null | head -n 1 || true)"
+    [ -n "$st" ]
+}
+
+cmd_gc() {
+    local root="$DEFAULT_ROOT"
+    local max_age_mins=120
+    local dry_run=0
+    local quiet=0
+
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --root) root="$2"; shift 2 ;;
+            --max-age-mins) max_age_mins="$2"; shift 2 ;;
+            --dry-run) dry_run=1; shift ;;
+            --quiet) quiet=1; shift ;;
+            -h|--help) usage; exit 0 ;;
+            *) die "gc: unknown option: $1" ;;
+        esac
+    done
+
+    [ -d "$root" ] || return 0
+    local now
+    now="$(date +%s)"
+    local max_age_secs=$((max_age_mins * 60))
+    local swept=0
+
+    local meta
+    for meta in "$root/meta"/*.env; do
+        [ -r "$meta" ] || continue
+        local SANDBOX_ID="" SLURM_JOB_ID="" OWNER_PID="" CREATED_EPOCH="0"
+        # shellcheck disable=SC1090
+        source "$meta"
+        local age=$((now - CREATED_EPOCH))
+        local alive=0
+
+        if [ -n "$SLURM_JOB_ID" ] && slurm_job_active "$SLURM_JOB_ID"; then
+            alive=1
+        elif [ -n "$OWNER_PID" ] && kill -0 "$OWNER_PID" 2>/dev/null; then
+            alive=1
+        fi
+
+        if [ "$alive" -eq 0 ] && [ "$age" -ge "$max_age_secs" ]; then
+            if [ "$dry_run" -eq 1 ]; then
+                [ "$quiet" -eq 1 ] || printf 'would-gc id=%s age_secs=%d\n' "$SANDBOX_ID" "$age"
+            else
+                teardown_by_id "$root" "$SANDBOX_ID"
+                [ "$quiet" -eq 1 ] || printf 'gc removed id=%s age_secs=%d\n' "$SANDBOX_ID" "$age"
+            fi
+            swept=$((swept + 1))
+        fi
+    done
+
+    # Sweep orphaned sandbox directories lacking metadata files.
+    local sb
+    for sb in "$root/sandboxes"/*; do
+        [ -e "$sb" ] || continue
+        local base
+        base="$(basename "$sb")"
+        if [ ! -e "$root/meta/$base.env" ]; then
+            local mtime age
+            mtime="$(stat -c %Y "$sb" 2>/dev/null || printf '%s' "$now")"
+            age=$((now - mtime))
+            if [ "$age" -ge "$max_age_secs" ]; then
+                if [ "$dry_run" -eq 1 ]; then
+                    [ "$quiet" -eq 1 ] || printf 'would-gc-orphan path=%s age_secs=%d\n' "$sb" "$age"
+                else
+                    retire_tree "$sb"
+                    [ "$quiet" -eq 1 ] || printf 'gc removed-orphan path=%s age_secs=%d\n' "$sb" "$age"
+                fi
+                swept=$((swept + 1))
+            fi
+        fi
+    done
+
+    [ "$quiet" -eq 1 ] || printf 'gc complete swept=%d dry_run=%d\n' "$swept" "$dry_run"
+}
+
+cmd_status() {
+    local root="$DEFAULT_ROOT"
+    local json=0
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --root) root="$2"; shift 2 ;;
+            --json) json=1; shift ;;
+            -h|--help) usage; exit 0 ;;
+            *) die "status: unknown option: $1" ;;
+        esac
+    done
+
+    local golden_count=0
+    local active_count=0
+    if [ -d "$root/golden" ]; then
+        local g
+        for g in "$root/golden"/*; do
+            [ -d "$g" ] || continue
+            golden_count=$((golden_count + 1))
+        done
+    fi
+    if [ -d "$root/meta" ]; then
+        local m
+        for m in "$root/meta"/*.env; do
+            [ -r "$m" ] || continue
+            active_count=$((active_count + 1))
+        done
+    fi
+
+    local backend="overlay"
+    if is_btrfs_fs "$root" && command -v btrfs >/dev/null 2>&1; then
+        backend="btrfs"
+    fi
+
+    if [ "$json" -eq 1 ]; then
+        printf '{"root":"%s","default_backend":"%s","golden_count":%d,"active_sandboxes":%d}\n' \
+            "$root" "$backend" "$golden_count" "$active_count"
+    else
+        printf 'root:             %s\n' "$root"
+        printf 'default_backend:  %s\n' "$backend"
+        printf 'golden_count:     %d\n' "$golden_count"
+        printf 'active_sandboxes: %d\n' "$active_count"
+    fi
+}
+
+cmd_audit() {
+    local root="$DEFAULT_ROOT"
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --root) root="$2"; shift 2 ;;
+            -h|--help) usage; exit 0 ;;
+            *) die "audit: unknown option: $1" ;;
+        esac
+    done
+
+    ensure_dirs "$root"
+    local failures=0
+
+    if command -v rtrash >/dev/null 2>&1; then
+        printf 'PASS rtrash=%s\n' "$(command -v rtrash)"
+    else
+        printf 'FAIL rtrash missing from PATH\n' >&2
+        failures=$((failures + 1))
+    fi
+
+    local uflag=""
+    if uflag="$(detect_unshare_flags)"; then
+        printf 'PASS unshare_flags=%s\n' "$uflag"
+    else
+        printf 'FAIL unshare mount+user namespace denied\n' >&2
+        failures=$((failures + 1))
+    fi
+
+    if is_btrfs_fs "$root"; then
+        printf 'PASS filesystem=btrfs root=%s\n' "$root"
+        if has_nocow_attr "$root/golden"; then
+            printf 'FAIL golden_dir has chattr +C (NOCOW): %s\n' "$root/golden" >&2
+            failures=$((failures + 1))
+        else
+            printf 'PASS golden_dir CoW enabled: %s\n' "$root/golden"
+        fi
+        local mopts
+        mopts="$(findmnt -no OPTIONS -T "$root" 2>/dev/null || true)"
+        if [[ "$mopts" == *user_subvol_rm_allowed* ]]; then
+            printf 'PASS mount_option=user_subvol_rm_allowed\n'
+        else
+            printf 'WARN mount_option user_subvol_rm_allowed not set on %s (falls back to rtrash)\n' "$root"
+        fi
+    else
+        printf 'INFO filesystem=non-btrfs root=%s (OverlayFS backend)\n' "$root"
+    fi
+
+    [ "$failures" -eq 0 ]
+}
+
+main() {
+    if [ "$#" -lt 1 ]; then
+        usage
+        exit 2
+    fi
+    local sub="$1"
+    shift
+    case "$sub" in
+        seed) cmd_seed "$@" ;;
+        run) cmd_run "$@" ;;
+        prolog) cmd_prolog "$@" ;;
+        epilog) cmd_epilog "$@" ;;
+        teardown) cmd_teardown "$@" ;;
+        gc) cmd_gc "$@" ;;
+        status) cmd_status "$@" ;;
+        audit) cmd_audit "$@" ;;
+        -h|--help) usage ;;
+        *) die "unknown subcommand: $sub" ;;
+    esac
+}
+
+main "$@"

@@ -18,17 +18,26 @@ set -euo pipefail
 root="${RG_ROOT_PREFIX:-}"
 root_bin="$root/usr/local/sbin"
 home_bin="$HOME/.local/bin"
+home_share="$HOME/.local/share"
 notes="${XDG_STATE_HOME:-$HOME/.local/state}/rg-root-files/skipped"
 
+source_for() {
+    case "$1" in
+        rg-rapl-watts) printf '%s\n' "$home_share/rg-power/rg-rapl-watts" ;;
+        *) printf '%s\n' "$home_bin/$1" ;;
+    esac
+}
+
 stale_copies() {
-    local copy name
+    local copy name src
     for copy in "$root_bin"/rg-* "$root_bin/rtrash"; do
         name=${copy##*/}
-        [ -f "$home_bin/$name" ] || continue
+        src="$(source_for "$name")"
+        [ -f "$src" ] || continue
         [ -e "$copy" ] || [ -L "$copy" ] || [ "$name" = rtrash ] || continue
         # A link, another owner or a writable file is no copy of root's own.
         if [ -L "$copy" ] || [ "$(stat -c '%u %a' "$copy" 2>/dev/null)" != "0 755" ] \
-            || ! cmp -s "$home_bin/$name" "$copy"; then
+            || ! cmp -s "$src" "$copy"; then
             printf '%s\n' "$name"
         fi
     done
@@ -154,7 +163,7 @@ update() {
     fi
     for name in "${copies[@]}"; do
         echo "chezmoi: updating $root_bin/$name"
-        sudo install -D -m 0755 -o root -g root "$home_bin/$name" "$root_bin/$name"
+        sudo install -D -m 0755 -o root -g root "$(source_for "$name")" "$root_bin/$name"
     done
     for name in "${installers[@]}"; do
         run_installer "$name" || failed=1

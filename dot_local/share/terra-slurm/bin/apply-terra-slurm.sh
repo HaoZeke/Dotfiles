@@ -16,7 +16,7 @@ HN=$(hostname -s)
 # webtop), ssh sessions and the zram pool live here. Offering jobs all of
 # MemTotal lets full allocations meet host load in a global OOM, which
 # kills jobs and services alike. The default is what the host runs with.
-HOST_RESERVE_MB=${TERRA_HOST_RESERVE_MB:-20480}
+HOST_RESERVE_MB=${TERRA_HOST_RESERVE_MB:-12288}
 JOB_MEM_MB=$((MEM_MB - HOST_RESERVE_MB))
 (( JOB_MEM_MB > 0 )) || { echo "TERRA_HOST_RESERVE_MB=$HOST_RESERVE_MB leaves no memory for jobs"; exit 1; }
 
@@ -57,9 +57,15 @@ SlurmctldAddr=127.0.0.1" "$TMP"
 sudo install -m 644 -o root -g root "$TMP" "$ETC/slurm.conf"
 sudo install -m 644 -o root -g root "$SHARE/etc/gres.conf" "$ETC/gres.conf"
 sudo install -m 644 -o root -g root "$SHARE/etc/cgroup.conf" "$ETC/cgroup.conf"
-rm -f "$TMP"
+sudo install -m 755 -o root -g root "$SHARE/etc/rg-slurm-prolog.sh" "$ETC/rg-slurm-prolog.sh"
+sudo install -m 755 -o root -g root "$SHARE/etc/rg-slurm-epilog.sh" "$ETC/rg-slurm-epilog.sh"
+if command -v rtrash >/dev/null 2>&1; then
+  rtrash put --plain --in-use=ignore -f -- "$TMP" >/dev/null 2>&1 || true
+fi
 sudo install -D -m 644 -o root -g root "$SHARE/etc/user-slice-memory.conf" \
   /etc/systemd/system/user.slice.d/50-terra-memory.conf
+sudo install -D -m 644 -o root -g root "$SHARE/etc/nix-daemon-memory.conf" \
+  /etc/systemd/system/nix-daemon.service.d/50-terra-memory.conf
 
 # Compat symlink if anything still looks under /etc/slurm
 if [[ ! -e /etc/slurm ]]; then

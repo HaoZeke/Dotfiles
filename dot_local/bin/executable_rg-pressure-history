@@ -1,0 +1,361 @@
+#!/usr/bin/env python3
+"""Bounded, per-login kernel counter history. No arguments or file lists."""
+import argparse
+from collections import Counter
+from itertools import islice
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import tempfile
+import time
+
+PERIOD = 10
+SLOTS = 360
+MAX_RECORD = 65536
+MAX_GROUPS = 192
+MAX_TASKS = 768
+FIXED = {"agent.slice": "pool", "browser.slice": "browser", "app.slice": "apps",
+         "build.slice": "build", "session.slice": "desktop", "background.slice": "background"}
+VM = {"pgscan_direct", "pgscan_kswapd", "pgmajfault", "pswpin", "pswpout",
+      "workingset_refault_anon", "workingset_refault_file", "pgsteal_direct", "zswpin", "zswpout"}
+LEVELS = {"resident", "swap", "blocked", "tasks", "load", "memory10", "io10", "cpu10",
+          "anon", "file", "high_limit", "swap_limit", "available_kib", "cpu_ms"}
+LEVELS.update({"task_ms", "group_ms"})
+
+
+def read(path, limit=32768):
+    try:
+        with path.open("rb") as f:
+            return f.read(limit).decode("ascii", "replace")
+    except OSError:
+        return ""
+
+
+def numbers(data, keys):
+    result = {}
+    for line in data.splitlines():
+        fields = line.replace(":", "").split()
+        if len(fields) >= 2 and fields[0] in keys and fields[1].isdigit():
+            result[fields[0]] = int(fields[1])
+    return result
+
+
+def pressure(path, row, host=False):
+    for name in ("memory", "cpu", "io"):
+        data = read(path / (name if host else name + ".pressure"), 512)
+        for line in data.splitlines():
+            words = line.split()
+            if not words or words[0] not in ("some", "full"):
+                continue
+            values = dict(w.split("=", 1) for w in words[1:] if "=" in w)
+            if values.get("total", "").isdigit():
+                label = name if words[0] == "some" else name + "_full"
+                row[label + "_us"] = int(values["total"])
+            if words[0] == "some" and re.fullmatch(r"\d+(\.\d+)?", values.get("avg10", "")):
+                row[name + "10"] = float(values["avg10"])
+
+
+def diskstats(proc, row):
+    devices = set()
+    for line in read(proc / "diskstats").splitlines():
+        fields = line.split()
+        if len(fields) < 10 or not re.fullmatch(r"nvme\d+n\d+|[sv]d[a-z]+|mmcblk\d+", fields[2]):
+            continue
+        devices.add(fields[0] + ":" + fields[1])
+        for name, index in (("read_B", 5), ("write_B", 9)):
+            if fields[index].isdigit():
+                row[name] = row.get(name, 0) + 512 * int(fields[index])
+    return devices
+
+
+def kind(name):
+    if name in FIXED:
+        return FIXED[name]
+    if name == "rg-system-health-guard.service":
+        return "guard"
+    if name.endswith("-leader.service"):
+        return "shared"
+    if name.startswith("agent-") and name.endswith(".scope"):
+        return "window"
+    if any(s in name for s in ("backup", "restic", "borg", "snapshot", "btrbk")):
+        return "backup"
+    if "sync" in name:
+        return "sync"
+    return "service" if name.endswith(".service") else "other"
+
+
+def group_row(path, devices, detailed=True):
+    row = {"kind": kind(path.name)}
+    stats = read(path / "io.stat")
+    if not detailed and not stats:
+        return row
+    for filename, key in (("memory.current", "resident"), ("memory.swap.current", "swap"),
+                          ("memory.high", "high_limit"), ("memory.swap.max", "swap_limit")):
+        value = read(path / filename, 32).strip()
+        if value.isdigit():
+            row[key] = int(value)
+    if detailed:
+        row.update(numbers(read(path / "memory.stat"), VM | {"anon", "file"}))
+    row.update(numbers(read(path / "memory.events"), {"high", "max", "oom_kill"}))
+    for k, v in numbers(read(path / "memory.swap.events"), {"fail", "max", "high"}).items():
+        row["swap_" + k] = v
+    row.update(numbers(read(path / "cpu.stat"), {"usage_usec", "throttled_usec", "nr_throttled"}))
+    if detailed:
+        pressure(path, row)
+    for line in stats.splitlines():
+        fields = line.split()
+        if not fields or fields[0] not in devices:
+            continue
+        for item in fields[1:]:
+            key, _, val = item.partition("=")
+            if key in ("rbytes", "wbytes") and val.isdigit():
+                k = "read_B" if key == "rbytes" else "write_B"
+                row[k] = row.get(k, 0) + int(val)
+    return row
+
+
+def task(proc, pid):
+    root = proc / pid
+    header, _, fields = read(root / "stat", 4096).rpartition(") ")
+    values = fields.split()
+    if len(values) < 22 or not values[19].isdigit():
+        return None
+    name = header.partition("(")[2]
+    category = {"node": "runtime", "sh": "shell", "bash": "shell", "rsync": "copy",
+                "rclone": "copy", "zstd": "compress", "restic": "backup", "borg": "backup",
+                "ttech-backup": "backup", "btrfs": "filesystem", "firefox": "browser",
+                "chromium": "browser", "rg": "search", "du": "scan", "find": "scan"}.get(name, "other")
+    row = {"kind": category, "blocked": int(values[0] == "D"), "parent": values[1],
+           "start": int(values[19])}
+    for k, v in numbers(read(root / "io", 512), {"read_bytes", "write_bytes"}).items():
+        row[k.replace("_bytes", "_B")] = v
+    return row
+
+
+def entries(path, limit):
+    try:
+        return list(islice(path.iterdir(), limit))
+    except OSError:
+        return []
+
+
+def decisions(runtime):
+    try:
+        data = json.loads(read(runtime / "rg-health-guard/state.json", MAX_RECORD))
+        held = any(str(w).startswith("shared service restart deferred") for w in data["last_warnings"])
+        return {"ts": int(data["ts"]), "held": held, "restart": int(data["last_leader_restart_at"]),
+                "streak": int(data["leader_unhealthy_streak"])}
+    except (ValueError, KeyError, TypeError, OverflowError):
+        return {}
+
+
+def timer_rows(directory):
+    result = []
+    for path in entries(directory, 128):
+        if not path.name.endswith(".timer"):
+            continue
+        try:
+            info = path.lstat()
+        except OSError:
+            continue
+        result.append({"id": info.st_ino, "ts": int(info.st_mtime),
+                       "kind": kind(path.name.removeprefix("stamp-").removesuffix(".timer") + ".service")
+                       if kind(path.name) != "other" or "health-guard" in path.name else "other"})
+    return sorted(result, key=lambda x: -x["ts"])[:16]
+
+
+def collect(proc, groups, runtime, timers=None, hot=None):
+    start = time.process_time()
+    host = numbers(read(proc / "vmstat"), VM)
+    pressure(proc / "pressure", host, True)
+    devices = diskstats(proc, host)
+    load = read(proc / "loadavg", 256).split()
+    if load and re.fullmatch(r"\d+(\.\d+)?", load[0]):
+        host["load"] = float(load[0])
+    avail = numbers(read(proc / "meminfo"), {"MemAvailable"})
+    if avail:
+        host["available_kib"] = avail["MemAvailable"]
+    rows, tasks, private = {}, {}, set()
+    group_time = task_time = 0.0
+    roots = [groups / name for name in FIXED]
+    roots += [groups.parent.parent.parent / "system.slice"]
+    paths = list(roots)
+    for root in roots:
+        paths.extend(p for p in entries(root, 384)
+                     if p.name.endswith((".scope", ".service", ".slice")))
+    for path in paths[:MAX_GROUPS]:
+        try:
+            ino = path.stat().st_ino
+        except OSError:
+            continue
+        before = time.process_time()
+        detailed = (hot is None or ino in hot or path in roots
+                    or kind(path.name) in ("shared", "guard", "backup"))
+        row = rows[ino] = group_row(path, devices, detailed)
+        group_time += time.process_time() - before
+        if path == roots[-1] or roots[-1] in path.parents:
+            continue
+        before = time.process_time()
+        ids = [s for s in read(path / "cgroup.procs").split() if s.isdigit() and s != "0"]
+        row["tasks"] = len(ids)
+        members = {}
+        for pid in ids[:MAX_TASKS - len(tasks)]:
+            item = task(proc, pid)
+            if item:
+                members[pid] = item
+                tasks[pid, item["start"], ino] = item
+        row["blocked"] = sum(x["blocked"] for x in members.values())
+        if row["kind"] == "window":
+            for pid, x in members.items():
+                if x["kind"] == "runtime" and members.get(x["parent"], {}).get("kind") == "shell":
+                    private.add((pid, x["start"]))
+        task_time += time.process_time() - before
+    host["group_ms"] = round(group_time * 1000, 2)
+    host["task_ms"] = round(task_time * 1000, 2)
+    host["cpu_ms"] = round((time.process_time() - start) * 1000, 2)
+    return {"ts": time.time(), "host": host, "groups": rows, "tasks": tasks, "private": private,
+            "partial": len(paths) > MAX_GROUPS or len(tasks) >= MAX_TASKS,
+            "guard": decisions(runtime), "timers": timer_rows(timers or runtime / "systemd/timers")}
+
+
+def rates(old, row, seconds):
+    result = {key: v for key, v in row.items() if key in LEVELS}
+    for key, value in row.items():
+        if key in LEVELS or key in ("kind", "parent", "start") or key not in old or value < old[key]:
+            continue
+        rate = (value - old[key]) / seconds
+        if key.endswith("_us"):
+            result[key[:-3] + "_pct"] = round(rate / 10000, 3)
+        else:
+            result[key + ("ps" if key.endswith("_B") else "_ps")] = round(rate, 2)
+    return result
+
+
+def report(previous, current, seconds):
+    rows = []
+    for ino, data in current["groups"].items():
+        old = previous["groups"].get(ino, {})
+        delta = rates(old, data, seconds)
+        rows.append(dict(delta, id=ino, kind=data["kind"], new=not old))
+    def score(row):
+        return (row["kind"] in (*FIXED.values(), "shared", "guard", "backup"),
+                row.get("swap_fail_ps", 0) + row.get("high_ps", 0) + row.get("pgscan_direct_ps", 0)
+                + row.get("read_Bps", 0) / 4096 + row.get("write_Bps", 0) / 4096
+                + row.get("memory_pct", 0) + row.get("blocked", 0) + row.get("usage_usec_ps", 0) / 10000)
+    rows.sort(key=score, reverse=True)
+    classes = {}
+    for key, task_row in current["tasks"].items():
+        old = previous["tasks"].get(key, {})
+        totals = classes.setdefault(task_row["kind"], Counter())
+        totals.update(rates(old, task_row, seconds))
+        totals["count"] += 1
+        totals["unreadable"] += int("read_B" not in task_row)
+    return {"ts": round(current["ts"], 2), "seconds": round(seconds, 3),
+            "host": rates(previous["host"], current["host"], seconds),
+            "partial": current["partial"], "group_count": len(rows), "groups": rows[:32],
+            "classes": [dict(x, kind=k) for k, x in classes.items()],
+            "private_candidates": len(current["private"]),
+            "new_private_candidates": len(current["private"] - previous["private"]),
+            "guard": current["guard"], "timers": current["timers"]}
+
+
+def check_dir(path):
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise PermissionError("history directory must be private")
+
+
+def save(path, row, seq, slots=SLOTS):
+    path.mkdir(exist_ok=True, mode=0o700)
+    check_dir(path)
+    data = json.dumps(row, separators=(",", ":")).encode()
+    if len(data) >= MAX_RECORD:
+        raise ValueError("record exceeds history limit")
+    target = path / f"{seq % slots:04d}.json"
+    with tempfile.NamedTemporaryFile(dir=path, delete=False) as f:
+        try:
+            f.write(data)
+            f.flush()
+            os.replace(f.name, target)
+        except BaseException:
+            Path(f.name).unlink(missing_ok=True)
+            raise
+
+
+def history(path):
+    check_dir(path)
+    rows = []
+    for f in entries(path, SLOTS + 4):
+        try:
+            if re.fullmatch(r"[0-9]{4}\.json", f.name) and stat.S_ISREG(f.lstat().st_mode):
+                data = json.loads(read(f, MAX_RECORD))
+                if isinstance(data, dict) and isinstance(data.get("ts"), (int, float)):
+                    rows.append(data)
+        except (OSError, ValueError):
+            continue
+    return sorted(rows, key=lambda r: r["ts"])
+
+
+def notable(row):
+    host = row["host"]
+    guard = row["guard"]
+    return (host.get("memory_pct", 0) >= 7.5 or host.get("io_pct", 0) >= 15
+            or guard.get("held") or guard.get("streak", 0) > 0
+            or row["new_private_candidates"] >= 2)
+
+
+def watch(runtime, directory):
+    uid = os.getuid()
+    groups = Path(f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service")
+    last = None
+    hot = set()
+    timers = Path(os.getenv("XDG_DATA_HOME") or Path.home() / ".local/share") / "systemd/timers"
+    peak_slot = peak_value = -1
+    while True:
+        now = time.monotonic()
+        current = collect(Path("/proc"), groups, runtime, timers, hot)
+        if last is not None:
+            row = report(last, current, max(0.001, now - tick))
+            save(directory, row, int(now / PERIOD))
+            hot = {r["id"] for r in row["groups"][:20]}
+            slot = int(now / 600)
+            value = (row["host"].get("memory_pct", 0) + row["host"].get("io_pct", 0)
+                     + 100 * row["new_private_candidates"])
+            if notable(row) and (peak_slot != slot or value > peak_value):
+                save(directory / "events", row, slot, 72)
+                peak_slot, peak_value = slot, value
+        last, tick = current, now
+        time.sleep(max(1, PERIOD - (time.monotonic() - now)))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--watch", action="store_true")
+    parser.add_argument("--events", action="store_true", help="peak samples from the last 72 event slots")
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--count", type=int, default=6)
+    args = parser.parse_args()
+    runtime = Path(os.getenv("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+    directory = runtime / "rg-pressure-history"
+    if args.watch:
+        watch(runtime, directory)
+        return
+    if args.events:
+        directory = directory / "events"
+    rows = history(directory)[-min(SLOTS, max(1, args.count)):] if directory.exists() else []
+    if args.json:
+        print(json.dumps(rows))
+        return
+    for row in rows:
+        host = row["host"]
+        when = time.strftime("%H:%M:%S", time.localtime(row["ts"]))
+        print(when, "memory wait %", host.get("memory_pct", "?"),
+              "read B/s", host.get("read_Bps", "?"), "swap in pages/s", host.get("pswpin_ps", "?"),
+              "direct scan pages/s", host.get("pgscan_direct_ps", "?"),
+              "private candidates", row["private_candidates"], "new", row["new_private_candidates"])
+
+
+if __name__ == "__main__":
+    main()

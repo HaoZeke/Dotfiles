@@ -1,0 +1,137 @@
+{{- if eq .chezmoi.hostname "rgam5terra" -}}
+#!/usr/bin/env bash
+# Cursor-tracked journald watcher for host-level OOM events on rgam5terra.
+#
+# Pages off-box via terra-notify-telegram on:
+# - Kernel global OOM kills (`constraint=CONSTRAINT_NONE` / `global_oom`)
+# - Kernel memcg OOM kills outside `/system.slice/slurmstepd.scope`
+# - systemd-oomd kills outside `/system.slice/slurmstepd.scope`
+#
+# Ignores normal Slurm job step memcg OOM kills under
+# `/system.slice/slurmstepd.scope*` (jobs hitting their requested `--mem`).
+
+set -euo pipefail
+
+STATE_DIR="${TERRA_OOM_WATCH_STATE_DIR:-${XDG_STATE_HOME:-${HOME}/.local/state}/terra-observability}"
+CURSOR_FILE="${TERRA_OOM_WATCH_CURSOR_FILE:-${STATE_DIR}/oom-watch.cursor}"
+NOTIFY_BIN="${TERRA_OOM_WATCH_NOTIFY:-${HOME}/.local/share/terra-observability/bin/terra-notify-telegram}"
+HOST_LABEL="${TERRA_OOM_WATCH_HOST:-$(hostname)}"
+JOURNAL_CMD="${TERRA_OOM_WATCH_JOURNAL_CMD:-journalctl}"
+FROM_STDIN=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --from-stdin)
+      FROM_STDIN=1
+      shift
+      ;;
+    -h|--help)
+      printf 'usage: %s [--from-stdin]\n' "$0"
+      exit 0
+      ;;
+    *)
+      printf 'terra-oom-watch: unknown argument: %s\n' "$1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+classify_stream() {
+  awk -v host="$HOST_LABEL" '
+    function field(line, key,    m, rest) {
+      m = index(line, key "=")
+      if (m == 0) return ""
+      rest = substr(line, m + length(key) + 1)
+      sub(/[,[:space:]].*$/, "", rest)
+      return rest
+    }
+    function is_slurm_cg(cg) {
+      return (cg == "/system.slice/slurmstepd.scope" || index(cg, "/system.slice/slurmstepd.scope/") == 1)
+    }
+    function add_example(item) {
+      if (n_ex < 4 && !(item in seen)) {
+        seen[item] = 1
+        ex[++n_ex] = item
+      }
+    }
+    /oom-kill:/ {
+      constraint = field($0, "constraint")
+      oom_cg = field($0, "oom_memcg")
+      task_cg = field($0, "task_memcg")
+      task = field($0, "task")
+      pid = field($0, "pid")
+      if (task == "") task = "?"
+      if (pid == "") pid = "?"
+      if (constraint == "CONSTRAINT_NONE" || index($0, ",global_oom") > 0) {
+        global_n++
+        add_example("global task=" task "(" pid ") cg=" (task_cg != "" ? task_cg : "/"))
+        next
+      }
+      if (constraint == "CONSTRAINT_MEMCG") {
+        cg = (oom_cg != "" ? oom_cg : task_cg)
+        if (is_slurm_cg(cg)) {
+          next
+        }
+        memcg_n++
+        add_example("memcg=" (cg != "" ? cg : "?") " task=" task "(" pid ")")
+        next
+      }
+      other_n++
+      add_example((constraint != "" ? constraint : "oom") " task=" task "(" pid ")")
+      next
+    }
+    /systemd-oomd(\[[0-9]+\])?: (Killed|Marked) \// {
+      rest = $0
+      sub(/^.*systemd-oomd(\[[0-9]+\])?: (Killed|Marked) /, "", rest)
+      cg = rest
+      sub(/[[:space:]].*$/, "", cg)
+      if (is_slurm_cg(cg)) {
+        next
+      }
+      oomd_n++
+      add_example("oomd cg=" cg)
+      next
+    }
+    END {
+      total = global_n + memcg_n + other_n + oomd_n
+      if (total == 0) exit 0
+      summary = host " OOM alert: " total " event(s) (global=" (global_n + 0) ", non-slurm-memcg=" (memcg_n + 0) ", oomd=" (oomd_n + 0)
+      if (other_n > 0) summary = summary ", other=" (other_n + 0)
+      summary = summary ")"
+      for (i = 1; i <= n_ex; i++) {
+        summary = summary " | " ex[i]
+      }
+      if (total > n_ex) {
+        summary = summary " | +" (total - n_ex) " more"
+      }
+      print summary
+    }
+  '
+}
+
+if [[ $FROM_STDIN -eq 1 ]]; then
+  alert=$(classify_stream)
+else
+  mkdir -p "$STATE_DIR"
+  if [[ ! -s "$CURSOR_FILE" ]]; then
+    # Seed cursor at current journal tail on first run to avoid replaying old incidents.
+    "$JOURNAL_CMD" --no-pager -n 0 --cursor-file="$CURSOR_FILE" \
+      _TRANSPORT=kernel + _SYSTEMD_UNIT=systemd-oomd.service >/dev/null
+    exit 0
+  fi
+  alert=$(
+    "$JOURNAL_CMD" --no-pager --output=short-iso --cursor-file="$CURSOR_FILE" \
+      _TRANSPORT=kernel + _SYSTEMD_UNIT=systemd-oomd.service \
+      | classify_stream
+  )
+fi
+
+if [[ -n "$alert" ]]; then
+  echo "terra-oom-watch: $alert" >&2
+  if [[ -x "$NOTIFY_BIN" ]]; then
+    "$NOTIFY_BIN" "$alert"
+  else
+    echo "terra-oom-watch: notifier missing or not executable at $NOTIFY_BIN" >&2
+  fi
+fi
+{{- end -}}

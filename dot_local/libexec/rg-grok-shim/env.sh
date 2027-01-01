@@ -198,6 +198,28 @@ rg_grok_configure_node_args() {
     fi
 }
 
+# A chat that rests for days is packed, and the program does not find a packed one:
+# it opens an empty chat instead. Bring back the chat that the arguments name.
+rg_grok_unpack_chat() {
+    local arg before="" chat="" folder="${GROK_HOME:-$HOME/.grok}/agent-host/sessions"
+    for arg in "$@"; do
+        case "$before" in
+            --resume|-r|--fork) chat=$arg ;;
+        esac
+        case "$arg" in
+            --) break ;;
+            --resume=*|--fork=*) chat=${arg#*=} ;;
+        esac
+        before=$arg
+    done
+    [[ $chat =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || return 0
+    if [ ! -e "$folder/$chat/session.sqlite.zst" ] || [ -e "$folder/$chat/session.sqlite" ]; then
+        return 0
+    fi
+    # Another window can have brought it back in the meantime.
+    DIR="$folder" "$HOME/.local/bin/rg-session-pack" unpack "$chat" >&2 || [ -e "$folder/$chat/session.sqlite" ]
+}
+
 rg_grok_ensure_leader_service() {
     # A separate window cannot use the default service. Management commands
     # inspect the existing service even when a selector precedes the command.

@@ -1,0 +1,239 @@
+#!/usr/bin/env bash
+# End-to-end selftest for rg-reframe-cicb:
+#   - ReFrame v4 site config generation & syntax check
+#   - RFC 7519 JWT (HS256 + EdDSA + negative checks)
+#   - RFC 9421 HTTP Message Signatures + RFC 9530 Content-Digest (+ tamper checks)
+#   - RFC 8446 TLS 1.3 mTLS cert validation & live loopback TLS 1.3 handshake
+#   - Deterministic CycloneDX 1.5 & SPDX 2.3 SBOM generation
+#   - bless + rfc9162 CI/CB ledger run, regression check, and rtrash stage cleanup
+#   - Zero bare deletion policy check
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+TOOL="$SCRIPT_DIR/executable_rg-reframe-cicb"
+if [ ! -x "$TOOL" ]; then
+    TOOL="$SCRIPT_DIR/rg-reframe-cicb"
+fi
+JOB_LOG="$SCRIPT_DIR/executable_rg-job-log"
+if [ ! -x "$JOB_LOG" ]; then
+    JOB_LOG="$(command -v rg-job-log)"
+fi
+
+PASS=0
+FAIL=0
+check() {
+    local name="$1"
+    shift
+    if "$@"; then
+        printf 'PASS: %s\n' "$name"
+        PASS=$((PASS + 1))
+    else
+        printf 'FAIL: %s\n' "$name" >&2
+        FAIL=$((FAIL + 1))
+    fi
+}
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/rg-reframe-cicb-selftest-XXXXXX")"
+export RG_REFRAME_TRASH_DIR="$WORK/trash"
+export RG_REFRAME_WORK_ROOT="$WORK/ephemeral"
+mkdir -p "$RG_REFRAME_TRASH_DIR" "$RG_REFRAME_WORK_ROOT"
+
+cleanup() {
+    if command -v rtrash >/dev/null 2>&1; then
+        rtrash put --plain --in-use=ignore -rf -- "$WORK" >/dev/null 2>&1 || true
+    fi
+}
+trap cleanup EXIT
+
+# 1. Static hygiene: zero bare deletion in rg-reframe-cicb
+check "zero-bare-delete" bash -c "
+  ! grep -Eq '(shutil\.rmtree|os\.remove|os\.unlink|\.unlink\(|subprocess.*\"rm\")' '$TOOL'
+"
+
+# 2. ReFrame site config generation + syntax check
+"$TOOL" init-config --out "$WORK/reframe_settings.py" --site test-cluster --partition cpu >/dev/null
+check "reframe-config-syntax" python3 -m py_compile "$WORK/reframe_settings.py"
+
+# 3. Generate Ed25519 keypair + HMAC secret
+"$JOB_LOG" keygen --key "$WORK/ed25519.pem" --pub "$WORK/ed25519.pub" --origin "selftest.local/cicb" >/dev/null
+openssl pkey -in "$WORK/ed25519.pem" -pubout -out "$WORK/ed25519.spki.pem" 2>/dev/null
+openssl rand 32 > "$WORK/jwt_hs256.key"
+TRUSTED_LINE="$(head -n 1 "$WORK/ed25519.pub" | tr -d '\r\n')"
+
+# 4. RFC 7519 JWT: HS256 (slurmrestd style) + EdDSA + tamper/expiry rejection
+TOK_HS="$("$TOOL" jwt-mint --alg HS256 --hmac-secret-file "$WORK/jwt_hs256.key" --sub ci-bot --iss slurm --aud slurmrestd --ttl-secs 120 --claim scope=submit)"
+check "jwt-hs256-verify" "$TOOL" jwt-verify --token "$TOK_HS" --alg HS256 --hmac-secret-file "$WORK/jwt_hs256.key" --iss slurm --aud slurmrestd >/dev/null
+
+TOK_ED="$("$TOOL" jwt-mint --alg EdDSA --key "$WORK/ed25519.pem" --sub jacamar --iss gitlab --aud hpc --kid k1 --ttl-secs 120)"
+check "jwt-eddsa-verify" "$TOOL" jwt-verify --token "$TOK_ED" --alg EdDSA --pub "$WORK/ed25519.spki.pem" --iss gitlab --aud hpc >/dev/null
+
+# Negative: expired JWT must fail
+TOK_EXP="$("$TOOL" jwt-mint --alg HS256 --hmac-secret-file "$WORK/jwt_hs256.key" --sub ci-bot --ttl-secs 10 --now 1000)"
+check "jwt-reject-expired" bash -c "! '$TOOL' jwt-verify --token '$TOK_EXP' --alg HS256 --hmac-secret-file '$WORK/jwt_hs256.key' --now 2000 2>/dev/null"
+
+# Negative: alg=none must fail
+NONE_TOK="eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJyb290IiwiZXhwIjo5OTk5OTk5OTk5fQ."
+check "jwt-reject-alg-none" bash -c "! '$TOOL' jwt-verify --token '$NONE_TOK' --hmac-secret-file '$WORK/jwt_hs256.key' 2>/dev/null"
+
+# Negative: tampered payload must fail
+BAD_TOK="${TOK_ED%.*}.AAAA"
+check "jwt-reject-tampered" bash -c "! '$TOOL' jwt-verify --token '$BAD_TOK' --alg EdDSA --pub '$WORK/ed25519.spki.pem' 2>/dev/null"
+
+# 5. RFC 9421 HTTP Message Signatures + RFC 9530 Content-Digest
+printf '{"cache_key":"blake3:abc","size":42}\n' > "$WORK/body.json"
+SIGN_JSON="$("$TOOL" http-sign --key "$WORK/ed25519.pem" --key-id "terra-ci-1" --method PUT --target-uri "https://cache.example.invalid/v1/blobs/abc?ns=rust" --header "x-ci-job: 42" --body-file "$WORK/body.json")"
+SIG_IN="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["Signature-Input"])' "$SIGN_JSON")"
+SIG_VAL="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["Signature"])' "$SIGN_JSON")"
+CD_VAL="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["Content-Digest"])' "$SIGN_JSON")"
+
+check "rfc9421-verify-valid" "$TOOL" http-verify \
+    --pub "$WORK/ed25519.spki.pem" \
+    --method PUT \
+    --target-uri "https://cache.example.invalid/v1/blobs/abc?ns=rust" \
+    --header "x-ci-job: 42" \
+    --content-digest "$CD_VAL" \
+    --body-file "$WORK/body.json" \
+    --signature-input "$SIG_IN" \
+    --signature "$SIG_VAL" >/dev/null
+
+printf '{"cache_key":"blake3:TAMPERED","size":42}\n' > "$WORK/body-bad.json"
+check "rfc9421-reject-body-tamper" bash -c "! '$TOOL' http-verify --pub '$WORK/ed25519.spki.pem' --method PUT --target-uri 'https://cache.example.invalid/v1/blobs/abc?ns=rust' --header 'x-ci-job: 42' --content-digest '$CD_VAL' --body-file '$WORK/body-bad.json' --signature-input '$SIG_IN' --signature '$SIG_VAL' 2>/dev/null"
+check "rfc9421-reject-header-tamper" bash -c "! '$TOOL' http-verify --pub '$WORK/ed25519.spki.pem' --method PUT --target-uri 'https://cache.example.invalid/v1/blobs/abc?ns=rust' --header 'x-ci-job: 999' --content-digest '$CD_VAL' --body-file '$WORK/body.json' --signature-input '$SIG_IN' --signature '$SIG_VAL' 2>/dev/null"
+
+# 6. RFC 8446 TLS 1.3 mTLS certificate & live loopback handshake
+mkdir -p "$WORK/pki"
+openssl req -x509 -newkey rsa:2048 -nodes -keyout "$WORK/pki/ca.key" -out "$WORK/pki/ca.crt" \
+    -days 1 -subj "/CN=CICB Test CA" 2>/dev/null
+cat > "$WORK/pki/ext-srv.cnf" <<'EOF'
+basicConstraints=CA:FALSE
+keyUsage=digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=IP:127.0.0.1,DNS:localhost
+EOF
+cat > "$WORK/pki/ext-cli.cnf" <<'EOF'
+basicConstraints=CA:FALSE
+keyUsage=digitalSignature
+extendedKeyUsage=clientAuth
+EOF
+openssl req -newkey rsa:2048 -nodes -keyout "$WORK/pki/srv.key" -out "$WORK/pki/srv.csr" -subj "/CN=localhost" 2>/dev/null
+openssl x509 -req -in "$WORK/pki/srv.csr" -CA "$WORK/pki/ca.crt" -CAkey "$WORK/pki/ca.key" -CAcreateserial \
+    -out "$WORK/pki/srv.crt" -days 1 -extfile "$WORK/pki/ext-srv.cnf" 2>/dev/null
+openssl req -newkey rsa:2048 -nodes -keyout "$WORK/pki/cli.key" -out "$WORK/pki/cli.csr" -subj "/CN=ci-client" 2>/dev/null
+openssl x509 -req -in "$WORK/pki/cli.csr" -CA "$WORK/pki/ca.crt" -CAkey "$WORK/pki/ca.key" -CAcreateserial \
+    -out "$WORK/pki/cli.crt" -days 1 -extfile "$WORK/pki/ext-cli.cnf" 2>/dev/null
+
+check "mtls-cert-valid" "$TOOL" mtls-check --ca "$WORK/pki/ca.crt" --cert "$WORK/pki/cli.crt" --key "$WORK/pki/cli.key" --purpose sslclient >/dev/null
+check "mtls-reject-key-mismatch" bash -c "! '$TOOL' mtls-check --ca '$WORK/pki/ca.crt' --cert '$WORK/pki/cli.crt' --key '$WORK/pki/srv.key' 2>/dev/null"
+
+# Live loopback TLS 1.3 mTLS handshake
+check "mtls-live-tls13-handshake" python3 - "$WORK/pki" "$TOOL" <<'PY'
+import socket, ssl, subprocess, sys, threading
+from pathlib import Path
+
+pki = Path(sys.argv[1])
+tool = sys.argv[2]
+
+srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+srv_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+srv_ctx.verify_mode = ssl.CERT_REQUIRED
+srv_ctx.load_cert_chain(certfile=str(pki / "srv.crt"), keyfile=str(pki / "srv.key"))
+srv_ctx.load_verify_locations(cafile=str(pki / "ca.crt"))
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.bind(("127.0.0.1", 0))
+port = sock.getsockname()[1]
+sock.listen(1)
+
+def accept_one():
+    conn, _ = sock.accept()
+    try:
+        with srv_ctx.wrap_socket(conn, server_side=True) as tls:
+            tls.recv(16)
+    except Exception:
+        pass
+    finally:
+        sock.close()
+
+t = threading.Thread(target=accept_one, daemon=True)
+t.start()
+
+proc = subprocess.run(
+    [
+        tool, "mtls-check",
+        "--ca", str(pki / "ca.crt"),
+        "--cert", str(pki / "cli.crt"),
+        "--key", str(pki / "cli.key"),
+        "--connect", f"127.0.0.1:{port}",
+        "--hostname", "localhost",
+    ],
+    capture_output=True, text=True, check=False,
+)
+t.join(timeout=3)
+if proc.returncode != 0:
+    print(proc.stderr, file=sys.stderr)
+    sys.exit(1)
+assert "TLSv1.3" in proc.stdout
+PY
+
+# 7. Deterministic CycloneDX 1.5 & SPDX 2.3 SBOM generation
+cat > "$WORK/closure.json" <<'EOF'
+[
+  {"name": "openblas", "version": "0.3.28", "sha256": "1111111111111111111111111111111111111111111111111111111111111111"},
+  {"name": "fftw", "version": "3.3.10", "sha256": "2222222222222222222222222222222222222222222222222222222222222222"}
+]
+EOF
+"$TOOL" sbom --name demo-app --format cyclonedx --artifact "$WORK/body.json" --closure "$WORK/closure.json" --out "$WORK/cdx1.json" >/dev/null
+"$TOOL" sbom --name demo-app --format cyclonedx --artifact "$WORK/body.json" --closure "$WORK/closure.json" --out "$WORK/cdx2.json" >/dev/null
+check "sbom-cyclonedx-deterministic" cmp -s "$WORK/cdx1.json" "$WORK/cdx2.json"
+
+"$TOOL" sbom --name demo-app --format spdx --artifact "$WORK/body.json" --closure "$WORK/closure.json" --out "$WORK/spdx1.json" >/dev/null
+"$TOOL" sbom --name demo-app --format spdx --artifact "$WORK/body.json" --closure "$WORK/closure.json" --out "$WORK/spdx2.json" >/dev/null
+check "sbom-spdx-deterministic" cmp -s "$WORK/spdx1.json" "$WORK/spdx2.json"
+
+# 8. CI/CB direct run with bless + rfc9162 ledger + rtrash stage cleanup
+mkdir -p "$WORK/ledger" "$WORK/workroot"
+"$TOOL" run \
+    --ledger-dir "$WORK/ledger" \
+    --work-root "$WORK/workroot" \
+    --label micro-sha \
+    --key "$WORK/ed25519.pem" \
+    --origin "selftest.local/cicb" \
+    --direct -- python3 -c 'print("CICB_METRIC throughput_mb_s=512.5 MB/s")' >/dev/null
+
+check "cicb-perf-json-recorded" bash -c "ls '$WORK/ledger/runs/'*.perf.json >/dev/null 2>&1"
+check "cicb-stage-swept-to-rtrash" bash -c "[ -z \"\$(ls -A '$WORK/workroot/runs' 2>/dev/null)\" ]"
+check "cicb-ledger-merkle-verify" "$TOOL" check-ledger --ledger-dir "$WORK/ledger" --trusted "$TRUSTED_LINE" --label micro-sha >/dev/null
+
+# 8b. Signer-socket sealing + host-ledger extension via rg-rfc9162-signerd
+SIGNERD="$SCRIPT_DIR/executable_rg-rfc9162-signerd"
+[ -x "$SIGNERD" ] || SIGNERD="$(command -v rg-rfc9162-signerd || true)"
+if [ -x "$SIGNERD" ]; then
+    SOCK_LEDGER="$WORK/sock-ledger"
+    HOST_LEDGER="$WORK/host-ledger"
+    SOCK_PATH="$WORK/signerd.sock"
+    mkdir -p "$SOCK_LEDGER" "$HOST_LEDGER"
+    "$SIGNERD" serve --socket "$SOCK_PATH" --key "$WORK/ed25519.pem" --origin "selftest.local/cicb" \
+        --allow-root "$WORK" --allow-uid "$(id -u)" >"$WORK/signerd.ready" 2>"$WORK/signerd.err" &
+    SIGNERD_PID=$!
+    for _ in $(seq 1 40); do [ -S "$SOCK_PATH" ] && break; sleep 0.05; done
+    PATH="$SCRIPT_DIR:$PATH" RG_HOST_LEDGER_DIR="$HOST_LEDGER" "$TOOL" run \
+        --ledger-dir "$SOCK_LEDGER" \
+        --work-root "$WORK/workroot" \
+        --label micro-sock \
+        --signer-socket "$SOCK_PATH" \
+        --direct -- python3 -c 'print("CICB_METRIC throughput_mb_s=600.0 MB/s")' >/dev/null
+    kill "$SIGNERD_PID" 2>/dev/null || true
+    wait "$SIGNERD_PID" 2>/dev/null || true
+    check "cicb-signer-socket-merkle-verify" "$TOOL" check-ledger --ledger-dir "$SOCK_LEDGER" --trusted "$TRUSTED_LINE" --label micro-sock >/dev/null
+    check "cicb-host-ledger-extended" test -s "$HOST_LEDGER/.sidecar/checkpoint.note"
+fi
+
+# 9. GC aged-stage sweep through rtrash
+mkdir -p "$WORK/workroot/runs/aged-stage"
+echo "stale" > "$WORK/workroot/runs/aged-stage/file.bin"
+touch -d "10 days ago" "$WORK/workroot/runs/aged-stage"
+"$TOOL" gc --work-root "$WORK/workroot" --max-age-days 3 >/dev/null
+check "gc-sweeps-aged-stage" bash -c "[ ! -e '$WORK/workroot/runs/aged-stage' ]"
+
+printf 'rg-reframe-cicb-selftest: %d passed, %d failed\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]

@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Managed by chezmoi (dot_local/bin/executable_rg-zswap-tune).
 #
-# zswap/zram policy for linux-rg. The selected laptop profile keeps zswap as a
-# bounded compressed front layer. zram is either the first swap device (priority
-# 100) or the reserve behind the swap files.
+# zswap/zram policy for the 32 GiB hibernating laptop. zswap uses the kernel
+# zstd compressor and a 10 percent pool. zram is either the first swap device
+# (priority 100) or the reserve behind the swap files. A 16 GiB laptop keeps
+# the kernel pool percent and is not this check.
 
 set -euo pipefail
 
@@ -27,8 +28,8 @@ Commands:
   -h, --help
 
 Profiles:
-  laptop    enabled=Y compressor=lz4 max_pool_percent=25 accept_threshold=90
-  pressure  enabled=Y compressor=lz4 max_pool_percent=25 accept_threshold=85
+  laptop    enabled=Y compressor=zstd max_pool_percent=10 accept_threshold=90
+  pressure  enabled=Y compressor=zstd max_pool_percent=10 accept_threshold=85
 USAGE
 }
 
@@ -100,8 +101,8 @@ profile_params() {
     laptop)
         cat <<'EOF'
 enabled=Y
-compressor=lz4
-max_pool_percent=25
+compressor=zstd
+max_pool_percent=10
 accept_threshold_percent=90
 shrinker_enabled=Y
 EOF
@@ -109,8 +110,8 @@ EOF
     pressure)
         cat <<'EOF'
 enabled=Y
-compressor=lz4
-max_pool_percent=25
+compressor=zstd
+max_pool_percent=10
 accept_threshold_percent=85
 shrinker_enabled=Y
 EOF
@@ -208,8 +209,8 @@ cmd_check() {
     local selected priority backing_dev
     printf '== zswap policy ==\n'
     expect_param enabled Y
-    expect_param compressor lz4
-    expect_param max_pool_percent 25
+    expect_param compressor zstd
+    expect_param max_pool_percent 10
     expect_param accept_threshold_percent 90
     if [[ -e $(param_path shrinker_enabled) ]]; then
         expect_param shrinker_enabled Y

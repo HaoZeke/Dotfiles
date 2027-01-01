@@ -11,7 +11,7 @@ Secrets: `~/.config/borgmatic/config.yaml` via **nimvault** (passphrase via `pas
 
 - Builds and tests run in Slurm, with `-c`, `--mem` and `-t`. Nothing limits
   the memory of a login shell.
-- All jobs share about 26 GB, so memory runs out long before the 32 threads
+- All jobs share about 34 GB, so memory runs out long before the 32 threads
   do. `srun -c 4 --mem=4G -t 30 rg-job-peak CMD` runs CMD and ends with the
   memory it held and the `--mem` to ask for next time. `rg-job-peak JOBID`
   reads a running job. Slurm keeps no accounting here, so `sacct` is empty.
@@ -46,6 +46,55 @@ Secrets: `~/.config/borgmatic/config.yaml` via **nimvault** (passphrase via `pas
 - Place disposable work under `~/var/scratch/<YYYY-MM>/<slug>`. Use standard
   output names such as `target`, `build`, and `.venv` inside the checkout.
   Put the purpose of an additional checkout in its branch name.
+
+## Build-tree and cache reuse
+
+- Reuse the canonical checkout under `~/Git/Github` and its build tree across
+  branch runs. Add a Git worktree under `~/wt/<repo>/<branch>` only when
+  parallel runs need isolated trees, and remove it with `git worktree remove`
+  once the branch lands.
+- Do not clone or copy repositories into `~/var/scratch/` solely to build,
+  test, or release them, and do not create per-job or per-commit `target/`,
+  `.pixi/`, `.venv/`, or `node_modules/` directories.
+- Do not share one mutable `CARGO_TARGET_DIR` or `CARGO_BUILD_BUILD_DIR` across
+  concurrent divergent Git worktrees of the same repository (Cargo mtime
+  freshness collisions can execute stale artifacts from another branch). Use
+  `slurm-cargo --shared` only for serialized single-repo builds, and use
+  `rg-cargo-shared reflink-seed` to seed isolated `target/` trees for parallel
+  worktrees.
+- Merge related topic branches onto `develop` and run one combined verification
+  job instead of maintaining parallel build trees for each branch.
+- Reuse the host's shared caches (`~/.cargo`, `~/.cache/sccache-shared`,
+  `~/.cache/uv`, `~/.cache/rattler`, `~/.npm`). Do not set `UV_CACHE_DIR`,
+  `PIXI_CACHE_DIR`, `RATTLER_CACHE_DIR`, `CARGO_HOME`, or `npm_config_cache`
+  inside `~/var/scratch/`.
+- Keep incremental compilation enabled for iterative builds in a canonical
+  checkout. Set `CARGO_INCREMENTAL=0` on one-shot Slurm, release, or scratch
+  builds so `target/*/incremental` is skipped and `sccache` caches workspace
+  crates.
+- Remove temporary worktrees and scratch build outputs with `rtrash` once logs
+  and artifacts are preserved.
+
+## Job logging and provenance
+
+- Wrap Slurm workloads with `rg-job-log` (or `bless` + `rfc9162-sidecar`
+  directly) instead of leaving uncompressed `slurm-*.out` files scattered
+  across scratch.
+- `bless` writes a timestamped `.log.gz` and an unpacked binary Cap'n Proto
+  `RunReceipt` (`*.capnp.bin`) recording `SlurmMeta`, child `MaxRSS`, exit code
+  or signal, duration, redacted env var names, and FIPS 180-4 SHA-256 log
+  digests, while forwarding `SIGTERM` to the child process group. Inspect
+  receipts with `bless receipt <path.capnp.bin>` and logs with `bless ls` /
+  `bless fetch`.
+- `rfc9162-sidecar` (from `stackhands/rfc9162`) appends each finalized log and
+  receipt into a content-addressed append-only RFC 9162 Merkle log
+  (`<log-dir>/.sidecar/pack`) and signs a C2SP Ed25519 checkpoint when
+  `~/.config/rfc9162/host.pem` is initialized via `rg-job-log keygen`. Verify
+  anti-rollback extension with `rg-job-log verify --dir <dir> --since <note>`
+  and export standalone proof packets with `rg-job-log prove`.
+- For EasyBuild pipelines, pair `eb` with `eb-keep-logs failed` (captures
+  failing session, command, and meson logs with `0600` `.licensed-logs`
+  protection) and `eb-keep-logs rotate` to keep log trees bounded.
 
 ## Reclaiming space
 

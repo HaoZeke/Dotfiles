@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-kver=${1:-7.0.12-arch1-1-rg}
+# Without an argument: the module tree of the installed linux-rg package.
+kver=${1:-$(grep -lx linux-rg /usr/lib/modules/*/pkgbase | cut -d/ -f5)}
 default_user=${SUDO_USER:-$(id -un)}
 default_home=$(getent passwd "$default_user" | cut -d: -f6)
 [[ -n $default_home ]] || {
@@ -11,7 +12,6 @@ default_home=$(getent passwd "$default_user" | cut -d: -f6)
 user_home=${RG_USER_HOME:-$default_home}
 repo=${RG_LINUX_RG_REPO:-$user_home/Git/Github/Tools/linux-rg}
 user_name=${RG_USER_NAME:-$(basename "$user_home")}
-jobs=${RG_DKMS_JOBS:-}
 profile_root_helper=/usr/local/sbin/rg-x1gen11-profile-root
 oomd_profile=${RG_OOMD_PROFILE:-$user_home/.config/oomd/oomd-rgx1gen11.json}
 target_root=${RG_LINUX_RG_ROOT_SETUP_ROOT:-}
@@ -20,12 +20,6 @@ allow_nonroot=${RG_LINUX_RG_ROOT_SETUP_ALLOW_NONROOT:-0}
 if (( EUID != 0 )) && [[ $allow_nonroot != 1 ]]; then
   printf 'error: run as root\n' >&2
   exit 1
-fi
-
-if [[ -z $jobs ]]; then
-  jobs=$(nproc)
-  jobs=$((jobs * 80 / 100))
-  (( jobs >= 1 )) || jobs=1
 fi
 
 require_file() {
@@ -264,8 +258,7 @@ PROTECTION
 }
 
 printf '== sync linux-rg helpers ==\n'
-install_exec "$repo/rgx1gen11-dkms-overlay-apply" /usr/bin/rgx1gen11-dkms-overlay-apply
-install_exec "$repo/linux-rg-module-symvers" /usr/bin/linux-rg-module-symvers
+install_data "$repo/linux-rg-check-lib" /usr/bin/linux-rg-check-lib
 install_exec "$repo/rgx1gen11-boot-check" /usr/bin/rgx1gen11-boot-check
 install_exec "$repo/rgx1gen11-live-check" /usr/bin/rgx1gen11-live-check
 install_exec "$repo/rgx1gen11-sof-check" /usr/bin/rgx1gen11-sof-check
@@ -276,23 +269,11 @@ install_exec "$repo/rgx1gen11-s0ix-preflight" /usr/bin/rgx1gen11-s0ix-preflight
 install_exec "$repo/rgx1gen11-hibernate-check" /usr/bin/rgx1gen11-hibernate-check
 install_exec "$repo/rgx1gen11-hibernate-image-size" /usr/bin/rgx1gen11-hibernate-image-size
 install_data "$repo/rgx1gen11-hibernate-image-size.service" /usr/lib/systemd/system/rgx1gen11-hibernate-image-size.service
-install_data "$repo/69-linux-rg-dkms-overlays.hook" /usr/share/libalpm/hooks/69-linux-rg-dkms-overlays.hook
-install_data "$repo/dkms-overlays/ddcci-0.4.5-linux-7.0.patch" /usr/share/linux-rg/dkms-overlays/ddcci-0.4.5-linux-7.0.patch
-install_data "$repo/dkms-overlays/evdi-1.14.7-linux-7.0.patch" /usr/share/linux-rg/dkms-overlays/evdi-1.14.7-linux-7.0.patch
-install_data "$repo/dkms-overlays/rtl88xxau-r1298-linux-7.0.patch" /usr/share/linux-rg/dkms-overlays/rtl88xxau-r1298-linux-7.0.patch
-
-printf '\n== before dkms repair ==\n'
-dkms status -k "$kver" || true
-printf '\nModule.symvers required exports before repair:\n'
-rg -n 'cfg80211_del_sta_sinfo|cfg80211_ch_switch_notify|video_ioctl2|v4l2_fh_exit' \
-  "$(target_path "/usr/lib/modules/$kver/build/Module.symvers")" || true
-
-printf '\n== repair dkms overlays ==\n'
-RG_DKMS_JOBS=$jobs run_target_exec /usr/bin/rgx1gen11-dkms-overlay-apply "$kver"
 
 printf '\n== module probes ==\n'
-modinfo -k "$kver" v4l2loopback | sed -n '1,16p'
-modinfo -k "$kver" 88XXau | sed -n '1,16p'
+for module in v4l2loopback ddcci rtw88_8812au; do
+  modinfo -k "$kver" "$module" | sed -n '1,16p'
+done
 
 printf '\n== userspace policy ==\n'
 install_tlp_profile_baseline

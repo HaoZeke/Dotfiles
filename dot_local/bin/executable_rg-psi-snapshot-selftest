@@ -12,11 +12,11 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 proc="$tmp/proc/pressure"
 sys="$tmp/sys/kernel/sched_ext"
-mkdir -p "$proc" "$sys" "$tmp/home/.local/bin"
+mkdir -p "$proc" "$sys/root" "$tmp/home/.local/bin"
 printf 'full avg10=9.00 avg60=9.00 avg300=9.00 total=1\nsome avg10=1.25 avg60=1.00 avg300=0.50 total=2\n' >"$proc/cpu"
 printf 'some avg60=1.00 total=1\n' >"$proc/memory"
 # io node is intentionally absent
-printf 'scx_lavd\n' >"$sys/current"
+printf 'lavd_1.1.5_x86_64_unknown_linux_gnu\n' >"$sys/root/ops"
 cat >"$tmp/home/.local/bin/rg-sched-ladder" <<'SH'
 #!/usr/bin/env bash
 printf 'x' >>"$RG_LADDER_HITS"
@@ -34,10 +34,10 @@ HOME="$tmp/home" RG_LADDER_HITS="$tmp/hits" \
     RG_PSI_TOP_LOOPS=2 "$top" >"$tmp/top.out"
 rg -q 'some 10=  1.25' "$tmp/top.out" || fail "psi-top must show the cpu some avg10"
 rg -q 'MEM .*n/a' "$tmp/top.out" || fail "psi-top must show n/a when avg10 is absent"
-rg -q 'sched    scx_lavd' "$tmp/top.out" || fail "psi-top must read sched_ext without forking the ladder"
+rg -q 'sched    lavd_1' "$tmp/top.out" || fail "psi-top must read sched_ext without forking the ladder"
 [ ! -s "$tmp/hits" ] || fail "sched_ext sysfs must suppress the ladder fork"
 
-rm -f "$sys/current"
+rm -f "$sys/root/ops"
 : >"$tmp/hits"
 HOME="$tmp/home" RG_LADDER_HITS="$tmp/hits" \
     RG_PSI_PROC_ROOT="$tmp/proc" RG_SCHED_SYSFS_ROOT="$tmp/sys" \

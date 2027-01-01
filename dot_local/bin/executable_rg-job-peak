@@ -22,18 +22,18 @@ usage() { sed -n '2,/^set /{/^#/s/^# \{0,1\}//p}' "$0"; }
 
 # Point $group at the control group of the job that process $1 belongs to.
 find_group() {
-    local line
-    [ -r "/proc/$1/cgroup" ] || return 1
+    local line proc_root=${RG_JOB_PEAK_PROC:-/proc} cg_root=${RG_JOB_PEAK_CGROUP_ROOT:-/sys/fs/cgroup}
+    [ -r "$proc_root/$1/cgroup" ] || return 1
     while IFS= read -r line; do
         case $line in
         0::*/step_*)
             line=${line#0::}
-            group=/sys/fs/cgroup${line%%/step_*}
+            group=$cg_root${line%%/step_*}
             [ -r "$group/memory.peak" ]
             return
             ;;
         esac
-    done <"/proc/$1/cgroup"
+    done <"$proc_root/$1/cgroup"
     return 1
 }
 
@@ -51,12 +51,25 @@ read_held() {
 
 # Print the largest $held once told to stop. Short jobs are read more often.
 watch_held() {
-    local most=0 reads=0
-    trap 'printf "%s\n" "$most"; exit 0' TERM
+    local most=0 reads=0 sleeper=
+    exec 2>/dev/null
+    trap '
+        [ -n "${sleeper-}" ] && kill "$sleeper" 2>/dev/null || :
+        kill $(jobs -p) 2>/dev/null || :
+        wait 2>/dev/null || :
+        printf "%s\n" "$most"
+        exit 0
+    ' TERM
     while read_held; do
         ((held <= most)) || most=$held
-        if ((reads++ < 50)); then sleep 0.1 & else sleep 1 & fi >/dev/null
-        wait $!
+        if ((reads++ < 50)); then
+            sleep 0.1 </dev/null >/dev/null 2>&1 &
+        else
+            sleep 1 </dev/null >/dev/null 2>&1 &
+        fi
+        sleeper=$!
+        wait "$sleeper" || :
+        sleeper=
     done
     printf '%s\n' "$most"
 }
@@ -104,7 +117,7 @@ report_running() {
 
 run() {
     local reader most peak kills cpu wall status busy
-    exec {reader}< <(watch_held)
+    exec {reader}< <(watch_held 2>/dev/null)
     local watcher=$!
     # Slurm signals every process of the step. Stay for the report.
     trap : TERM INT HUP
@@ -114,8 +127,10 @@ run() {
     status=$?
     wall=$((${EPOCHREALTIME/[.,]/} - wall))
     cpu=$(($(figure cpu.stat usage_usec) - cpu))
-    kill -TERM "$watcher" 2>/dev/null
+    kill -TERM "$watcher" 2>/dev/null || :
     read -r -t 5 most <&"$reader" || most=0
+    exec {reader}<&-
+    wait "$watcher" 2>/dev/null || :
     read -r peak <"$group/memory.peak"
     kills=$(figure memory.events oom_kill)
     busy=$((cpu * 10 / (wall > 0 ? wall : 1)))

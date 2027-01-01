@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-{{- if and (eq .chezmoi.os "linux") (eq .chezmoi.hostname "rgx1gen11") }}
-# Enable kernel btrfs dynamic + periodic data block-group reclaim on rgx1gen11
-# after swap.target so active swapfile extents remain pinned in place.
+{{- if and (eq .chezmoi.os "linux") (has .chezmoi.hostname (list "rgx1gen11" "rgam5terra")) }}
 # enable-sha256: {{ include "dot_local/bin/executable_rg-btrfs-reclaim-enable" | sha256sum }}
+# check-sha256: {{ include "dot_local/bin/executable_rg-btrfs-reclaim-check" | sha256sum }}
 
 set -euo pipefail
 
@@ -47,12 +46,27 @@ fi
     exit 1
 }
 
+CHECK_SRC="$HOME/.local/bin/rg-btrfs-reclaim-check"
+if [ ! -r "$CHECK_SRC" ]; then
+    CHECK_SRC="${CHEZMOI_SOURCE_DIR:-$HOME/.local/share/chezmoi}/dot_local/bin/executable_rg-btrfs-reclaim-check"
+fi
+[ -r "$CHECK_SRC" ] || {
+    echo "dotfiles: ERROR missing rg-btrfs-reclaim-check source at $CHECK_SRC" >&2
+    exit 1
+}
+
 CHANGED=0
 if ! sudo test -f /usr/local/sbin/rg-btrfs-reclaim-enable \
    || ! sudo cmp -s "$ENABLE_SRC" /usr/local/sbin/rg-btrfs-reclaim-enable; then
     echo "dotfiles: updating /usr/local/sbin/rg-btrfs-reclaim-enable"
     sudo install -D -m 0755 -o root -g root "$ENABLE_SRC" /usr/local/sbin/rg-btrfs-reclaim-enable
     CHANGED=1
+fi
+
+if ! sudo test -f /usr/local/sbin/rg-btrfs-reclaim-check \
+   || ! sudo cmp -s "$CHECK_SRC" /usr/local/sbin/rg-btrfs-reclaim-check; then
+    echo "dotfiles: updating /usr/local/sbin/rg-btrfs-reclaim-check"
+    sudo install -D -m 0755 -o root -g root "$CHECK_SRC" /usr/local/sbin/rg-btrfs-reclaim-check
 fi
 
 write_if_diff /etc/systemd/system/rg-btrfs-reclaim.service "$BTRFS_RECLAIM_SERVICE_CONTENT" && CHANGED=1 || true

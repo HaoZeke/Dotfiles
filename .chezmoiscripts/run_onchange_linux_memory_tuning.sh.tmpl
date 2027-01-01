@@ -191,7 +191,7 @@ EARLYOOM_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linux_memor
 # once both swap files are full. Session programs and herdr are avoided.
 # The greeter, bar, network and seat daemons are ignored outright: they are
 # small, so killing them frees nothing and ends the session and the network.
-EARLYOOM_ARGS="-r 60 -m 30,20 -s 15,8 --avoid ^(init|systemd|Xorg|sway|sshd|dbus|herdr|tmux|emacs|foot|kanata|pipewire|wireplumber)$ --ignore ^(greetd|swaybar|swaybg|systemd-network|systemd-resolve|systemd-journal|systemd-logind|systemd-udevd|tailscaled|unbound|ctrld|sing-box|openvpn|iwd|wpa_supplicant|polkitd|upowerd|udisksd|dbus-broker|dbus-daemon)$ --prefer ^(grok|rust-analyzer|rust-analyzer-proc|rustc|cargo|clangd|node|chrome|electron)$ -n --syslog"
+EARLYOOM_ARGS="-r 60 -m 30,20 -s 15,8 --avoid ^(init|systemd|Xorg|sway|sshd|dbus|herdr|tmux|emacs|foot|kanata|pipewire|wireplumber)$ --ignore ^(greetd|swaybar|swaybg|systemd-network|systemd-resolve|systemd-journal|systemd-logind|systemd-udevd|tailscaled|unbound|ctrld|sing-box|openvpn|iwd|wpa_supplicant|polkitd|upowerd|udisksd|dbus-broker|dbus-daemon)$ --prefer ^(grok|grok\.real|grok-bot|grok-bot\.real|rust-analyzer|rust-analyzer-proc|rustc|cargo|clangd|node|chrome|chromium|vivaldi-bin|electron)$ -n --syslog"
 '
 
 # Transparent Huge Pages: `madvise` prevents 2 MiB AnonHugePages bloat in small
@@ -202,13 +202,14 @@ w /sys/kernel/mm/transparent_hugepage/enabled - - - - madvise
 '
 {{- if eq .chezmoi.hostname "rgx1gen11" }}
 
-# Fast zswap compression (lz4, 25% pool) avoids zstd CPU starvation under heavy
-# swap thrashing on a thermally-bounded laptop; MGLRU min_ttl_ms=1000 shields
-# active working-set pages (compositor/interactive UI) for 1 s from premature
-# eviction under bursty reclaim.
+# The kernel default compressor is zstd. The old lz4 override fought it.
+# max_pool_percent is 10, reviewed for 32 GiB and an 8 GiB LZ4 hibernation
+# image: zstd stores more per byte than lz4, and a 25 percent pool is about
+# 8 GiB that has to be written out before the image fits. 10 percent is
+# about 3 GiB. min_ttl_ms=1000 still shields the working set for 1 s.
 ZSWAP_MGLRU_TMPFILES_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linux_memory_tuning.sh.tmpl)
-w /sys/module/zswap/parameters/compressor - - - - lz4
-w /sys/module/zswap/parameters/max_pool_percent - - - - 25
+w /sys/module/zswap/parameters/compressor - - - - zstd
+w /sys/module/zswap/parameters/max_pool_percent - - - - 10
 w /sys/kernel/mm/lru_gen/min_ttl_ms - - - - 1000
 '
 {{- end }}
@@ -262,8 +263,8 @@ fi
 ZSWAP_MGLRU_CHANGED=0
 write_if_diff /etc/tmpfiles.d/99-rg-zswap-mglru.conf           "$ZSWAP_MGLRU_TMPFILES_CONTENT" && ZSWAP_MGLRU_CHANGED=1 || true
 if [ "$ZSWAP_MGLRU_CHANGED" = "1" ] \
-   || [ "$(tr -d '[:space:]' </sys/module/zswap/parameters/compressor 2>/dev/null || true)" != "lz4" ] \
-   || [ "$(tr -d '[:space:]' </sys/module/zswap/parameters/max_pool_percent 2>/dev/null || true)" != "25" ] \
+   || [ "$(tr -d '[:space:]' </sys/module/zswap/parameters/compressor 2>/dev/null || true)" != "zstd" ] \
+   || [ "$(tr -d '[:space:]' </sys/module/zswap/parameters/max_pool_percent 2>/dev/null || true)" != "10" ] \
    || [ "$(tr -d '[:space:]' </sys/kernel/mm/lru_gen/min_ttl_ms 2>/dev/null || true)" != "1000" ]; then
     sudo systemd-tmpfiles --create /etc/tmpfiles.d/99-rg-zswap-mglru.conf >/dev/null 2>&1 || true
 fi

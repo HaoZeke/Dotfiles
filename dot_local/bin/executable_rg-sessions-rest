@@ -29,33 +29,86 @@ esac
 uid=$(id -u)
 group=/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service/agent.slice
 [[ -r $group/memory.current ]] || exit 0
-high=$(<"$group/memory.high")
-used=$(<"$group/memory.current")
-if [[ $high == max ]] || ((used * 100 < high * FULL_PERCENT)); then
-    exit 0
-fi
+# Match the admission reserve and stall limits. Recheck the host and
+# cgroup before every request because the list can take time to collect.
+RESERVE=$((1024 << 20))
+STEP=$((128 << 20))
+remaining=$((512 << 20))
+
+quiet_memory() {
+    LC_ALL=C awk '
+        $1 == "full" {
+            for (i = 2; i <= NF; i++) {
+                if ($i ~ /^avg10=[0-9]+([.][0-9]+)?$/) {
+                    short = substr($i, 7) + 0
+                    a++
+                }
+                if ($i ~ /^avg60=[0-9]+([.][0-9]+)?$/) {
+                    sustained = substr($i, 7) + 0
+                    b++
+                }
+            }
+        }
+        END {exit !(a == 1 && b == 1 && short < 7.5 && sustained < 5)}
+    ' "$1"
+}
+
+room() {
+    local high used limit swapped free
+    high=$(<"$group/memory.high") || return 1
+    used=$(<"$group/memory.current") || return 1
+    [[ $used =~ ^[0-9]{1,16}$ && $high =~ ^[0-9]{1,16}$ ]] || return 1
+    ((high > 0 && used * 100 >= high * FULL_PERCENT)) || return 1
+    limit=$(<"$group/memory.swap.max") || return 1
+    swapped=$(<"$group/memory.swap.current") || return 1
+    [[ $swapped =~ ^[0-9]{1,16}$ ]] || return 1
+    capacity=$STEP
+    if [[ $limit != max ]]; then
+        [[ $limit =~ ^[0-9]{1,16}$ ]] || return 1
+        capacity=$((limit - swapped - RESERVE))
+        ((capacity >= LEAST)) || return 1
+        if ((capacity > STEP)); then capacity=$STEP; fi
+    fi
+    free=$(awk '$1 == "SwapFree:" && $3 == "kB" {print $2}' /proc/meminfo) || return 1
+    [[ $free =~ ^[0-9]{1,13}$ ]] || return 1
+    free=$((free * 1024 - RESERVE))
+    if ((capacity > free)); then capacity=$free; fi
+    if ((capacity > remaining)); then capacity=$remaining; fi
+    ((capacity >= LEAST)) || return 1
+    quiet_memory /proc/pressure/memory && quiet_memory "$group/memory.pressure"
+}
 
 mib() { echo $(($1 >> 20)); }
 
-"$HOME/.local/bin/rg-sessions" list --json |
+room || exit 0
+candidates=$("$HOME/.local/bin/rg-sessions" list --json |
     jq -r --argjson away "$AWAY" '
         .[] | select((.state == "idle" or .state == "done")
-                     and (.focused | not) and .key_age >= $away and .group != ""
+                     and (.focused == false) and (.key_age | type) == "number"
+                     and .key_age >= $away and .group != ""
                      and .private_group == true)
-        | [.pane, .group] | @tsv' |
-    while IFS=$'\t' read -r pane name; do
-        [[ ${name%/*} == "${group#/sys/fs/cgroup/}" && ${name##*/} == agent-*.scope ]] || continue
-        dir=$group/${name##*/}
-        [[ -w $dir/memory.reclaim ]] || continue
-        now=$(<"$dir/memory.current")
-        ask=$((now - KEEP))
-        ((ask >= LEAST)) || continue
-        if ((dry)); then
-            echo "$pane: would page out $(mib "$ask") MiB of $(mib "$now") MiB"
-            continue
-        fi
-        # The kernel answers EAGAIN when it frees less than asked. What it did
-        # free stays freed, so that is no failure here.
-        echo "$ask" 2>/dev/null >"$dir/memory.reclaim" || true
-        echo "$pane: $(mib "$now") MiB -> $(mib "$(<"$dir/memory.current")") MiB"
-    done
+        | [.pane, .group] | @tsv')
+while IFS=$'\t' read -r pane name; do
+    [[ ${name%/*} == "${group#/sys/fs/cgroup/}" && ${name##*/} == agent-*.scope ]] || continue
+    dir=$group/${name##*/}
+    [[ -w $dir/memory.reclaim ]] || continue
+    room || break
+    now=$(<"$dir/memory.current") || continue
+    [[ $now =~ ^[0-9]{1,16}$ ]] || continue
+    ask=$((now - KEEP))
+    ((ask >= LEAST)) || continue
+    if ((ask > capacity)); then ask=$capacity; fi
+    remaining=$((remaining - ask))
+    if ((dry)); then
+        echo "$pane: would page out $(mib "$ask") MiB of $(mib "$now") MiB"
+        continue
+    fi
+    # The kernel may return EAGAIN after a partial reclaim. Stop on a
+    # shortfall or poor yield instead of walking the remaining windows.
+    short=0
+    echo "$ask" 2>/dev/null >"$dir/memory.reclaim" || short=1
+    after=$(<"$dir/memory.current") || break
+    [[ $after =~ ^[0-9]{1,16}$ ]] || break
+    echo "$pane: $(mib "$now") MiB -> $(mib "$after") MiB"
+    if ((short || now - after < ask / 4)); then break; fi
+done <<<"$candidates"

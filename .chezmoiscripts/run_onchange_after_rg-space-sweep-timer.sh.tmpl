@@ -2,11 +2,21 @@
 {{- if eq .chezmoi.os "linux" }}
 # Refresh the user timer when its managed schedule changes.
 # hash: {{ include "dot_config/systemd/user/rg-space-sweep.timer" | sha256sum }}
+# tmp-sweep timer: {{ include "dot_config/systemd/user/rg-tmp-sweep.timer" | sha256sum }}
 {{- if eq .chezmoi.hostname "rgam5terra" }}
 # drop-in 50: {{ include "dot_config/systemd/user/rg-space-sweep.service.d/50-build-sweep.conf" | sha256sum }}
+# drop-in 53: {{ include "dot_config/systemd/user/rg-space-sweep.service.d/53-uv-cache-gc.conf" | sha256sum }}
+# drop-in 54: {{ include "dot_config/systemd/user/rg-space-sweep.service.d/54-cargo-shared-gc.conf" | sha256sum }}
+# drop-in 55: {{ include "dot_config/systemd/user/rg-space-sweep.service.d/55-cow-sandbox-gc.conf" | sha256sum }}
+# drop-in 56: {{ include "dot_config/systemd/user/rg-space-sweep.service.d/56-kache-gc.conf" | sha256sum }}
+# drop-in 57: {{ include "dot_config/systemd/user/rg-space-sweep.service.d/57-gitlab-runner-gc.conf" | sha256sum }}
+# drop-in 58: {{ include "dot_config/systemd/user/rg-space-sweep.service.d/58-reframe-cicb-gc.conf" | sha256sum }}
+# drop-in 59: {{ include "dot_config/systemd/user/rg-space-sweep.service.d/59-job-log-gc.conf" | sha256sum }}
 # drop-in 60: {{ include "dot_config/systemd/user/rg-space-sweep.service.d/60-trash-limit.conf" | sha256sum }}
 # drop-in 65: {{ include "dot_config/systemd/user/rg-space-sweep.service.d/65-trash-build-output.conf" | sha256sum }}
 # drop-in 70: {{ include "dot_config/systemd/user/rg-space-sweep.service.d/70-keep-caches.conf" | sha256sum }}
+# trash-floor service: {{ include "dot_config/systemd/user/rg-trash-floor.service.tmpl" | sha256sum }}
+# trash-floor timer: {{ include "dot_config/systemd/user/rg-trash-floor.timer.tmpl" | sha256sum }}
 {{- end }}
 
 set -euo pipefail
@@ -23,9 +33,19 @@ fi
 systemctl --user daemon-reload
 # The install script provides the binary; arming the timer before it exists
 # only queues failed runs.
-if [ ! -x "$HOME/.local/bin/rg-space-sweep" ]; then
+if [ -x "$HOME/.local/bin/rg-space-sweep" ]; then
+    systemctl --user enable --now rg-space-sweep.timer
+else
     echo "chezmoi: rg-space-sweep not installed yet; timer not armed." >&2
-    exit 0
 fi
-systemctl --user enable --now rg-space-sweep.timer
+if [ -x "$HOME/.local/bin/rg-storage" ]; then
+    systemctl --user enable --now rg-tmp-sweep.timer
+fi
+{{- if eq .chezmoi.hostname "rgam5terra" }}
+if [ -x "$HOME/.local/bin/rtrash" ]; then
+    systemctl --user enable --now rg-trash-floor.timer
+else
+    echo "chezmoi: rtrash not installed yet; rg-trash-floor.timer not armed." >&2
+fi
+{{- end }}
 {{- end }}

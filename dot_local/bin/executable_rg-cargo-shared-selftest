@@ -1,0 +1,251 @@
+#!/usr/bin/env bash
+# Self-test for rg-cargo-shared and slurm-cargo.
+set -euo pipefail
+
+SCRIPT="${1:-$(dirname "$0")/executable_rg-cargo-shared}"
+if [ -d "$SCRIPT" ]; then
+    REPO="$SCRIPT"
+    SCRIPT="$REPO/dot_local/bin/executable_rg-cargo-shared"
+    SLURM_CARGO="$REPO/dot_local/bin/executable_slurm-cargo"
+else
+    [ -x "$SCRIPT" ] || SCRIPT="$(dirname "$0")/rg-cargo-shared"
+    SLURM_CARGO="$(dirname "$SCRIPT")/executable_slurm-cargo"
+    [ -x "$SLURM_CARGO" ] || SLURM_CARGO="$(dirname "$SCRIPT")/slurm-cargo"
+fi
+
+[ -x "$SCRIPT" ] || { echo "FAIL: missing executable $SCRIPT" >&2; exit 1; }
+[ -x "$SLURM_CARGO" ] || { echo "FAIL: missing executable $SLURM_CARGO" >&2; exit 1; }
+command -v rtrash >/dev/null 2>&1 || { echo "FAIL: rtrash not found on PATH" >&2; exit 1; }
+
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/rg-cargo-shared-test-XXXXXX")"
+cleanup() {
+    rtrash put --plain --in-use=ignore -rf -- "$tmp" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+export RG_CARGO_BUILD_ROOT="$tmp/cache/cargo-build"
+export RG_CARGO_TRASH_DIR="$tmp/trash"
+export GIT_AUTHOR_NAME="Test"
+export GIT_AUTHOR_EMAIL="test@example.com"
+export GIT_COMMITTER_NAME="Test"
+export GIT_COMMITTER_EMAIL="test@example.com"
+export GIT_CONFIG_GLOBAL="/dev/null"
+
+fail=0
+check() {
+    local msg="$1"
+    shift
+    if "$@"; then
+        printf 'ok   %s\n' "$msg"
+    else
+        printf 'FAIL %s\n' "$msg" >&2
+        fail=$((fail + 1))
+    fi
+}
+
+check_exit() {
+    local expected="$1"
+    local msg="$2"
+    shift 2
+    local rc=0
+    set +e
+    "$@" >/dev/null 2>&1
+    rc=$?
+    set -e
+    if [ "$rc" -eq "$expected" ]; then
+        printf 'ok   %s\n' "$msg"
+    else
+        printf 'FAIL %s (expected exit %d, got %d)\n' "$msg" "$expected" "$rc" >&2
+        fail=$((fail + 1))
+    fi
+}
+
+# 1. Create a repo with SSH origin, a worktree, and a separate HTTPS+token clone.
+git init -q -b main "$tmp/repo-ssh"
+mkdir -p "$tmp/repo-ssh/sub"
+printf 'hello\n' > "$tmp/repo-ssh/README"
+printf 'sub\n' > "$tmp/repo-ssh/sub/file"
+git -C "$tmp/repo-ssh" add README sub/file
+git -C "$tmp/repo-ssh" commit -q -m "init"
+git -C "$tmp/repo-ssh" remote add origin "git@github.com:ExampleOrg/DemoRepo.git"
+git -C "$tmp/repo-ssh" worktree add -q -b feat-a "$tmp/wt-a" main
+
+git clone -q "$tmp/repo-ssh" "$tmp/clone-https"
+git -C "$tmp/clone-https" remote set-url origin "https://oauth2:SECRET_TOKEN_XYZ@github.com/exampleorg/demorepo.git/"
+
+d_ssh="$("$SCRIPT" dir "$tmp/repo-ssh")"
+d_wt="$("$SCRIPT" dir "$tmp/wt-a")"
+d_https="$("$SCRIPT" dir "$tmp/clone-https")"
+j_ssh="$("$SCRIPT" job-name "$tmp/repo-ssh")"
+j_https="$("$SCRIPT" job-name "$tmp/clone-https")"
+
+check "main checkout and worktree share CARGO_BUILD_BUILD_DIR" test "$d_ssh" = "$d_wt"
+check "SSH and credentialed HTTPS clones share CARGO_BUILD_BUILD_DIR" test "$d_ssh" = "$d_https"
+check "job-name matches across clones" test "$j_ssh" = "$j_https"
+check "credentials never appear in dir or job-name" bash -c '[[ "$1" != *SECRET_TOKEN_XYZ* && "$2" != *SECRET_TOKEN_XYZ* ]]' _ "$d_https" "$j_https"
+check "dir lives under RG_CARGO_BUILD_ROOT" bash -c '[[ "$1" == "$2"/demorepo-* ]]' _ "$d_ssh" "$RG_CARGO_BUILD_ROOT"
+
+# 2. Local repo without origin shares build-dir across worktrees, distinct from another repo.
+git init -q -b main "$tmp/local-a"
+printf 'a\n' > "$tmp/local-a/f"
+git -C "$tmp/local-a" add f
+git -C "$tmp/local-a" commit -q -m "init"
+git -C "$tmp/local-a" worktree add -q -b b1 "$tmp/local-a-wt" main
+
+git init -q -b main "$tmp/local-b"
+printf 'b\n' > "$tmp/local-b/f"
+git -C "$tmp/local-b" add f
+git -C "$tmp/local-b" commit -q -m "init"
+
+d_la="$("$SCRIPT" dir "$tmp/local-a")"
+d_lawt="$("$SCRIPT" dir "$tmp/local-a-wt")"
+d_lb="$("$SCRIPT" dir "$tmp/local-b")"
+check "origin-less repo and worktree share build-dir" test "$d_la" = "$d_lawt"
+check "unrelated local repos get distinct build-dirs" test "$d_la" != "$d_lb"
+
+# 3. env and sbatch-args output.
+env_out="$("$SCRIPT" env "$tmp/wt-a")"
+eval "$env_out"
+check "eval env sets CARGO_BUILD_BUILD_DIR" test "$CARGO_BUILD_BUILD_DIR" = "$d_ssh"
+check "eval env sets RG_CARGO_SINGLETON_JOB" test "$RG_CARGO_SINGLETON_JOB" = "$j_ssh"
+sb_args="$("$SCRIPT" sbatch-args "$tmp/wt-a")"
+check "sbatch-args includes --dependency=singleton" bash -c '[[ "$1" == "--job-name=$2 --dependency=singleton" ]]' _ "$sb_args" "$j_ssh"
+unset CARGO_BUILD_BUILD_DIR RG_CARGO_SINGLETON_JOB
+
+# 4. reflink-seed copies cleanly, drops shared meta, refuses overwrite, and respects active Cargo flock.
+mkdir -p "$tmp/seed-src/debug/build/demo/0001/out"
+printf 'payload\n' > "$tmp/seed-src/debug/build/demo/0001/out/lib.rlib"
+printf 'checkout_root=/tmp/fake\n' > "$tmp/seed-src/.rg-cargo-shared.meta"
+: > "$tmp/seed-src/debug/.cargo-build-lock"
+
+check "reflink-seed copies clean build dir" "$SCRIPT" reflink-seed "$tmp/seed-src" "$tmp/seed-dst"
+check "reflink-seed preserved artifact" test -f "$tmp/seed-dst/debug/build/demo/0001/out/lib.rlib"
+check "reflink-seed strips shared owner meta from private target" test ! -e "$tmp/seed-dst/.rg-cargo-shared.meta"
+check "reflink-seed refuses non-empty destination" bash -c '! "$1" reflink-seed "$2" "$3" 2>/dev/null' _ "$SCRIPT" "$tmp/seed-src" "$tmp/seed-dst"
+
+(
+    exec 9>"$tmp/seed-src/debug/.cargo-build-lock"
+    flock -x 9
+    if "$SCRIPT" reflink-seed "$tmp/seed-src" "$tmp/seed-locked" 2>/dev/null; then
+        exit 1
+    fi
+    exit 0
+)
+check "reflink-seed refuses while .cargo-build-lock is held" test "$?" -eq 0
+
+# 5. slurm-cargo --shared --dry-run sets CARGO_BUILD_BUILD_DIR and singleton args when unstamped.
+mkdir -p "$tmp/bin"
+ln -s "$SCRIPT" "$tmp/bin/rg-cargo-shared"
+cat > "$tmp/bin/cargo" <<'EOF'
+#!/usr/bin/env bash
+printf 'mock-cargo build_dir=%s args=%s\n' "${CARGO_BUILD_BUILD_DIR:-}" "$*"
+EOF
+chmod +x "$tmp/bin/cargo"
+
+dry_out="$(cd "$tmp/wt-a" && unset CARGO_BUILD_BUILD_DIR && PATH="$tmp/bin:$PATH" "$SLURM_CARGO" -c 4 -m 8G -t 00:30:00 --shared --dry-run -- test --workspace)"
+check "slurm-cargo --shared injects CARGO_BUILD_BUILD_DIR" bash -c '[[ "$1" == *"CARGO_BUILD_BUILD_DIR=$2"* ]]' _ "$dry_out" "$d_ssh"
+check "slurm-cargo --shared injects --dependency=singleton" bash -c '[[ "$1" == *"--job-name=$2"*"--dependency=singleton"* ]]' _ "$dry_out" "$j_ssh"
+
+# 6. Cargo #17312 cross-worktree guard: stamp, same-worktree subdir match, cross-worktree refusal, explicit override.
+check "stamp records owner checkout metadata" "$SCRIPT" stamp "$tmp/repo-ssh"
+check "check succeeds for stamped owner checkout" "$SCRIPT" check "$tmp/repo-ssh"
+check "check succeeds from subdirectory of same worktree" "$SCRIPT" check "$tmp/repo-ssh/sub"
+check_exit 3 "check refuses different worktree by default (Cargo #17312)" "$SCRIPT" check "$tmp/wt-a"
+err_out="$("$SCRIPT" check "$tmp/wt-a" 2>&1 || true)"
+check "cross-worktree error recommends reflink-seed and kache" bash -c '[[ "$1" == *"reflink-seed"* && "$1" == *"kache"* && "$1" == *"reset"* ]]' _ "$err_out"
+check "check allows cross-worktree with --allow-cross-worktree" "$SCRIPT" check --allow-cross-worktree "$tmp/wt-a"
+
+check_exit 3 "slurm-cargo --shared refuses cross-worktree collision" \
+    bash -c 'cd "$1" && unset CARGO_BUILD_BUILD_DIR && PATH="$2:$PATH" "$3" -c 2 -m 2G -t 00:05:00 --shared --dry-run -- check' \
+    _ "$tmp/wt-a" "$tmp/bin" "$SLURM_CARGO"
+check "slurm-cargo --shared --allow-cross-worktree succeeds on override" \
+    bash -c 'cd "$1" && unset CARGO_BUILD_BUILD_DIR && PATH="$2:$PATH" "$3" -c 2 -m 2G -t 00:05:00 --shared --allow-cross-worktree --dry-run -- check' \
+    _ "$tmp/wt-a" "$tmp/bin" "$SLURM_CARGO"
+
+check_exit 3 "rg-cargo-shared exec refuses cross-worktree collision" \
+    bash -c 'cd "$1" && unset CARGO_BUILD_BUILD_DIR && PATH="$2:$PATH" "$3" exec -- check' \
+    _ "$tmp/wt-a" "$tmp/bin" "$SCRIPT"
+exec_out="$(cd "$tmp/repo-ssh" && unset CARGO_BUILD_BUILD_DIR && PATH="$tmp/bin:$PATH" "$SCRIPT" exec -- check)"
+check "rg-cargo-shared exec succeeds for owning checkout" bash -c '[[ "$1" == *"mock-cargo build_dir=$2"* ]]' _ "$exec_out" "$d_ssh"
+
+status_conflict="$("$SCRIPT" status "$tmp/wt-a")"
+check "status reports cross-worktree-conflict" bash -c '[[ "$1" == *"state=cross-worktree-conflict"* ]]' _ "$status_conflict"
+
+# 7. reset and gc move stale/orphaned shared dirs to rtrash (zero bare rm) and skip locked dirs.
+check "reset moves shared build-dir to rtrash" "$SCRIPT" reset "$tmp/wt-a"
+check "reset removed shared build-dir from cache root" test ! -e "$d_ssh"
+check "reset placed shared build-dir into rtrash" bash -c 'test -n "$(find "$1/files" -maxdepth 1 -name "demorepo-*")"' _ "$RG_CARGO_TRASH_DIR"
+
+# Create 3 cache entries: one orphaned, one stale (10 days old), one active fresh, one orphaned-but-locked.
+mkdir -p "$RG_CARGO_BUILD_ROOT/orphan-0001" "$RG_CARGO_BUILD_ROOT/stale-0002" "$RG_CARGO_BUILD_ROOT/fresh-0003" "$RG_CARGO_BUILD_ROOT/locked-0004/debug"
+now="$(date +%s)"
+old_epoch=$((now - 10 * 86400))
+printf 'checkout_root=%s/deleted-wt\ngit_head=deadbeef\ngit_branch=gone\nupdated_epoch=%s\n' "$tmp" "$now" > "$RG_CARGO_BUILD_ROOT/orphan-0001/.rg-cargo-shared.meta"
+printf 'checkout_root=%s/repo-ssh\ngit_head=deadbeef\ngit_branch=main\nupdated_epoch=%s\n' "$tmp" "$old_epoch" > "$RG_CARGO_BUILD_ROOT/stale-0002/.rg-cargo-shared.meta"
+printf 'checkout_root=%s/repo-ssh\ngit_head=deadbeef\ngit_branch=main\nupdated_epoch=%s\n' "$tmp" "$now" > "$RG_CARGO_BUILD_ROOT/fresh-0003/.rg-cargo-shared.meta"
+printf 'checkout_root=%s/deleted-wt-2\ngit_head=deadbeef\ngit_branch=gone\nupdated_epoch=%s\n' "$tmp" "$now" > "$RG_CARGO_BUILD_ROOT/locked-0004/.rg-cargo-shared.meta"
+: > "$RG_CARGO_BUILD_ROOT/locked-0004/debug/.cargo-build-lock"
+
+dry_gc="$("$SCRIPT" gc --max-age-hours 168 --dry-run)"
+check "gc --dry-run flags orphan and stale without deleting" bash -c '[[ "$1" == *"would trash"*"orphan-0001"* && "$1" == *"would trash"*"stale-0002"* ]] && test -d "$2/orphan-0001" && test -d "$2/stale-0002"' _ "$dry_gc" "$RG_CARGO_BUILD_ROOT"
+
+(
+    exec 9>"$RG_CARGO_BUILD_ROOT/locked-0004/debug/.cargo-build-lock"
+    flock -x 9
+    "$SCRIPT" gc --max-age-hours 168 >/dev/null
+)
+check "gc trashed orphaned dir via rtrash" bash -c 'test ! -e "$1/orphan-0001" && test -d "$2/files/orphan-0001"' _ "$RG_CARGO_BUILD_ROOT" "$RG_CARGO_TRASH_DIR"
+check "gc trashed stale dir via rtrash" bash -c 'test ! -e "$1/stale-0002" && test -d "$2/files/stale-0002"' _ "$RG_CARGO_BUILD_ROOT" "$RG_CARGO_TRASH_DIR"
+check "gc preserved fresh active dir" test -d "$RG_CARGO_BUILD_ROOT/fresh-0003"
+check "gc skipped locked orphaned dir" test -d "$RG_CARGO_BUILD_ROOT/locked-0004"
+
+# 8. slurm-cargo kache default, --no-kache opt-out, --cow-sandbox, and opt-out --epilog-clean.
+cat > "$tmp/bin/kache" <<'EOF'
+#!/usr/bin/env bash
+exec "$@"
+EOF
+chmod +x "$tmp/bin/kache"
+
+kache_def="$(cd "$tmp/repo-ssh" && unset CARGO_BUILD_BUILD_DIR SLURM_CARGO_NO_KACHE && PATH="$tmp/bin:$PATH" "$SLURM_CARGO" -c 2 -m 2G -t 00:05:00 --dry-run -- check)"
+check "slurm-cargo defaults to kache when kache is on PATH" bash -c '[[ "$1" == *"RUSTC_WRAPPER=$2/bin/kache"* ]]' _ "$kache_def" "$tmp"
+
+kache_off="$(cd "$tmp/repo-ssh" && unset CARGO_BUILD_BUILD_DIR && PATH="$tmp/bin:$PATH" "$SLURM_CARGO" -c 2 -m 2G -t 00:05:00 --no-kache --dry-run -- check)"
+check "slurm-cargo --no-kache disables kache wrapper" bash -c '[[ "$1" != *"RUSTC_WRAPPER="* ]]' _ "$kache_off"
+
+cow_out="$(cd "$tmp/repo-ssh" && unset CARGO_BUILD_BUILD_DIR && PATH="$tmp/bin:$PATH" "$SLURM_CARGO" -c 2 -m 2G -t 00:05:00 --cow-sandbox demo-ws --dry-run -- test)"
+check "slurm-cargo --cow-sandbox wraps payload in rg-cow-sandbox run" bash -c '[[ "$1" == *"rg-cow-sandbox run --name demo-ws --canonical "* ]]' _ "$cow_out"
+
+mkdir -p "$tmp/fakehome/var/scratch/2026-12/demo/target/debug"
+printf 'bin\n' > "$tmp/fakehome/var/scratch/2026-12/demo/target/debug/blob"
+scratch_epilog="$(cd "$tmp/fakehome/var/scratch/2026-12/demo" && unset CARGO_BUILD_BUILD_DIR && HOME="$tmp/fakehome" PATH="$tmp/bin:$PATH" "$SLURM_CARGO" -c 2 -m 2G -t 00:05:00 --dry-run -- test)"
+check "slurm-cargo enables opt-out epilog-clean by default for scratch kache test" bash -c '[[ "$1" == *"SLURM_CARGO_EPILOG_CLEAN=1"* ]]' _ "$scratch_epilog"
+
+scratch_no_epilog="$(cd "$tmp/fakehome/var/scratch/2026-12/demo" && unset CARGO_BUILD_BUILD_DIR && HOME="$tmp/fakehome" PATH="$tmp/bin:$PATH" "$SLURM_CARGO" -c 2 -m 2G -t 00:05:00 --no-epilog-clean --dry-run -- test)"
+check "slurm-cargo --no-epilog-clean opts out of scratch target/debug reclaim" bash -c '[[ "$1" != *"SLURM_CARGO_EPILOG_CLEAN=1"* ]]' _ "$scratch_no_epilog"
+
+cat > "$tmp/bin/srun" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "$tmp/bin/srun"
+(
+    cd "$tmp/fakehome/var/scratch/2026-12/demo"
+    HOME="$tmp/fakehome" RG_CARGO_TRASH_DIR="$tmp/epilog-trash" PATH="$tmp/bin:$PATH" \
+        "$SLURM_CARGO" -c 2 -m 2G -t 00:05:00 --epilog-clean -- test
+)
+check "slurm-cargo --epilog-clean stages target/debug via rtrash" bash -c 'test ! -e "$1/target/debug" && test -d "$2/files/debug"' _ "$tmp/fakehome/var/scratch/2026-12/demo" "$tmp/epilog-trash"
+
+# 9. Verify terra-slurm Prolog/Epilog scripts pass bash -n and slurm.conf names them.
+if [ -n "${REPO:-}" ] && [ -d "$REPO/dot_local/share/terra-slurm/etc" ]; then
+    check "terra-slurm slurm.conf declares Prolog" rg -q '^Prolog=/etc/slurm-llnl/rg-slurm-prolog\.sh$' "$REPO/dot_local/share/terra-slurm/etc/slurm.conf"
+    check "terra-slurm slurm.conf declares Epilog" rg -q '^Epilog=/etc/slurm-llnl/rg-slurm-epilog\.sh$' "$REPO/dot_local/share/terra-slurm/etc/slurm.conf"
+    check "rg-slurm-prolog.sh syntax check" bash -n "$REPO/dot_local/share/terra-slurm/etc/rg-slurm-prolog.sh"
+    check "rg-slurm-epilog.sh syntax check" bash -n "$REPO/dot_local/share/terra-slurm/etc/rg-slurm-epilog.sh"
+    check "rg-slurm-epilog.sh uses rtrash with zero bare rm" bash -c '! rg -q "(^|[;&|[:space:]])rm[[:space:]]" "$1"' _ "$REPO/dot_local/share/terra-slurm/etc/rg-slurm-epilog.sh"
+fi
+
+if [ "$fail" -ne 0 ]; then
+    printf '%d check(s) failed\n' "$fail" >&2
+    exit 1
+fi
+printf 'rg-cargo-shared-selftest: all checks passed\n'

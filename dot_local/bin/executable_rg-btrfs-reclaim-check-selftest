@@ -18,8 +18,12 @@ test -r "$check_script" || fail "missing $check_script"
 test -r "$installer" || fail "missing $installer"
 
 # --- Static invariants on the installer template ---
-rg -q 'hostname "rgx1gen11"' "$installer" \
-    || fail "btrfs reclaim installer must be gated to rgx1gen11"
+rg -q 'has \.[^.]+\.hostname \(list "rgx1gen11" "rgam5terra"\)' "$installer" \
+    || fail "btrfs reclaim installer must be gated to rgx1gen11 and rgam5terra"
+rg -q 'check-sha256:.*executable_rg-btrfs-reclaim-check' "$installer" \
+    || fail "btrfs reclaim installer must hash rg-btrfs-reclaim-check"
+rg -q '/usr/local/sbin/rg-btrfs-reclaim-check' "$installer" \
+    || fail "btrfs reclaim installer must install /usr/local/sbin/rg-btrfs-reclaim-check"
 rg -q 'enable-sha256:.*executable_rg-btrfs-reclaim-enable' "$installer" \
     || fail "btrfs reclaim installer must hash rg-btrfs-reclaim-enable"
 rg -q 'template "sudo-or-skip\.sh" "run_onchange_linux_btrfs_reclaim\.sh\.tmpl"' "$installer" \
@@ -252,5 +256,58 @@ PATH="$bin:$PATH" bash "$check_script" --root "$root" --uuid "$uuid" >"$tmpdir/c
     || fail "non-enforcing check should exit 0 even when issues exist"
 rg -q 'btrfs reclaim policy: 1 issue\(s\)' "$tmpdir/check-after-soft.out" \
     || fail "non-enforcing check must report issue count, not ok"
+
+zram_root="$tmpdir/zram-root"
+zram_data="$zram_root/sys/fs/btrfs/$uuid/allocation/data"
+zram_meta="$zram_root/sys/fs/btrfs/$uuid/allocation/metadata"
+mkdir -p "$zram_data" "$zram_meta" "$zram_root/etc/systemd/system" "$zram_root/proc" "$zram_root/usr/local/sbin"
+printf '0\n' >"$zram_data/dynamic_reclaim"
+printf '0\n' >"$zram_data/periodic_reclaim"
+printf '0\n' >"$zram_data/bg_reclaim_threshold"
+printf '0\n' >"$zram_data/reclaim_errors"
+printf '0\n' >"$zram_meta/dynamic_reclaim"
+printf '0\n' >"$zram_meta/periodic_reclaim"
+cat >"$zram_root/etc/fstab" <<'EOF'
+UUID=54f660eb-1356-48fd-826a-63030ba906f8 / btrfs rw,noatime,ssd,space_cache=v2,subvol=/@ 0 0
+/dev/zram0 none swap defaults,pri=100 0 0
+EOF
+cat >"$zram_root/proc/swaps" <<'EOF'
+Filename				Type		Size		Used		Priority
+/dev/zram0                              partition	24258556	0		100
+EOF
+cp "$enable_script" "$zram_root/usr/local/sbin/rg-btrfs-reclaim-enable"
+chmod 0755 "$zram_root/usr/local/sbin/rg-btrfs-reclaim-enable"
+cat >"$zram_root/etc/systemd/system/rg-btrfs-reclaim.service" <<'EOF'
+[Unit]
+Description=Enable kernel btrfs data block-group reclaim on root filesystem
+After=local-fs.target swap.target
+Wants=swap.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/rg-btrfs-reclaim-enable
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+bash "$enable_script" \
+    --sysfs-root "$zram_root/sys/fs/btrfs" \
+    --fstab "$zram_root/etc/fstab" \
+    --proc-swaps "$zram_root/proc/swaps" \
+    --uuid "$uuid" >"$tmpdir/zram-enable.out" 2>&1 \
+    || fail "enable should succeed on zram-only host without btrfs swapfiles"
+[ "$(tr -d '[:space:]' <"$zram_data/dynamic_reclaim")" = "1" ] \
+    || fail "zram-only host dynamic_reclaim should be 1"
+[ "$(tr -d '[:space:]' <"$zram_data/periodic_reclaim")" = "1" ] \
+    || fail "zram-only host periodic_reclaim should be 1"
+[ "$(tr -d '[:space:]' <"$zram_meta/dynamic_reclaim")" = "0" ] \
+    || fail "zram-only host metadata dynamic_reclaim must remain 0"
+PATH="$bin:$PATH" bash "$check_script" --check --root "$zram_root" --uuid "$uuid" >"$tmpdir/zram-check.out" 2>&1 || {
+    cat "$tmpdir/zram-check.out" >&2
+    fail "zram-only host reclaim state should pass --check"
+}
+rg -q 'info: no file-backed swap entries on btrfs UUID' "$tmpdir/zram-check.out" \
+    || fail "zram-only host check should report zero file-backed swap entries"
 
 printf 'ok\n'

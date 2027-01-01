@@ -36,18 +36,20 @@ printf '%s\n' "$human_out" | rg -q '^thermal : CPU ' || { printf 'FAIL: missing 
 printf '%s\n' "$human_out" | rg -q '^storage : / ' || { printf 'FAIL: missing storage row\n' >&2; exit 1; }
 
 json_out="$("${status[@]}" --json)"
-"${run[@]}" python - "$json_out" "$guard" <<'PY'
+"${run[@]}" env RG_HEALTH_GUARD_TELEGRAM_BIN="" python - "$json_out" "$guard" <<'PY'
 import json, sys
 import runpy
 import subprocess
 from unittest.mock import patch
 
 data = json.loads(sys.argv[1])
-for key in ("ts", "thermal", "power", "load", "storage", "services", "warnings", "actions"):
+for key in ("ts", "thermal", "power", "load", "storage", "services", "backups", "warnings", "actions"):
     assert key in data, f"missing top-level key {key}"
+assert data["backups"]["configured"] is False, data["backups"]
 assert "_rapl_uj" not in data["thermal"], "internal _rapl_uj leaked into JSON output"
 assert "_zswpin" not in data["load"], "internal _zswpin leaked into JSON output"
 assert "_dir_sizes_at" not in data["storage"], "internal _dir_sizes_at leaked into JSON output"
+assert "_dir_timeouts_at" not in data["storage"], "internal _dir_timeouts_at leaked into JSON output"
 assert "pl1_watts" in data["power"], "missing pl1_watts in power telemetry"
 assert "zswpin_per_s" in data["load"], "missing zswpin_per_s in load telemetry"
 assert data["storage"]["root_total_gib"] > 0, "root_total_gib must be positive"
@@ -55,7 +57,14 @@ assert data["load"]["mem_total_gib"] > 0, "mem_total_gib must be positive"
 assert "btrfs" in data["storage"]
 assert "grok_agent_host" in data["storage"]["hotspots_gib"], "missing grok_agent_host hotspot"
 assert "ljos_state" in data["storage"]["hotspots_gib"], "missing ljos_state hotspot"
-sizes = {name: size for name, size in data["storage"]["hotspots_gib"].items() if name != "coredumps"}
+assert "nix_store" in data["storage"]["hotspots_gib"], "missing nix_store hotspot"
+assert "journal" in data["storage"]["hotspots_gib"], "missing journal hotspot"
+assert "var_lib_builds" in data["storage"]["hotspots_gib"], "missing var_lib_builds hotspot"
+sizes = {
+    name: size
+    for name, size in data["storage"]["hotspots_gib"].items()
+    if name not in ("coredumps", "journal", "nix_store", "var_lib_builds")
+}
 assert sizes.pop("grok_sessions") == 0.02 and not any(sizes.values()), (
     f"not the sizes of the home that the test made: {data['storage']['hotspots_gib']}")
 
@@ -96,7 +105,12 @@ assert pressure["device_unallocated_bytes"] == 1052672
 assert sample(report=None)["device_unallocated_bytes"] is None
 assert sample(report="Device unallocated: 4294967296")["alert"] == "normal"
 values["bytes_used"] = 22*gib
-assert sample()["alert"] is None
+low_unalloc_crit = sample()
+assert low_unalloc_crit["alert"] is None and low_unalloc_crit["unallocated_alert"] == "critical"
+low_unalloc_warn = sample(report="Device unallocated: 3221225472")
+assert low_unalloc_warn["alert"] is None and low_unalloc_warn["unallocated_alert"] == "normal"
+ample_unalloc = sample(report="Device unallocated: 4294967296")
+assert ample_unalloc["alert"] is None and ample_unalloc["unallocated_alert"] is None
 values.update(bytes_may_use=4*gib, bytes_pinned=2*gib, bytes_reserved=2*gib)
 assert sample()["metadata_headroom_bytes"] == 2*gib and sample()["alert"] == "normal"
 values["bytes_readonly"] = 3*gib
@@ -109,7 +123,7 @@ data["storage"].update(btrfs=pressure, root_free_gib=521, boot_free_mib=128.0, d
 data["thermal"].update(cpu_c=51, nvme_c=35, max_fan_rpm=1500, _rapl_uj=0)
 data["load"].update(load1=1, mem_avail_gib=12, zswpin_per_s=None, _zswpin=0)
 data["power"].update(rg_profile="default", hwp_dynamic_boost=0, pl1_watts=None)
-data["services"].update(failed_system=[], failed_user=[])
+data["services"].update(failed_system=[], failed_user=[], trapped_agent_daemons=[])
 evaluate = guard["evaluate_and_act"]
 with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
      patch("subprocess.run") as run, patch("shutil.which", return_value=None):
@@ -122,6 +136,28 @@ with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
     assert "btrfs-metadata-critical" in run.call_args.kwargs["input"]
     evaluate(data, state, True)
     assert run.call_count == 1
+
+# Low Btrfs device unallocated (< 4 GiB warn, < 1 GiB critical) warns even when metadata headroom is healthy.
+for sample_btrfs, expected_warn, expected_key in (
+    (low_unalloc_warn, "Btrfs low device unallocated:", "btrfs-unallocated-normal"),
+    (low_unalloc_crit, "CRITICAL Btrfs low device unallocated:", "btrfs-unallocated-critical"),
+):
+    data["storage"]["btrfs"] = sample_btrfs
+    with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+         patch("subprocess.run") as run, patch("shutil.which", return_value=None):
+        warnings, actions, _ = evaluate(data, {}, False)
+        assert not actions and any(expected_warn in warning for warning in warnings), warnings
+        run.assert_not_called()
+        _, actions, state = evaluate(data, {}, True)
+        assert not actions and run.call_count == 1
+        assert expected_key in run.call_args.kwargs["input"]
+        evaluate(data, state, True)
+        assert run.call_count == 1
+data["storage"]["btrfs"] = ample_unalloc
+with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+     patch("subprocess.run") as run, patch("shutil.which", return_value=None):
+    warnings, actions, _ = evaluate(data, {}, False)
+    assert not actions and not any("Btrfs" in warning for warning in warnings), warnings
 
 # A boost nobody holds: which level the guard asks for, and what it does when refused.
 data["storage"]["btrfs"] = None
@@ -211,11 +247,220 @@ with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
 # Partial cached hotspots (e.g. after adding a new target) must trigger immediate refresh.
 now_ts = data["ts"]
 partial_prev = {"dir_sizes_gib": {"grok_sessions": 1.0}, "dir_sizes_at": now_ts, "free_samples": []}
-with patch.dict(guard["read_storage"].__globals__, read_btrfs_root=lambda: None), \
+with patch.dict(guard["read_storage"].__globals__, read_btrfs_root=lambda: None, rg_storage_binary=lambda: None), \
      patch("subprocess.run", return_value=subprocess.CompletedProcess(["du"], 0, "1073741824\t/x\n")):
     refreshed = guard["read_storage"](partial_prev, now_ts + 1.0)
 assert "grok_agent_host" in refreshed["hotspots_gib"], refreshed["hotspots_gib"]
 assert "ljos_state" in refreshed["hotspots_gib"], refreshed["hotspots_gib"]
+
+# Sustained storage drops must obey HEAVY_DU_SPIKE_MIN_CACHE_S so the 2-minute
+# timer does not re-walk large scratch trees on every tick.
+from types import SimpleNamespace
+fake_usage = SimpleNamespace(total=1000 * gib, used=800 * gib, free=200 * gib)
+full_cached = dict(refreshed["hotspots_gib"])
+spike_samples = [{"ts": now_ts, "free_gib": 215.0}]
+quiet_samples = [{"ts": now_ts, "free_gib": 200.5}]
+with patch.dict(guard["read_storage"].__globals__, read_btrfs_root=lambda: None, rg_storage_binary=lambda: None), \
+     patch("shutil.disk_usage", return_value=fake_usage), \
+     patch("subprocess.run", return_value=subprocess.CompletedProcess(["du"], 0, "2147483648\t/x\n")) as du_run:
+    # Within spike cooldown (120s < 600s): reuse cache without calling du.
+    prev_recent = {"dir_sizes_gib": full_cached, "dir_sizes_at": now_ts, "free_samples": spike_samples}
+    st_cool = guard["read_storage"](prev_recent, now_ts + 120.0)
+    assert st_cool["drop_10m_gib"] == 15.0, st_cool
+    assert st_cool["_dir_sizes_at"] == now_ts, st_cool
+    assert st_cool["hotspots_gib"] == full_cached
+    du_run.assert_not_called()
+
+    # Still within spike cooldown at 599s: no du call.
+    st_edge = guard["read_storage"](prev_recent, now_ts + 599.0)
+    assert st_edge["_dir_sizes_at"] == now_ts
+    du_run.assert_not_called()
+
+    # At spike cooldown boundary (600s) with drop >= 1.5 GiB: refresh du.
+    prev_due = {
+        "dir_sizes_gib": full_cached,
+        "dir_sizes_at": now_ts,
+        "free_samples": [{"ts": now_ts + 540.0, "free_gib": 215.0}],
+    }
+    st_spike = guard["read_storage"](prev_due, now_ts + 600.0)
+    assert st_spike["drop_10m_gib"] == 15.0, st_spike
+    assert st_spike["_dir_sizes_at"] == now_ts + 600.0
+    assert du_run.call_count >= 1
+    du_run.reset_mock()
+
+    # Without a spike (drop 0.5 GiB), 600s (< 1800s) must keep cached sizes.
+    prev_quiet = {"dir_sizes_gib": full_cached, "dir_sizes_at": now_ts, "free_samples": quiet_samples}
+    st_quiet = guard["read_storage"](prev_quiet, now_ts + 600.0)
+    assert st_quiet["drop_10m_gib"] == 0.5, st_quiet
+    assert st_quiet["_dir_sizes_at"] == now_ts
+    du_run.assert_not_called()
+
+    # Full cache TTL (1800s) refreshes even without a spike.
+    st_ttl = guard["read_storage"](prev_quiet, now_ts + 1800.0)
+    assert st_ttl["_dir_sizes_at"] == now_ts + 1800.0
+    assert du_run.call_count >= 1
+    du_run.reset_mock()
+
+    # Backward clock step (cached_at > now) refreshes instead of wedging the cache.
+    prev_future = {"dir_sizes_gib": full_cached, "dir_sizes_at": now_ts + 500.0, "free_samples": quiet_samples}
+    st_back = guard["read_storage"](prev_future, now_ts)
+    assert st_back["_dir_sizes_at"] == now_ts
+    assert du_run.call_count >= 1
+
+# Per-target du timeout backoff: a single slow tree backs off for 1h without
+# blocking sibling targets from refreshing on schedule.
+import os, tempfile
+from pathlib import Path
+with tempfile.TemporaryDirectory() as bt_tmp:
+    bt_home = Path(bt_tmp)
+    (bt_home / "var/scratch").mkdir(parents=True)
+    (bt_home / ".grok/sessions").mkdir(parents=True)
+    scratch_path = str(bt_home / "var/scratch")
+    sessions_path = str(bt_home / ".grok/sessions")
+    seen: list[str] = []
+    fail_scratch = [True]
+
+    def fake_du(argv, **kwargs):
+        seen.append(argv[-1])
+        if argv[-1] == scratch_path and fail_scratch[0]:
+            raise subprocess.TimeoutExpired(argv, kwargs.get("timeout", 30))
+        return subprocess.CompletedProcess(argv, 0, f"{3 * gib}\t{argv[-1]}\n", "")
+
+    with patch.dict(os.environ, {"HOME": str(bt_home)}), \
+         patch.dict(guard["read_storage"].__globals__, read_btrfs_root=lambda: None, rg_storage_binary=lambda: None), \
+         patch("shutil.disk_usage", return_value=fake_usage), \
+         patch("subprocess.run", side_effect=fake_du):
+        # 1. Timeout records dir_timeouts_at["var_scratch"] and keeps cached value.
+        st_to = guard["read_storage"](
+            {"dir_sizes_gib": {**full_cached, "var_scratch": 880.5}, "dir_sizes_at": 0.0, "free_samples": []},
+            now_ts,
+        )
+        assert st_to["hotspots_gib"]["var_scratch"] == 880.5, st_to
+        assert st_to["hotspots_gib"]["grok_sessions"] == 3.0, st_to
+        assert st_to["_dir_timeouts_at"] == {"var_scratch": round(now_ts, 2)}, st_to["_dir_timeouts_at"]
+        assert scratch_path in seen and sessions_path in seen
+
+        # 2. Next TTL refresh (+1800s < 3600s) skips var_scratch but refreshes grok_sessions.
+        seen.clear()
+        st_skip = guard["read_storage"](
+            {
+                "dir_sizes_gib": st_to["hotspots_gib"],
+                "dir_sizes_at": st_to["_dir_sizes_at"],
+                "dir_timeouts_at": st_to["_dir_timeouts_at"],
+                "free_samples": [],
+            },
+            now_ts + 1800.0,
+        )
+        assert scratch_path not in seen, seen
+        assert sessions_path in seen, seen
+        assert st_skip["hotspots_gib"]["var_scratch"] == 880.5
+        assert st_skip["_dir_timeouts_at"] == {"var_scratch": round(now_ts, 2)}
+
+        # 3. After backoff expires (+3600s), var_scratch retries and clears timeout on success.
+        seen.clear()
+        fail_scratch[0] = False
+        st_retry = guard["read_storage"](
+            {
+                "dir_sizes_gib": st_skip["hotspots_gib"],
+                "dir_sizes_at": st_skip["_dir_sizes_at"],
+                "dir_timeouts_at": st_skip["_dir_timeouts_at"],
+                "free_samples": [],
+            },
+            now_ts + 3600.0,
+        )
+        assert scratch_path in seen, seen
+        assert st_retry["hotspots_gib"]["var_scratch"] == 3.0
+        assert st_retry["_dir_timeouts_at"] == {}, st_retry["_dir_timeouts_at"]
+
+        # 4. Backward clock step (now < timeout_ts) retries immediately instead of wedging.
+        seen.clear()
+        st_clock_back = guard["read_storage"](
+            {
+                "dir_sizes_gib": {**st_retry["hotspots_gib"], "var_scratch": 880.5},
+                "dir_sizes_at": now_ts + 5000.0,
+                "dir_timeouts_at": {"var_scratch": now_ts + 5000.0},
+                "free_samples": [],
+            },
+            now_ts + 4000.0,
+        )
+        assert scratch_path in seen, seen
+        assert st_clock_back["hotspots_gib"]["var_scratch"] == 3.0
+        assert st_clock_back["_dir_timeouts_at"] == {}
+
+        # 5. Large free-space jump up (>= 10 GiB) clears timeout backoff immediately
+        # and refreshes stale var_scratch (880.5 -> 3.0 GiB).
+        seen.clear()
+        jump_usage = SimpleNamespace(total=1000 * gib, used=500 * gib, free=500 * gib)
+        with patch("shutil.disk_usage", return_value=jump_usage):
+            st_jump = guard["read_storage"](
+                {
+                    "root_free_gib": 200.0,
+                    "dir_sizes_gib": {**full_cached, "var_scratch": 880.5},
+                    "dir_sizes_at": now_ts,
+                    "dir_timeouts_at": {"var_scratch": now_ts},
+                    "free_samples": [{"ts": now_ts, "free_gib": 200.0}],
+                },
+                now_ts + 60.0,
+            )
+        assert scratch_path in seen, seen
+        assert st_jump["hotspots_gib"]["var_scratch"] == 3.0, st_jump
+        assert st_jump["_dir_timeouts_at"] == {}, st_jump["_dir_timeouts_at"]
+
+        # 6. Per-child du fallback for var_scratch when whole-tree du times out.
+        (bt_home / "var/scratch/2026-11").mkdir(parents=True)
+        (bt_home / "var/scratch/2026-12").mkdir(parents=True)
+        child_calls = []
+
+        def fake_du_split(argv, **kwargs):
+            child_calls.append(argv[-1])
+            if argv[-1] == scratch_path:
+                raise subprocess.TimeoutExpired(argv, kwargs.get("timeout", 30))
+            if argv[-1].endswith("2026-11"):
+                return subprocess.CompletedProcess(argv, 0, f"{200 * gib}\t{argv[-1]}\n", "")
+            if argv[-1].endswith("2026-12"):
+                return subprocess.CompletedProcess(argv, 0, f"{399 * gib}\t{argv[-1]}\n", "")
+            return subprocess.CompletedProcess(argv, 0, f"{1 * gib}\t{argv[-1]}\n", "")
+
+        with patch("subprocess.run", side_effect=fake_du_split):
+            st_split = guard["read_storage"](
+                {
+                    "dir_sizes_gib": {**full_cached, "var_scratch": 880.5},
+                    "dir_sizes_at": 0.0,
+                    "free_samples": [],
+                },
+                now_ts,
+            )
+        assert st_split["hotspots_gib"]["var_scratch"] == 599.0, st_split
+        assert st_split["_dir_timeouts_at"] == {}, st_split["_dir_timeouts_at"]
+        assert any(p.endswith("2026-11") for p in child_calls) and any(p.endswith("2026-12") for p in child_calls)
+
+    # 7. rg-storage metrics --json path measures hotspots without spawning du.
+    rg_calls = []
+
+    def fake_rg_storage(argv, **kwargs):
+        rg_calls.append(argv)
+        assert argv[0] == "/fake/rg-storage" and argv[1] == "metrics" and "--json" in argv
+        hotspots = {}
+        for idx, tok in enumerate(argv):
+            if tok == "--hotspot" and idx + 1 < len(argv):
+                lbl = argv[idx + 1].split("=", 1)[0]
+                if lbl == "var_scratch":
+                    hotspots[lbl] = {"bytes": 599 * gib, "complete": True, "source": "walk"}
+                else:
+                    hotspots[lbl] = {"bytes": 2 * gib, "complete": True, "source": "squota"}
+        return subprocess.CompletedProcess(
+            argv, 0, json.dumps({"schema_version": 1, "hotspots": hotspots}), ""
+        )
+
+    with patch.dict(os.environ, {"HOME": str(bt_home)}), \
+         patch.dict(guard["read_storage"].__globals__, read_btrfs_root=lambda: None, rg_storage_binary=lambda: "/fake/rg-storage"), \
+         patch("shutil.disk_usage", return_value=fake_usage), \
+         patch("subprocess.run", side_effect=fake_rg_storage):
+        st_rg = guard["read_storage"]({"dir_sizes_gib": {}, "dir_sizes_at": 0.0, "free_samples": []}, now_ts)
+    assert len(rg_calls) == 1, rg_calls
+    assert st_rg["hotspots_gib"]["var_scratch"] == 599.0, st_rg
+    assert st_rg["hotspots_gib"]["grok_sessions"] == 2.0, st_rg
+    assert st_rg["_dir_timeouts_at"] == {}, st_rg["_dir_timeouts_at"]
 
 # PL1 power clamp and zswap thrash warnings.
 data["storage"]["boot_free_mib"] = 128.0
@@ -229,12 +474,14 @@ with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
     assert next_state["zswpin"] == 10000
     assert not actions and run.call_count == 0
 
-# grok-leader RPC watchdog: default absent, live probe parsing, streak restart + cooldown, deleted binary.
+# grok-leader RPC + Node daemon.sock HTTP/2 watchdog: default absent, live probe parsing,
+# frozen daemon.sock detection, D-state node detection, client-aware streak restart + cooldown,
+# deleted binary, and trapped host daemons in agent.slice.
 assert "grok_leader" in data["services"]
 assert data["services"]["grok_leader"]["unit"] == "absent"
 assert "grok-leader=" not in guard["format_human"](data, [], [])
 
-import os, socket, tempfile
+import os, socket, tempfile, threading
 from pathlib import Path
 with tempfile.TemporaryDirectory() as ltmp:
     lhome = Path(ltmp)
@@ -243,11 +490,44 @@ with tempfile.TemporaryDirectory() as ltmp:
     sock_dir = lhome / ".grok/agent-host"
     sock_dir.mkdir(parents=True)
     lsock = sock_dir / "daemon.sock.leader.sock"
+    dsock = sock_dir / "daemon.sock"
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(str(lsock))
     srv.listen(1)
+    dsrv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    dsrv.bind(str(dsock))
+    dsrv.listen(4)
+    dsrv.settimeout(0.05)
+    h2_stop = threading.Event()
+    h2_answer = [True]
+
+    def _h2_server():
+        held = []
+        while not h2_stop.is_set():
+            try:
+                conn, _ = dsrv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            if h2_answer[0]:
+                try:
+                    conn.settimeout(0.5)
+                    conn.recv(33)
+                    conn.sendall(b"\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+                except OSError:
+                    pass
+                conn.close()
+            else:
+                held.append(conn)
+        for c in held:
+            c.close()
+
+    h2_thread = threading.Thread(target=_h2_server, daemon=True)
+    h2_thread.start()
     try:
         read_gl = guard["read_grok_leader"]
+        healthy_cg = lambda: {"cgroup_present": True, "node_pids": [12346], "d_state_pids": []}
         with patch.dict(os.environ, {"HOME": str(lhome), "GROK_HOME": str(lhome / ".grok")}), \
              patch.dict(
                  read_gl.__globals__,
@@ -255,11 +535,44 @@ with tempfile.TemporaryDirectory() as ltmp:
                  unit_enabled=lambda u, user=False: True,
                  grok_leader_binary=lambda: "/opt/grok-build/grok.real",
                  leader_binary_deleted=lambda pid: False,
+                 inspect_leader_cgroup=healthy_cg,
+                 LEADER_DAEMON_PROBE_TIMEOUT_S=0.25,
              ):
-            ok_json = json.dumps({"pid": 12345, "classification": "Reachable"})
+            ok_json = json.dumps({
+                "pid": 12345,
+                "classification": "Reachable",
+                "info": {"other_client_count": 4},
+            })
             with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, ok_json, "")):
                 res = read_gl()
-            assert res["unit"] == "active" and res["reachable"] is True and res["pid"] == 12345, res
+            assert (
+                res["unit"] == "active"
+                and res["reachable"] is True
+                and res["daemon_reachable"] is True
+                and res["client_count"] == 4
+                and res["pid"] == 12345
+            ), res
+
+            # Frozen daemon.sock accepts in kernel backlog but never answers HTTP/2 SETTINGS.
+            h2_answer[0] = False
+            with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, ok_json, "")):
+                res = read_gl()
+            assert (
+                res["unit"] == "active"
+                and res["reachable"] is False
+                and res["daemon_reachable"] is False
+                and "daemon.sock" in res["detail"]
+                and res["client_count"] == 4
+            ), res
+            h2_answer[0] = True
+
+            # Node in uninterruptible D state fails health check even when sockets respond.
+            with patch.dict(
+                read_gl.__globals__,
+                inspect_leader_cgroup=lambda: {"cgroup_present": True, "node_pids": [12346], "d_state_pids": [12346]},
+            ), patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, ok_json, "")):
+                res = read_gl()
+            assert res["reachable"] is False and "D/Z state" in res["detail"] and res["node_alive"] is False, res
 
             with patch("subprocess.run", side_effect=subprocess.TimeoutExpired(["grok"], 5)):
                 res = read_gl()
@@ -269,15 +582,23 @@ with tempfile.TemporaryDirectory() as ltmp:
             res = read_gl()
             assert res["unit"] == "active" and res["reachable"] is False and "socket missing" in res["detail"], res
     finally:
+        h2_stop.set()
+        dsrv.close()
         srv.close()
+        h2_thread.join(timeout=1.0)
 
 data["load"].update(load1=1.0, mem_avail_gib=12.0, zswpin_per_s=None, _zswpin=0)
+data["load"]["psi"] = {key: {"some_avg10": 0.0} for key in ("cpu", "memory", "io")}
 data["power"].update(pl1_watts=None)
 data["services"]["grok_leader"] = {
     "unit": "active",
     "enabled": True,
     "reachable": False,
     "socket_present": True,
+    "daemon_socket_present": True,
+    "daemon_reachable": False,
+    "client_count": 0,
+    "node_alive": True,
     "binary_deleted": False,
     "pid": 12345,
     "detail": "RPC timeout after 5s",
@@ -288,7 +609,7 @@ with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
      patch("shutil.which", return_value=None):
     # First unhealthy sample warns and increments streak without restarting.
     w1, a1, s1 = evaluate(data, {}, True)
-    assert any("grok-leader RPC unhealthy" in w and "streak 1" in w for w in w1), w1
+    assert any("grok-leader RPC unhealthy" in w and "streak 1/2" in w for w in w1), w1
     assert not a1 and s1["leader_unhealthy_streak"] == 1
     run.assert_not_called()
     # Second consecutive unhealthy sample restarts grok-leader.service and resets streak.
@@ -300,9 +621,99 @@ with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
     run.reset_mock()
     s_cool = {**s2, "leader_unhealthy_streak": 1, "last_leader_restart_at": data["ts"] - 30}
     w3, a3, s3 = evaluate(data, s_cool, True)
-    assert any("grok-leader RPC unhealthy" in w and "streak 2" in w for w in w3), w3
+    assert any("grok-leader RPC unhealthy" in w and "streak 2/2" in w for w in w3), w3
     assert not a3 and s3["leader_unhealthy_streak"] == 2
     run.assert_not_called()
+
+# Active attached clients with live node require 3 consecutive unhealthy samples before restart.
+data["services"]["grok_leader"].update(client_count=5, node_alive=True, detail="daemon.sock: HTTP/2 timeout after 2s")
+with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+     patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run, \
+     patch("shutil.which", return_value=None):
+    wc1, ac1, sc1 = evaluate(data, {}, True)
+    wc2, ac2, sc2 = evaluate(data, sc1, True)
+    assert not ac1 and not ac2 and sc2["leader_unhealthy_streak"] == 2
+    assert any("streak 2/3, clients=5" in w for w in wc2), wc2
+    run.assert_not_called()
+    wc3, ac3, sc3 = evaluate(data, sc2, True)
+    assert any("restarted wedged grok-leader.service" in a for a in ac3), ac3
+    assert sc3["leader_unhealthy_streak"] == 0
+
+# A timed-out query has no client count. Host-wide stalls must never
+# accumulate restart credit, even for a process stuck waiting on disk.
+from copy import deepcopy
+fixture = deepcopy(data)
+unit = fixture["services"]["grok_leader"]
+unit.update(client_count=None, daemon_reachable=False, detail="probe timeout")
+with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+     patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run, \
+     patch("shutil.which", return_value=None):
+    for kind, value in (("memory", 49.28), ("io", 86.58), ("cpu", 93.85)):
+        for count in (None, 0, 5):
+            unit.update(client_count=count, node_alive=count != 0)
+            fixture["load"]["psi"][kind]["some_avg10"] = value
+            state = {"leader_unhealthy_streak": 2}
+            run.reset_mock()
+            for _ in range(4):
+                warnings, actions, state = evaluate(fixture, state, True)
+                assert not actions and state["leader_unhealthy_streak"] == 0, (kind, count, actions)
+                assert any("restart deferred" in w and kind in w for w in warnings), warnings
+            assert not any("restart" in c.args[0] for c in run.call_args_list)
+            fixture["load"]["psi"][kind]["some_avg10"] = 0.0
+    unit.update(client_count=None, node_alive=True)
+    warnings, actions, state = evaluate(fixture, state, True)
+    assert not actions and any("streak 1/3, clients=unknown" in w for w in warnings), warnings
+    assert state["last_leader_restart_at"] == 0
+    warnings, actions, state = evaluate(fixture, state, True)
+    assert not actions and state["leader_unhealthy_streak"] == 2
+    unit.update(reachable=True, daemon_reachable=True)
+    assert evaluate(fixture, state, True)[2]["leader_unhealthy_streak"] == 0
+    unit.update(reachable=False)
+    assert not evaluate(fixture, state, True)[1], "a responding daemon is still serving clients"
+    unit.update(node_alive=False, daemon_reachable=False, daemon_socket_present=False)
+    _, actions, state = evaluate(fixture, {}, True)
+    assert not actions and state["leader_unhealthy_streak"] == 1
+    assert evaluate(fixture, state, True)[1], "a missing daemon must recover"
+    unit.update(node_alive=True, daemon_socket_present=True, restart_pressure="late io stall")
+    warnings, actions, state = evaluate(fixture, {"leader_unhealthy_streak": 3}, True)
+    assert not actions and any("late io stall" in w for w in warnings)
+    assert state["leader_unhealthy_streak"] == 0
+    unit.pop("restart_pressure")
+    for invalid in (None, float("nan"), -1, 101, True):
+        fixture["load"]["psi"]["memory"]["some_avg10"] = invalid
+        warnings, actions, state = evaluate(fixture, {"leader_unhealthy_streak": 4}, False)
+        assert not actions and state["leader_unhealthy_streak"] == 0
+        assert any("pressure unavailable" in w for w in warnings)
+with patch.dict(guard["read_storage"].__globals__, read_btrfs_root=lambda: None), \
+     patch("subprocess.run") as walk:
+    old = {"dir_sizes_at": 10, "dir_sizes_gib": {"var_scratch": 24}}
+    held = guard["read_storage"](old, 9010, defer_walks=True)
+    assert held["hotspots_gib"] == old["dir_sizes_gib"] and held["_dir_sizes_at"] == 10
+    walk.assert_not_called()
+
+# Trapped host daemons in agent.slice detection and warning.
+with tempfile.TemporaryDirectory() as ttmp:
+    troot = Path(ttmp)
+    aslice = troot / "agent.slice"
+    pdir = troot / "proc"
+    (aslice / "agent-grok-100.scope").mkdir(parents=True)
+    (aslice / "agent-grok-100.scope/cgroup.procs").write_text("401\n402\n403\n")
+    for pid, comm in ((401, "grok.real"), (402, "gpg-agent"), (403, "adb")):
+        (pdir / str(pid)).mkdir(parents=True)
+        (pdir / str(pid) / "comm").write_text(comm + "\n")
+    trapped = guard["read_trapped_agent_daemons"](aslice, pdir)
+    assert [(d["comm"], d["pid"], d["unit"]) for d in trapped] == [
+        ("gpg-agent", 402, "agent-grok-100.scope"),
+        ("adb", 403, "agent-grok-100.scope"),
+    ], trapped
+    data["services"]["grok_leader"].update(reachable=True, binary_deleted=False, detail="reachable")
+    data["services"]["trapped_agent_daemons"] = trapped
+    with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+         patch("subprocess.run") as run, patch("shutil.which", return_value=None):
+        wt, _, _ = evaluate(data, {}, False)
+        assert any("trapped host daemon(s) in agent.slice" in w and "gpg-agent(pid=402" in w and "adb(pid=403" in w for w in wt), wt
+        run.assert_not_called()
+    data["services"]["trapped_agent_daemons"] = []
 
 # Healthy leader on deleted binary warns without restarting; inactive enabled leader warns.
 data["services"]["grok_leader"].update(reachable=True, binary_deleted=True, detail="reachable")
@@ -320,6 +731,288 @@ with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
     wi, ai, _ = evaluate(data, {}, True)
     assert any("grok-leader is inactive" in w for w in wi), wi
     assert not ai and run.call_count == 1
+
+scratch_check = guard["scratch_size_alert"]
+for bad_val in (None, True, False, 0, -5, float("nan"), float("inf")):
+    assert scratch_check(bad_val, 1862.5) is None
+    assert scratch_check(500.0, bad_val) is None
+assert scratch_check(465.5, 1862.5) is None
+assert scratch_check(465.6, 1862.5) == ("normal", 465.6)
+assert scratch_check(745.0, 1862.5) == ("critical", 745.0)
+assert scratch_check(117.1, 469.0) is None
+assert scratch_check(117.2, 469.0) == ("normal", 117.2)
+assert scratch_check(199.9, 469.0) == ("normal", 117.2)
+assert scratch_check(200.0, 469.0) == ("critical", 200.0)
+assert scratch_check(99.9, 300.0) is None
+assert scratch_check(100.0, 300.0) == ("normal", 100.0)
+
+data["services"]["grok_leader"].update(unit="absent", enabled=False)
+data["storage"]["root_total_gib"] = 1862.5
+for scratch_val, expected_warn, expected_key in (
+    (520.0, "~/var/scratch large: 520.0 GiB (>= 465.6 GiB)", "scratch-warn"),
+    (882.0, "CRITICAL ~/var/scratch large: 882.0 GiB (>= 745.0 GiB)", "scratch-crit"),
+):
+    data["storage"]["hotspots_gib"]["var_scratch"] = scratch_val
+    with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+         patch("subprocess.run") as run, patch("shutil.which", return_value=None):
+        ws, actions, _ = evaluate(data, {}, False)
+        assert not actions and any(expected_warn in w for w in ws), ws
+        run.assert_not_called()
+        ws, actions, state = evaluate(data, {}, True)
+        assert not actions and any(expected_warn in w for w in ws), ws
+        assert run.call_count == 1
+        assert expected_key in run.call_args.kwargs["input"]
+        evaluate(data, state, True)
+        assert run.call_count == 1
+
+data["storage"]["hotspots_gib"]["var_scratch"] = 200.0
+with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+     patch("subprocess.run") as run, patch("shutil.which", return_value=None):
+    ws, actions, _ = evaluate(data, {}, True)
+    assert not actions and not any("var/scratch" in w for w in ws), ws
+    run.assert_not_called()
+
+# Workstation backup freshness, recovery manifest age, and timer health monitoring.
+assert "backup  :" not in guard["format_human"](data, [], [])
+with tempfile.TemporaryDirectory() as btmp:
+    bhome = Path(btmp)
+    (bhome / ".config/ttech-backup").mkdir(parents=True)
+    (bhome / ".config/ttech-backup/workstation.toml").write_text(
+        "version = 1\nenabled = true\nmax_age_hours = 36\n"
+    )
+    lv_path = bhome / ".local/state/ttech-backup/.workstation/last-verified.json"
+    lv_path.parent.mkdir(parents=True)
+    lv_path.write_text("{}\n")
+    mf_path = bhome / ".local/state/rg-recovery-manifest/MANIFEST.sha256"
+    mf_path.parent.mkdir(parents=True)
+    mf_path.write_text("abc  host-meta.json\n")
+    now_b = 1_800_000_000.0
+    os.utime(lv_path, (now_b - 5 * 3600, now_b - 5 * 3600))
+    os.utime(mf_path, (now_b - 6 * 3600, now_b - 6 * 3600))
+
+    read_bk = guard["read_backups"]
+    ok_status = json.dumps({"handoffs": 0, "policy": "deadbeef", "sources": 4, "verified": True})
+    with patch.dict(os.environ, {"HOME": str(bhome)}), \
+         patch.dict(
+             read_bk.__globals__,
+             ttech_backup_binary=lambda: "/usr/bin/ttech-backup",
+             unit_active=lambda u, user=False: "active",
+             unit_enabled=lambda u, user=False: False,
+         ), \
+         patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, ok_status, "")):
+        bk_ok = read_bk(now_b)
+    assert bk_ok["configured"] is True and bk_ok["verified"] is True, bk_ok
+    assert bk_ok["sources"] == 4 and bk_ok["last_verified_age_hours"] == 5.0, bk_ok
+    assert bk_ok["manifest_age_hours"] == 6.0, bk_ok
+    data["backups"] = bk_ok
+    assert "backup  : verified=ok (4 sources, 5.0h ago, max 36h)" in guard["format_human"](data, [], [])
+    with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+         patch("subprocess.run") as run, patch("shutil.which", return_value=None):
+        wb, ab, _ = evaluate(data, {}, True)
+        assert not wb and not ab, (wb, ab)
+        run.assert_not_called()
+
+    # Neither service errors nor malformed JSON may leak into the alert body.
+    def report(rc, stdout, stderr=""):
+        with patch.dict(os.environ, {"HOME": str(bhome)}), \
+             patch.dict(read_bk.__globals__,
+                        ttech_backup_binary=lambda: "/usr/bin/ttech-backup",
+                        unit_active=lambda u, user=False: "active",
+                        unit_enabled=lambda u, user=False: False), \
+             patch("subprocess.run", return_value=subprocess.CompletedProcess([], rc, stdout, stderr)):
+            return read_bk(now_b)
+
+    private = "/private/fixture-never-publish"
+    for rc, out in ((2, private), (0, "null"), (0, "[]"), (0, "{}"),
+                    (0, '{"verified":true,"sources":true,"handoffs":0}'),
+                    (0, '{"verified":true,"sources":0,"handoffs":0}')):
+        result = report(rc, out, private)
+        assert result["verified"] is not True and private not in json.dumps(result), result
+
+    with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+         patch("subprocess.run") as run, patch("shutil.which", return_value=None):
+        for path, warning in ((mf_path, "recovery manifest unavailable"),
+                              (lv_path, "verified receipt unavailable")):
+            original = path.read_bytes()
+            path.rename(path.with_suffix(".keep"))
+            for case in ("absent", "link", "empty", "future"):
+                if case == "link":
+                    path.symlink_to(path.with_suffix(".keep"))
+                elif case == "empty":
+                    path.unlink()
+                    path.touch()
+                    os.utime(path, (now_b, now_b))
+                elif case == "future":
+                    path.write_bytes(original)
+                    os.utime(path, (now_b + 600, now_b + 600))
+                data["backups"] = report(0, ok_status)
+                wb, ab, _ = evaluate(data, {}, False)
+                assert not ab and any(warning in w for w in wb), (case, wb)
+            path.with_suffix(".keep").replace(path)
+        run.assert_not_called()
+
+    # Delivery is opt-in. Only a fixed, path-free summary can leave the host.
+    data["backups"] = dict(bk_ok, verified=False, detail=private)
+    with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+         patch.dict(os.environ, {"RG_BACKUP_NOTIFY": "ntfy"}), \
+         patch("subprocess.run") as run, patch("shutil.which", side_effect=lambda n: "/bin/" + n):
+        evaluate(data, {}, False)
+        run.assert_not_called()
+        _, _, alerts = evaluate(data, {}, True)
+        evaluate(data, alerts, True)
+        delivery = [c for c in run.call_args_list if c.args[0][0] == "/bin/rg-ntfy"]
+        assert len(delivery) == 1 and delivery[0].args[0][1] == "send", delivery
+        assert private not in str(delivery) and "backup" in str(delivery).lower(), delivery
+        assert delivery[0].kwargs["timeout"] <= 5
+
+    # Stale verified receipt + stale manifest + failed timer emit warnings and notifications with cooldown.
+    data["backups"] = {
+        "configured": True,
+        "enabled": True,
+        "max_age_hours": 36.0,
+        "verified": False,
+        "sources": 4,
+        "handoffs": 0,
+        "last_verified_age_hours": 80.0,
+        "manifest_age_hours": 40.0,
+        "timers": {
+            "btrbk.timer": "active",
+            "rg-recovery-manifest.timer": "failed",
+            "ttech-workstation-archive.timer": "inactive",
+        },
+        "detail": "unverified",
+    }
+    assert "backup  : verified=fail" in guard["format_human"](data, [], [])
+    with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+         patch("subprocess.run") as run, patch("shutil.which", return_value="/usr/bin/notify-send"):
+        wb, ab, sb = evaluate(data, {}, True)
+        assert not ab
+        assert any("backup unverified: unverified" in w for w in wb), wb
+        assert any("recovery manifest stale: 40.0h old" in w for w in wb), wb
+        assert any("backup timer rg-recovery-manifest.timer is failed" in w for w in wb), wb
+        assert any("backup timer ttech-workstation-archive.timer is inactive" in w for w in wb), wb
+        first_calls = run.call_count
+        assert first_calls == 8  # 4 alerts * (systemd-cat + notify-send)
+        evaluate(data, sb, True)
+        assert run.call_count == first_calls + 4  # cooldown suppresses repeat notify-send
+data["backups"] = {"configured": False}
+
+# Failed systemd user/system units emit warnings and notifications with cooldown.
+data["services"]["failed_user"] = ["finance-daily.service"]
+with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+     patch("subprocess.run") as run, patch("shutil.which", return_value="/usr/bin/notify-send"):
+    wf, af, _ = evaluate(data, {}, False)
+    assert not af and any("failed units:" in w and "finance-daily.service" in w for w in wf), wf
+    run.assert_not_called()
+    wf, af, sf = evaluate(data, {}, True)
+    assert not af and any("failed units:" in w for w in wf)
+    assert run.call_count == 2  # systemd-cat + notify-send
+    assert any("failed-units" in str(c) for c in run.call_args_list)
+    evaluate(data, sf, True)
+    assert run.call_count == 3  # cooldown suppresses repeat notify-send
+data["services"]["failed_user"] = []
+
+# Headless Telegram fallback: state-transition dedup, escalation, new failed unit,
+# 6h repeat reminder, RESOLVED recovery, and desktop-session non-duplication.
+with tempfile.TemporaryDirectory() as tgtmp:
+    fake_tg = Path(tgtmp) / "terra-notify-telegram"
+    fake_tg.write_text("#!/usr/bin/env bash\nexit 0\n")
+    fake_tg.chmod(0o755)
+    tg_msgs: list[str] = []
+
+    def fake_run_tg(argv, **kwargs):
+        if argv and argv[0] == str(fake_tg):
+            tg_msgs.append(argv[1])
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    tg_env_headless = {"RG_HEALTH_GUARD_TELEGRAM_BIN": str(fake_tg), "DISPLAY": "", "WAYLAND_DISPLAY": ""}
+    t0 = 1_900_000_000.0
+    data["ts"] = t0
+    data["storage"]["boot_free_mib"] = 40.0  # normal (warn)
+    with patch.dict(os.environ, tg_env_headless), \
+         patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+         patch("subprocess.run", side_effect=fake_run_tg), \
+         patch("shutil.which", return_value=None):
+        # 1. New fault fires one Telegram message.
+        _, _, st1 = evaluate(data, {}, True)
+        assert len(tg_msgs) == 1 and "NORMAL" in tg_msgs[0] and "/boot space low" in tg_msgs[0], tg_msgs
+
+        # 2. Still active 5 minutes later: deduplicated (zero repeat Telegram pages).
+        data["ts"] = t0 + 300.0
+        _, _, st2 = evaluate(data, st1, True)
+        assert len(tg_msgs) == 1, tg_msgs
+
+        # 3. Escalation from boot-warn (normal) -> boot-crit (critical) fires immediately
+        #    without emitting a bogus RESOLVED for boot-warn.
+        data["ts"] = t0 + 600.0
+        data["storage"]["boot_free_mib"] = 20.0
+        _, _, st3 = evaluate(data, st2, True)
+        assert len(tg_msgs) == 2 and "ESCALATED CRITICAL" in tg_msgs[1], tg_msgs
+
+        # 4. Reminder after TELEGRAM_REPEAT_COOLDOWN_S (6h) fires STILL ACTIVE once.
+        data["ts"] = t0 + 600.0 + 21600.0
+        _, _, st4 = evaluate(data, st3, True)
+        assert len(tg_msgs) == 3 and "STILL ACTIVE" in tg_msgs[2], tg_msgs
+
+        # 5. Recovery emits RESOLVED once and clears active state.
+        data["ts"] = t0 + 600.0 + 22000.0
+        data["storage"]["boot_free_mib"] = 128.0
+        _, _, st5 = evaluate(data, st4, True)
+        assert len(tg_msgs) == 4 and "RESOLVED boot" in tg_msgs[3], tg_msgs
+
+        # 6. Next healthy tick stays silent.
+        data["ts"] = t0 + 600.0 + 22120.0
+        _, _, st6 = evaluate(data, st5, True)
+        assert len(tg_msgs) == 4, tg_msgs
+
+        # 7. Btrfs unallocated alert on cooldown tick stays active (no false RESOLVED).
+        tg_msgs.clear()
+        data["storage"]["btrfs"] = low_unalloc_warn
+        data["ts"] = t0 + 30000.0
+        _, _, sb1 = evaluate(data, {}, True)
+        assert len(tg_msgs) == 1 and "Btrfs device unallocated low" in tg_msgs[0], tg_msgs
+        data["ts"] = t0 + 30120.0
+        _, _, sb2 = evaluate(data, sb1, True)
+        assert len(tg_msgs) == 1, tg_msgs  # no false RESOLVED while cooldown suppresses systemd-cat
+        data["storage"]["btrfs"] = ample_unalloc
+        data["ts"] = t0 + 30240.0
+        _, _, sb3 = evaluate(data, sb2, True)
+        assert len(tg_msgs) == 2 and "RESOLVED btrfs-unallocated" in tg_msgs[1], tg_msgs
+        data["storage"]["btrfs"] = None
+
+        # 8. Adding a second failed unit notifies immediately; clearing one keeps alert active without re-paging.
+        tg_msgs.clear()
+        data["services"]["failed_user"] = ["a.service"]
+        data["ts"] = t0 + 40000.0
+        _, _, sf1 = evaluate(data, {}, True)
+        assert len(tg_msgs) == 1 and "a.service" in tg_msgs[0], tg_msgs
+        data["services"]["failed_user"] = ["a.service", "b.service"]
+        data["ts"] = t0 + 40120.0
+        _, _, sf2 = evaluate(data, sf1, True)
+        assert len(tg_msgs) == 2 and "b.service" in tg_msgs[1], tg_msgs
+        data["services"]["failed_user"] = ["b.service"]
+        data["ts"] = t0 + 40240.0
+        _, _, sf3 = evaluate(data, sf2, True)
+        assert len(tg_msgs) == 2, tg_msgs
+        data["services"]["failed_user"] = []
+        data["ts"] = t0 + 40360.0
+        _, _, sf4 = evaluate(data, sf3, True)
+        assert len(tg_msgs) == 3 and "RESOLVED failed-units" in tg_msgs[2], tg_msgs
+
+    # 9. Desktop session with working notify-send does NOT duplicate alerts to Telegram.
+    tg_msgs.clear()
+    data["storage"]["boot_free_mib"] = 40.0
+    tg_env_desktop = {"RG_HEALTH_GUARD_TELEGRAM_BIN": str(fake_tg), "WAYLAND_DISPLAY": "wayland-1"}
+    with patch.dict(os.environ, tg_env_desktop), \
+         patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+         patch("subprocess.run", side_effect=fake_run_tg), \
+         patch("shutil.which", return_value="/usr/bin/notify-send"):
+        data["ts"] = t0 + 50000.0
+        _, _, sd1 = evaluate(data, {}, True)
+        data["ts"] = t0 + 50120.0
+        _, _, sd2 = evaluate(data, sd1, True)
+        assert len(tg_msgs) == 0, tg_msgs
+    data["storage"]["boot_free_mib"] = 128.0
 PY
 
 printf 'ok\n'

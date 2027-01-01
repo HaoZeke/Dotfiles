@@ -31,8 +31,7 @@ mkdir -p \
 
 touch \
     "$fake_root/usr/bin/rgx1gen11-boot-check" \
-    "$fake_root/usr/bin/rgx1gen11-dkms-overlay-apply" \
-    "$fake_root/usr/bin/linux-rg-module-symvers" \
+    "$fake_root/usr/bin/linux-rg-check-lib" \
     "$fake_root/boot/vmlinuz-linux-rg"
 
 cat >"$fake_root/usr/lib/modules/$kver/build/Module.symvers" <<'EOF'
@@ -74,12 +73,9 @@ cat >"$fake_bin/modinfo" <<'SH'
 set -euo pipefail
 module=${@: -1}
 case "$module" in
-v4l2loopback)
-  printf 'filename: /lib/modules/test/v4l2loopback.ko.zst\n'
+v4l2loopback | ddcci | rtw88_8812au)
+  printf 'filename: /lib/modules/test/%s.ko.zst\n' "$module"
   printf 'intree: Y\n'
-  ;;
-88XXau)
-  printf 'filename: /lib/modules/test/88XXau.ko.zst\n'
   ;;
 *)
   exit 1
@@ -92,18 +88,16 @@ cat >"$fake_bin/dkms" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ ${1:-} == status && ${2:-} == -m ]]; then
-  printf '%s/%s, %s, x86_64: installed\n' "$3" "$5" "$7"
+  printf '%s/1.0, %s, x86_64: installed\n' "$3" "$5"
 else
-  printf 'ddcci/0.4.5, 7.0.12-arch1-1-rg, x86_64: installed\n'
-  printf 'evdi/1.14.7, 7.0.12-arch1-1-rg, x86_64: installed\n'
-  printf 'rtl88xxau/r1298.b44d288, 7.0.12-arch1-1-rg, x86_64: installed\n'
+  printf 'evdi/1.15.1, 7.0.12-arch1-1-rg, x86_64: installed\n'
   printf 'vboxhost/7.2.8_OSE, 7.0.12-arch1-1-rg, x86_64: installed\n'
   printf 'acpi_call/1.2.2, 7.0.12-arch1-1-rg, x86_64: installed\n'
 fi
 SH
 chmod +x "$fake_bin/dkms"
 
-for cmd in rgx1gen11-boot-check rgx1gen11-live-check rg-memory-sysctl-check rg-thermal-stack-check rg-pipewire-rt-check rg-oomd-policy-check rg-ksm-policy rg-storage-trim-check rg-zswap-tune rg-x1gen11-profile; do
+for cmd in rgx1gen11-boot-check rgx1gen11-live-check rg-memory-sysctl-check rg-thermal-stack-check rg-pipewire-rt-check rg-oomd-policy-check rg-ksm-policy rg-storage rg-zswap-tune rg-x1gen11-profile; do
     cat >"$fake_bin/$cmd" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail

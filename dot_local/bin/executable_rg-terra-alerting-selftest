@@ -1,0 +1,431 @@
+#!/usr/bin/env bash
+# Offline selftest for rgam5terra Netdata health overrides, user.slice memory
+# policy, apply script idempotency, and terra-oom-watch classification.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+if [[ $# -ge 1 ]]; then
+  REPO="$1"
+else
+  REPO="$(cd -- "$SCRIPT_DIR/../.." && pwd)"
+fi
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+NETDATA_DIR="${REPO}/dot_local/share/terra-buildbot/netdata"
+USER_SLICE="${REPO}/dot_local/share/terra-slurm/etc/user-slice-memory.conf"
+NIX_MEM="${REPO}/dot_local/share/terra-slurm/etc/nix-daemon-memory.conf"
+SLURM_APPLY="${REPO}/dot_local/share/terra-slurm/bin/apply-terra-slurm.sh"
+APPLY_SCRIPT="${NETDATA_DIR}/executable_apply-terra-netdata-alerts.sh"
+OOM_TMPL="${REPO}/dot_local/share/terra-observability/bin/executable_terra-oom-watch.tmpl"
+OOM_SVC="${REPO}/dot_config/systemd/user/terra-oom-watch.service.tmpl"
+OOM_TMR="${REPO}/dot_config/systemd/user/terra-oom-watch.timer.tmpl"
+REAPER_TMR="${REPO}/dot_config/systemd/user/rg-terra-slurm-reaper.timer"
+HEALTH_SVC="${REPO}/dot_config/systemd/user/rg-system-health-guard.service"
+HEALTH_TMR="${REPO}/dot_config/systemd/user/rg-system-health-guard.timer"
+SWEEP_SVC="${REPO}/dot_config/systemd/user/rg-space-sweep.service.tmpl"
+OBS_HOOK="${REPO}/.chezmoiscripts/run_onchange_linux_terra_observability.sh.tmpl"
+
+# 1. Verify Netdata health override invariants.
+for f in \
+  disk-space-buildbot.conf \
+  file_descriptors.conf \
+  cpu.conf \
+  ram.conf \
+  btrfs.conf \
+  swap.conf \
+  systemdunits.conf \
+  terra-real-faults.conf; do
+  [[ -r "${NETDATA_DIR}/${f}" ]] || fail "missing ${f}"
+done
+
+# disk_space_usage must carry hysteresis and an up delay matched to the 1.82 TiB build root.
+rg -q 'warn:.*88.*92' "${NETDATA_DIR}/disk-space-buildbot.conf" \
+  || fail "disk-space-buildbot.conf missing warn hysteresis"
+rg -q 'crit:.*93.*96' "${NETDATA_DIR}/disk-space-buildbot.conf" \
+  || fail "disk-space-buildbot.conf missing crit hysteresis"
+rg -q 'delay:.*up 2m' "${NETDATA_DIR}/disk-space-buildbot.conf" \
+  || fail "disk-space-buildbot.conf missing up debounce"
+
+# file_descriptors must exclude slurmstepd and build groups and average over 5m.
+rg -q 'chart labels:.*!slurmstepd.*!build' "${NETDATA_DIR}/file_descriptors.conf" \
+  || fail "file_descriptors.conf must exclude slurmstepd and build groups"
+rg -q 'lookup: average -5m unaligned' "${NETDATA_DIR}/file_descriptors.conf" \
+  || fail "file_descriptors.conf must use 5m average lookup"
+rg -q 'delay:.*up 5m' "${NETDATA_DIR}/file_descriptors.conf" \
+  || fail "file_descriptors.conf must require 5m up delay"
+
+# cpu.conf must silence 10min_cpu_usage (Slurm compute is normal).
+awk '
+  /template:[[:space:]]*10min_cpu_usage/ { in_blk = 1 }
+  in_blk && /^[[:space:]]*to:[[:space:]]*silent/ { found = 1; exit }
+  in_blk && /^[[:space:]]*to:[[:space:]]*sysadmin/ { exit 1 }
+  END { exit !found }
+' "${NETDATA_DIR}/cpu.conf" || fail "10min_cpu_usage must route to silent"
+
+# btrfs.conf must silence btrfs_data, keep btrfs_metadata on sysadmin, and route
+# all five Btrfs device integrity error alarms to critical_hw as crit.
+awk '
+  /template:[[:space:]]*btrfs_data/ { in_d = 1; next }
+  in_d && /^[[:space:]]*to:[[:space:]]*silent/ { data_ok = 1; in_d = 0 }
+  /template:[[:space:]]*btrfs_metadata/ { in_m = 1; next }
+  in_m && /^[[:space:]]*to:[[:space:]]*sysadmin/ { meta_ok = 1; in_m = 0 }
+  END { exit !(data_ok && meta_ok) }
+' "${NETDATA_DIR}/btrfs.conf" || fail "btrfs.conf must silence btrfs_data and keep btrfs_metadata on sysadmin"
+for err_alarm in \
+  btrfs_device_read_errors \
+  btrfs_device_write_errors \
+  btrfs_device_flush_errors \
+  btrfs_device_corruption_errors \
+  btrfs_device_generation_errors; do
+  awk -v target="$err_alarm" '
+    $1 == "template:" && $2 == target { in_blk = 1; next }
+    in_blk && /^[[:space:]]*crit:/ { has_crit = 1 }
+    in_blk && /^[[:space:]]*to:[[:space:]]*critical_hw/ { has_role = 1; exit }
+    in_blk && /^(template|alarm):/ { exit 1 }
+    END { exit !(has_crit && has_role) }
+  ' "${NETDATA_DIR}/btrfs.conf" || fail "btrfs.conf must route ${err_alarm} as crit to critical_hw"
+done
+
+# swap.conf must smooth used_swap over 2m with 3m up delay.
+rg -q 'lookup: average -2m unaligned percentage of used' "${NETDATA_DIR}/swap.conf" \
+  || fail "swap.conf must average used_swap over 2m"
+rg -q 'delay:.*up 3m' "${NETDATA_DIR}/swap.conf" \
+  || fail "swap.conf must require 3m up delay"
+
+# systemdunits.conf must monitor core services without .service suffix and route to critical_hw.
+for svc in slurmd slurmctld munge dovecot unbound ctrld sshd tailscaled systemd-oomd nix-daemon; do
+  rg -q "chart labels: unit_name=.*\\b${svc}\\b" "${NETDATA_DIR}/systemdunits.conf" \
+    || fail "systemdunits.conf missing ${svc}"
+done
+if rg -q 'chart labels: unit_name=.*\.service' "${NETDATA_DIR}/systemdunits.conf"; then
+  fail "systemdunits.conf must omit .service suffix in unit_name labels"
+fi
+awk '
+  /template:[[:space:]]*systemd_service_unit_failed_state/ { in_blk = 1; next }
+  in_blk && /^[[:space:]]*to:[[:space:]]*critical_hw/ { found = 1; exit }
+  in_blk && /^(template|alarm):/ { exit 1 }
+  END { exit !found }
+' "${NETDATA_DIR}/systemdunits.conf" || fail "systemd_service_unit_failed_state must route to critical_hw"
+
+# ram.conf must silence ram_in_use, ram_available, and oom_kill.
+for alarm in ram_in_use ram_available oom_kill; do
+  awk -v target="$alarm" '
+    $1 == "alarm:" && $2 == target { in_blk = 1; next }
+    in_blk && /^[[:space:]]*to:[[:space:]]*silent/ { found = 1; exit }
+    in_blk && /^[[:space:]]*to:[[:space:]]*sysadmin/ { exit 1 }
+    END { exit !found }
+  ' "${NETDATA_DIR}/ram.conf" || fail "ram.conf must silence ${alarm}"
+done
+
+# terra-real-faults.conf must define all ten host-fault alerts, routing only NVMe
+# hardware/SMART faults to critical_hw while keeping Zazu-owned alarms on sysadmin.
+for alarm in \
+  terra_kernel_cpu_thrash \
+  terra_memory_full_pressure \
+  terra_io_full_pressure \
+  terra_non_slab_available_memory \
+  terra_cpu_tctl_temperature \
+  terra_gpu_temperature \
+  terra_nvme_temperature; do
+  awk -v target="$alarm" '
+    ($1 == "template:" || $1 == "alarm:") && $2 == target { in_blk = 1; next }
+    in_blk && /^[[:space:]]*to:[[:space:]]*sysadmin/ { found = 1; exit }
+    in_blk && /^[[:space:]]*to:/ { exit 1 }
+    END { exit !found }
+  ' "${NETDATA_DIR}/terra-real-faults.conf" || fail "terra-real-faults.conf must keep ${alarm} on sysadmin"
+done
+for alarm in \
+  terra_nvme_available_spare \
+  terra_nvme_media_errors \
+  terra_nvme_smart_failed; do
+  awk -v target="$alarm" '
+    ($1 == "template:" || $1 == "alarm:") && $2 == target { in_blk = 1; next }
+    in_blk && /^[[:space:]]*to:[[:space:]]*critical_hw/ { found = 1; exit }
+    in_blk && /^[[:space:]]*to:/ { exit 1 }
+    END { exit !found }
+  ' "${NETDATA_DIR}/terra-real-faults.conf" || fail "terra-real-faults.conf must route ${alarm} to critical_hw"
+done
+
+# 2. Verify user.slice, nix-daemon, and apply-terra-slurm defaults.
+rg -q '^MemoryHigh=10G$' "$USER_SLICE" || fail "user-slice-memory.conf must set MemoryHigh=10G"
+rg -q '^MemoryMax=12G$' "$USER_SLICE" || fail "user-slice-memory.conf must set MemoryMax=12G"
+rg -q '^ManagedOOMMemoryPressure=kill$' "$USER_SLICE" \
+  || fail "user-slice-memory.conf must set ManagedOOMMemoryPressure=kill"
+[[ -r "$NIX_MEM" ]] || fail "missing nix-daemon-memory.conf"
+rg -q '^MemoryHigh=10G$' "$NIX_MEM" || fail "nix-daemon-memory.conf must set MemoryHigh=10G"
+rg -q 'TERRA_HOST_RESERVE_MB:-12288' "$SLURM_APPLY" \
+  || fail "apply-terra-slurm.sh must default TERRA_HOST_RESERVE_MB to 12288"
+rg -q 'nix-daemon\.service\.d/50-terra-memory\.conf' "$SLURM_APPLY" \
+  || fail "apply-terra-slurm.sh must install nix-daemon memory drop-in"
+
+# 3. Verify apply script idempotency and CRITICAL-only Telegram notify rendering.
+tmp_dir="$(mktemp -d)"
+trap 'rm -rf -- "$tmp_dir"' EXIT
+
+dummy_env="${tmp_dir}/terra-obs.env"
+cat >"$dummy_env" <<'EOF'
+TERRA_TELEGRAM_BOT_TOKEN=123456:fake-test-token
+TERRA_TELEGRAM_CHAT_ID=987654321
+EOF
+chmod 0600 "$dummy_env"
+
+out1="$(bash "$APPLY_SCRIPT" \
+  --src-dir "$NETDATA_DIR" \
+  --user-slice-conf "$USER_SLICE" \
+  --netdata-dir "$tmp_dir/etc/netdata/health.d" \
+  --systemd-dir "$tmp_dir/etc/systemd/system/user.slice.d" \
+  --notify-conf "$tmp_dir/etc/netdata/health_alarm_notify.conf" \
+  --env-file "$dummy_env" \
+  --no-reload)"
+rg -q 'changed=10' <<<"$out1" || fail "first apply expected changed=10, got: $out1"
+if rg -q 'fake-test-token' <<<"$out1"; then
+  fail "apply script must never echo Telegram bot token"
+fi
+notify_conf="${tmp_dir}/etc/netdata/health_alarm_notify.conf"
+[[ -f "$notify_conf" ]] || fail "health_alarm_notify.conf was not rendered"
+[[ "$(stat -c '%a' "$notify_conf")" == "640" ]] || fail "health_alarm_notify.conf mode must be 640"
+rg -q '^SEND_TELEGRAM="YES"$' "$notify_conf" || fail "missing SEND_TELEGRAM=YES"
+rg -q '^DEFAULT_RECIPIENT_TELEGRAM="disabled"$' "$notify_conf" || fail "DEFAULT_RECIPIENT_TELEGRAM must be disabled"
+rg -q '^role_recipients_telegram\[sysadmin\]="disabled"$' "$notify_conf" || fail "sysadmin telegram recipient must be disabled"
+rg -q '^role_recipients_telegram\[critical_hw\]="987654321\|critical"$' "$notify_conf" || fail "critical_hw must route to chat|critical"
+
+out2="$(bash "$APPLY_SCRIPT" \
+  --src-dir "$NETDATA_DIR" \
+  --user-slice-conf "$USER_SLICE" \
+  --netdata-dir "$tmp_dir/etc/netdata/health.d" \
+  --systemd-dir "$tmp_dir/etc/systemd/system/user.slice.d" \
+  --notify-conf "$tmp_dir/etc/netdata/health_alarm_notify.conf" \
+  --env-file "$dummy_env" \
+  --no-reload)"
+rg -q 'changed=0' <<<"$out2" || fail "second apply must be idempotent (changed=0), got: $out2"
+
+# 4. Verify terra-oom-watch units and hook wiring.
+rg -q 'ExecStart=%h/\.local/share/terra-observability/bin/terra-oom-watch' "$OOM_SVC" \
+  || fail "terra-oom-watch.service.tmpl missing ExecStart"
+rg -q '^OnFailure=terra-notify-failure@%n\.service$' "$OOM_SVC" \
+  || fail "terra-oom-watch.service.tmpl missing OnFailure="
+rg -q '^MemoryHigh=256M$' "$OOM_SVC" \
+  || fail "terra-oom-watch.service.tmpl missing MemoryHigh=256M"
+rg -q '^MemoryMax=512M$' "$OOM_SVC" \
+  || fail "terra-oom-watch.service.tmpl missing MemoryMax=512M"
+rg -q '^MemorySwapMax=0$' "$OOM_SVC" \
+  || fail "terra-oom-watch.service.tmpl missing MemorySwapMax=0"
+rg -q 'Unit=terra-oom-watch\.service' "$OOM_TMR" \
+  || fail "terra-oom-watch.timer.tmpl missing Unit="
+for tmr in "$OOM_TMR" "$REAPER_TMR" "$HEALTH_TMR"; do
+  [[ -r "$tmr" ]] || fail "missing timer unit: $tmr"
+  rg -q '^OnCalendar=' "$tmr" || fail "${tmr##*/} must use OnCalendar= wall-clock scheduling"
+  rg -q '^Persistent=true$' "$tmr" || fail "${tmr##*/} must set Persistent=true"
+  if rg -q '^(OnBootSec|OnUnitActiveSec)=' "$tmr"; then
+    fail "${tmr##*/} must not rely on relative OnBootSec=/OnUnitActiveSec= scheduling"
+  fi
+done
+[[ -r "$HEALTH_SVC" ]] || fail "missing service unit: $HEALTH_SVC"
+rg -q '^MemoryHigh=512M$' "$HEALTH_SVC" \
+  || fail "rg-system-health-guard.service must set MemoryHigh=512M"
+rg -q '^MemoryMax=1G$' "$HEALTH_SVC" \
+  || fail "rg-system-health-guard.service must set MemoryMax=1G"
+[[ -r "$SWEEP_SVC" ]] || fail "missing service unit: $SWEEP_SVC"
+rg -q '^MemoryHigh=512M$' "$SWEEP_SVC" \
+  || fail "rg-space-sweep.service.tmpl must set MemoryHigh=512M"
+rg -q '^MemoryMax=1G$' "$SWEEP_SVC" \
+  || fail "rg-space-sweep.service.tmpl must set MemoryMax=1G"
+if rg -n '^OnUnitActiveSec=' "${REPO}/dot_config/systemd/user/" --glob '*.timer*'; then
+  fail "user timers must use wall-clock OnCalendar= instead of OnUnitActiveSec="
+fi
+for doc in \
+  "${REPO}/dot_local/share/terra-buildbot/README.md" \
+  "${REPO}/dot_local/share/terra-slurm/job-templates/cpu-job.sh" \
+  "${REPO}/dot_local/share/terra-slurm/job-templates/gpu-job.sh"; do
+  rg -q '34 GB' "$doc" || fail "${doc##*/} must reflect 34 GB Slurm job pool (12 GiB host reserve)"
+  if rg -q '26 GB' "$doc"; then
+    fail "${doc##*/} still references stale 26 GB Slurm job pool"
+  fi
+done
+rg -q 'terra-oom-watch\.timer' "$OBS_HOOK" \
+  || fail "terra observability hook must enable terra-oom-watch.timer"
+
+# 5. Render terra-oom-watch script (strip outer hostname template guard) and test offline.
+oom_script="${tmp_dir}/terra-oom-watch"
+sed '1d;$d' "$OOM_TMPL" >"$oom_script"
+chmod 0755 "$oom_script"
+bash -n "$oom_script" || fail "terra-oom-watch bash syntax error"
+
+notify_log="${tmp_dir}/notify.log"
+fake_notify="${tmp_dir}/fake-notify"
+cat >"$fake_notify" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"${notify_log}"
+EOF
+chmod 0755 "$fake_notify"
+
+# 5a. Slurm job-step memcg OOM must be completely ignored.
+cat <<'EOF' | TERRA_OOM_WATCH_NOTIFY="$fake_notify" TERRA_OOM_WATCH_HOST="rgam5terra" \
+  "$oom_script" --from-stdin
+2026-12-29T12:14:21+0000 rgam5terra kernel: oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),cpuset=task_0,mems_allowed=0,oom_memcg=/system.slice/slurmstepd.scope/job_99/step_batch/user,task_memcg=/system.slice/slurmstepd.scope/job_99/step_batch/user/task_0,task=rustc,pid=796475,uid=1000
+2026-12-29T12:15:00+0000 rgam5terra systemd-oomd[123]: Killed /system.slice/slurmstepd.scope/job_99 due to memory pressure
+EOF
+[[ ! -s "$notify_log" ]] || fail "Slurm memcg OOM should not notify, got: $(cat "$notify_log")"
+
+# 5b. Global OOM, non-Slurm memcg OOM, and systemd-oomd user.slice kill coalesce into one alert.
+{
+  printf '2026-12-28T09:10:47+0000 rgam5terra kernel: oom-kill:constraint=CONSTRAINT_NONE,nodemask=(null),cpuset=/,mems_allowed=0,global_oom,task_memcg=/system.slice/slurmstepd.scope/job_1,task=cc1plus,pid=1001,uid=1000\n'
+  printf '2026-12-29T08:00:01+0000 rgam5terra kernel: oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),cpuset=/,mems_allowed=0,oom_memcg=/user.slice/user-1000.slice/user@1000.service/cite.slice/cite-corpus.slice,task_memcg=/user.slice/user-1000.slice/user@1000.service/cite.slice/cite-corpus.slice/cite-overlay-maintenance.service,task=cite-daily-fold,pid=2002,uid=1000\n'
+  printf '2026-12-29T12:28:23+0000 rgam5terra systemd-oomd[42]: Marked /user.slice/user-1000.slice/user@1000.service/cite.slice/cite-corpus.slice/cite-overlay-maintenance.service for killing due to memory pressure\n'
+  for i in $(seq 1 10); do
+    printf '2026-12-29T08:01:%02d+0000 rgam5terra kernel: oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),cpuset=/,mems_allowed=0,oom_memcg=/user.slice/user-1000.slice,task_memcg=/user.slice/user-1000.slice,task=worker,pid=%d,uid=1000\n' "$i" $((3000 + i))
+  done
+} | TERRA_OOM_WATCH_NOTIFY="$fake_notify" TERRA_OOM_WATCH_HOST="rgam5terra" \
+  "$oom_script" --from-stdin 2>/dev/null
+
+[[ "$(wc -l <"$notify_log")" -eq 1 ]] \
+  || fail "burst OOM events must coalesce into 1 notification, got $(wc -l <"$notify_log")"
+rg -q 'rgam5terra OOM alert: 13 event\(s\) \(global=1, non-slurm-memcg=11, oomd=1\)' "$notify_log" \
+  || fail "unexpected OOM summary: $(cat "$notify_log")"
+rg -q '\+9 more' "$notify_log" \
+  || fail "OOM summary must cap examples and report remainder: $(cat "$notify_log")"
+
+# 5c. Cursor seeding on first run must not alert; second run reads new events.
+: >"$notify_log"
+fake_journal="${tmp_dir}/fake-journalctl"
+cat >"$fake_journal" <<'EOF'
+#!/usr/bin/env bash
+cursor_file=""
+seed_only=0
+for arg in "$@"; do
+  case "$arg" in
+    --cursor-file=*) cursor_file="${arg#--cursor-file=}" ;;
+    -n) seed_only=1 ;;
+  esac
+done
+if [[ $seed_only -eq 1 ]]; then
+  printf 's=seed-cursor-1\n' >"$cursor_file"
+  exit 0
+fi
+printf 's=seed-cursor-2\n' >"$cursor_file"
+printf '2026-12-29T14:00:00+0000 rgam5terra kernel: oom-kill:constraint=CONSTRAINT_NONE,nodemask=(null),cpuset=/,mems_allowed=0,global_oom,task_memcg=/system.slice/foo,task=bigproc,pid=9999,uid=1000\n'
+EOF
+chmod 0755 "$fake_journal"
+
+TERRA_OOM_WATCH_STATE_DIR="${tmp_dir}/state" \
+  TERRA_OOM_WATCH_NOTIFY="$fake_notify" \
+  TERRA_OOM_WATCH_JOURNAL_CMD="$fake_journal" \
+  TERRA_OOM_WATCH_HOST="rgam5terra" \
+  "$oom_script"
+[[ -s "${tmp_dir}/state/oom-watch.cursor" ]] || fail "first run did not create cursor file"
+[[ ! -s "$notify_log" ]] || fail "first cursor-seeding run must not notify"
+
+TERRA_OOM_WATCH_STATE_DIR="${tmp_dir}/state" \
+  TERRA_OOM_WATCH_NOTIFY="$fake_notify" \
+  TERRA_OOM_WATCH_JOURNAL_CMD="$fake_journal" \
+  TERRA_OOM_WATCH_HOST="rgam5terra" \
+  "$oom_script" 2>/dev/null
+[[ "$(wc -l <"$notify_log")" -eq 1 ]] || fail "second run must notify on global OOM"
+rg -q 'global=1' "$notify_log" || fail "second run missing global=1"
+rg -q 's=seed-cursor-2' "${tmp_dir}/state/oom-watch.cursor" || fail "cursor did not advance"
+
+# 6. Verify OnFailure=terra-notify-failure@%n.service wiring on Terra user services.
+for svc_file in \
+  "${REPO}/dot_config/systemd/user/rg-terra-backup.service" \
+  "${REPO}/dot_config/systemd/user/rg-ttech-backup.service" \
+  "${REPO}/dot_config/systemd/user/rg-terra-slurm-reaper.service" \
+  "${REPO}/dot_config/systemd/user/rg-space-sweep.service.tmpl" \
+  "${REPO}/dot_config/systemd/user/rg-trash-floor.service.tmpl" \
+  "${REPO}/dot_config/systemd/user/rg-mail-pcloud-backup.service.tmpl" \
+  "${REPO}/dot_config/systemd/user/tt-mirror.service.tmpl" \
+  "${REPO}/dot_config/systemd/user/zazu-agent-push.service.tmpl" \
+  "${REPO}/dot_config/systemd/user/rg-tmp-sweep.service.tmpl" \
+  "${REPO}/dot_config/systemd/user/rg-nix-gc-safe.service.tmpl" \
+  "${REPO}/dot_config/systemd/user/rg-reframe-cicb.service.tmpl"; do
+  [[ -r "$svc_file" ]] || fail "missing service unit: $svc_file"
+  rg -q '^OnFailure=terra-notify-failure@%n\.service$' "$svc_file" \
+    || fail "${svc_file##*/} missing OnFailure=terra-notify-failure@%n.service"
+done
+
+# 7. Render terra-canary-hermetic and verify busy-queue deferral vs real failure.
+CANARY_TMPL="${REPO}/dot_local/share/terra-observability/bin/executable_terra-canary-hermetic.tmpl"
+canary_script="${tmp_dir}/terra-canary-hermetic"
+sed '1d;$d' "$CANARY_TMPL" >"$canary_script"
+chmod 0755 "$canary_script"
+bash -n "$canary_script" || fail "terra-canary-hermetic bash syntax error"
+
+fake_bin="${tmp_dir}/fake-bin"
+mkdir -p "$fake_bin"
+printf '#!/usr/bin/env bash\nexit 0\n' >"${fake_bin}/nix-shell"
+printf '#!/usr/bin/env bash\nexit 0\n' >"${fake_bin}/apptainer"
+chmod 0755 "${fake_bin}/nix-shell" "${fake_bin}/apptainer"
+fake_slurm_conf="${tmp_dir}/slurm.conf"
+printf 'ClusterName=terra\n' >"$fake_slurm_conf"
+
+# 7a. Busy queue with healthy alloc node defers cleanly (exit 0, zero Telegram pages).
+: >"$notify_log"
+cat >"${fake_bin}/srun-busy" <<'EOF'
+#!/usr/bin/env bash
+echo "srun: error: Unable to allocate resources: Requested nodes are busy" >&2
+exit 1
+EOF
+cat >"${fake_bin}/sinfo-alloc" <<'EOF'
+#!/usr/bin/env bash
+echo "alloc"
+EOF
+chmod 0755 "${fake_bin}/srun-busy" "${fake_bin}/sinfo-alloc"
+
+busy_out="$(PATH="${fake_bin}:$PATH" \
+  SLURM_CONF="$fake_slurm_conf" \
+  TMPDIR="${tmp_dir}/builds-tmp" \
+  TERRA_CANARY_ENV_FILE="${tmp_dir}/no-env" \
+  TERRA_CANARY_SRUN="${fake_bin}/srun-busy" \
+  TERRA_CANARY_SINFO="${fake_bin}/sinfo-alloc" \
+  TERRA_CANARY_NOTIFY="$fake_notify" \
+  "$canary_script")"
+rg -q 'DEFERRED' <<<"$busy_out" || fail "busy healthy Slurm node must defer, got: $busy_out"
+[[ ! -s "$notify_log" ]] || fail "busy-queue deferral must not page Telegram, got: $(cat "$notify_log")"
+
+# 7b. Busy/refused queue when node is drained MUST fail and notify.
+: >"$notify_log"
+cat >"${fake_bin}/sinfo-drain" <<'EOF'
+#!/usr/bin/env bash
+echo "drain"
+EOF
+chmod 0755 "${fake_bin}/sinfo-drain"
+
+if PATH="${fake_bin}:$PATH" \
+  SLURM_CONF="$fake_slurm_conf" \
+  TMPDIR="${tmp_dir}/builds-tmp" \
+  TERRA_CANARY_ENV_FILE="${tmp_dir}/no-env" \
+  TERRA_CANARY_SRUN="${fake_bin}/srun-busy" \
+  TERRA_CANARY_SINFO="${fake_bin}/sinfo-drain" \
+  TERRA_CANARY_NOTIFY="$fake_notify" \
+  "$canary_script" >/dev/null 2>&1; then
+  fail "drained Slurm node must fail terra-canary-hermetic"
+fi
+[[ "$(wc -l <"$notify_log")" -eq 1 ]] || fail "drained node failure must notify once"
+
+# 7c. Non-busy runtime error inside srun MUST fail and notify.
+: >"$notify_log"
+cat >"${fake_bin}/srun-err" <<'EOF'
+#!/usr/bin/env bash
+echo "error: nix-daemon socket refused" >&2
+exit 1
+EOF
+chmod 0755 "${fake_bin}/srun-err"
+
+if PATH="${fake_bin}:$PATH" \
+  SLURM_CONF="$fake_slurm_conf" \
+  TMPDIR="${tmp_dir}/builds-tmp" \
+  TERRA_CANARY_ENV_FILE="${tmp_dir}/no-env" \
+  TERRA_CANARY_SRUN="${fake_bin}/srun-err" \
+  TERRA_CANARY_SINFO="${fake_bin}/sinfo-alloc" \
+  TERRA_CANARY_NOTIFY="$fake_notify" \
+  "$canary_script" >/dev/null 2>&1; then
+  fail "nix runtime error must fail terra-canary-hermetic"
+fi
+[[ "$(wc -l <"$notify_log")" -eq 1 ]] || fail "nix runtime error must notify once"
+rg -q 'nix hello failed inside Slurm' "$notify_log" || fail "unexpected failure message: $(cat "$notify_log")"
+
+printf 'rg-terra-alerting-selftest: ok\n'

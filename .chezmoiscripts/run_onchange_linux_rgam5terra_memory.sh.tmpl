@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+{{- if and (eq .chezmoi.os "linux") (eq .chezmoi.hostname "rgam5terra") }}
+# Memory policy for 48 GiB. zram is half of RAM, capped at 24 GiB.
+# KSM and DAMON reclaim stay off. vm.defrag_mode stays 0.
+
+set -euo pipefail
+
+write_if_diff() {
+    local dst="$1" content="$2"
+    local tmp
+    tmp=$(mktemp)
+    printf '%s' "$content" >"$tmp"
+    if ! sudo test -f "$dst" || ! sudo cmp -s "$tmp" "$dst"; then
+        echo "chezmoi: updating $dst"
+        sudo install -D -m 0644 -o root -g root "$tmp" "$dst"
+        rm -f "$tmp"
+        return 0
+    fi
+    rm -f "$tmp"
+    return 1
+}
+
+SYSCTL_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linux_rgam5terra_memory.sh.tmpl)
+# 48 GiB desktop. zram is half of visible RAM and never more than 24 GiB.
+# Swappiness 100 compresses idle anonymous pages. It is not 200, so the
+# extreme drained-aging path stays unused. vfs_cache_pressure 50 matches
+# the build host file. Ratios of 10/5 would allow about 4.8 GiB dirty;
+# the byte caps keep a writeback burst at 2 GiB / 1 GiB.
+vm.swappiness = 100
+vm.page-cluster = 0
+vm.vfs_cache_pressure = 50
+vm.watermark_scale_factor = 50
+vm.compaction_proactiveness = 0
+vm.min_free_kbytes = 524288
+vm.dirty_bytes = 2147483648
+vm.dirty_background_bytes = 1073741824
+vm.dirty_expire_centisecs = 3000
+vm.dirty_writeback_centisecs = 1500
+# Stay at 0. v7.4-22 honours this mode in bulk allocation and compaction
+# capture, and it does not carry the compaction watermark pair. That pair
+# is what stops compaction from reporting success on a partial foreign
+# block. Uncomment the next line only on v7.4-23 or later.
+vm.defrag_mode = 0
+# vm.defrag_mode = 1
+'
+
+ZRAM_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linux_rgam5terra_memory.sh.tmpl)
+# On 48 GiB, ram / 2 is 24 GiB. The cap is that design size.
+[zram0]
+zram-size = min(ram / 2, 24576)
+compression-algorithm = zstd
+swap-priority = 100
+fs-type = swap
+'
+
+if command -v pacman >/dev/null 2>&1; then
+    if ! pacman -Qi zram-generator >/dev/null 2>&1; then
+        echo "chezmoi: missing zram-generator" >&2
+        echo "chezmoi: install it with: sudo pacman -S --needed zram-generator" >&2
+        exit 1
+    fi
+fi
+
+SYSCTL_CHANGED=0
+ZRAM_CHANGED=0
+write_if_diff /etc/sysctl.d/99-memory.conf "$SYSCTL_CONTENT" && SYSCTL_CHANGED=1 || true
+write_if_diff /etc/systemd/zram-generator.conf "$ZRAM_CONTENT" && ZRAM_CHANGED=1 || true
+
+if [ "$SYSCTL_CHANGED" = "1" ]; then
+    # -e skips a key this kernel does not have, and still applies the rest.
+    sudo sysctl -e -p /etc/sysctl.d/99-memory.conf >/dev/null
+fi
+
+if [ "$ZRAM_CHANGED" = "1" ]; then
+    sudo systemctl daemon-reload
+    if swapon --show=NAME --noheadings | grep -qx /dev/zram0; then
+        echo "chezmoi: preserving active zram swap; saved sizing applies when the device is created."
+    else
+        sudo systemctl restart systemd-zram-setup@zram0.service
+    fi
+fi
+{{- end }}

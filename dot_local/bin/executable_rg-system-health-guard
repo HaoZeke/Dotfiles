@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import math
 import os
 import re
 import shutil
@@ -22,6 +23,7 @@ import stat
 import subprocess
 import sys
 import time
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -43,14 +45,33 @@ STORAGE_WARN_FREE_GIB = 22.0
 STORAGE_CRIT_FREE_GIB = 12.0
 BOOT_WARN_FREE_MIB = 64.0
 BOOT_CRIT_FREE_MIB = 32.0
+SCRATCH_WARN_RATIO = 0.25
+SCRATCH_CRIT_RATIO = 0.40
+SCRATCH_WARN_MIN_GIB = 100.0
+SCRATCH_CRIT_MIN_GIB = 200.0
+BTRFS_UNALLOCATED_WARN_BYTES = int(4 * GiB)
+BTRFS_UNALLOCATED_CRIT_BYTES = int(1 * GiB)
 STORAGE_DROP_WINDOW_S = 600.0
 STORAGE_DROP_ALERT_GIB = 3.0
 ALERT_COOLDOWN_S = 900.0
+TELEGRAM_REPEAT_COOLDOWN_S = 21600.0
+TELEGRAM_ONE_SHOT_KEYS = frozenset({"thermal-stepdown", "grok-leader-wedged"})
 SWEEP_COOLDOWN_S = 1800.0
 HEAVY_DU_CACHE_S = 1800.0
+HEAVY_DU_SPIKE_DROP_GIB = 1.5
+HEAVY_DU_SPIKE_MIN_CACHE_S = 600.0
+HEAVY_DU_TIMEOUT_BACKOFF_S = 3600.0
+STORAGE_FREE_JUMP_INVALIDATE_GIB = 10.0
+RG_STORAGE_WALK_BUDGET_MS = 15000
 LEADER_PROBE_TIMEOUT_S = 5.0
+LEADER_DAEMON_PROBE_TIMEOUT_S = 2.0
 LEADER_RESTART_COOLDOWN_S = 600.0
 LEADER_UNHEALTHY_STREAK_RESTART = 2
+LEADER_UNHEALTHY_STREAK_WITH_CLIENTS = 3
+BACKUP_PROBE_TIMEOUT_S = 5.0
+BACKUP_DEFAULT_MAX_AGE_HOURS = 36.0
+H2_CLIENT_PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00"
+TRAPPED_HOST_DAEMONS = frozenset({"gpg-agent", "scdaemon", "adb"})
 
 ROOT_HELPER = Path("/usr/local/sbin/rg-x1gen11-profile-root")
 USER_HELPER = Path.home() / ".local/bin/rg-x1gen11-profile"
@@ -308,12 +329,19 @@ def read_btrfs_root() -> dict[str, Any] | None:
         alert = "critical" if scarce else "normal"
     elif scarce and headroom * 10 <= total:
         alert = "normal"
+    unallocated_alert = None
+    if unallocated is not None:
+        if unallocated < BTRFS_UNALLOCATED_CRIT_BYTES:
+            unallocated_alert = "critical"
+        elif unallocated < BTRFS_UNALLOCATED_WARN_BYTES:
+            unallocated_alert = "normal"
     return {
         "metadata": counters,
         "metadata_headroom_bytes": headroom,
         "device_unallocated_bytes": unallocated,
         "exclusive_operation": read_text(base.parents[1] / "exclusive_operation"),
         "alert": alert,
+        "unallocated_alert": unallocated_alert,
     }
 
 
@@ -329,24 +357,195 @@ def describe_btrfs(info: dict[str, Any]) -> str:
     )
 
 
-def read_storage(prev_state: dict[str, Any], now: float) -> dict[str, Any]:
+def scratch_size_alert(
+    scratch_gib: float | int | None,
+    root_total_gib: float | int | None,
+) -> tuple[str, float] | None:
+    """Return (urgency, threshold_gib) when ~/var/scratch exceeds its share of root."""
+    if (
+        isinstance(scratch_gib, bool)
+        or isinstance(root_total_gib, bool)
+        or not isinstance(scratch_gib, (int, float))
+        or not isinstance(root_total_gib, (int, float))
+        or not math.isfinite(scratch_gib)
+        or not math.isfinite(root_total_gib)
+        or scratch_gib <= 0.0
+        or root_total_gib <= 0.0
+    ):
+        return None
+    warn_gib = max(SCRATCH_WARN_MIN_GIB, round(root_total_gib * SCRATCH_WARN_RATIO, 1))
+    crit_gib = max(SCRATCH_CRIT_MIN_GIB, round(root_total_gib * SCRATCH_CRIT_RATIO, 1))
+    if scratch_gib >= crit_gib:
+        return "critical", crit_gib
+    if scratch_gib >= warn_gib:
+        return "normal", warn_gib
+    return None
+
+
+def restart_pressure(load: dict[str, Any]) -> str:
+    """A slow probe during host-wide contention says little about one service."""
+    for resource, limit in (("memory", 7.5), ("io", 15.0), ("cpu", 80.0)):
+        value = load.get("psi", {}).get(resource, {}).get("some_avg10")
+        if type(value) not in (int, float) or not 0 <= value <= 100:
+            return f"{resource} pressure unavailable"
+        if value >= limit:
+            return f"{resource} pressure {value:g}% over 10 s"
+    return ""
+
+
+def rg_storage_binary() -> str | None:
+    cand = Path.home() / ".local/bin/rg-storage"
+    if cand.is_file() and os.access(cand, os.X_OK):
+        return str(cand)
+    return shutil.which("rg-storage")
+
+
+def measure_hotspots_rg_storage(
+    targets: dict[str, Path],
+) -> tuple[dict[str, float], dict[str, bool]] | None:
+    """Measure hotspot directories via `rg-storage metrics --json` (squota + bounded walk)."""
+    bin_path = rg_storage_binary()
+    if not bin_path:
+        return None
+    argv = [
+        bin_path,
+        "metrics",
+        "--json",
+        "--walk-budget-ms",
+        str(RG_STORAGE_WALK_BUDGET_MS),
+    ]
+    sizes: dict[str, float] = {}
+    complete: dict[str, bool] = {}
+    asked = 0
+    for label, path in targets.items():
+        if not path.exists():
+            sizes[label] = 0.0
+            complete[label] = True
+            continue
+        argv.extend(["--hotspot", f"{label}={path}"])
+        asked += 1
+    if asked == 0:
+        return sizes, complete
+    try:
+        proc = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=max(35, int((RG_STORAGE_WALK_BUDGET_MS * asked) / 1000) + 10),
+            check=False,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    try:
+        payload = json.loads(proc.stdout)
+    except ValueError:
+        return None
+    if not isinstance(payload, dict) or "schema_version" not in payload:
+        return None
+    hotspots = payload.get("hotspots")
+    if not isinstance(hotspots, dict):
+        return None
+    for label in targets:
+        if label in sizes:
+            continue
+        entry = hotspots.get(label)
+        if not isinstance(entry, dict):
+            return None
+        raw_bytes = entry.get("bytes")
+        is_complete = entry.get("complete")
+        if not isinstance(raw_bytes, (int, float)) or isinstance(raw_bytes, bool):
+            return None
+        sizes[label] = round(float(raw_bytes) / GiB, 2)
+        complete[label] = bool(is_complete)
+    return sizes, complete
+
+
+def du_tree_bytes(path: Path, *, per_child_fallback: bool = False) -> tuple[int | None, bool]:
+    """Return (bytes, timed_out) for path, splitting var_scratch by child on whole-tree timeout."""
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/du", "-xsB1", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        first = (proc.stdout.strip().split() or ["0"])[0]
+        return (int(first) if first.isdigit() else 0), False
+    except subprocess.TimeoutExpired:
+        if not per_child_fallback:
+            return None, True
+        try:
+            children = sorted(path.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return None, True
+        if not children:
+            return None, True
+        total = 0
+        any_timeout = False
+        for child in children:
+            try:
+                cproc = subprocess.run(
+                    ["/usr/bin/du", "-xsB1", str(child)],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                cfirst = (cproc.stdout.strip().split() or ["0"])[0]
+                if cfirst.isdigit():
+                    total += int(cfirst)
+            except subprocess.TimeoutExpired:
+                any_timeout = True
+            except (subprocess.SubprocessError, OSError, ValueError):
+                continue
+        return (total if total > 0 or not any_timeout else None), any_timeout
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return None, False
+
+
+def read_storage(prev_state: dict[str, Any], now: float, *, defer_walks: bool = False) -> dict[str, Any]:
     root_u = shutil.disk_usage("/")
     boot_u = shutil.disk_usage("/boot") if Path("/boot").is_mount() else None
     free_gib = root_u.free / GiB
     used_pct = (root_u.used / root_u.total) * 100.0 if root_u.total else 0.0
 
-    # Cached du of known high-churn directories (refreshed every 30 min or on big drop)
+    # Cached hotspot sizing: prefer `rg-storage metrics --json` (O(1) Btrfs
+    # squota + bounded Zig walk) and fall back to `/usr/bin/du -xsB1`.
+    # Large free-space increases (>= 10 GiB, e.g. after a sweep or rtrash)
+    # clear per-target timeout backoff and force a fresh pass so stale high
+    # var_scratch totals cannot fire persistent false CRITICAL alerts.
     cached = prev_state.get("dir_sizes_gib", {})
     cached_at = float(prev_state.get("dir_sizes_at", 0.0))
+    raw_timeouts = prev_state.get("dir_timeouts_at", {})
+    timeouts_at: dict[str, float] = (
+        {
+            str(k): float(v)
+            for k, v in raw_timeouts.items()
+            if isinstance(v, (int, float))
+        }
+        if isinstance(raw_timeouts, dict)
+        else {}
+    )
 
     samples: list[dict[str, float]] = list(prev_state.get("free_samples", []))
     window_samples = [
         s for s in samples if now - float(s.get("ts", 0.0)) <= STORAGE_DROP_WINDOW_S
     ]
-    max_recent_free = max(
-        [float(s["free_gib"]) for s in window_samples] + [free_gib]
-    )
+    recent_free_vals = [float(s["free_gib"]) for s in window_samples]
+    max_recent_free = max(recent_free_vals + [free_gib])
     drop_10m_gib = round(max_recent_free - free_gib, 2)
+
+    baseline_free_vals = list(recent_free_vals)
+    prev_root_free = prev_state.get("root_free_gib")
+    if isinstance(prev_root_free, (int, float)) and not isinstance(prev_root_free, bool):
+        baseline_free_vals.append(float(prev_root_free))
+    min_prior_free = min(baseline_free_vals) if baseline_free_vals else free_gib
+    free_jump_up = (free_gib - min_prior_free) >= STORAGE_FREE_JUMP_INVALIDATE_GIB
+    if free_jump_up:
+        timeouts_at = {}
 
     targets = {
         "grok_agent_host": Path.home() / ".grok/agent-host",
@@ -357,33 +556,69 @@ def read_storage(prev_state: dict[str, Any], now: float) -> dict[str, Any]:
         "var_scratch": Path.home() / "var/scratch",
         "worktrees_wt": Path.home() / "wt",
         "coredumps": Path("/var/lib/systemd/coredump"),
+        "journal": Path("/var/log/journal"),
+        "nix_store": Path("/nix/store"),
+        "var_lib_builds": Path("/var/lib/builds"),
     }
 
-    if (
-        (now - cached_at >= HEAVY_DU_CACHE_S)
-        or (drop_10m_gib >= 1.5)
+    cache_age = now - cached_at
+    if not defer_walks and (
+        free_jump_up
+        or (cache_age < 0.0)
+        or (cache_age >= HEAVY_DU_CACHE_S)
+        or (
+            drop_10m_gib >= HEAVY_DU_SPIKE_DROP_GIB
+            and cache_age >= HEAVY_DU_SPIKE_MIN_CACHE_S
+        )
         or not cached
         or any(label not in cached for label in targets)
     ):
         fresh: dict[str, float] = {}
+        next_timeouts: dict[str, float] = {}
+        to_measure: dict[str, Path] = {}
         for label, path in targets.items():
             if not path.exists():
                 fresh[label] = 0.0
                 continue
-            try:
-                proc = subprocess.run(
-                    ["/usr/bin/du", "-xsB1", str(path)],
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                    check=False,
+            prev_timeout = timeouts_at.get(label)
+            if (
+                prev_timeout is not None
+                and label in cached
+                and 0.0 <= (now - prev_timeout) < HEAVY_DU_TIMEOUT_BACKOFF_S
+            ):
+                fresh[label] = cached[label]
+                next_timeouts[label] = prev_timeout
+                continue
+            to_measure[label] = path
+
+        rg_res = measure_hotspots_rg_storage(to_measure) if to_measure else ({}, {})
+        if rg_res is not None:
+            rg_sizes, rg_complete = rg_res
+            for label in to_measure:
+                if rg_complete.get(label, False):
+                    fresh[label] = rg_sizes[label]
+                else:
+                    next_timeouts[label] = round(now, 2)
+                    if free_jump_up or label not in cached:
+                        fresh[label] = rg_sizes[label]
+                    else:
+                        fresh[label] = cached.get(label, rg_sizes[label])
+        else:
+            for label, path in to_measure.items():
+                got_bytes, timed_out = du_tree_bytes(
+                    path, per_child_fallback=(label == "var_scratch")
                 )
-                first = (proc.stdout.strip().split() or ["0"])[0]
-                fresh[label] = round(int(first) / GiB, 2) if first.isdigit() else 0.0
-            except (subprocess.SubprocessError, OSError, ValueError):
-                fresh[label] = cached.get(label, 0.0)
+                if timed_out:
+                    next_timeouts[label] = round(now, 2)
+                if got_bytes is not None and not timed_out:
+                    fresh[label] = round(got_bytes / GiB, 2)
+                elif got_bytes is not None and (free_jump_up or label not in cached):
+                    fresh[label] = round(got_bytes / GiB, 2)
+                else:
+                    fresh[label] = cached.get(label, 0.0)
         cached = fresh
         cached_at = now
+        timeouts_at = next_timeouts
 
     return {
         "root_total_gib": round(root_u.total / GiB, 2),
@@ -395,6 +630,7 @@ def read_storage(prev_state: dict[str, Any], now: float) -> dict[str, Any]:
         "drop_10m_gib": drop_10m_gib,
         "hotspots_gib": cached,
         "_dir_sizes_at": cached_at,
+        "_dir_timeouts_at": timeouts_at,
     }
 
 
@@ -480,8 +716,112 @@ def leader_binary_deleted(pid: int | None) -> bool:
     return False
 
 
+def probe_h2_unix_socket(
+    sock: Path, timeout: float = LEADER_DAEMON_PROBE_TIMEOUT_S
+) -> tuple[bool, str]:
+    """Verify a Node HTTP/2 Unix socket answers on its event loop (beyond kernel backlog)."""
+    try:
+        if not stat.S_ISSOCK(sock.stat().st_mode):
+            return False, "socket missing"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(timeout)
+            conn.connect(str(sock))
+            conn.sendall(H2_CLIENT_PREFACE)
+            buf = bytearray()
+            deadline = time.perf_counter() + timeout
+            while len(buf) < 9:
+                remaining = deadline - time.perf_counter()
+                if remaining <= 0:
+                    return False, f"HTTP/2 timeout after {timeout:g}s"
+                conn.settimeout(remaining)
+                chunk = conn.recv(9 - len(buf))
+                if not chunk:
+                    return False, "HTTP/2 EOF before server SETTINGS"
+                buf.extend(chunk)
+        frame_type = buf[3]
+        stream_id = int.from_bytes(buf[5:9], "big") & 0x7FFFFFFF
+        if frame_type == 0x04 and stream_id == 0:
+            return True, "ok"
+        if frame_type == 0x07 and stream_id == 0:
+            return False, "HTTP/2 GOAWAY"
+        return False, f"unexpected HTTP/2 frame type={frame_type:#x} stream={stream_id}"
+    except TimeoutError:
+        return False, f"HTTP/2 timeout after {timeout:g}s"
+    except OSError as exc:
+        return False, f"HTTP/2 connect/read failed: {exc}"
+
+
+def inspect_leader_cgroup(
+    cgroup_procs: Path | None = None, proc_root: Path = Path("/proc")
+) -> dict[str, Any]:
+    """Check grok-leader.service processes for a live node host and D/Z-state stalls."""
+    if cgroup_procs is None:
+        uid = os.getuid()
+        cgroup_procs = Path(
+            f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/agent.slice/grok-leader.service/cgroup.procs"
+        )
+    raw = read_text(cgroup_procs)
+    if raw is None:
+        return {"cgroup_present": False, "node_pids": [], "d_state_pids": []}
+    node_pids: list[int] = []
+    d_state_pids: list[int] = []
+    for tok in raw.split():
+        if not tok.isdigit():
+            continue
+        pid = int(tok)
+        st = read_text(proc_root / tok / "stat")
+        if not st or ") " not in st:
+            continue
+        head, _, tail = st.rpartition(") ")
+        comm = head.partition("(")[2]
+        fields = tail.split()
+        if not fields:
+            continue
+        state = fields[0]
+        if comm == "node":
+            node_pids.append(pid)
+        if comm in ("node", "grok", "grok.real") and state in ("D", "Z", "X"):
+            d_state_pids.append(pid)
+    return {
+        "cgroup_present": True,
+        "node_pids": node_pids,
+        "d_state_pids": d_state_pids,
+    }
+
+
+def read_trapped_agent_daemons(
+    agent_slice_dir: Path | None = None, proc_root: Path = Path("/proc")
+) -> list[dict[str, Any]]:
+    """Detect persistent host daemons (gpg-agent, scdaemon, adb) trapped inside agent.slice."""
+    if agent_slice_dir is None:
+        uid = os.getuid()
+        agent_slice_dir = Path(
+            f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/agent.slice"
+        )
+    if not agent_slice_dir.is_dir():
+        return []
+    found: list[dict[str, Any]] = []
+    try:
+        entries = sorted(agent_slice_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.is_dir():
+            continue
+        raw = read_text(entry / "cgroup.procs")
+        if not raw:
+            continue
+        for tok in raw.split():
+            if not tok.isdigit():
+                continue
+            comm = read_text(proc_root / tok / "comm")
+            if comm in TRAPPED_HOST_DAEMONS:
+                found.append({"unit": entry.name, "pid": int(tok), "comm": comm})
+    return found
+
+
 def read_grok_leader() -> dict[str, Any]:
-    """Probe grok-leader.service unit state, RPC liveness, and deleted-binary drift."""
+    """Probe grok-leader.service unit state, leader RPC, Node daemon.sock HTTP/2, and drift."""
     unit_file = Path.home() / ".config/systemd/user/grok-leader.service"
     if not unit_file.is_file():
         return {
@@ -489,6 +829,10 @@ def read_grok_leader() -> dict[str, Any]:
             "enabled": False,
             "reachable": None,
             "socket_present": False,
+            "daemon_socket_present": False,
+            "daemon_reachable": None,
+            "client_count": None,
+            "node_alive": None,
             "binary_deleted": False,
             "pid": None,
             "detail": "unit not installed",
@@ -497,16 +841,25 @@ def read_grok_leader() -> dict[str, Any]:
     enabled = unit_enabled("grok-leader.service", user=True)
     grok_home = Path(os.environ.get("GROK_HOME") or (Path.home() / ".grok"))
     leader_sock = grok_home / "agent-host/daemon.sock.leader.sock"
+    daemon_sock = grok_home / "agent-host/daemon.sock"
     try:
         socket_present = stat.S_ISSOCK(leader_sock.stat().st_mode)
     except OSError:
         socket_present = False
+    try:
+        daemon_socket_present = stat.S_ISSOCK(daemon_sock.stat().st_mode)
+    except OSError:
+        daemon_socket_present = False
     if state != "active":
         return {
             "unit": state,
             "enabled": enabled,
             "reachable": False,
             "socket_present": socket_present,
+            "daemon_socket_present": daemon_socket_present,
+            "daemon_reachable": False,
+            "client_count": None,
+            "node_alive": False,
             "binary_deleted": False,
             "pid": None,
             "detail": f"unit {state}",
@@ -517,13 +870,18 @@ def read_grok_leader() -> dict[str, Any]:
             "enabled": enabled,
             "reachable": False,
             "socket_present": False,
+            "daemon_socket_present": daemon_socket_present,
+            "daemon_reachable": False,
+            "client_count": None,
+            "node_alive": False,
             "binary_deleted": leader_binary_deleted(None),
             "pid": None,
             "detail": "leader socket missing",
         }
     pid: int | None = None
-    reachable = False
-    detail = "unresponsive"
+    client_count: int | None = None
+    leader_ok = False
+    leader_detail = "unresponsive"
     bin_path = grok_leader_binary()
     if bin_path:
         try:
@@ -540,34 +898,190 @@ def read_grok_leader() -> dict[str, Any]:
                 raw_pid = payload.get("pid")
                 if isinstance(raw_pid, int) and raw_pid > 0:
                     pid = raw_pid
+                info = payload.get("info")
+                if isinstance(info, dict):
+                    raw_clients = info.get("other_client_count")
+                    if isinstance(raw_clients, int) and raw_clients >= 0:
+                        client_count = raw_clients
                 if cls == "Reachable":
-                    reachable = True
-                    detail = "reachable"
+                    leader_ok = True
+                    leader_detail = "reachable"
                 else:
-                    detail = f"classification={cls or 'unknown'}"
+                    leader_detail = f"classification={cls or 'unknown'}"
             else:
                 err = (res.stderr or res.stdout).strip().splitlines()
-                detail = err[-1] if err else f"exit {res.returncode}"
+                leader_detail = err[-1] if err else f"exit {res.returncode}"
         except subprocess.TimeoutExpired:
-            detail = f"RPC timeout after {int(LEADER_PROBE_TIMEOUT_S)}s"
+            leader_detail = f"RPC timeout after {int(LEADER_PROBE_TIMEOUT_S)}s"
         except (subprocess.SubprocessError, OSError, ValueError) as exc:
-            detail = str(exc)
+            leader_detail = str(exc)
     else:
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
                 conn.settimeout(2.0)
                 conn.connect(str(leader_sock))
-            reachable = True
-            detail = "socket connectable"
+            leader_ok = True
+            leader_detail = "socket connectable"
         except OSError as exc:
-            detail = f"socket connect failed: {exc}"
+            leader_detail = f"socket connect failed: {exc}"
+
+    cg = inspect_leader_cgroup()
+    node_problem: str | None = None
+    node_alive = True
+    if cg["cgroup_present"]:
+        if cg["d_state_pids"]:
+            node_alive = False
+            pids_s = ",".join(str(p) for p in cg["d_state_pids"])
+            node_problem = f"leader/node in D/Z state (pids={pids_s})"
+        elif not cg["node_pids"]:
+            node_alive = False
+            node_problem = "node agent-host missing from grok-leader.service"
+
+    daemon_ok, daemon_detail = probe_h2_unix_socket(daemon_sock)
+    if not daemon_socket_present:
+        node_alive = False
+
+    if not leader_ok:
+        reachable = False
+        detail = f"leader.sock: {leader_detail}"
+        if not daemon_ok:
+            detail += f"; daemon.sock: {daemon_detail}"
+    elif node_problem is not None:
+        reachable = False
+        detail = node_problem
+    elif not daemon_ok:
+        reachable = False
+        detail = f"daemon.sock: {daemon_detail}"
+    else:
+        reachable = True
+        detail = "reachable"
+
     return {
         "unit": "active",
         "enabled": enabled,
         "reachable": reachable,
         "socket_present": socket_present,
+        "daemon_socket_present": daemon_socket_present,
+        "daemon_reachable": daemon_ok,
+        "client_count": client_count,
+        "node_alive": node_alive,
         "binary_deleted": leader_binary_deleted(pid),
         "pid": pid,
+        "detail": detail,
+    }
+
+
+def ttech_backup_binary() -> str | None:
+    for candidate in (
+        Path.home() / ".local/libexec/ttech-workstation/ttech-backup",
+        Path.home() / ".local/bin/ttech-backup",
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return shutil.which("ttech-backup")
+
+
+def file_age_hours(path: Path, now: float) -> float | None:
+    try:
+        st = path.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size == 0:
+        return None
+    if st.st_mtime > now + BACKUP_PROBE_TIMEOUT_S:
+        return None
+    # Round up so that one second past the allowed age trips the alert.
+    return math.ceil(max(0.0, now - st.st_mtime) / 36.0) / 100.0
+
+
+def read_backups(now: float) -> dict[str, Any]:
+    """Probe workstation backup freshness, recovery manifest age, and timer states."""
+    home = Path.home()
+    profile = home / ".config/ttech-backup/workstation.toml"
+    receipt = home / ".local/state/ttech-backup/.workstation/last-verified.json"
+    if not profile.is_file() and not receipt.exists():
+        return {"configured": False}
+
+    enabled = True
+    max_age_hours = BACKUP_DEFAULT_MAX_AGE_HOURS
+    try:
+        cfg = tomllib.loads(profile.read_text(encoding="utf-8", errors="replace"))
+        if isinstance(cfg.get("enabled"), bool):
+            enabled = cfg["enabled"]
+        raw_max = cfg.get("max_age_hours")
+        if type(raw_max) is int and 1 <= raw_max <= 168:
+            max_age_hours = float(raw_max)
+    except (OSError, ValueError):
+        pass
+
+    last_verified_age_hours = file_age_hours(receipt, now)
+    manifest_age_hours = file_age_hours(
+        home / ".local/state/rg-recovery-manifest/MANIFEST.sha256",
+        now,
+    )
+
+    timers: dict[str, str] = {
+        "rg-recovery-manifest.timer": unit_active("rg-recovery-manifest.timer", user=True),
+        "ttech-workstation-archive.timer": unit_active("ttech-workstation-archive.timer", user=True),
+        "btrbk.timer": unit_active("btrbk.timer", user=False),
+    }
+    if Path("/etc/systemd/system/ttech-host-archive.timer").is_file() or unit_enabled(
+        "ttech-host-archive.timer", user=False
+    ):
+        timers["ttech-host-archive.timer"] = unit_active("ttech-host-archive.timer", user=False)
+
+    verified: bool | None = None
+    sources: int | None = None
+    handoffs: int | None = None
+    detail = "ok"
+    bin_path = ttech_backup_binary()
+    if not enabled:
+        detail = "disabled"
+    elif not profile.is_file():
+        detail = "profile unavailable"
+    elif not bin_path:
+        detail = "ttech-backup binary not found"
+    else:
+        try:
+            res = subprocess.run(
+                [bin_path, "workstation", "--profile", str(profile), "status"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=BACKUP_PROBE_TIMEOUT_S,
+                check=False,
+            )
+            if res.returncode == 0:
+                payload = json.loads(res.stdout)
+                if not isinstance(payload, dict):
+                    raise ValueError
+                sources = payload.get("sources")
+                handoffs = payload.get("handoffs")
+                if (type(sources) is not int or type(handoffs) is not int
+                        or min(sources, handoffs) < 0 or sources + handoffs == 0):
+                    sources = handoffs = None
+                    raise ValueError
+                verified = payload.get("verified") is True
+                detail = "verified" if verified else "unverified"
+            else:
+                # The diagnostic may contain paths. Keep the result code only.
+                detail = f"status exit {res.returncode}"
+                verified = False
+        except subprocess.TimeoutExpired:
+            detail = f"status timeout after {int(BACKUP_PROBE_TIMEOUT_S)}s"
+        except (subprocess.SubprocessError, OSError, ValueError, RecursionError):
+            detail = "status unavailable"
+
+    return {
+        "configured": True,
+        "enabled": enabled,
+        "max_age_hours": max_age_hours,
+        "verified": verified,
+        "sources": sources,
+        "handoffs": handoffs,
+        "last_verified_age_hours": last_verified_age_hours,
+        "manifest_age_hours": manifest_age_hours,
+        "timers": timers,
         "detail": detail,
     }
 
@@ -586,6 +1100,132 @@ def has_active_build_lease() -> bool:
         return False
 
 
+def has_graphical_session() -> bool:
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
+def telegram_notifier_binary() -> Path | None:
+    override = os.environ.get("RG_HEALTH_GUARD_TELEGRAM_BIN")
+    if override is not None:
+        cleaned = override.strip()
+        if not cleaned or cleaned.lower() in ("0", "off", "false", "none"):
+            return None
+        cand = Path(cleaned)
+    else:
+        cand = Path.home() / ".local/share/terra-observability/bin/terra-notify-telegram"
+    if cand.is_file() and os.access(cand, os.X_OK):
+        return cand
+    return None
+
+
+def telegram_alert_family(key: str) -> str:
+    if key.startswith("btrfs-metadata-"):
+        return "btrfs-metadata"
+    if key.startswith("btrfs-unallocated-"):
+        return "btrfs-unallocated"
+    if key in ("storage-warn", "storage-crit"):
+        return "storage"
+    if key in ("boot-warn", "boot-crit"):
+        return "boot"
+    if key in ("scratch-warn", "scratch-crit"):
+        return "scratch"
+    return key
+
+
+def _extract_unit_names(text: str) -> set[str]:
+    return set(re.findall(r"[A-Za-z0-9_.@-]+\.(?:service|timer|socket|mount|target|path|scope)", text))
+
+
+def dispatch_telegram_transitions(
+    active_alerts: dict[str, tuple[str, str, str]],
+    prev_tg_state: dict[str, Any],
+    now: float,
+    desktop_owned: set[str],
+) -> dict[str, Any]:
+    tg_active: dict[str, dict[str, Any]] = {
+        k: dict(v)
+        for k, v in (prev_tg_state.get("active") or {}).items()
+        if isinstance(v, dict)
+    }
+    tg_last_sent: dict[str, float] = {
+        k: float(v)
+        for k, v in (prev_tg_state.get("last_sent") or {}).items()
+    }
+    tg_bin = telegram_notifier_binary()
+    if tg_bin is None:
+        return {"active": tg_active, "last_sent": tg_last_sent}
+
+    host = socket.gethostname().split(".")[0] or "host"
+
+    def send_tg(msg: str) -> None:
+        try:
+            subprocess.run(
+                [str(tg_bin), msg],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+        except (subprocess.SubprocessError, OSError):
+            pass
+
+    for family, (urgency, title, body) in sorted(active_alerts.items()):
+        if family in desktop_owned:
+            continue
+        if family in TELEGRAM_ONE_SHOT_KEYS:
+            if family not in tg_last_sent or (now - tg_last_sent[family] >= ALERT_COOLDOWN_S):
+                send_tg(f"[{host}] {urgency.upper()} {title}: {body}")
+                tg_last_sent[family] = now
+            continue
+        prev_entry = tg_active.get(family)
+        if prev_entry is None:
+            if family not in tg_last_sent or (now - tg_last_sent[family] >= ALERT_COOLDOWN_S):
+                send_tg(f"[{host}] {urgency.upper()} {title}: {body}")
+                tg_last_sent[family] = now
+                tg_active[family] = {
+                    "urgency": urgency,
+                    "title": title,
+                    "body": body,
+                    "sent_at": now,
+                }
+            continue
+        prev_urg = str(prev_entry.get("urgency", "normal"))
+        prev_body = str(prev_entry.get("body", ""))
+        prev_sent_at = float(prev_entry.get("sent_at", 0.0))
+        escalated = prev_urg != "critical" and urgency == "critical"
+        new_failed_unit = False
+        if family == "failed-units" and body != prev_body:
+            cur_units = _extract_unit_names(body)
+            prev_units = _extract_unit_names(prev_body)
+            new_failed_unit = bool(cur_units - prev_units) if (cur_units or prev_units) else True
+        repeat_due = (now - prev_sent_at) >= TELEGRAM_REPEAT_COOLDOWN_S
+        if escalated:
+            send_tg(f"[{host}] ESCALATED CRITICAL {title}: {body}")
+            tg_last_sent[family] = now
+            tg_active[family] = {"urgency": urgency, "title": title, "body": body, "sent_at": now}
+        elif new_failed_unit:
+            send_tg(f"[{host}] {urgency.upper()} {title}: {body}")
+            tg_last_sent[family] = now
+            tg_active[family] = {"urgency": urgency, "title": title, "body": body, "sent_at": now}
+        elif repeat_due:
+            send_tg(f"[{host}] STILL ACTIVE ({urgency.upper()}) {title}: {body}")
+            tg_last_sent[family] = now
+            tg_active[family] = {"urgency": urgency, "title": title, "body": body, "sent_at": now}
+        else:
+            prev_entry["urgency"] = urgency
+            prev_entry["title"] = title
+            prev_entry["body"] = body
+
+    for family in sorted(list(tg_active.keys())):
+        if family not in active_alerts and family not in desktop_owned:
+            prev_title = str(tg_active[family].get("title") or family)
+            send_tg(f"[{host}] RESOLVED {family}: {prev_title}")
+            del tg_active[family]
+
+    return {"active": tg_active, "last_sent": tg_last_sent}
+
+
 def log_and_notify(
     key: str,
     urgency: str,
@@ -593,7 +1233,12 @@ def log_and_notify(
     body: str,
     alerts_sent: dict[str, float],
     now: float,
+    active_alerts: dict[str, tuple[str, str, str]] | None = None,
+    desktop_owned: set[str] | None = None,
 ) -> bool:
+    family = telegram_alert_family(key)
+    if active_alerts is not None:
+        active_alerts[family] = (urgency, title, body)
     try:
         subprocess.run(
             ["systemd-cat", "-t", "rg-health-guard", "-p", "warning" if urgency != "critical" else "err"],
@@ -605,18 +1250,34 @@ def log_and_notify(
     except (subprocess.SubprocessError, OSError):
         pass
 
+    notify = shutil.which("notify-send")
     last = float(alerts_sent.get(key, 0.0))
     if now - last < ALERT_COOLDOWN_S:
+        if desktop_owned is not None and has_graphical_session() and notify:
+            desktop_owned.add(family)
         return False
     alerts_sent[key] = now
-    notify = shutil.which("notify-send")
+    if key.startswith("backup-") and os.environ.get("RG_BACKUP_NOTIFY") == "ntfy":
+        relay = shutil.which("rg-ntfy")
+        if relay:
+            # Send a fixed summary only. Keep service details on the desktop.
+            try:
+                subprocess.run(
+                    [relay, "send", "-T", "Backup warning", "Check local recovery status."],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=4, check=False,
+                )
+            except (subprocess.SubprocessError, OSError):
+                pass
     if notify:
         try:
-            subprocess.run(
+            res = subprocess.run(
                 [notify, "-a", "rg-health-guard", "-u", urgency, title, body],
                 timeout=4,
                 check=False,
             )
+            if desktop_owned is not None and has_graphical_session() and getattr(res, "returncode", 0) == 0:
+                desktop_owned.add(family)
         except (subprocess.SubprocessError, OSError):
             pass
     return True
@@ -705,16 +1366,23 @@ def collect_snapshot(prev: dict[str, Any], now: float) -> dict[str, Any]:
         zswpin_per_s = round((zswpin - prev_zswpin) / (now - float(prev_ts)), 1)
     load_psi["zswpin_per_s"] = zswpin_per_s
     load_psi["_zswpin"] = zswpin
-    storage = read_storage(prev, now)
+    pressure = restart_pressure(load_psi)
+    storage = read_storage(prev, now, defer_walks=bool(pressure) and bool(prev.get("dir_sizes_gib")))
     services = {
         "oomd": unit_active("oomd.service"),
         "systemd_oomd": unit_active("systemd-oomd.service"),
         "tlp": unit_active("tlp.service"),
         "mesh": unit_active("tailscale-leidarljos.service", user=True),
         "grok_leader": read_grok_leader(),
+        "trapped_agent_daemons": read_trapped_agent_daemons(),
         "failed_system": failed_units(user=False),
         "failed_user": failed_units(user=True),
     }
+    # The directory scan and the probes can take most of a timer period.
+    # Check both ends of the interval before allowing a disruptive action.
+    leader = services["grok_leader"]
+    if leader.get("unit") == "active" and leader.get("reachable") is False:
+        leader["restart_pressure"] = pressure or restart_pressure(read_load_and_psi())
 
     return {
         "ts": round(now, 2),
@@ -730,6 +1398,7 @@ def collect_snapshot(prev: dict[str, Any], now: float) -> dict[str, Any]:
         "load": load_psi,
         "storage": storage,
         "services": services,
+        "backups": read_backups(now),
     }
 
 
@@ -751,10 +1420,24 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
     warnings: list[str] = []
     actions: list[str] = []
     alerts_sent: dict[str, float] = dict(prev.get("alerts_sent", {}))
+    active_alerts: dict[str, tuple[str, str, str]] = {}
+    desktop_owned: set[str] = set()
     hot_streak = int(prev.get("hot_streak", 0))
     last_sweep = float(prev.get("last_sweep_at", 0.0))
     leader_unhealthy_streak = int(prev.get("leader_unhealthy_streak", 0))
     last_leader_restart = float(prev.get("last_leader_restart_at", 0.0))
+
+    def emit_alert(key: str, urgency: str, title: str, body: str) -> bool:
+        return log_and_notify(
+            key,
+            urgency,
+            title,
+            body,
+            alerts_sent,
+            now,
+            active_alerts=active_alerts,
+            desktop_owned=desktop_owned,
+        )
 
     cpu_c = snap["thermal"]["cpu_c"]
     nvme_c = snap["thermal"]["nvme_c"]
@@ -789,23 +1472,19 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
             level, detail = step_down_to_cool_profile(snap["power"].get("ac_online"))
             if level:
                 actions.append(f"stepped profile down to {level} ({detail})")
-                log_and_notify(
+                emit_alert(
                     "thermal-stepdown",
                     "normal",
                     "Thermal/Fan Guard stepped down boost",
                     f"CPU {cpu_c}C, fan {max_fan} RPM, load {load1} -> {level}",
-                    alerts_sent,
-                    now,
                 )
 
     if mutate and cpu_c is not None and cpu_c >= CPU_CRIT_C:
-        log_and_notify(
+        emit_alert(
             "cpu-crit",
             "critical",
             f"CPU temperature {cpu_c}C",
             f"Fan {max_fan} RPM, load {load1}",
-            alerts_sent,
-            now,
         )
 
     # 2. Load / agent slice containment / OOM protection
@@ -819,13 +1498,11 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
     if mem_avail < MEM_AVAIL_WARN_GIB:
         warnings.append(f"low MemAvailable: {mem_avail} GiB")
         if mutate:
-            log_and_notify(
+            emit_alert(
                 "mem-low",
                 "critical",
                 f"Low memory: {mem_avail} GiB free",
                 f"Load {load1}, SwapFree {snap['load']['swap_free_gib']} GiB",
-                alerts_sent,
-                now,
             )
 
     pl1_watts = snap["power"].get("pl1_watts")
@@ -837,26 +1514,22 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
     ):
         warnings.append(f"PL1 power clamp {pl1_watts}W on AC under load {load1}")
         if mutate:
-            log_and_notify(
+            emit_alert(
                 "pl1-clamp",
                 "normal",
                 f"CPU PL1 clamped at {pl1_watts}W",
                 f"Load {load1}, CPU {cpu_c}C, fan {max_fan} RPM",
-                alerts_sent,
-                now,
             )
 
     zswpin_rate = snap["load"].get("zswpin_per_s")
     if zswpin_rate is not None and zswpin_rate >= ZSWPIN_WARN_PER_S:
         warnings.append(f"heavy zswap thrash: zswpin {zswpin_rate}/s")
         if mutate:
-            log_and_notify(
+            emit_alert(
                 "zswap-thrash",
                 "normal",
                 f"Heavy zswap thrashing ({zswpin_rate}/s)",
                 f"Load {load1}, MemAvail {mem_avail} GiB",
-                alerts_sent,
-                now,
             )
 
     for svc, unit_name in (
@@ -867,13 +1540,11 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
         if unit_enabled(unit_name) and snap["services"][svc] != "active":
             warnings.append(f"{svc} is {snap['services'][svc]}")
             if mutate:
-                log_and_notify(
+                emit_alert(
                     f"svc-{svc}",
                     "critical",
                     f"Protection daemon {svc} inactive",
                     f"State: {snap['services'][svc]}",
-                    alerts_sent,
-                    now,
                 )
 
     gl = snap["services"].get("grok_leader") or {}
@@ -882,12 +1553,39 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
         if gl.get("reachable") is False:
             leader_unhealthy_streak += 1
             detail = gl.get("detail") or "unresponsive"
+            client_count = gl.get("client_count")
+            known = type(client_count) is int and client_count >= 0
+            has_clients = known and client_count > 0
+            node_alive = (
+                gl.get("node_alive", True) is not False
+                and gl.get("socket_present", True) is not False
+            )
+            hold = gl.get("restart_pressure") or restart_pressure(snap["load"])
+            if not hold and gl.get("daemon_reachable") is True:
+                hold = "daemon still answering"
+            if hold:
+                leader_unhealthy_streak = 0
+                warnings.append(f"shared service restart deferred: {hold}")
+                if mutate:
+                    emit_alert(
+                        "shared-service-stalled", "normal", "Shared service restart deferred",
+                        str(hold),
+                    )
+            needed_streak = (
+                LEADER_UNHEALTHY_STREAK_WITH_CLIENTS
+                if (has_clients or not known) and node_alive
+                else LEADER_UNHEALTHY_STREAK_RESTART
+            )
+            client_note = f", clients={client_count}" if has_clients else ""
+            if not known:
+                client_note = ", clients=unknown"
             warnings.append(
-                f"grok-leader RPC unhealthy ({detail}, streak {leader_unhealthy_streak})"
+                f"grok-leader RPC unhealthy ({detail}, streak {leader_unhealthy_streak}/{needed_streak}{client_note})"
             )
             if (
                 mutate
-                and leader_unhealthy_streak >= LEADER_UNHEALTHY_STREAK_RESTART
+                and not hold
+                and leader_unhealthy_streak >= needed_streak
                 and (now - last_leader_restart >= LEADER_RESTART_COOLDOWN_S)
             ):
                 try:
@@ -906,13 +1604,11 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
                     actions.append(f"restarted wedged grok-leader.service ({detail})")
                 else:
                     actions.append(f"attempted grok-leader.service restart (rc={rc})")
-                log_and_notify(
+                emit_alert(
                     "grok-leader-wedged",
                     "critical" if rc != 0 else "normal",
                     "grok-leader.service watchdog restart",
                     f"Reason: {detail}; restart rc={rc}",
-                    alerts_sent,
-                    now,
                 )
         else:
             leader_unhealthy_streak = 0
@@ -925,34 +1621,129 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
         if gl.get("enabled"):
             warnings.append(f"grok-leader is {gl_unit}")
             if mutate:
-                log_and_notify(
+                emit_alert(
                     "svc-grok-leader",
                     "critical",
                     "Shared grok-leader.service inactive",
                     f"State: {gl_unit}",
-                    alerts_sent,
-                    now,
                 )
     else:
         leader_unhealthy_streak = 0
 
-    if snap["services"]["failed_system"] or snap["services"]["failed_user"]:
-        warnings.append(
-            f"failed units: sys={snap['services']['failed_system']} user={snap['services']['failed_user']}"
-        )
+    trapped = snap["services"].get("trapped_agent_daemons") or []
+    if trapped:
+        summary = ", ".join(f"{d['comm']}(pid={d['pid']}, {d['unit']})" for d in trapped)
+        warnings.append(f"trapped host daemon(s) in agent.slice: {summary}")
+        if mutate:
+            emit_alert(
+                "trapped-agent-daemons",
+                "normal",
+                "Host daemon trapped in agent.slice",
+                summary,
+            )
+
+    failed_sys = snap["services"]["failed_system"]
+    failed_usr = snap["services"]["failed_user"]
+    if failed_sys or failed_usr:
+        summary = f"sys={failed_sys} user={failed_usr}"
+        warnings.append(f"failed units: {summary}")
+        if mutate:
+            emit_alert(
+                "failed-units",
+                "normal",
+                "Failed systemd unit(s)",
+                summary,
+            )
+
+    # 2b. Workstation backup freshness and timer checks
+    backups = snap.get("backups") or {}
+    if backups.get("configured") and backups.get("enabled", True):
+        max_age = float(backups.get("max_age_hours") or BACKUP_DEFAULT_MAX_AGE_HOURS)
+        lv_age = backups.get("last_verified_age_hours")
+        mf_age = backups.get("manifest_age_hours")
+        b_verified = backups.get("verified")
+        b_detail = backups.get("detail") or "unknown"
+        for key, label, age in (
+            ("backup-receipt-missing", "verified receipt", lv_age),
+            ("backup-manifest-missing", "recovery manifest", mf_age),
+        ):
+            if age is None:
+                warnings.append(f"{label} unavailable")
+                if mutate:
+                    emit_alert(
+                        key, "critical", "Backup evidence missing",
+                        f"The {label} is missing or invalid.",
+                    )
+        if b_verified is not True:
+            age_note = f" (last verified {lv_age}h ago, max {max_age:g}h)" if lv_age is not None else ""
+            warnings.append(f"backup unverified: {b_detail}{age_note}")
+            if mutate:
+                urgency = "critical" if (lv_age is not None and lv_age > max_age * 2.0) else "normal"
+                emit_alert(
+                    "backup-unverified",
+                    urgency,
+                    "Workstation backup unverified",
+                    f"{b_detail}{age_note}",
+                )
+        elif lv_age is not None and lv_age > max_age:
+            warnings.append(f"backup stale: last verified {lv_age}h ago (> {max_age:g}h)")
+            if mutate:
+                urgency = "critical" if lv_age > max_age * 2.0 else "normal"
+                emit_alert(
+                    "backup-stale",
+                    urgency,
+                    "Workstation backup stale",
+                    f"Last verified {lv_age}h ago (max {max_age:g}h)",
+                )
+        if mf_age is not None and mf_age > max_age:
+            warnings.append(f"recovery manifest stale: {mf_age}h old (> {max_age:g}h)")
+            if mutate:
+                emit_alert(
+                    "backup-manifest-stale",
+                    "normal",
+                    "Recovery manifest stale",
+                    f"MANIFEST.sha256 is {mf_age}h old (max {max_age:g}h)",
+                )
+        for timer_name, timer_state in sorted((backups.get("timers") or {}).items()):
+            if timer_state != "active":
+                warnings.append(f"backup timer {timer_name} is {timer_state}")
+                if mutate:
+                    emit_alert(
+                        f"backup-timer-{timer_name}",
+                        "critical" if timer_state == "failed" else "normal",
+                        f"Backup timer {timer_name} {timer_state}",
+                        f"State: {timer_state}",
+                    )
 
     # 3. Storage threshold & sudden growth spike check
     btrfs = snap["storage"].get("btrfs")
-    if btrfs and ("error" in btrfs or btrfs["alert"]):
+    if btrfs and ("error" in btrfs or btrfs.get("alert")):
         detail = describe_btrfs(btrfs)
         warnings.append(f"Btrfs: {detail}")
         if mutate and btrfs.get("alert"):
             key = "btrfs-metadata-" + btrfs["alert"]
+            family = telegram_alert_family(key)
+            active_alerts[family] = (btrfs["alert"], "Btrfs metadata pressure", detail)
             if now - alerts_sent.get(key, 0) >= ALERT_COOLDOWN_S:
-                log_and_notify(
-                    key, btrfs["alert"], "Btrfs metadata pressure",
-                    detail, alerts_sent, now,
-                )
+                emit_alert(key, btrfs["alert"], "Btrfs metadata pressure", detail)
+            elif has_graphical_session() and shutil.which("notify-send"):
+                desktop_owned.add(family)
+    elif btrfs and btrfs.get("unallocated_alert"):
+        detail = describe_btrfs(btrfs)
+        unalloc_level = btrfs["unallocated_alert"]
+        unalloc_mib = (btrfs.get("device_unallocated_bytes") or 0) / MiB
+        if unalloc_level == "critical":
+            warnings.append(f"CRITICAL Btrfs low device unallocated: {unalloc_mib:.1f} MiB ({detail})")
+        else:
+            warnings.append(f"Btrfs low device unallocated: {unalloc_mib:.1f} MiB ({detail})")
+        if mutate:
+            key = "btrfs-unallocated-" + unalloc_level
+            family = telegram_alert_family(key)
+            active_alerts[family] = (unalloc_level, "Btrfs device unallocated low", detail)
+            if now - alerts_sent.get(key, 0) >= ALERT_COOLDOWN_S:
+                emit_alert(key, unalloc_level, "Btrfs device unallocated low", detail)
+            elif has_graphical_session() and shutil.which("notify-send"):
+                desktop_owned.add(family)
     if drop_10m >= STORAGE_DROP_ALERT_GIB:
         top = sorted(
             snap["storage"]["hotspots_gib"].items(), key=lambda kv: kv[1], reverse=True
@@ -960,25 +1751,21 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
         top_str = ", ".join(f"{k}={v}G" for k, v in top)
         warnings.append(f"sudden storage spike: -{drop_10m} GiB in <=10m ({top_str})")
         if mutate:
-            log_and_notify(
+            emit_alert(
                 "storage-spike",
                 "critical",
                 f"Storage dropped {drop_10m} GiB in 10 min",
                 f"Free: {free_gib} GiB ({snap['storage']['root_used_pct']}% used). Top: {top_str}",
-                alerts_sent,
-                now,
             )
 
     if free_gib < STORAGE_CRIT_FREE_GIB:
         warnings.append(f"CRITICAL low disk free: {free_gib} GiB ({snap['storage']['root_used_pct']}%)")
         if mutate:
-            log_and_notify(
+            emit_alert(
                 "storage-crit",
                 "critical",
                 f"Disk critically full: {free_gib} GiB free",
                 f"Root {snap['storage']['root_used_pct']}% full",
-                alerts_sent,
-                now,
             )
     elif free_gib < STORAGE_WARN_FREE_GIB:
         warnings.append(
@@ -989,13 +1776,11 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
                 snap["storage"]["hotspots_gib"].items(), key=lambda kv: kv[1], reverse=True
             )[:3]
             top_str = ", ".join(f"{k}={v}G" for k, v in top)
-            log_and_notify(
+            emit_alert(
                 "storage-warn",
                 "normal",
                 f"Disk space low: {free_gib} GiB free ({snap['storage']['root_used_pct']}%)",
                 f"Largest tracked trees: {top_str}",
-                alerts_sent,
-                now,
             )
 
     boot_free_mib = snap["storage"].get("boot_free_mib")
@@ -1003,25 +1788,45 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
         if boot_free_mib < BOOT_CRIT_FREE_MIB:
             warnings.append(f"CRITICAL low /boot free: {boot_free_mib} MiB")
             if mutate:
-                log_and_notify(
+                emit_alert(
                     "boot-crit",
                     "critical",
                     f"/boot critically full: {boot_free_mib} MiB free",
                     "Free space in /boot before the next kernel/initramfs upgrade",
-                    alerts_sent,
-                    now,
                 )
         elif boot_free_mib < BOOT_WARN_FREE_MIB:
             warnings.append(f"low /boot free: {boot_free_mib} MiB")
             if mutate:
-                log_and_notify(
+                emit_alert(
                     "boot-warn",
                     "normal",
                     f"/boot space low: {boot_free_mib} MiB free",
                     "Check old kernels or initramfs images in /boot before upgrading",
-                    alerts_sent,
-                    now,
                 )
+
+    scratch_gib = snap["storage"]["hotspots_gib"].get("var_scratch")
+    root_total_gib = snap["storage"].get("root_total_gib")
+    scratch_alert = scratch_size_alert(scratch_gib, root_total_gib)
+    if scratch_alert is not None:
+        urgency, threshold_gib = scratch_alert
+        if urgency == "critical":
+            warnings.append(
+                f"CRITICAL ~/var/scratch large: {scratch_gib} GiB (>= {threshold_gib} GiB)"
+            )
+            key = "scratch-crit"
+            title = f"~/var/scratch critically large: {scratch_gib} GiB"
+        else:
+            warnings.append(f"~/var/scratch large: {scratch_gib} GiB (>= {threshold_gib} GiB)")
+            key = "scratch-warn"
+            title = f"~/var/scratch large: {scratch_gib} GiB"
+        if mutate:
+            family = telegram_alert_family(key)
+            body = f"Threshold {threshold_gib} GiB on {root_total_gib} GiB root (free {free_gib} GiB)"
+            active_alerts[family] = (urgency, title, body)
+            if now - alerts_sent.get(key, 0.0) >= ALERT_COOLDOWN_S:
+                emit_alert(key, urgency, title, body)
+            elif has_graphical_session() and shutil.which("notify-send"):
+                desktop_owned.add(family)
 
     if mutate and free_gib < STORAGE_SWEEP_FREE_GIB and (now - last_sweep >= SWEEP_COOLDOWN_S):
         try:
@@ -1036,6 +1841,13 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
             actions.append("triggered rg-space-sweep.service (--no-block)")
         except (subprocess.SubprocessError, OSError):
             pass
+
+    prev_tg_state = prev.get("telegram_alerts") if isinstance(prev.get("telegram_alerts"), dict) else {}
+    tg_state = (
+        dispatch_telegram_transitions(active_alerts, prev_tg_state, now, desktop_owned)
+        if mutate
+        else prev_tg_state
+    )
 
     samples: list[dict[str, float]] = [
         s
@@ -1053,9 +1865,12 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
         "leader_unhealthy_streak": leader_unhealthy_streak,
         "last_leader_restart_at": last_leader_restart,
         "alerts_sent": alerts_sent,
+        "telegram_alerts": tg_state,
+        "root_free_gib": snap["storage"]["root_free_gib"],
         "free_samples": samples[-60:],
         "dir_sizes_gib": snap["storage"]["hotspots_gib"],
         "dir_sizes_at": snap["storage"]["_dir_sizes_at"],
+        "dir_timeouts_at": snap["storage"].get("_dir_timeouts_at", {}),
         "last_warnings": warnings,
         "last_actions": actions,
     }
@@ -1105,6 +1920,32 @@ def format_human(snap: dict[str, Any], warnings: list[str], actions: list[str]) 
     ]
     if s.get("btrfs"):
         lines.append("btrfs   : " + describe_btrfs(s["btrfs"]))
+    backups = snap.get("backups") or {}
+    if backups.get("configured"):
+        if not backups.get("enabled", True):
+            lines.append("backup  : disabled")
+        else:
+            b_state = (
+                "ok"
+                if backups.get("verified") is True
+                else ("fail" if backups.get("verified") is False else "unknown")
+            )
+            parts: list[str] = []
+            if backups.get("sources") is not None:
+                parts.append(f"{backups['sources']} sources")
+            if backups.get("last_verified_age_hours") is not None:
+                parts.append(f"{backups['last_verified_age_hours']}h ago")
+            max_age = backups.get("max_age_hours")
+            if max_age is not None:
+                parts.append(f"max {max_age:g}h")
+            meta_s = f" ({', '.join(parts)})" if parts else ""
+            timers = backups.get("timers") or {}
+            timer_labels = [
+                f"{name.removesuffix('.timer').replace('rg-recovery-', '').replace('ttech-', '').replace('-archive', '')}={state}"
+                for name, state in sorted(timers.items())
+            ]
+            timer_s = f" | timers: {' '.join(timer_labels)}" if timer_labels else ""
+            lines.append(f"backup  : verified={b_state}{meta_s}{timer_s}")
     if actions:
         lines.append("actions : " + "; ".join(actions))
     if warnings:
@@ -1134,6 +1975,7 @@ def main() -> int:
     clean_snap["thermal"].pop("_rapl_uj", None)
     clean_snap["load"].pop("_zswpin", None)
     clean_snap["storage"].pop("_dir_sizes_at", None)
+    clean_snap["storage"].pop("_dir_timeouts_at", None)
     clean_snap["warnings"] = warnings
     clean_snap["actions"] = actions
 

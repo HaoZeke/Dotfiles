@@ -1,0 +1,234 @@
+#!/usr/bin/env bash
+# Managed by chezmoi (dot_local/bin/executable_rg-scx-eevdf-selftest).
+
+set -euo pipefail
+
+repo=${1:-"$HOME/.local/share/chezmoi"}
+unit="$repo/dot_local/share/rg-sched/rg-scx-eevdf.service"
+ladder="$repo/dot_local/bin/executable_rg-sched-ladder"
+profiles="$repo/dot_config/rg-x1gen11/profiles.json"
+sched="$repo/dot_config/rg-x1gen11/sched-ladder.json"
+preset_tmpl="$repo/.chezmoiscripts/run_onchange_linux_scx_eevdf.sh.tmpl"
+
+fail() {
+    printf 'FAIL: %s\n' "$*" >&2
+    exit 1
+}
+
+test -r "$unit" || fail "missing bench unit"
+test -x "$ladder" || chmod +x "$ladder" || fail "missing sched ladder"
+
+if rg -q '^WantedBy=' "$unit"; then
+    fail "bench unit must not be wanted by a target"
+fi
+if rg -q 'disable-cgroups|disable-cpu-max' "$unit"; then
+    fail "bench unit must not ignore cpu.weight or cpu.max"
+fi
+rg -q '^ExecStart=/usr/bin/scx_eevdf$' "$unit" || fail "bench unit must start scx_eevdf with no flags"
+rg -q 'disable rg-scx-eevdf.service' "$preset_tmpl" || fail "preset must disable the bench unit"
+if rg -q 'systemctl enable' "$preset_tmpl"; then
+    fail "installer must not enable the bench unit"
+fi
+if rg -q 'scx_rusty' "$unit" "$preset_tmpl"; then
+    fail "bench unit must not name scx_rusty"
+fi
+
+python3 - "$profiles" "$sched" <<'PY' || fail "daily profile must stay on the fair class"
+import json
+import sys
+
+profiles = json.load(open(sys.argv[1], encoding="utf-8"))
+sched = json.load(open(sys.argv[2], encoding="utf-8"))
+default = profiles["default"]
+mode = profiles["profiles"][default]["scx_mode"]
+if mode != "off":
+    raise SystemExit(f"default profile {default} scx_mode={mode}")
+if sched["profile_defaults"][default] != "off":
+    raise SystemExit("ladder default is not the fair class")
+if "scx-eevdf" in sched["profile_defaults"].values():
+    raise SystemExit("a profile selects the bench unit")
+PY
+
+RG_SCHED_LADDER="$sched" "$ladder" list | rg -q '^scx-eevdf$' \
+    || fail "list must include the bench id"
+RG_SCHED_LADDER="$sched" "$ladder" describe scx-eevdf | rg -q '^scx_name: scx_eevdf$' \
+    || fail "describe must name scx_eevdf"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/bin" "$tmp/sys/kernel/sched_ext/root" "$tmp/state"
+ops="$tmp/sys/kernel/sched_ext/root/ops"
+state="$tmp/sys/kernel/sched_ext/state"
+cat >"$tmp/bin/systemctl" <<'SH'
+#!/usr/bin/env bash
+log=$SCX_EEVDF_LOG
+case "${1:-}" in
+    is-active)
+        if [ "${2:-}" = "--quiet" ]; then
+            unit=${3:-}
+        else
+            unit=${2:-}
+        fi
+        if [ "$unit" = rg-scx-eevdf.service ] && [ -e "$SCX_EEVDF_ACTIVE" ]; then
+            exit 0
+        fi
+        if [ "$unit" = asa-router.service ] && [ -e "$SCX_EEVDF_ASA" ]; then
+            exit 0
+        fi
+        exit 1
+        ;;
+    start)
+        printf '%s\n' "$*" >>"$log"
+        if [ "${2:-}" = rg-scx-eevdf.service ]; then
+            if [ -f "$SCX_EEVDF_STATE" ] && [ "$(tr -d '[:space:]' <"$SCX_EEVDF_STATE")" != disabled ]; then
+                exit 1
+            fi
+            : >"$SCX_EEVDF_ACTIVE"
+            if [ -e "$SCX_EEVDF_SLOW" ]; then
+                ( sleep 1.5; printf 'eevdf_1.1.5_x86_64\n' >"$SCX_EEVDF_OPS" ) &
+            elif [ ! -e "$SCX_EEVDF_STICK" ]; then
+                printf 'eevdf_1.1.5_x86_64\n' >"$SCX_EEVDF_OPS"
+            fi
+        elif [ "${2:-}" = asa-router.service ]; then
+            : >"$SCX_EEVDF_ASA"
+        fi
+        exit 0
+        ;;
+    stop)
+        printf '%s\n' "$*" >>"$log"
+        if [ "${2:-}" = rg-scx-eevdf.service ]; then
+            rm -f "$SCX_EEVDF_ACTIVE" "$SCX_EEVDF_OPS"
+        elif [ "${2:-}" = asa-router.service ]; then
+            rm -f "$SCX_EEVDF_ASA"
+        fi
+        exit 0
+        ;;
+esac
+printf '%s\n' "$*" >>"$log"
+exit 0
+SH
+cat >"$tmp/bin/scxctl" <<'SH'
+#!/usr/bin/env bash
+printf 'scxctl %s\n' "$*" >>"$SCX_EEVDF_LOG"
+if [ "${1:-}" = stop ] && [ ! -e "$SCX_EEVDF_STICK" ]; then
+    rm -f "$SCX_EEVDF_OPS"
+fi
+exit 0
+SH
+chmod +x "$tmp/bin/systemctl" "$tmp/bin/scxctl"
+export SCX_EEVDF_LOG="$tmp/log"
+export SCX_EEVDF_ACTIVE="$tmp/active"
+export SCX_EEVDF_OPS="$ops"
+export SCX_EEVDF_STICK="$tmp/stick"
+export SCX_EEVDF_ASA="$tmp/asa"
+export SCX_EEVDF_STATE="$state"
+export SCX_EEVDF_SLOW="$tmp/slow"
+run_ladder() {
+    PATH="$tmp/bin:$PATH" \
+        RG_SCHED_LADDER="$sched" \
+        RG_SCHED_SYSFS_ROOT="$tmp/sys" \
+        RG_SCHED_STATE_DIR="$tmp/state" \
+        "$ladder" "$@"
+}
+
+run_ladder switch scx-eevdf >"$tmp/out"
+rg -q 'scxctl stop' "$tmp/log" || fail "switch must unload a running scheduler first"
+rg -q 'start rg-scx-eevdf.service' "$tmp/log" || fail "switch must start the bench unit"
+if rg -q 'scxctl start|scxctl switch' "$tmp/log"; then
+    fail "the bench unit must not be loaded through scxctl"
+fi
+rg -q 'daily mode stays on the fair class' "$tmp/out" || fail "switch must say daily mode stays fair"
+rg -q '^eevdf' "$ops" || fail "switch must leave eevdf in root/ops"
+
+: >"$tmp/log"
+run_ladder switch off >"$tmp/off.out"
+rg -q '^stop rg-scx-eevdf.service$' "$tmp/log" || fail "switch off must stop the bench unit"
+rg -q 'EEVDF \+ BORE' "$tmp/off.out" || fail "switch off must return to the fair class"
+
+# lavd is already attached. Stop clears it, then the bench unit attaches eevdf.
+printf 'lavd_1.1.5_x86_64\n' >"$ops"
+: >"$tmp/log"
+run_ladder switch scx-eevdf >"$tmp/from-lavd.out"
+rg -q 'scxctl stop' "$tmp/log" || fail "a loaded scheduler must be stopped"
+rg -q 'daily mode stays on the fair class' "$tmp/from-lavd.out" \
+    || fail "switch from lavd must report the bench only after it attaches"
+rg -q '^eevdf' "$ops" || fail "switch from lavd must replace root/ops"
+
+# start returns 0 but the old scheduler stays attached.
+printf 'lavd_1.1.5_x86_64\n' >"$ops"
+: >"$tmp/stick"
+: >"$tmp/log"
+if run_ladder switch scx-eevdf >"$tmp/stuck.out" 2>"$tmp/stuck.err"; then
+    fail "switch must fail when eevdf does not become active"
+fi
+if rg -q 'daily mode stays on the fair class' "$tmp/stuck.out"; then
+    fail "switch must not report success while lavd is still attached"
+fi
+rg -q 'scxctl stop' "$tmp/log" || fail "the failed switch must still try to unload"
+rg -q 'scx_eevdf is not the active scheduler' "$tmp/stuck.err" \
+    || fail "the failed switch must say the bench is not active"
+python3 - "$tmp/log" <<'PY' || fail "a failed attach must stop the bench unit"
+import sys
+lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+start = lines.index("start rg-scx-eevdf.service")
+lines.index("stop rg-scx-eevdf.service", start + 1)
+PY
+
+# ASA is current. bench scx-eevdf must come back to ASA with the bench unit stopped.
+rm -f "$tmp/stick" "$tmp/slow" "$ops" "$tmp/active"
+mkdir -p "$tmp/sys/kernel/sched_ext/asa"
+printf 'disabled\n' >"$state"
+: >"$tmp/asa"
+: >"$tmp/log"
+mkdir -p "$tmp/home/.local/bin"
+cat >"$tmp/home/.local/bin/rg-psi-snapshot" <<'SH'
+#!/bin/sh
+exit 0
+SH
+chmod +x "$tmp/home/.local/bin/rg-psi-snapshot"
+HOME="$tmp/home" run_ladder bench scx-eevdf 1 >"$tmp/bench.out"
+rg -q 'restored: asa' "$tmp/bench.out" || fail "bench from ASA must restore ASA"
+rg -q '^stop rg-scx-eevdf.service$' "$tmp/log" || fail "restoring ASA must stop the bench unit"
+rg -q '^start asa-router.service$' "$tmp/log" || fail "restoring ASA must start the router"
+if [ -e "$tmp/active" ]; then
+    fail "the bench unit must not stay active after restoring ASA"
+fi
+if [ -e "$ops" ]; then
+    fail "restoring ASA must not leave the bench scheduler attached"
+fi
+
+# The old scheduler leaves a moment after stop. Start waits for disabled.
+rm -f "$tmp/asa" "$tmp/active" "$ops"
+printf 'enabled\n' >"$state"
+: >"$tmp/log"
+( sleep 0.4; printf 'disabled\n' >"$state" ) &
+run_ladder switch scx-eevdf >"$tmp/delay.out"
+rg -q 'daily mode stays on the fair class' "$tmp/delay.out" \
+    || fail "switch must wait for sched_ext to disable"
+rg -q '^eevdf' "$ops" || fail "switch after disable must attach eevdf"
+
+# An attach slower than a second must still count as success.
+rm -f "$ops" "$tmp/active"
+printf 'disabled\n' >"$state"
+: >"$tmp/slow"
+: >"$tmp/log"
+run_ladder switch scx-eevdf >"$tmp/slow.out"
+rg -q 'daily mode stays on the fair class' "$tmp/slow.out" \
+    || fail "a 1.5s attach must not be reported as a failure"
+rg -q '^eevdf' "$ops" || fail "a 1.5s attach must leave eevdf in root/ops"
+rm -f "$tmp/slow"
+
+# Stay enabled. The bench unit must not start.
+printf 'enabled\n' >"$state"
+rm -f "$ops" "$tmp/active"
+: >"$tmp/log"
+if run_ladder switch scx-eevdf >"$tmp/held.out" 2>"$tmp/held.err"; then
+    fail "switch must fail when sched_ext stays enabled"
+fi
+if rg -q '^start rg-scx-eevdf.service$' "$tmp/log"; then
+    fail "switch must not start the bench unit while sched_ext stays enabled"
+fi
+rg -q 'sched_ext did not disable' "$tmp/held.err" \
+    || fail "switch must say sched_ext did not disable"
+
+printf 'ok\n'

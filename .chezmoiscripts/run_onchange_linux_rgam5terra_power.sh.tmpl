@@ -67,8 +67,9 @@ resolve_power_baseline() {
 }
 
 IOSCHED_CONTENT='# Managed by chezmoi (.chezmoiscripts/run_onchange_linux_rgam5terra_power.sh.tmpl)
-# BFQ for interactive latency under heavy compile I/O on the builder NVMe.
-ACTION=="add|change", KERNEL=="nvme[0-9]*", ATTR{queue/scheduler}="bfq"
+# Gen4 NVMe uses none (matches linux-rg poll_queues=4 and rq_affinity=2);
+# SATA disks keep BFQ for interactive latency under heavy compile I/O.
+ACTION=="add|change", KERNEL=="nvme[0-9]*", ATTR{queue/scheduler}="none"
 ACTION=="add|change", KERNEL=="sd[a-z]", ATTR{queue/scheduler}="bfq"
 '
 
@@ -93,6 +94,7 @@ CPU_SCALING_GOVERNOR=${CPU_SCALING_GOVERNOR:-powersave}
 CPU_ENERGY_PERF_POLICY=${CPU_ENERGY_PERF_POLICY:-balance_performance}
 CPU_BOOST=${CPU_BOOST:-1}
 CPU_SCALING_MAX_FREQ=${CPU_SCALING_MAX_FREQ:-0}
+NVME_IOSCHED=${NVME_IOSCHED:-none}
 for cpu in /sys/devices/system/cpu/cpu[0-9]*; do
     [[ -d $cpu/cpufreq ]] || continue
     [[ -e $cpu/cpufreq/scaling_governor ]] && echo "$CPU_SCALING_GOVERNOR" >"$cpu/cpufreq/scaling_governor" || true
@@ -109,12 +111,17 @@ for boost in /sys/devices/system/cpu/cpufreq/boost /sys/devices/system/cpu/cpu0/
         break
     fi
 done
-for q in /sys/block/nvme*/queue/scheduler /sys/block/sd*/queue/scheduler; do
+for q in /sys/block/nvme*/queue/scheduler; do
     [[ -e $q ]] || continue
-    grep -q 'bfq' "$q" || continue
+    grep -qw "$NVME_IOSCHED" "$q" || continue
+    echo "$NVME_IOSCHED" >"$q" || true
+done
+for q in /sys/block/sd*/queue/scheduler; do
+    [[ -e $q ]] || continue
+    grep -qw 'bfq' "$q" || continue
     echo bfq >"$q" || true
 done
-echo "rg-terra-power-apply: ok conf=$CONF gov=$CPU_SCALING_GOVERNOR epp=$CPU_ENERGY_PERF_POLICY boost=$CPU_BOOST"
+echo "rg-terra-power-apply: ok conf=$CONF gov=$CPU_SCALING_GOVERNOR epp=$CPU_ENERGY_PERF_POLICY boost=$CPU_BOOST nvme_sched=$NVME_IOSCHED"
 APPLY
 )
 

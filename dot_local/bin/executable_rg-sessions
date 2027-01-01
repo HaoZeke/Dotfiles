@@ -21,6 +21,14 @@ Managed by dotfiles (dot_local/bin/executable_rg-sessions).
       --between-steps           also stop a running turn between two steps, reopen the
                                 window and tell it to go on
       --dry-run                 only say what would happen
+  rg-sessions follow            keep on record which chat each window shows
+      --dry-run                 only say what would change
+
+After a restart the window manager opens every pane again with the chat it has on
+record. It hears of a chat that a window starts anew, but not of one opened with
+/resume, and a program that runs inside a session can put its own chat there.
+`follow` corrects the record from the program's list of open chats. It runs when
+that list changes, once a minute, and before every refresh.
 
 A window reads its settings when it starts. A reopened one redraws less often,
 starts fewer helper processes and begins with a small heap. Only a window at
@@ -39,6 +47,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -104,10 +113,13 @@ LEADER_SOCK = Path.home() / ".grok/agent-host/daemon.sock.leader.sock"
 # active shared leader reserve THIN_MIN while keeping FREE_MIN for the desktop
 # and for standalone sessions.
 STALLED_MAX = 5.0
+STALLED_SHORT_MAX = 7.5
 FREE_MIN = 4 * GIB
 THIN_MIN = 512 * MIB
+SWAP_HEADROOM_MIN = 1 * GIB
 # Sustained queueing in four out of five seconds leaves little room for a new window.
 CPU_WAIT_MAX = 80.0
+H2_CLIENT_PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00"
 
 RESTING = ("idle", "done")
 # A heading such as "Subagents 4" above the input box; its rows follow. The last
@@ -413,8 +425,8 @@ def has_writer_held(host: str) -> bool:
 # --- room ---------------------------------------------------------------------
 
 
-def pressure_room(path: Path, limit: float) -> tuple[bool, str]:
-    """Compare the minute average with the limit and show shorter stalls beside it."""
+def pressure_room(path: Path, limit: float, short_limit: float | None = None) -> tuple[bool, str]:
+    """Compare the minute average (and optional 10 s ceiling) against limits."""
     text = path.read_text()
 
     def average(seconds: int) -> float | None:
@@ -430,8 +442,12 @@ def pressure_room(path: Path, limit: float) -> tuple[bool, str]:
     reading = f"{minute:.2f}% over 60 s (limit {limit:.0f}%)"
     short = average(10)
     if short is not None:
-        reading += f", {short:.2f}% over 10 s"
-    return minute < limit, reading
+        if short_limit is not None:
+            reading += f", {short:.2f}% over 10 s (limit {short_limit:g}%)"
+        else:
+            reading += f", {short:.2f}% over 10 s"
+    fits = minute < limit and (short is None or short_limit is None or short < short_limit)
+    return fits, reading
 
 
 def free_memory() -> int:
@@ -445,6 +461,14 @@ def free_memory() -> int:
 def group_dir() -> Path:
     user = f"user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service"
     return ROOT / "sys/fs/cgroup" / user / "agent.slice"
+
+
+def paired_daemon_sock(sock: Path | None = None) -> Path | None:
+    """Return the Node daemon.sock paired with a *.leader.sock path, if applicable."""
+    target = LEADER_SOCK if sock is None else sock
+    if target.name.endswith(".leader.sock"):
+        return target.with_name(target.name[: -len(".leader.sock")])
+    return None
 
 
 def probe_leader_socket(sock: Path | None = None, timeout: float = 0.5) -> bool:
@@ -461,18 +485,76 @@ def probe_leader_socket(sock: Path | None = None, timeout: float = 0.5) -> bool:
         return False
 
 
+def probe_daemon_h2(sock: Path | None = None, timeout: float = 0.5) -> bool:
+    """True when the paired Node daemon.sock answers an HTTP/2 preface with SETTINGS."""
+    target = paired_daemon_sock() if sock is None else sock
+    if target is None:
+        return True
+    try:
+        if not stat.S_ISSOCK(target.stat().st_mode):
+            return False
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(timeout)
+            conn.connect(str(target))
+            conn.sendall(H2_CLIENT_PREFACE)
+            buf = bytearray()
+            deadline = time.perf_counter() + timeout
+            while len(buf) < 9:
+                remaining = deadline - time.perf_counter()
+                if remaining <= 0:
+                    return False
+                conn.settimeout(remaining)
+                chunk = conn.recv(9 - len(buf))
+                if not chunk:
+                    return False
+                buf.extend(chunk)
+        frame_type = buf[3]
+        stream_id = int.from_bytes(buf[5:9], "big") & 0x7FFFFFFF
+        return frame_type == 0x04 and stream_id == 0
+    except OSError:
+        return False
+
+
+def leader_cgroup_healthy(pids: list[str]) -> bool:
+    """Reject a leader cgroup whose node or leader process sits in D, Z, or X state."""
+    saw_stat = False
+    live_non_blocked = False
+    for pid in pids:
+        st = proc(pid, "stat")
+        if not st or ") " not in st:
+            continue
+        saw_stat = True
+        head, _, tail = st.rpartition(") ")
+        comm = head.partition("(")[2]
+        fields = tail.split()
+        if not fields:
+            continue
+        state = fields[0]
+        if comm in ("node", "grok", "grok.real") and state in ("D", "Z", "X"):
+            return False
+        if state not in ("D", "Z", "X"):
+            live_non_blocked = True
+    return (not saw_stat) or live_non_blocked
+
+
+def leader_group() -> Path:
+    return group_dir() / "grok-leader.service"
+
+
 def leader_reachable() -> bool:
-    """True when shared_daemon is configured and grok-leader.service is active and reachable."""
+    """True when shared_daemon is configured and grok-leader.service is active and responsive."""
     if not shared_daemon_configured():
         return False
-    procs_file = group_dir() / "grok-leader.service" / "cgroup.procs"
+    procs_file = leader_group() / "cgroup.procs"
     try:
         pids = [tok for tok in procs_file.read_text().split() if tok.isdigit()]
     except OSError:
         return False
-    if not pids:
+    if not pids or not leader_cgroup_healthy(pids):
         return False
-    return probe_leader_socket()
+    if not probe_leader_socket():
+        return False
+    return probe_daemon_h2()
 
 
 def parent_is_thin_grok() -> bool:
@@ -489,20 +571,21 @@ def parent_is_thin_grok() -> bool:
     return "--no-leader" not in parts
 
 
-def resolve_start_cost(mode: str | None = None, *, for_admit: bool = False) -> int:
-    """Memory charge for one start: thin-client budget on reachable shared leader, else FREE_MIN."""
+def wants_shared(mode: str | None = None, *, for_admit: bool = False) -> bool:
     choice = (mode or os.environ.get("RG_SESSIONS_START_MODE", "")).strip().lower()
     if choice == "standalone":
-        return FREE_MIN
+        return False
     if choice == "thin":
-        return THIN_MIN if leader_reachable() else FREE_MIN
-    if for_admit:
-        return THIN_MIN if parent_is_thin_grok() and leader_reachable() else FREE_MIN
-    return THIN_MIN if leader_reachable() else FREE_MIN
+        return True
+    return parent_is_thin_grok() if for_admit else shared_daemon_configured()
 
 
-def swap_room(group: Path) -> tuple[bool, str]:
-    """An exhausted pool holds new starts. Idle pages below the limit can stay."""
+def resolve_start_cost(mode: str | None = None, *, for_admit: bool = False) -> int:
+    return THIN_MIN if wants_shared(mode, for_admit=for_admit) and leader_reachable() else FREE_MIN
+
+
+def swap_room(group: Path, min_headroom: int = SWAP_HEADROOM_MIN) -> tuple[bool, str]:
+    """An exhausted or nearly full pool holds new starts. Idle pages with headroom can stay."""
     def counter(name: str) -> str | None:
         try:
             return (group / f"memory.swap.{name}").read_text().strip()
@@ -529,6 +612,10 @@ def swap_room(group: Path) -> tuple[bool, str]:
         return False, f"{usage}, group swap limit reached ({size(cap)})"
     left = cap - used
     free = f"{left // MIB} MiB" if left >= MIB else "under 1 MiB"
+    need = min(max(0, min_headroom), cap)
+    if left < need:
+        need_label = f"{need // MIB} MiB" if need < GIB else size(need)
+        return False, f"{usage}, group swap headroom low ({free} left of {size(cap)}, need {need_label})"
     return True, f"{usage} (limit {size(cap)}, {free} left)"
 
 
@@ -537,9 +624,34 @@ def shortfall(amount: int) -> str:
     return f"{amount / MIB:,.2f} MiB" if amount >= MIB else "under 1 MiB"
 
 
-def measure_room(reserved: int, per_start: int | None = None) -> tuple[bool, str]:
+def resident_room(group: Path, budget: int, *, child: bool = False) -> tuple[bool, str]:
+    limits = []
+    for name in ("memory.high", "memory.max"):
+        try:
+            value = (group / name).read_text().strip()
+        except FileNotFoundError:
+            if name == "memory.high" and not child:
+                raise
+            continue
+        if value != "max":
+            limits.append(int(value))
+    if not limits:
+        return True, ""
+    used = int((group / "memory.current").read_text())
+    limit = min(limits)
+    if used < 0 or limit <= 0:
+        raise ValueError("invalid group usage")
+    detail = f"resident {size(used)} of {size(limit)}"
+    if used + budget > limit:
+        return False, f"{detail}, resident budget short by {shortfall(used + budget - limit)}"
+    return True, detail
+
+
+def measure_room(reserved: int, per_start: int | None = None, *, shared: bool = False) -> tuple[bool, str]:
     cost = resolve_start_cost() if per_start is None else per_start
-    host_fits, host_wait = pressure_room(ROOT / "proc/pressure/memory", STALLED_MAX)
+    host_fits, host_wait = pressure_room(
+        ROOT / "proc/pressure/memory", STALLED_MAX, STALLED_SHORT_MAX
+    )
     free = free_memory()
     budget = cost + reserved
     per_label = f"{size(cost)} per thin start" if cost < FREE_MIN else f"{size(cost)} per start"
@@ -563,31 +675,56 @@ def measure_room(reserved: int, per_start: int | None = None) -> tuple[bool, str
         figures.append(f"host short by {shortfall(required - free)}")
     if active:
         # Host memory can look plentiful while the group is reclaiming pages.
-        high = (group / "memory.high").read_text().strip()
-        if high != "max":
-            used = int((group / "memory.current").read_text())
-            limit = int(high)
-            if used < 0 or limit <= 0:
-                raise ValueError("invalid group usage")
-            figures.append(f"resident {size(used)} of {size(limit)}")
-            if used + budget > limit:
-                fits = False
-                figures.append(f"resident budget short by {shortfall(used + budget - limit)}")
-        swap_fits, swap = swap_room(group)
+        available, detail = resident_room(group, budget)
+        fits = fits and available
+        if detail:
+            figures.append(detail)
+        swap_fits, swap = swap_room(group, min(cost, SWAP_HEADROOM_MIN))
         fits = fits and swap_fits
         if swap:
             figures.append(swap)
-        for resource, maximum in (("memory", STALLED_MAX), ("cpu", CPU_WAIT_MAX)):
-            within_limit, reading = pressure_room(group / f"{resource}.pressure", maximum)
+        for resource, maximum, short_cap in (
+            ("memory", STALLED_MAX, STALLED_SHORT_MAX),
+            ("cpu", CPU_WAIT_MAX, None),
+        ):
+            within_limit, reading = pressure_room(group / f"{resource}.pressure", maximum, short_cap)
             fits = fits and within_limit
             figures.append(f"group {resource} wait {reading}")
+    if shared and cost == FREE_MIN and shared_daemon_configured():
+        # A live but unresponsive service must not fan out into private hosts.
+        # Only one full reservation may bootstrap an absent service.
+        try:
+            occupied = bool((leader_group() / "cgroup.procs").read_text().strip())
+        except FileNotFoundError:
+            occupied = False
+        if occupied or reserved:
+            fits = False
+            figures.append("shared host is unresponsive" if occupied else "waiting for the first start")
+    if cost == THIN_MIN:
+        leaf = leader_group()
+        for ok, detail in (resident_room(leaf, budget, child=True), swap_room(leaf, cost)):
+            fits = fits and ok
+            if detail:
+                figures.append("shared host " + detail)
+        for resource, maximum, short_cap in (
+            ("memory", STALLED_MAX, STALLED_SHORT_MAX),
+            ("io", 15.0, 15.0),
+        ):
+            try:
+                ok, detail = pressure_room(leaf / f"{resource}.pressure", maximum, short_cap)
+            except FileNotFoundError:
+                continue
+            fits = fits and ok
+            if not ok:
+                figures.append(f"shared host {resource} wait {detail}")
     return fits, ", ".join(figures)
 
 
 def room(reserved: int | None = None, *, mode: str | None = None) -> tuple[bool, str]:
     try:
         cost = resolve_start_cost(mode)
-        return measure_room(pending_memory() if reserved is None else reserved, per_start=cost)
+        return measure_room(pending_memory() if reserved is None else reserved, per_start=cost,
+                            shared=wants_shared(mode))
     except (OSError, ValueError):
         return False, "cannot read the current memory and processor limits"
 
@@ -819,15 +956,16 @@ def pending_memory() -> int:
 
 
 def _reserve_start(
-    once: bool = False, use_allow: bool = False, per_start: int | None = None
+    once: bool = False, use_allow: bool = False, per_start: int | None = None, *, mode: str | None = None
 ) -> tuple[bool, str, str, float]:
     """Check capacity and account for one start under a single lock."""
-    cost = resolve_start_cost(for_admit=True) if per_start is None else per_start
     with start_record(create=True) as file:
         fcntl.flock(file, fcntl.LOCK_EX)
+        shared = wants_shared(mode, for_admit=True)
+        cost = per_start if per_start is not None else (THIN_MIN if shared and leader_reachable() else FREE_MIN)
         now = time.monotonic()
         recent = recent_starts(file, now)
-        fits, reason = measure_room(sum(amount for _, amount in recent), per_start=cost)
+        fits, reason = measure_room(sum(amount for _, amount in recent), per_start=cost, shared=shared)
         source = "room" if fits else ""
         retry_in = 0.0
         if not fits and once:
@@ -862,8 +1000,7 @@ def admit(interactive: bool, *, mode: str | None = None) -> int:
     challenge = ""
     while True:
         once = bool(challenge) and answer == challenge
-        cost = resolve_start_cost(mode, for_admit=True)
-        fits, reason, source, retry_in = _reserve_start(once=once, use_allow=interactive, per_start=cost)
+        fits, reason, source, retry_in = _reserve_start(once=once, use_allow=interactive, mode=mode)
         if fits:
             if source == "allow":
                 print("Starting this window under owner allow.", file=sys.stderr)
@@ -1180,18 +1317,54 @@ def span(seconds: float) -> str:
     return f"{seconds:.0f} s"
 
 
+def _agent_group(pid: int) -> str:
+    if pid <= 0:
+        return ""
+    group = proc(pid, "cgroup").strip().rpartition("::/")[2]
+    return group if Path(group).name.startswith("agent-") else ""
+
+
 def locate(window: Window) -> None:
     """Fill in the processes and the control group behind a window."""
     info = api("pane", "process-info", "--pane", window.pane)["process_info"]
     window.shell = info["shell_pid"]
     front = info["foreground_processes"]
     pgid = info.get("foreground_process_group_id")
-    if pgid and any(process.get("pid") == pgid for process in front):
+    front_pids = [int(process["pid"]) for process in front if process.get("pid")]
+
+    if pgid and pgid in front_pids:
+        pgid_group = _agent_group(pgid)
+        if pgid_group:
+            window.pid = pgid
+            window.group = pgid_group
+            return
+
+    program = window.program.removesuffix(".real")
+    candidates: list[tuple[tuple[int, int, int], int, str]] = []
+    for idx, process in enumerate(front):
+        pid = int(process.get("pid") or 0)
+        group = _agent_group(pid)
+        if not group:
+            continue
+        unit = Path(group).name
+        name = str(process.get("name") or proc(pid, "comm").strip()).removesuffix(".real")
+        is_scope_root = int(unit.endswith(f"-{pid}.scope"))
+        matches_program = int(
+            bool(program)
+            and (name == program or unit.startswith(f"agent-{program}-"))
+        )
+        candidates.append(((is_scope_root, matches_program, -idx), pid, group))
+
+    if candidates:
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        _, window.pid, window.group = candidates[0]
+        return
+
+    if pgid and pgid in front_pids:
         window.pid = pgid
     else:
-        window.pid = front[0]["pid"] if front else 0
-    group = proc(window.pid, "cgroup").strip().rpartition("::/")[2]
-    window.group = group if Path(group).name.startswith("agent-") else ""
+        window.pid = front_pids[0] if front_pids else 0
+    window.group = _agent_group(window.pid)
 
 
 def windows() -> list[Window]:
@@ -1764,6 +1937,137 @@ def cmd_layers(_: argparse.Namespace) -> int:
     return 0
 
 
+# --- follow -------------------------------------------------------------------
+
+# The program's list of open chats, and the folder that holds them.
+OPEN_CHATS = Path.home() / ".grok/active_sessions.json"
+CHATS = Path.home() / ".grok/agent-host/sessions"
+CHAT_ID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+# What the history of a chat without a single message hashes to.
+NO_HISTORY = hashlib.sha256(b"").hexdigest()
+# A window title cuts the name of its chat after some forty characters.
+NAME_SHOWN = 30
+
+
+def started_at(pid: int) -> int:
+    """When a process started, in clock ticks since boot, or 0 once it is gone."""
+    fields = proc(pid, "stat").rpartition(") ")[2].split()
+    return int(fields[19]) if len(fields) > 19 else 0
+
+
+def open_chats() -> dict[int, list[str]]:
+    """The chats that each Grok process has open, in the order it opened them.
+
+    A chat that another window has opened since belongs to that window. A row of a
+    process that has ended does not count, even when its number is in use again.
+    """
+    try:
+        rows = json.loads(OPEN_CHATS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    known = []
+    for row in rows if isinstance(rows, list) else []:
+        row = row if isinstance(row, dict) else {}
+        chat, pid, opened = row.get("session_id"), row.get("pid"), row.get("opened_at")
+        if not isinstance(chat, str) or not CHAT_ID.fullmatch(chat):
+            continue
+        if type(pid) is not int or not isinstance(opened, str):
+            continue
+        started = started_at(pid)
+        if started and row.get("pid_start", started) == started:
+            known.append((opened, pid, chat))
+    known.sort()
+    owner = {chat: pid for _, pid, chat in known}
+    found: dict[int, list[str]] = {}
+    for _, pid, chat in known:
+        if owner[chat] == pid:
+            chats = found.setdefault(pid, [])
+            if chat in chats:
+                chats.remove(chat)
+            chats.append(chat)
+    return found
+
+
+def chat_facts(chat: str) -> dict:
+    """What the program notes about a chat besides its messages, such as its name."""
+    try:
+        facts = json.loads((CHATS / chat / "meta.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return facts if isinstance(facts, dict) else {}
+
+
+def never_used(chat: str) -> bool:
+    facts = chat_facts(chat)
+    return facts.get("latestRootBlobIdHex") == NO_HISTORY and not facts.get("title") and "updatedAtMs" not in facts
+
+
+def asked_for(pid: int) -> str:
+    """The chat that a window was started to resume, or nothing. A fork is another chat."""
+    words = proc(pid, "cmdline").split("\0")
+    if any(word.startswith("--fork") for word in words):
+        return ""
+    for word, after in zip(words, [*words[1:], ""]):
+        flag, _, value = word.partition("=")
+        if flag in ("--resume", "-r"):
+            value = value or after
+            return value if CHAT_ID.fullmatch(value) else ""
+    return ""
+
+
+def shown_chat(window: Window, opened: dict[int, list[str]]) -> str:
+    """The chat that a Grok window shows, or nothing when the program does not say.
+
+    Going back to a chat that is still open leaves the list as it is, but the title
+    of the window names it. When the title names none of them, the newest counts.
+
+    A chat that was never used does not count. The program opens one when it cannot
+    find the chat it was started for, and that chat is still the one to come back to.
+    """
+    mine = opened.get(window.pid, [])
+    used = [chat for chat in reversed(mine) if not never_used(chat)]
+
+    def fit(chat: str) -> int:
+        name = str(chat_facts(chat).get("title") or "")[:NAME_SHOWN]
+        return len(name) if name in window.title else 0
+
+    if used:
+        return max(used, key=fit)
+    asked = asked_for(window.pid) if mine else ""
+    elsewhere = any(asked in chats for pid, chats in opened.items() if pid != window.pid)
+    return asked if asked and not elsewhere and (CHATS / asked).is_dir() else ""
+
+
+def put_on_record(window: Window, chat: str) -> bool:
+    """Tell the window manager the chat of a window. It replaces one only for a `new` chat."""
+    report = f"--source herdr:grok --agent grok --session-start-source new --seq {time.time_ns()}"
+    herdr("pane", "report-agent-session", window.pane, *report.split(), "--agent-session-id", chat)
+    pane = api("pane", "get", window.pane)["pane"]
+    return (pane.get("agent_session") or {}).get("value") == chat
+
+
+def follow(dry_run: bool = False) -> int:
+    """Correct the record of every Grok window that shows another chat. Returns how many stay wrong."""
+    opened = open_chats()
+    wrong = 0
+    for window in windows() if opened else []:
+        if window.program != "grok":
+            continue
+        locate(window)
+        chat = shown_chat(window, opened)
+        if not chat or chat == window.session:
+            continue
+        kept = dry_run or put_on_record(window, chat)
+        wrong += not kept
+        change = f"{window.session[:8] or 'none'} -> {chat[:8]}"
+        print(f"{window.pane}: {change}{'' if kept else ', but the record did not change'} | {window.title[:60]}")
+    return wrong
+
+
+def cmd_follow(args: argparse.Namespace) -> int:
+    return 1 if follow(args.dry_run) else 0
+
+
 # --- refresh ------------------------------------------------------------------
 
 
@@ -1972,6 +2276,9 @@ def replacement_pass(shell: int) -> AllowPass | None:
 
 def reopen(window: Window) -> tuple[bool, str]:
     """Close one window and open the conversation again in the same place."""
+    shown = shown_chat(window, open_chats())
+    if shown and shown != window.session:
+        return False, "left open: it shows another chat by now"
     # Capacity can change while a turn stops. Check again before quitting.
     why = refresh_hold(window) or close(window)
     if why:
@@ -2130,6 +2437,8 @@ def restart_leader_service() -> tuple[bool, str]:
 def cmd_refresh(args: argparse.Namespace) -> int:
     if bool(args.panes) == args.all:
         sys.exit("rg-sessions: name the windows to reopen, or --all")
+    # A window is reopened with the chat on record, so that has to be the one it shows.
+    follow(args.dry_run)
     found = windows()
     daemon = measure(found, 0)
     waiting = {window.pane: window for window in choose(found, args)}
@@ -2277,6 +2586,9 @@ def main() -> int:
     )
     anew.add_argument("--dry-run", action="store_true", help="only say what would happen")
     anew.set_defaults(run=cmd_refresh)
+    record = commands.add_parser("follow", help="keep on record which chat each window shows")
+    record.add_argument("--dry-run", action="store_true", help="only say what would change")
+    record.set_defaults(run=cmd_follow)
     args = parser.parse_args()
     try:
         return args.run(args)
