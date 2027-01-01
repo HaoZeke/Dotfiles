@@ -3,6 +3,14 @@
 Notable changes to this repository appear in this file.
 
 - - -
+## [v1.0.3](https://github.com/HaoZeke/Dotfiles/compare/f948056edb98a69ed8ffb95e0c608350ec2c9fc6..v1.0.3) - 2027-01-01
+#### Bug fixes
+- (**apply**) close the gaps that a review of the guard found - ([f948056](https://github.com/HaoZeke/Dotfiles/commit/f948056edb98a69ed8ffb95e0c608350ec2c9fc6)) - [@HaoZeke](https://github.com/HaoZeke)
+#### Documentation
+- (**readme**) say which checkouts are refused - ([3905f72](https://github.com/HaoZeke/Dotfiles/commit/3905f726e42d5f4d72973accd6871b37a3e16440)) - [@HaoZeke](https://github.com/HaoZeke)
+
+- - -
+
 ## [v1.0.2](https://github.com/HaoZeke/Dotfiles/compare/e38238eac6ba2795ed5f7d6d12a17fba88068950..v1.0.2) - 2027-01-01
 #### Bug fixes
 - (**permissions**) give the folder of the seat tool one source again - ([e38238e](https://github.com/HaoZeke/Dotfiles/commit/e38238eac6ba2795ed5f7d6d12a17fba88068950)) - [@HaoZeke](https://github.com/HaoZeke)
