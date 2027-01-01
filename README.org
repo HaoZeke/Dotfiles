@@ -1,0 +1,153 @@
+#+TITLE: Dotfiles
+
+* Overview
+This repository configures my Arch Linux machines, with a fallback for macOS.
+Its templates read the name and the role of a machine once, during an apply.
+An interactive shell then starts without testing for its host.
+
+Two mechanisms keep private files out of the public tree:
+- ~age~ encrypts single files (~encrypted_*.age~), and the key in ~~/key.txt~ decrypts them.
+- Git ignores an optional private overlay, which a personal host unseals.
+  Without that overlay a public checkout still passes the self-tests.
+
+* Installing
+On a new machine, clone the repository, look at the pending changes and apply
+them.
+The first command asks for the settings of the machine.
+#+begin_src bash
+chezmoi init https://github.com/HaoZeke/Dotfiles
+chezmoi diff
+chezmoi apply
+#+end_src
+
+An apply replaces installed files with the files of the checkout.
+From an outdated checkout it would put old files back.
+The configuration therefore refuses ~apply~, ~edit~, ~init~ and ~update~ in a
+checkout that lacks commits of the default branch.
+To bring such a checkout up to date, run:
+#+begin_src bash
+git fetch && git merge origin/HEAD
+#+end_src
+
+On a branch that follows the default branch, ~update~ still runs and pulls
+first.
+To restore an older version of a file, revert the commit that changed it.
+
+* Host matrix
+A template tests for the name of its host.
+Scripts for one kind of hardware name a single host.
+Scripts for a shared role name every host of that role.
+
+| Host | Hardware | Role |
+|------+----------+------|
+| ~rgx1gen11~ | ThinkPad X1 Carbon Gen 11 (i7-1365U) | Primary personal Wayland laptop |
+| ~rglat5340~ | Dell Latitude 5340 (i5-1345U, 16 GB) | Secondary personal Wayland laptop with EESSI |
+| ~rgSURFLat~ | Dell Latitude 7430 | Work laptop with OpenVPN and Sway |
+| ~rgam5terra~ | Ryzen 9 9950X (AM5) with an NVIDIA card | Headless host for builds, Slurm and mail |
+
+* Repository layout
+- ~dot_bashrc.tmpl~, ~dot_zshrc.tmpl~, ~dot_config/shellrc/~ :: One POSIX layer
+  (~posix.d/~) with modules for ~bash~ and ~zsh~.
+  The directories ~dot_config/private_fish/~ and ~dot_config/nushell/~ configure
+  two more shells.
+  The first call of ~micromamba_load~ loads the Conda hooks.
+  Once a day the shell compiles ~zcompdump~.
+- ~dot_config/sway/~, ~dot_config/foot/~, ~dot_config/dunst/~, ~dot_config/rofi/~ ::
+  The Wayland desktop session.
+  Its palette changes between light and dark with ~rg-theme~
+  (~.chezmoiscripts/run_onchange_rg-theme-1-palettes.sh.tmpl~).
+  See [[file:dot_config/sway/readme.org][the notes on Sway]].
+- ~dot_config/systemd/user/~ :: Control group slices for each kind of work
+  (~agent.slice~, ~browser.slice~, ~build.slice~), timers, and the services of
+  ~rgam5terra~.
+- ~.chezmoiscripts/~ :: Scripts that set up the system and run again when their
+  content changes.
+  Most of them set up the hardware of one host.
+- ~dot_local/bin/~ :: Programs and their self-tests (~*-selftest~).
+  The host checks end in ~-check~, and ~rg-agent-sandbox~ starts the sandbox.
+  The commit hooks use the wrappers in ~dot_local/libexec/rg-git-shim/~.
+
+* Scheduled workspaces
+The separate =rg-remote= repository supplies a launcher and a job worker.
+Install both programs from one revision of that repository.
+Version 0.3.0 checks each command against the policy of its profile.
+
+#+begin_src bash
+(
+    set -euo pipefail
+    revision=$(git rev-parse --verify 'v0.3.0^{commit}')
+    test "$revision" = da7aaf3af72a6c2ae6a962706c84449333edc304
+    mkdir -p "$HOME/.local"
+    git archive "$revision" bin/rg-remote bin/rg-remote-session libexec |
+        tar -x -C "$HOME/.local"
+    "$HOME/.local/bin/rg-remote" --version
+)
+#+end_src
+
+The programs read the settings of the machine from
+=~/.config/rg-remote-session/workspaces.toml=.
+For a configured subcommand the sandbox calls
+=~/.local/bin/rg-remote --service=.
+The local proxy keeps the account on this machine.
+
+From a project on this machine with a matching remote checkout, open a named
+terminal.
+The worker checks the commit again when the allocation starts.
+Uncommitted changes stay in their own checkout.
+
+#+begin_src sh
+rg-remote --require-head -n project -J project-shell -c 1 --mem=2G -t 120
+#+end_src
+
+After a disconnect, run =rg-remote --resume project= while the allocation lasts.
+The program keeps running, and its original time limit still applies.
+
+The option =--check= tests a workspace.
+
+| Command | Subject |
+|---------+---------|
+| =rg-remote --check= | Remote checkout |
+| =rg-remote --here --check= | Live edits |
+| =rg-remote --stage --check= | Snapshot |
+
+The README of =rg-remote= covers file selection and terminal recovery.
+Run the suites of =rg-remote= from its own checkout.
+The suite of this repository tests only the arguments that the sandbox passes.
+
+* Verification
+One command runs every self-test, renders the templates and calls ~shellcheck~:
+#+begin_src bash
+./dot_local/bin/executable_rg-dotfiles-selftest
+#+end_src
+
+The rules for commit messages stand in ~cog.toml~, and this command applies them:
+#+begin_src bash
+cog check --from-latest-tag --ignore-merge-commits
+#+end_src
+
+On a running Linux host, the health guard reports temperature, power, resource
+pressure and storage:
+#+begin_src bash
+rg-system-health-guard status
+#+end_src
+
+On a workstation with backups, the health guard also reads the last verified
+receipt, the recovery manifest and the backup timers.
+It warns when a file of that evidence lacks content or carries a future date.
+A timer can run on time while the last backup gets old.
+
+The guard sends its warnings to the journal and the desktop.
+To send a generic backup warning through =rg-ntfy= as well, set
+~RG_BACKUP_NOTIFY=ntfy~ in the environment of the guard service.
+The relay receives a fixed message, and the status command shows the details.
+
+* Releasing
+Work starts on a topic branch.
+That branch joins the default branch without a fast-forward when its self-tests
+pass.
+After the merge, delete the topic branch.
+On the default branch, ~cog bump --auto~ writes the changelog entry and the tag.
+Every machine then pulls the default branch and runs ~chezmoi apply~.
+
+* License
+The file [[file:LICENSE][LICENSE]] states the terms.
