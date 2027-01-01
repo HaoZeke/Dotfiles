@@ -663,13 +663,17 @@ if [ "$use_sidecar" -eq 1 ]; then
         "${sync_cmd[@]}" >/dev/null
         if [ "$defer_sign" -eq 1 ]; then
             printf 'job=%s\nlabel=%s\nexit=%d\n' "$job_tag" "$label" "$rc" > "$log_dir/.pending-seal"
-        elif [ "$use_snapshot" -eq 1 ] && [ -n "$signer_sock" ]; then
-            signerd="$(resolve_signerd)"
-            "$signerd" request --socket "$signer_sock" --op snapshot --dir "$log_dir" >/dev/null
-        elif [ "$use_snapshot" -eq 1 ] && [ -r "$key_path" ]; then
+        elif [ "$use_snapshot" -eq 1 ] && [ -z "$signer_sock" ] && [ -r "$key_path" ]; then
             "${snapshot_cmd[@]}" >/dev/null
         fi
     ) || sidecar_rc=$?
+
+    # Release .sidecar.flock before requesting an out-of-process snapshot over
+    # the Unix socket; rg-rfc9162-signerd acquires the same flock itself.
+    if [ "$sidecar_rc" -eq 0 ] && [ "$defer_sign" -eq 0 ] && [ "$use_snapshot" -eq 1 ] && [ -n "$signer_sock" ]; then
+        signerd="$(resolve_signerd)"
+        "$signerd" request --socket "$signer_sock" --op snapshot --dir "$log_dir" >/dev/null || sidecar_rc=$?
+    fi
 
     if [ "$sidecar_rc" -eq 0 ]; then
         if [ "$defer_sign" -eq 1 ]; then
