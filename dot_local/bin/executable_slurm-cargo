@@ -2,7 +2,8 @@
 # Run any cargo subcommand (build, test, clippy, publish, ...) inside a Slurm step.
 # Usage:
 #   slurm-cargo [-c CPUS] [-m MEM] [-t TIME] [-J NAME] [--shared]
-#               [--no-singleton] [--reflink-from DIR] [--dry-run] -- <cargo args...>
+#               [--allow-cross-worktree] [--no-singleton] [--no-gc]
+#               [--reflink-from DIR] [--dry-run] -- <cargo args...>
 set -euo pipefail
 
 c=8
@@ -10,7 +11,9 @@ m=16G
 t=01:00:00
 job_name=""
 shared=0
+allow_cross=0
 singleton=1
+auto_gc=1
 reflink_from=""
 dry_run=0
 
@@ -21,11 +24,13 @@ while [ "$#" -gt 0 ]; do
         -t) t="$2"; shift 2 ;;
         -J) job_name="$2"; shift 2 ;;
         --shared) shared=1; shift ;;
+        --allow-cross-worktree) allow_cross=1; shift ;;
         --no-singleton) singleton=0; shift ;;
+        --no-gc) auto_gc=0; shift ;;
         --reflink-from) reflink_from="$2"; shift 2 ;;
         --dry-run) dry_run=1; shift ;;
         -h|--help)
-            sed -n '2,6p' "$0"
+            sed -n '2,7p' "$0"
             exit 0
             ;;
         --) shift; break ;;
@@ -38,7 +43,14 @@ if [ "$#" -eq 0 ]; then
     exit 2
 fi
 
-export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+case ":$PATH:" in
+    *":$HOME/.local/bin:"*) ;;
+    *) export PATH="$PATH:$HOME/.local/bin" ;;
+esac
+case ":$PATH:" in
+    *":$HOME/.cargo/bin:"*) ;;
+    *) export PATH="$PATH:$HOME/.cargo/bin" ;;
+esac
 export CARGO_BUILD_JOBS="$c"
 
 srun_args=(-p cpu -c "$c" --mem="$m" -t "$t" "--chdir=$PWD")
@@ -48,8 +60,17 @@ if [ "$shared" -eq 1 ]; then
         CARGO_BUILD_BUILD_DIR="$(rg-cargo-shared dir "$PWD")"
         export CARGO_BUILD_BUILD_DIR
     fi
+    check_args=()
+    if [ "$allow_cross" -eq 1 ]; then
+        check_args+=(--allow-cross-worktree)
+    fi
+    rg-cargo-shared check "${check_args[@]}" "$PWD"
     if [ "$dry_run" -eq 0 ]; then
+        if [ "$auto_gc" -eq 1 ]; then
+            rg-cargo-shared gc --orphaned-only --quiet || true
+        fi
         mkdir -p "$CARGO_BUILD_BUILD_DIR"
+        rg-cargo-shared stamp "$PWD"
     fi
     if [ -z "$job_name" ]; then
         job_name="$(rg-cargo-shared job-name "$PWD")"
