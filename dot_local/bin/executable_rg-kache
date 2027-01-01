@@ -1,0 +1,241 @@
+#!/usr/bin/env bash
+# Zero-copy Btrfs reflink build cache helper (kache) with deterministic path
+# normalization and rtrash-backed self-cleanup.
+#
+# Subcommands:
+#   rg-kache env [--repo DIR] [--trim-paths] [--source-date-epoch SEC]
+#   rg-kache audit [--dir DIR]
+#   rg-kache gc [--dir DIR] [--max-gib N] [--max-age-days N] [--dry-run] [--quiet]
+#   rg-kache reset [--dir DIR] --yes
+set -euo pipefail
+
+DEFAULT_DIR="${KACHE_DIR:-$HOME/.cache/kache}"
+DEFAULT_MAX_GIB="${RG_KACHE_MAX_GIB:-40}"
+DEFAULT_MAX_AGE_DAYS="${RG_KACHE_MAX_AGE_DAYS:-30}"
+DEFAULT_EPOCH="${SOURCE_DATE_EPOCH:-1700000000}"
+
+die() { printf 'rg-kache: %s\n' "$*" >&2; exit 1; }
+log() { printf 'rg-kache: %s\n' "$*"; }
+
+usage() {
+  cat <<'EOF'
+Usage:
+  rg-kache env [--repo DIR] [--trim-paths] [--source-date-epoch SEC]
+  rg-kache audit [--dir DIR]
+  rg-kache gc [--dir DIR] [--max-gib N] [--max-age-days N] [--dry-run] [--quiet]
+  rg-kache reset [--dir DIR] --yes
+
+Environment:
+  KACHE_DIR                 Cache root (default: ~/.cache/kache)
+  RG_KACHE_MAX_GIB          Soft CAS budget in GiB for gc (default: 40)
+  RG_KACHE_MAX_AGE_DAYS     Age threshold for stale temp/CAS entries (default: 30)
+  RG_KACHE_TRASH_DIR        Optional explicit --trash-dir for rtrash (testing)
+  SOURCE_DATE_EPOCH         Reproducible timestamp default (default: 1700000000)
+EOF
+}
+
+trash_path() {
+  local target=$1
+  [ -e "$target" ] || [ -L "$target" ] || return 0
+  command -v rtrash >/dev/null 2>&1 || die "rtrash is required for safe self-cleanup (never bare rm)"
+  local -a cmd=(rtrash put --plain --in-use=warn -rf)
+  if [ -n "${RG_KACHE_TRASH_DIR:-}" ]; then
+    cmd+=("--trash-dir=${RG_KACHE_TRASH_DIR}")
+  fi
+  cmd+=(-- "$target")
+  "${cmd[@]}"
+}
+
+has_nocow_flag() {
+  local target=$1 attrs
+  command -v lsattr >/dev/null 2>&1 || return 1
+  attrs=$(lsattr -d -- "$target" 2>/dev/null | awk '{print $1}') || return 1
+  [[ $attrs == *C* ]]
+}
+
+cmd_env() {
+  local repo="$PWD" trim=0 epoch="$DEFAULT_EPOCH" dir="$DEFAULT_DIR"
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --repo) repo="$2"; shift 2 ;;
+      --dir) dir="$2"; shift 2 ;;
+      --trim-paths) trim=1; shift ;;
+      --source-date-epoch) epoch="$2"; shift 2 ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "env: unknown argument: $1" ;;
+    esac
+  done
+  local kache_bin
+  kache_bin="$(command -v kache || echo "$HOME/.local/bin/kache")"
+  local abs_repo
+  abs_repo="$(cd -- "$repo" 2>/dev/null && pwd -P || printf '%s' "$repo")"
+  printf 'export KACHE_DIR=%q\n' "$dir"
+  printf 'export RUSTC_WRAPPER=%q\n' "$kache_bin"
+  printf 'export SOURCE_DATE_EPOCH=%q\n' "$epoch"
+  if [ "$trim" -eq 1 ]; then
+    local remap="--remap-path-prefix=${abs_repo}=/src --remap-path-prefix=${HOME}/.cargo=/cargo"
+    printf 'export RUSTFLAGS=%q\n' "${RUSTFLAGS:+${RUSTFLAGS} }${remap}"
+    printf 'export CARGO_TRIM_PATHS=%q\n' "all"
+  fi
+}
+
+cmd_audit() {
+  local dir="$DEFAULT_DIR"
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --dir) dir="$2"; shift 2 ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "audit: unknown argument: $1" ;;
+    esac
+  done
+  local rc=0
+  if command -v kache >/dev/null 2>&1; then
+    log "OK: kache=$(command -v kache) ($(kache --version 2>&1 | head -n 1))"
+  else
+    log "FAIL: kache binary not found on PATH"
+    rc=1
+  fi
+  if command -v kache-engine >/dev/null 2>&1; then
+    log "OK: kache-engine=$(command -v kache-engine)"
+  else
+    log "WARN: kache-engine companion binary not found on PATH"
+  fi
+  if [ ! -d "$dir" ]; then
+    log "WARN: cache directory does not exist yet: $dir"
+    return "$rc"
+  fi
+  if has_nocow_flag "$dir"; then
+    log "FAIL: $dir has chattr +C (FS_NOCOW_FL disables Btrfs FICLONE zero-copy reflinks)"
+    rc=1
+  else
+    log "OK: $dir has CoW enabled (no +C)"
+  fi
+  if command -v findmnt >/dev/null 2>&1 && [ "$(findmnt -no FSTYPE --target "$dir" 2>/dev/null || true)" = "btrfs" ]; then
+    local parent_cache="${HOME}/.cache"
+    if [ -d "$parent_cache" ] && [ "$(stat -c %i "$parent_cache")" -eq 256 ]; then
+      log "OK: $parent_cache is a dedicated un-snapshotted Btrfs subvolume"
+    elif [ "$(stat -c %i "$dir")" -eq 256 ]; then
+      log "OK: $dir is a dedicated un-snapshotted Btrfs subvolume"
+    else
+      log "WARN: neither $dir nor $parent_cache is a dedicated Btrfs subvolume (snapshots may pin evicted extents)"
+    fi
+  fi
+  return "$rc"
+}
+
+cmd_gc() {
+  local dir="$DEFAULT_DIR" max_gib="$DEFAULT_MAX_GIB" max_age="$DEFAULT_MAX_AGE_DAYS" dry_run=0 quiet=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --dir) dir="$2"; shift 2 ;;
+      --max-gib) max_gib="$2"; shift 2 ;;
+      --max-age-days) max_age="$2"; shift 2 ;;
+      --dry-run) dry_run=1; shift ;;
+      --quiet) quiet=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "gc: unknown argument: $1" ;;
+    esac
+  done
+  case "$max_gib" in ''|*[!0-9]*) die "--max-gib must be a non-negative integer" ;; esac
+  case "$max_age" in ''|*[!0-9]*) die "--max-age-days must be a non-negative integer" ;; esac
+  [ -d "$dir" ] || { [ "$quiet" -eq 1 ] || log "gc: $dir absent (nothing to prune)"; return 0; }
+
+  # 1. Invoke native kache eviction if available and not dry-run.
+  if [ "$dry_run" -eq 0 ] && command -v kache >/dev/null 2>&1; then
+    KACHE_DIR="$dir" kache gc >/dev/null 2>&1 || KACHE_DIR="$dir" kache prune >/dev/null 2>&1 || true
+  fi
+
+  # 2. Sweep orphaned temporary staging files/dirs (*.tmp, tmp.*, .staging-*)
+  #    older than 1 day via rtrash.
+  local trashed=0
+  while IFS= read -r -d '' entry; do
+    if [ "$dry_run" -eq 1 ]; then
+      [ "$quiet" -eq 1 ] || log "gc dry-run: would trash temp artifact $entry"
+    else
+      trash_path "$entry"
+      trashed=$((trashed + 1))
+    fi
+  done < <(find "$dir" -maxdepth 3 \( -name '*.tmp' -o -name 'tmp.*' -o -name '.staging-*' \) -mtime +0 -print0 2>/dev/null)
+
+  # 3. Enforce soft byte budget by trashing oldest non-lock blob files when
+  #    directory usage exceeds max_gib.
+  local max_bytes=$(( max_gib * 1024 * 1024 * 1024 ))
+  local cur_bytes
+  cur_bytes=$(du -sb -- "$dir" 2>/dev/null | awk '{print $1}')
+  cur_bytes="${cur_bytes:-0}"
+
+  if [ "$max_gib" -gt 0 ] && [ "$cur_bytes" -gt "$max_bytes" ]; then
+    local excess=$(( cur_bytes - max_bytes ))
+    local reclaimed=0
+    while IFS=$'\t' read -r _mtime fsize fpath; do
+      [ -n "$fpath" ] || continue
+      if [ "$reclaimed" -ge "$excess" ]; then
+        break
+      fi
+      if [ "$dry_run" -eq 1 ]; then
+        [ "$quiet" -eq 1 ] || log "gc dry-run: would trash aged blob $fpath ($fsize bytes)"
+      else
+        trash_path "$fpath"
+        trashed=$((trashed + 1))
+      fi
+      reclaimed=$((reclaimed + fsize))
+    done < <(
+      find "$dir" -type f \
+        ! -name '*.lock' ! -name 'config.toml' ! -name '*.sqlite*' ! -name '*.db*' \
+        -mtime +"$max_age" -printf '%T@\t%s\t%p\n' 2>/dev/null | sort -n
+    )
+    # If still over budget after max_age sweep, evict oldest regular blobs regardless of age.
+    if [ "$reclaimed" -lt "$excess" ]; then
+      while IFS=$'\t' read -r _mtime fsize fpath; do
+        [ -n "$fpath" ] || continue
+        [ -e "$fpath" ] || continue
+        if [ "$reclaimed" -ge "$excess" ]; then
+          break
+        fi
+        if [ "$dry_run" -eq 1 ]; then
+          [ "$quiet" -eq 1 ] || log "gc dry-run: would evict blob $fpath ($fsize bytes)"
+        else
+          trash_path "$fpath"
+          trashed=$((trashed + 1))
+        fi
+        reclaimed=$((reclaimed + fsize))
+      done < <(
+        find "$dir" -type f \
+          ! -name '*.lock' ! -name 'config.toml' ! -name '*.sqlite*' ! -name '*.db*' \
+          -printf '%T@\t%s\t%p\n' 2>/dev/null | sort -n
+      )
+    fi
+  fi
+
+  [ "$quiet" -eq 1 ] || log "gc: dir=$dir used_bytes=$cur_bytes budget_gib=$max_gib trashed=$trashed"
+}
+
+cmd_reset() {
+  local dir="$DEFAULT_DIR" yes=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --dir) dir="$2"; shift 2 ;;
+      --yes) yes=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "reset: unknown argument: $1" ;;
+    esac
+  done
+  [ "$yes" -eq 1 ] || die "reset requires --yes to retire $dir into rtrash"
+  if [ -d "$dir" ]; then
+    trash_path "$dir"
+  fi
+  mkdir -p "$dir"
+  log "reset: retired previous store via rtrash and recreated $dir"
+}
+
+sub="${1:-}"
+[ -n "$sub" ] || { usage; exit 2; }
+shift
+case "$sub" in
+  env) cmd_env "$@" ;;
+  audit) cmd_audit "$@" ;;
+  gc) cmd_gc "$@" ;;
+  reset) cmd_reset "$@" ;;
+  -h|--help) usage ;;
+  *) die "unknown subcommand: $sub" ;;
+esac
