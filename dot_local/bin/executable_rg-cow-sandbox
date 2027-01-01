@@ -130,9 +130,10 @@ choose_backend() {
 }
 
 detect_unshare_flags() {
-    if unshare -cm --propagation private true >/dev/null 2>&1; then
-        printf '%s' '-cm'
-    elif unshare -rm --propagation private true >/dev/null 2>&1; then
+    # `mount(2)` across `exec` inside an unprivileged user namespace requires
+    # mapped root (`-r`) so the exec'd shell retains effective CAP_SYS_ADMIN;
+    # files created inside the bind mount remain owned by the caller's host UID.
+    if unshare -rm --propagation private true >/dev/null 2>&1; then
         printf '%s' '-rm'
     else
         return 1
