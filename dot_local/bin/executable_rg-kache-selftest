@@ -123,4 +123,15 @@ EOF
   ok "admit emits & verifies SCITT cache-admit receipts and advances cursor idempotently"
 fi
 
+# 7. gc delegates blob eviction to native kache when index.db is present (does not raw-delete CAS/events)
+mkdir -p "$TMP_ROOT/work/indexed-cache/store"
+printf 'sqlite-placeholder' > "$TMP_ROOT/work/indexed-cache/index.db"
+printf '{"result":"miss"}\n' > "$TMP_ROOT/work/indexed-cache/events.jsonl"
+dd if=/dev/zero of="$TMP_ROOT/work/indexed-cache/store/blob.bin" bs=1024 count=64 2>/dev/null
+gc_idx_out=$(PATH="$TMP_ROOT/fakebin:$PATH" "$RG_KACHE" gc --dir "$TMP_ROOT/work/indexed-cache" --max-gib 1)
+grep -q "indexed=1" <<<"$gc_idx_out" || fail "gc did not detect indexed store: $gc_idx_out"
+[ -f "$TMP_ROOT/work/indexed-cache/events.jsonl" ] || fail "gc removed events.jsonl on indexed store"
+[ -f "$TMP_ROOT/work/indexed-cache/store/blob.bin" ] || fail "gc raw-evicted blob behind index.db"
+ok "gc preserves SQLite-indexed store integrity and delegates blob eviction to native kache gc"
+
 printf 'rg-kache-selftest: %d checks passed\n' "$pass"

@@ -75,6 +75,21 @@ export RG_GL_POOL_STATE_DIR="$POOL_DIR"
 export RG_GL_JOB_LOG_ROOT="$LOG_ROOT"
 export RG_GL_TMP_ROOT="$TMP_ROOT"
 export RG_GL_BUILDS_ROOT="$BUILDS_ROOT"
+export KACHE_DIR="$BOX/kache"
+export RG_KACHE_TRASH_DIR="$TRASH_DIR"
+export RG_KACHE_LEDGER_DIR="$BOX/kache-ledger"
+export RG_HOST_LEDGER_DISABLE="1"
+export RFC9162_SIGNER_SOCKET="none"
+mkdir -p "$KACHE_DIR"
+if command -v rfc9162-sidecar >/dev/null 2>&1; then
+    JOB_LOG_BIN="$SCRIPT_DIR/rg-job-log"
+    [ -x "$JOB_LOG_BIN" ] || JOB_LOG_BIN="$SCRIPT_DIR/executable_rg-job-log"
+    if [ -x "$JOB_LOG_BIN" ]; then
+        "$JOB_LOG_BIN" keygen --key "$BOX/ci.pem" --pub "$BOX/ci.pub" --origin "glselftest.local/logs" >/dev/null
+        export RFC9162_SIGNING_KEY="$BOX/ci.pem"
+        export RFC9162_TRUSTED_PUB="$BOX/ci.pub"
+    fi
+fi
 export CUSTOM_ENV_CI_JOB_ID="7771"
 export CUSTOM_ENV_CI_JOB_NAME="build-check"
 export CUSTOM_ENV_CI_PROJECT_PATH="group/demo"
@@ -106,16 +121,21 @@ check "run stage executes inside pooled Slurm allocation with deterministic env"
         grep -q -- "--overlap" "$3/srun.log"
     ' -- "$EXEC_BIN" "$STAGE_SCRIPT" "$BOX"
 
-# 4. Cleanup cancels pooled job and retires .tmp workspace + state via rtrash.
+# 4. Cleanup cancels pooled job, seals deferred log dir out-of-band, and retires .tmp workspace + state via rtrash.
 printf 'scratch\n' >"${PROJ_DIR}.tmp/leftover.txt"
-check "cleanup cancels pooled Slurm job and self-cleans workspace + pool state via rtrash" \
+check "cleanup cancels pooled Slurm job, seals deferred log dir, and self-cleans workspace + pool state via rtrash" \
     bash -c '
         "$1" cleanup
         grep -q "424242" "$2/scancel.log"
         [ ! -e "$3.tmp" ]
         [ ! -e "$4/job-7771.env" ]
         [ -n "$(ls -A "$5/files" 2>/dev/null)" ]
-    ' -- "$EXEC_BIN" "$BOX" "$PROJ_DIR" "$POOL_DIR" "$TRASH_DIR"
+        if command -v rfc9162-sidecar >/dev/null 2>&1 && [ -r "$2/ci.pem" ]; then
+            [ ! -e "$6/job-7771/.pending-seal" ]
+            [ -s "$6/job-7771/.sidecar/checkpoint.note" ]
+            [ -s "$6/job-7771/.sidecar/provenance-slsa.scitt.json" ]
+        fi
+    ' -- "$EXEC_BIN" "$BOX" "$PROJ_DIR" "$POOL_DIR" "$TRASH_DIR" "$LOG_ROOT"
 
 # 5. Legacy single-hook invocation stays compatible.
 export CUSTOM_ENV_CI_JOB_ID="7772"

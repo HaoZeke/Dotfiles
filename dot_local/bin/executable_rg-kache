@@ -129,12 +129,13 @@ cmd_audit() {
 }
 
 cmd_gc() {
-  local dir="$DEFAULT_DIR" max_gib="$DEFAULT_MAX_GIB" max_age="$DEFAULT_MAX_AGE_DAYS" dry_run=0 quiet=0
+  local dir="$DEFAULT_DIR" max_gib="$DEFAULT_MAX_GIB" max_age="$DEFAULT_MAX_AGE_DAYS" dry_run=0 quiet=0 force_raw=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --dir) dir="$2"; shift 2 ;;
       --max-gib) max_gib="$2"; shift 2 ;;
       --max-age-days) max_age="$2"; shift 2 ;;
+      --force-raw-evict) force_raw=1; shift ;;
       --dry-run) dry_run=1; shift ;;
       --quiet) quiet=1; shift ;;
       -h|--help) usage; exit 0 ;;
@@ -144,6 +145,11 @@ cmd_gc() {
   case "$max_gib" in ''|*[!0-9]*) die "--max-gib must be a non-negative integer" ;; esac
   case "$max_age" in ''|*[!0-9]*) die "--max-age-days must be a non-negative integer" ;; esac
   [ -d "$dir" ] || { [ "$quiet" -eq 1 ] || log "gc: $dir absent (nothing to prune)"; return 0; }
+
+  local indexed_store=0
+  if [ -f "$dir/index.db" ] && command -v kache >/dev/null 2>&1; then
+    indexed_store=1
+  fi
 
   # 1. Invoke native kache eviction if available and not dry-run.
   if [ "$dry_run" -eq 0 ] && command -v kache >/dev/null 2>&1; then
@@ -163,42 +169,25 @@ cmd_gc() {
   done < <(find "$dir" -maxdepth 3 \( -name '*.tmp' -o -name 'tmp.*' -o -name '.staging-*' \) -mtime +0 -print0 2>/dev/null)
 
   # 3. Enforce soft byte budget by trashing oldest non-lock blob files when
-  #    directory usage exceeds max_gib.
-  local max_bytes=$(( max_gib * 1024 * 1024 * 1024 ))
-  local cur_bytes
-  cur_bytes=$(du -sb -- "$dir" 2>/dev/null | awk '{print $1}')
-  cur_bytes="${cur_bytes:-0}"
+  #    directory usage exceeds max_gib. For SQLite-indexed kache stores
+  #    (index.db present), defer blob eviction to native `kache gc` unless
+  #    --force-raw-evict is passed so SQLite refcounts and events.jsonl stay intact.
+  local cur_bytes=0
+  if [ "$indexed_store" -eq 0 ] || [ "$force_raw" -eq 1 ]; then
+    local max_bytes=$(( max_gib * 1024 * 1024 * 1024 ))
+    cur_bytes=$(du -sb -- "$dir" 2>/dev/null | awk '{print $1}')
+    cur_bytes="${cur_bytes:-0}"
 
-  if [ "$max_gib" -gt 0 ] && [ "$cur_bytes" -gt "$max_bytes" ]; then
-    local excess=$(( cur_bytes - max_bytes ))
-    local reclaimed=0
-    while IFS=$'\t' read -r _mtime fsize fpath; do
-      [ -n "$fpath" ] || continue
-      if [ "$reclaimed" -ge "$excess" ]; then
-        break
-      fi
-      if [ "$dry_run" -eq 1 ]; then
-        [ "$quiet" -eq 1 ] || log "gc dry-run: would trash aged blob $fpath ($fsize bytes)"
-      else
-        trash_path "$fpath"
-        trashed=$((trashed + 1))
-      fi
-      reclaimed=$((reclaimed + fsize))
-    done < <(
-      find "$dir" -type f \
-        ! -name '*.lock' ! -name 'config.toml' ! -name '*.sqlite*' ! -name '*.db*' \
-        -mtime +"$max_age" -printf '%T@\t%s\t%p\n' 2>/dev/null | sort -n
-    )
-    # If still over budget after max_age sweep, evict oldest regular blobs regardless of age.
-    if [ "$reclaimed" -lt "$excess" ]; then
+    if [ "$max_gib" -gt 0 ] && [ "$cur_bytes" -gt "$max_bytes" ]; then
+      local excess=$(( cur_bytes - max_bytes ))
+      local reclaimed=0
       while IFS=$'\t' read -r _mtime fsize fpath; do
         [ -n "$fpath" ] || continue
-        [ -e "$fpath" ] || continue
         if [ "$reclaimed" -ge "$excess" ]; then
           break
         fi
         if [ "$dry_run" -eq 1 ]; then
-          [ "$quiet" -eq 1 ] || log "gc dry-run: would evict blob $fpath ($fsize bytes)"
+          [ "$quiet" -eq 1 ] || log "gc dry-run: would trash aged blob $fpath ($fsize bytes)"
         else
           trash_path "$fpath"
           trashed=$((trashed + 1))
@@ -207,12 +196,35 @@ cmd_gc() {
       done < <(
         find "$dir" -type f \
           ! -name '*.lock' ! -name 'config.toml' ! -name '*.sqlite*' ! -name '*.db*' \
-          -printf '%T@\t%s\t%p\n' 2>/dev/null | sort -n
+          ! -name 'events.jsonl*' ! -name 'gc_stats.json' ! -name 'kache.log' ! -name '*.stamp' \
+          -mtime +"$max_age" -printf '%T@\t%s\t%p\n' 2>/dev/null | sort -n
       )
+      # If still over budget after max_age sweep, evict oldest regular blobs regardless of age.
+      if [ "$reclaimed" -lt "$excess" ]; then
+        while IFS=$'\t' read -r _mtime fsize fpath; do
+          [ -n "$fpath" ] || continue
+          [ -e "$fpath" ] || continue
+          if [ "$reclaimed" -ge "$excess" ]; then
+            break
+          fi
+          if [ "$dry_run" -eq 1 ]; then
+            [ "$quiet" -eq 1 ] || log "gc dry-run: would evict blob $fpath ($fsize bytes)"
+          else
+            trash_path "$fpath"
+            trashed=$((trashed + 1))
+          fi
+          reclaimed=$((reclaimed + fsize))
+        done < <(
+          find "$dir" -type f \
+            ! -name '*.lock' ! -name 'config.toml' ! -name '*.sqlite*' ! -name '*.db*' \
+            ! -name 'events.jsonl*' ! -name 'gc_stats.json' ! -name 'kache.log' ! -name '*.stamp' \
+            -printf '%T@\t%s\t%p\n' 2>/dev/null | sort -n
+        )
+      fi
     fi
   fi
 
-  [ "$quiet" -eq 1 ] || log "gc: dir=$dir used_bytes=$cur_bytes budget_gib=$max_gib trashed=$trashed"
+  [ "$quiet" -eq 1 ] || log "gc: dir=$dir indexed=$indexed_store used_bytes=$cur_bytes budget_gib=$max_gib trashed=$trashed"
 }
 
 cmd_reset() {
@@ -274,7 +286,9 @@ cmd_admit() {
     return 0
   fi
 
-  if [ -z "$signer_sock" ] && [ "$key_explicit" -eq 0 ]; then
+  if [ "$signer_sock" = "none" ]; then
+    signer_sock=""
+  elif [ -z "$signer_sock" ] && [ "$key_explicit" -eq 0 ]; then
     if [ -S "/run/rg-rfc9162-signer/signer.sock" ] && [ -w "/run/rg-rfc9162-signer/signer.sock" ]; then
       signer_sock="/run/rg-rfc9162-signer/signer.sock"
     elif [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/rg-rfc9162-signerd.sock" ]; then

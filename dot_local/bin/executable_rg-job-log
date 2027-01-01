@@ -50,6 +50,9 @@ DEFAULT_HOST_LEDGER="${RG_HOST_LEDGER_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}
 DEFAULT_REDACT_PATTERN='(_TOKEN|_SECRET|_API_KEY|_PASSWORD|_PASSPHRASE|_ACCESS_KEY|_APPLICATION_KEY)$'
 
 discover_signer_socket() {
+    if [ "${DEFAULT_SIGNER_SOCKET:-}" = "none" ]; then
+        return 0
+    fi
     if [ -n "${DEFAULT_SIGNER_SOCKET:-}" ] && [ -S "$DEFAULT_SIGNER_SOCKET" ]; then
         printf '%s' "$DEFAULT_SIGNER_SOCKET"
         return 0
@@ -263,7 +266,9 @@ cmd_seal() {
     done
     [ -n "$dir" ] || { printf 'rg-job-log seal: --dir is required\n' >&2; exit 2; }
     [ -d "$dir" ] || { printf 'rg-job-log seal: directory does not exist: %s\n' "$dir" >&2; exit 1; }
-    if [ -z "$signer_sock" ] && [ "$key_explicit" -eq 0 ]; then
+    if [ "$signer_sock" = "none" ]; then
+        signer_sock=""
+    elif [ -z "$signer_sock" ] && [ "$key_explicit" -eq 0 ]; then
         signer_sock="$(discover_signer_socket)"
     fi
     if [ -z "$origin" ]; then
