@@ -495,7 +495,10 @@ handle_slurm_node_gate() {
     local gate_bin="/usr/local/sbin/rg-terra-node-gate"
     local sudoers_file="/etc/sudoers.d/90-rg-terra-node-gate"
 
-    if [ -x "$gate_bin" ] && [ -f "$sudoers_file" ]; then
+    if [ -x "$gate_bin" ] && {
+        [ -f "$sudoers_file" ] \
+            || { [ "$(id -u)" -ne 0 ] && [ ! -r /etc/sudoers.d ] && sudo -n -l "$gate_bin" >/dev/null 2>&1; }
+    }; then
         report "PASS" "slurm-node-gate" "$gate_bin and $sudoers_file installed"
         return 0
     fi
