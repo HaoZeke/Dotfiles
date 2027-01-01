@@ -60,6 +60,18 @@ rg -q '^NotifyAccess=all$' "$caffeine" \
     || fail "caffeine idle inhibit cannot see the child readiness signal"
 rg -q 'systemd-notify --ready && exec sleep infinity' "$caffeine" \
     || fail "caffeine idle inhibit sleeps before announcing the inhibitor"
+# systemd-inhibit runs the first word that is not an option, so an unquoted
+# reason starts a program named after one of its words. xargs splits the line
+# at the same quotes as systemd.
+inhibited=
+while IFS= read -r word; do
+    case $word in
+        /usr/bin/systemd-inhibit | --*) ;;
+        *) inhibited=$word; break ;;
+    esac
+done < <(sed -n 's/^ExecStart=//p' "$caffeine" | xargs printf '%s\n')
+[ "$inhibited" = /bin/sh ] \
+    || fail "caffeine idle inhibit runs '$inhibited' instead of the readiness shell"
 rg -q '^RestartSec=1$' "$caffeine" \
     || fail "caffeine idle inhibit keeps a multi-second restart gap"
 
