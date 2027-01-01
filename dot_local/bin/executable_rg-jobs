@@ -3,8 +3,9 @@
 
 usage: rg-jobs                 the running jobs, then every kind of job on record
        rg-jobs NAME            the last runs of one kind of job
-       rg-jobs advise ARG...   one line for a new job with these srun or sbatch
+       rg-jobs advise ARG...   advice for a new job with these srun or sbatch
                                arguments; nothing when the request fits the record
+       rg-jobs serialize ARG.. Slurm afterany dependency for same-repo sbatch jobs
        rg-jobs watch           keep the record; rg-jobs.service runs this
 
 Slurm without accounting forgets a job when it ends, so the record is taken from
@@ -17,10 +18,12 @@ numbers in a name are left out, so that `pages-1234567` and `pages-1234568` coun
 one kind of job.
 """
 
+import math
 import os
 import re
 import shlex
 import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -38,7 +41,12 @@ EVERY = float(os.environ.get("RG_JOBS_EVERY", "3"))
 # A kind of job is judged by its newest runs only: work changes.
 RUNS = 20
 SHORT = 30  # seconds
+LONG = 60  # seconds; minimum run wall time for processor advice
 CPU_MIB = 1024  # DefMemPerCPU, what a job gets that does not ask
+LIGHT_JOB_RE = re.compile(
+    r"(?:^|-)(?:prose|commits|light|look|live|signal|probe|shots|publish|lint|fmt|docs)(?:$|-)",
+    re.IGNORECASE,
+)
 # A job without a name is called after its program. These say nothing about the work.
 GENERIC = {"bash", "sh", "env", "cargo", "python", "python3", "uv", "make", "ninja", "cmake", "wrap", "timeout",
            "time", "nice", "podman", "node", "npm", "just", "pixi", "rg-job-peak"}  # fmt: skip
@@ -48,10 +56,11 @@ OLDER = 2  # rows without the last two fields are read as well
 LONG_NAME = {"J": "job-name", "c": "cpus-per-task", "n": "ntasks", "W": "wait"}
 WITH_VALUE = set("ABCDFGJLMNSTabcdeimnopqrtwx")
 LONG_FLAGS = {
-    "contiguous", "disable-status", "exclusive", "get-user-env", "hold", "ignore-pbs", "immediate",
+    "contiguous", "disable-status", "exclusive", "get-user-env", "help", "hold", "ignore-pbs", "immediate",
     "kill-on-bad-exit", "label", "multi-prog", "nice", "no-allocate", "no-kill", "no-requeue", "overcommit",
     "overlap", "oversubscribe", "parsable", "preserve-env", "propagate", "pty", "quiet", "quit-on-interrupt",
-    "reboot", "requeue", "spread-job", "stepmgr", "test-only", "unbuffered", "use-min-nodes", "verbose",
+    "reboot", "requeue", "spread-job", "stepmgr", "test-only", "unbuffered", "usage", "use-min-nodes",
+    "verbose", "version",
 }  # fmt: skip
 
 
@@ -357,11 +366,11 @@ def script_options(path):
 
 
 def request(args):
-    """Name and memory in MiB of the job that these arguments ask for."""
+    """Name, memory in MiB, and processors of the job that these arguments ask for."""
     found, command = options(args)
     program = "wrap" if "wrap" in found else command[0] if command else ""
     if not program or (os.path.exists(program) and not os.path.isfile(program)):
-        return "", None  # a script from a pipe has options of its own, and is read only once
+        return "", None, None  # a script from a pipe has options of its own, and is read only once
     found = {**script_options(program), **found}
     name = found.get("job-name") or os.path.basename(program)
     try:
@@ -375,26 +384,143 @@ def request(args):
         asked = asked and asked * cpus
     else:
         asked = CPU_MIB * cpus
-    return name, asked
+    return name, asked, cpus
+
+
+def cpu_advice(runs, asked_cpus):
+    """Return (count, max_busy, want_cpus, hist_cpus) when recent >=60s runs all used <= half their CPUs."""
+    if not asked_cpus or asked_cpus <= 1:
+        return None
+    long_runs = [
+        r for r in runs[-RUNS:]
+        if r["wall"] >= LONG and str(r["cpus"]).isdigit() and int(r["cpus"]) > 0
+    ]
+    if len(long_runs) < 2:
+        return None
+    if not all(r["cpu"] / r["wall"] <= int(r["cpus"]) / 2 for r in long_runs):
+        return None
+    max_busy = max(r["cpu"] / r["wall"] for r in long_runs)
+    want_cpus = max(1, math.ceil(max_busy * 1.25))
+    if want_cpus >= asked_cpus:
+        return None
+    return len(long_runs), max_busy, want_cpus, int(long_runs[-1]["cpus"])
 
 
 def advise(args):
-    name, asked = request(args)
-    if not name or not asked or name in GENERIC:
+    name, asked, cpus = request(args)
+    if not name or name in GENERIC:
         return
     runs = list(rows(kind_of(name)))[-RUNS:]
     if len(runs) < 2:
         return
-    want = advice(runs)
-    held = max(r["held"] for r in runs)
-    killed = sum(1 for r in runs if r["kills"])
-    what = f"{name}: in its last {len(runs)} runs this job held at most {held} MiB"
-    if killed:
-        what += f" and was killed for memory {killed} times"
-    if asked > want * 3 / 2 and asked - want >= 512:
-        print(f"rg-jobs: {what}, and you ask for {asked}. With --mem={want}M it starts sooner.")
-    elif asked < want and (killed or asked < held):
-        print(f"rg-jobs: {what}, and you ask for only {asked}. Ask for --mem={want}M.")
+    if asked:
+        want = advice(runs)
+        held = max(r["held"] for r in runs)
+        killed = sum(1 for r in runs if r["kills"])
+        what = f"{name}: in its last {len(runs)} runs this job held at most {held} MiB"
+        if killed:
+            what += f" and was killed for memory {killed} times"
+        if asked > want * 3 / 2 and asked - want >= 512:
+            print(f"rg-jobs: {what}, and you ask for {asked}. With --mem={want}M it starts sooner.")
+        elif asked < want and (killed or asked < held):
+            print(f"rg-jobs: {what}, and you ask for only {asked}. Ask for --mem={want}M.")
+    c_adv = cpu_advice(runs, cpus)
+    if c_adv:
+        n_runs, max_busy, want_cpus, hist_cpus = c_adv
+        print(
+            f"rg-jobs: {name}: in its last {n_runs} runs this job kept at most "
+            f"{max_busy:.1f} of its {hist_cpus} processors busy. With -c {want_cpus} it starts sooner."
+        )
+
+
+def git_common_dir(path, cache):
+    key = str(path)
+    if key in cache:
+        return cache[key]
+    p = Path(path)
+    if not p.is_dir():
+        cache[key] = None
+        return None
+    try:
+        out = subprocess.run(
+            ["git", "-C", key, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            capture_output=True, text=True, timeout=1.5, check=False,
+        )
+        res = out.stdout.strip() if out.returncode == 0 and out.stdout.strip() else None
+    except (OSError, subprocess.SubprocessError):
+        res = None
+    cache[key] = res
+    return res
+
+
+def serialize(args):
+    """Return `afterany:ID...` when another active sbatch job builds the same repository."""
+    found, command = options(args)
+    if any(k in found for k in ("h", "help", "V", "version", "usage", "test-only", "d", "dependency")):
+        return ""
+    program = "wrap" if "wrap" in found else command[0] if command else ""
+    if program and os.path.exists(program) and not os.path.isfile(program):
+        return ""
+    if program and os.path.isfile(program):
+        found = {**script_options(program), **found}
+        if any(k in found for k in ("d", "dependency", "test-only")):
+            return ""
+    job_name = found.get("job-name") or (os.path.basename(program) if program else "")
+    if job_name and LIGHT_JOB_RE.search(job_name):
+        return ""
+
+    cache = {}
+    candidates = []
+    chdir = found.get("D") or found.get("chdir")
+    if chdir:
+        candidates.append(Path(chdir).resolve())
+    if program and os.path.isfile(program):
+        candidates.append(Path(program).resolve().parent)
+    candidates.append(Path.cwd().resolve())
+
+    target_repo = None
+    for cand in candidates:
+        target_repo = git_common_dir(cand, cache)
+        if target_repo:
+            break
+
+    ttr_family = bool(job_name and re.match(r"^(?:ttr|reader)-", job_name))
+    if not target_repo and not ttr_family:
+        return ""
+
+    squeue_bin = os.path.join(os.environ.get("RG_SLURM_BIN", "/usr/bin"), "squeue")
+    user = os.environ.get("USER") or ""
+    cmd = [squeue_bin, "-h", "-t", "PENDING,RUNNING,CONFIGURING,COMPLETING", "-o", "%i|%j|%Z"]
+    if user:
+        cmd[2:2] = ["-u", user]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=2.0, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if out.returncode != 0:
+        return ""
+
+    ids = []
+    seen = set()
+    for line in out.stdout.splitlines():
+        parts = line.split("|", 2)
+        if len(parts) != 3:
+            continue
+        jid, jname, workdir = parts[0].strip(), parts[1].strip(), parts[2].strip()
+        if not re.fullmatch(r"\d+(?:_\d+)?", jid) or jid in seen:
+            continue
+        if jname and LIGHT_JOB_RE.search(jname):
+            continue
+        matched = False
+        if target_repo:
+            if workdir and git_common_dir(workdir, cache) == target_repo:
+                matched = True
+        elif ttr_family and re.match(r"^(?:ttr|reader)-", jname):
+            matched = True
+        if matched:
+            seen.add(jid)
+            ids.append(jid)
+    return "afterany:" + ":".join(ids) if ids else ""
 
 
 # --- what a person reads ----------------------------------------------------------
@@ -430,14 +556,21 @@ def show_all():
         idle = sum(max(0, r["asked"] - r["held"]) * r["wall"] for r in runs) / 1024 / 3600
         lines.append((idle, kind, runs))
     lines.sort(key=lambda line: -line[0])
-    print(f"{'JOB':34} {'RUNS':>5} {'ASKED':>7} {'HELD':>7} {'KILLED':>6} {'UNUSED':>8}  ADVICE")
+    print(f"{'JOB':34} {'RUNS':>5} {'ASKED':>7} {'HELD':>7} {'KILLED':>6} {'UNUSED':>8} {'BUSY':>7} {'CPU':>5}  ADVICE")
     for idle, kind, runs in lines[:30]:
         new = runs[-RUNS:]
         asked, held, want = new[-1]["asked"], max(r["held"] for r in new), advice(new)
         fits = asked >= enough(new) and (asked <= want * 3 / 2 or asked - want < 512)
         killed = sum(1 for r in new if r["kills"]) or ""
         tip = "" if fits or kind in GENERIC else f"--mem={want}M"
-        print(f"{kind[:34]:34} {len(runs):5} {asked:7} {held:7} {killed:>6} {idle:8.1f}  {tip}".rstrip())
+        last_cpus = int(new[-1]["cpus"]) if str(new[-1]["cpus"]).isdigit() else 0
+        busy_max = max(r["cpu"] / max(1, r["wall"]) for r in new)
+        busy_col = f"{busy_max:.1f}/{new[-1]['cpus']}"
+        c_adv = None if kind in GENERIC else cpu_advice(new, last_cpus)
+        cpu_col = f"-c {c_adv[2]}" if c_adv else ""
+        print(
+            f"{kind[:34]:34} {len(runs):5} {asked:7} {held:7} {killed:>6} {idle:8.1f} {busy_col:>7} {cpu_col:>5}  {tip}".rstrip()
+        )
     everything = [r for runs in kinds.values() for r in runs]
     asked = sum(r["asked"] * r["wall"] for r in everything)
     held = sum(r["held"] * r["wall"] for r in everything)
@@ -475,6 +608,11 @@ def main(argv):
         return 0
     if argv[0] == "advise":
         advise(argv[1:])
+        return 0
+    if argv[0] == "serialize":
+        dep = serialize(argv[1:])
+        if dep:
+            print(dep)
         return 0
     if len(argv) == 1 and not argv[0].startswith("-"):
         return show_one(argv[0])

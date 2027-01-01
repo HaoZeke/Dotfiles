@@ -83,29 +83,29 @@ def test_requests():
     )
     script = str(script)
     for args, want in (
-        (["-p", "cpu", "-c", "8", "--mem=4G", "-J", "x", "cargo", "test", "--mem=1"], ("x", 4096)),
-        (["-c8", "--mem", "12G", "-t", "30", "tool"], ("tool", 12288)),
-        (["-c", "4", "/some/where/tool"], ("tool", 4096)),
-        (["--mem-per-cpu=500", "-c", "2", "-n3", "tool"], ("tool", 3000)),
-        (["--pty", "--exclusive", "--mem=2048", "-Jshell", "bash"], ("shell", 2048)),
-        (["--wrap", "echo --mem=1", "--mem=2048K", "--job-name=w"], ("w", 2)),
-        (["-W", "--wrap=echo"], ("wrap", 1024)),
-        (["--nice", "--wait", "tool"], ("tool", 1024)),
-        (["--wait", "30", "tool"], ("tool", 1024)),
-        (["-W", "30", "-W", "tool"], ("tool", 1024)),
-        (["--mem=0", "tool"], ("tool", 0)),
-        (["--mem=much", "-c", "many", "tool"], ("tool", None)),
-        (["--", "tool", "-c9"], ("tool", 1024)),
-        ([], ("", None)),
-        (["-J", "x"], ("", None)),
-        ([script], ("fromfile", 3072)),
-        (["--mem=5G", "-J", "over", script, "--mem=1G"], ("over", 5120)),
+        (["-p", "cpu", "-c", "8", "--mem=4G", "-J", "x", "cargo", "test", "--mem=1"], ("x", 4096, 8)),
+        (["-c8", "--mem", "12G", "-t", "30", "tool"], ("tool", 12288, 8)),
+        (["-c", "4", "/some/where/tool"], ("tool", 4096, 4)),
+        (["--mem-per-cpu=500", "-c", "2", "-n3", "tool"], ("tool", 3000, 6)),
+        (["--pty", "--exclusive", "--mem=2048", "-Jshell", "bash"], ("shell", 2048, 1)),
+        (["--wrap", "echo --mem=1", "--mem=2048K", "--job-name=w"], ("w", 2, 1)),
+        (["-W", "--wrap=echo"], ("wrap", 1024, 1)),
+        (["--nice", "--wait", "tool"], ("tool", 1024, 1)),
+        (["--wait", "30", "tool"], ("tool", 1024, 1)),
+        (["-W", "30", "-W", "tool"], ("tool", 1024, 1)),
+        (["--mem=0", "tool"], ("tool", 0, 1)),
+        (["--mem=much", "-c", "many", "tool"], ("tool", None, 1)),
+        (["--", "tool", "-c9"], ("tool", 1024, 1)),
+        ([], ("", None, None)),
+        (["-J", "x"], ("", None, None)),
+        ([script], ("fromfile", 3072, 2)),
+        (["--mem=5G", "-J", "over", script, "--mem=1G"], ("over", 5120, 2)),
     ):
         same(tool.request(args), want, f"request of {args}")
     read, write = os.pipe()
     os.write(write, b"#SBATCH --mem=3G\n")
     os.close(write)
-    same(tool.request([f"/dev/fd/{read}"]), ("", None), "a script from a pipe is not judged")
+    same(tool.request([f"/dev/fd/{read}"]), ("", None, None), "a script from a pipe is not judged")
     same(os.read(read, 99), b"#SBATCH --mem=3G\n", "a script from a pipe is left alone")
     os.close(read)
 
@@ -157,6 +157,42 @@ def test_advice():
         " Ask for --mem=8064M.\n",
         "a nix build that needed more than its job asked for",
     )
+    # Processor advice: few busy, all busy, one run only, a job that asks for one processor.
+    record("few-busy", 3, wall=600, cpus=8, cpu=1260, asked=2000, held=1000, peak=1500)
+    same(
+        advised("-c", "8", "--mem=2000M", "-J", "few-busy", "tool"),
+        "rg-jobs: few-busy: in its last 3 runs this job kept at most 2.1 of its 8 processors busy."
+        " With -c 3 it starts sooner.\n",
+        "few busy processors advised",
+    )
+    same(
+        advised("-c", "3", "--mem=2000M", "-J", "few-busy", "tool"),
+        "",
+        "no processor advice once request is already reduced",
+    )
+    both = advised("-c", "8", "--mem=8G", "-J", "few-busy", "tool").splitlines()
+    same(len(both), 2, "both memory and processor advice lines emitted together")
+    same("With --mem=1536M it starts sooner." in both[0], True, "memory line first")
+    same("With -c 3 it starts sooner." in both[1], True, "processor line second")
+    record("all-busy", 3, wall=600, cpus=4, cpu=2000, asked=2000)
+    same(advised("-c", "4", "--mem=2000M", "-J", "all-busy", "tool"), "", "all busy gets no processor advice")
+    record("mixed-busy", 2, wall=600, cpus=8, cpu=600, asked=2000)
+    record("mixed-busy", 1, wall=600, cpus=8, cpu=3000, asked=2000)
+    same(
+        advised("-c", "8", "--mem=2000M", "-J", "mixed-busy", "tool"),
+        "",
+        "a single busy run prevents processor advice",
+    )
+    record("one-run-cpu", 1, wall=600, cpus=8, cpu=600, asked=2000)
+    same(advised("-c", "8", "--mem=2000M", "-J", "one-run-cpu", "tool"), "", "one run only gets no processor advice")
+    record("one-proc", 3, wall=600, cpus=1, cpu=60, asked=2000)
+    same(
+        advised("-c", "1", "--mem=2000M", "-J", "one-proc", "tool"),
+        "",
+        "a job that asks for one processor gets no processor advice",
+    )
+    record("short-cpu", 3, wall=30, cpus=8, cpu=10, asked=2000)
+    same(advised("-c", "8", "--mem=2000M", "-J", "short-cpu", "tool"), "", "runs under a minute ignored for cpu")
 
 
 def test_listing():
@@ -176,6 +212,8 @@ def test_listing():
     tips = {line.split()[0]: line.split()[-1] for line in text.splitlines() if line[:1].isalpha()}
     same([k for k in ("cargo", "small", "fits", "tight") if "--mem" in tips[k]], [], "no advice where none is needed")
     same((tips["once"], tips["died"]), ("--mem=1536M", "--mem=2176M"), "advice for too much and for too little")
+    few_line = next(line for line in text.splitlines() if line.startswith("few-busy "))
+    same("2.1/8" in few_line and "-c 3" in few_line, True, "show_all includes busy figure and cpu column")
     same(said("--help")[0], 0, "help")
     with contextlib.redirect_stderr(io.StringIO()):
         same(said("--what")[0], 2, "an unknown option")
@@ -370,6 +408,65 @@ def test_front():
     adviser(f'exec {sys.executable} {TOOL} "$@"\n')
     args[:] = ["-J", "front", "--mem=8G", "tool"]
     same("With --mem=1536M it starts sooner." in run(), True, "with the real adviser")
+
+    # Per-repo sbatch serialization via rg-slurm-front + rg-jobs serialize.
+    repo_a = TMP / "repo-a"
+    repo_b = TMP / "repo-b"
+    wt_a = TMP / "wt-a"
+    for repo in (repo_a, repo_b):
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo_a), "worktree", "add", "-q", "--orphan", "-b", "wt", str(wt_a)], check=True)
+
+    squeue_file = TMP / "squeue.txt"
+    (real / "squeue").write_text(f'#!/bin/bash\ncat "{squeue_file}"\n')
+    (real / "squeue").chmod(0o755)
+    squeue_file.write_text(
+        f"101|repo-a-build|{repo_a}\n"
+        f"102|repo-a-prose|{repo_a}\n"
+        f"103|repo-b-build|{repo_b}\n"
+        f"104|ttr-build|{TMP}\n"
+        f"105|ttr-commits|{TMP}\n"
+    )
+
+    def run_sbatch(argv, cwd, **env):
+        return subprocess.run(
+            [str(bin_ / "sbatch"), *argv],
+            input="",
+            capture_output=True,
+            text=True,
+            timeout=20,
+            cwd=str(cwd),
+            env={**os.environ, "RG_SLURM_BIN": str(real), **env},
+        )
+
+    # Same repo & worktree serialize behind active non-light build (101), skipping 102 (prose) and 103 (other repo).
+    g = run_sbatch(["-J", "repo-a-test", "--wrap", "true"], repo_a)
+    same(g.stdout, "sbatch<-d>sbatch<afterany:101>sbatch<-J>sbatch<repo-a-test>sbatch<--wrap>sbatch<true>", "same-repo serialize")
+    same("serializing behind same-repo Slurm job(s) 101" in g.stderr, True, "serialization notice on stderr")
+    g_wt = run_sbatch(["-J", "repo-a-wt", "--wrap", "true"], wt_a)
+    same(g_wt.stdout.startswith("sbatch<-d>sbatch<afterany:101>"), True, "linked worktree shares repo serialization")
+    # Light/prose job is not serialized.
+    g_light = run_sbatch(["-J", "repo-a-lint", "--wrap", "true"], repo_a)
+    same(g_light.stdout, "sbatch<-J>sbatch<repo-a-lint>sbatch<--wrap>sbatch<true>", "light job unblocked")
+    # --allow-concurrent strips flag and skips serialization.
+    g_opt = run_sbatch(["--allow-concurrent", "-J", "repo-a-test", "--wrap", "true"], repo_a)
+    same(g_opt.stdout, "sbatch<-J>sbatch<repo-a-test>sbatch<--wrap>sbatch<true>", "--allow-concurrent stripped and unblocked")
+    # RG_SLURM_ALLOW_CONCURRENT=1 skips serialization.
+    g_env = run_sbatch(["-J", "repo-a-test", "--wrap", "true"], repo_a, RG_SLURM_ALLOW_CONCURRENT="1")
+    same(g_env.stdout, "sbatch<-J>sbatch<repo-a-test>sbatch<--wrap>sbatch<true>", "env opt-out unblocked")
+    # Explicit -d / --dependency is preserved untouched.
+    g_dep = run_sbatch(["-d", "afterok:99", "-J", "repo-a-test", "--wrap", "true"], repo_a)
+    same(g_dep.stdout, "sbatch<-d>sbatch<afterok:99>sbatch<-J>sbatch<repo-a-test>sbatch<--wrap>sbatch<true>", "explicit dep preserved")
+    # Inside Slurm job skips serialization.
+    g_in = run_sbatch(["-J", "repo-a-test", "--wrap", "true"], repo_a, SLURM_JOB_ID="55")
+    same(g_in.stdout, "sbatch<-J>sbatch<repo-a-test>sbatch<--wrap>sbatch<true>", "inside Slurm job unblocked")
+    # Different repo only sees its own build (103).
+    g_b = run_sbatch(["-J", "repo-b-test", "--wrap", "true"], repo_b)
+    same(g_b.stdout.startswith("sbatch<-d>sbatch<afterany:103>"), True, "other repo serializes only against itself")
+    # Outside any git repo, ttr-/reader- family generalizes one.sh (104 only, not 105 ttr-commits).
+    g_ttr = run_sbatch(["-J", "reader-check", "--wrap", "true"], TMP)
+    same(g_ttr.stdout.startswith("sbatch<-d>sbatch<afterany:104>"), True, "ttr/reader family fallback generalizes one.sh")
 
 
 try:
