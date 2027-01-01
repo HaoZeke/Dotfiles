@@ -1,10 +1,10 @@
 [Unit]
 Description=Daily ReFrame + bless + RFC 9162 CI/CB microbenchmark and SBOM ledger run
 After=rg-rfc9162-signerd.service
-ConditionPathExists=%h/.local/share/reframe-cicb/checks/slurm_microbench.py
+ConditionPathExists=%h/.local/share/reframe-cicb/checks/sha256_microbench.py
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/bash -euo pipefail -c 'export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"; LEDGER="${XDG_STATE_HOME:-$HOME/.local/state}/rg-reframe-cicb/ledger"; mkdir -p "$LEDGER"; srun --job-name=rg-reframe-cicb --partition=cpu --cpus-per-task=1 --mem=1G --time=00:05:00 -- rg-reframe-cicb run --ledger-dir "$LEDGER" --label slurm-sha256-microbench --direct -- python3 -c "import hashlib, resource, time; buf = b\"A\" * (1024 * 1024); t0 = time.perf_counter(); h = hashlib.sha256(); [h.update(buf) for _ in range(32)]; dt = max(time.perf_counter() - t0, 1e-6); print(f\"CICB_METRIC throughput_mb_s={32.0/dt:.2f} MB/s\"); print(f\"CICB_METRIC max_rss_kib={resource.getrusage(resource.RUSAGE_SELF).ru_maxrss} KiB\")"; rg-reframe-cicb sbom --name rg-reframe-cicb --format cyclonedx --artifact "$HOME/.local/bin/rg-reframe-cicb" --ledger-dir "$LEDGER" --out "$LEDGER/sboms/rg-reframe-cicb.cyclonedx.json"'
+ExecStart=/usr/bin/bash -euo pipefail -c 'export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"; LEDGER="${XDG_STATE_HOME:-$HOME/.local/state}/rg-reframe-cicb/ledger"; mkdir -p "$LEDGER/sboms"; srun --job-name=rg-reframe-cicb --partition=cpu --cpus-per-task=1 --mem=512M --time=00:05:00 -- rg-reframe-cicb run --ledger-dir "$LEDGER" --label slurm-sha256-microbench --direct -- python3 "$HOME/.local/share/reframe-cicb/checks/sha256_microbench.py"; rg-reframe-cicb sbom --name rg-reframe-cicb --format cyclonedx --artifact "$HOME/.local/bin/rg-reframe-cicb" --ledger-dir "$LEDGER" --out "$LEDGER/sboms/rg-reframe-cicb.cyclonedx.json"'
 IOSchedulingClass=idle
 Nice=10
