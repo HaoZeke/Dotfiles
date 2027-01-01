@@ -36,7 +36,7 @@ printf '%s\n' "$human_out" | rg -q '^thermal : CPU ' || { printf 'FAIL: missing 
 printf '%s\n' "$human_out" | rg -q '^storage : / ' || { printf 'FAIL: missing storage row\n' >&2; exit 1; }
 
 json_out="$("${status[@]}" --json)"
-"${run[@]}" python - "$json_out" "$guard" <<'PY'
+"${run[@]}" env RG_HEALTH_GUARD_TELEGRAM_BIN="" python - "$json_out" "$guard" <<'PY'
 import json, sys
 import runpy
 import subprocess
@@ -911,6 +911,108 @@ with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
     evaluate(data, sf, True)
     assert run.call_count == 3  # cooldown suppresses repeat notify-send
 data["services"]["failed_user"] = []
+
+# Headless Telegram fallback: state-transition dedup, escalation, new failed unit,
+# 6h repeat reminder, RESOLVED recovery, and desktop-session non-duplication.
+with tempfile.TemporaryDirectory() as tgtmp:
+    fake_tg = Path(tgtmp) / "terra-notify-telegram"
+    fake_tg.write_text("#!/usr/bin/env bash\nexit 0\n")
+    fake_tg.chmod(0o755)
+    tg_msgs: list[str] = []
+
+    def fake_run_tg(argv, **kwargs):
+        if argv and argv[0] == str(fake_tg):
+            tg_msgs.append(argv[1])
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    tg_env_headless = {"RG_HEALTH_GUARD_TELEGRAM_BIN": str(fake_tg), "DISPLAY": "", "WAYLAND_DISPLAY": ""}
+    t0 = 1_900_000_000.0
+    data["ts"] = t0
+    data["storage"]["boot_free_mib"] = 40.0  # normal (warn)
+    with patch.dict(os.environ, tg_env_headless), \
+         patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+         patch("subprocess.run", side_effect=fake_run_tg), \
+         patch("shutil.which", return_value=None):
+        # 1. New fault fires one Telegram message.
+        _, _, st1 = evaluate(data, {}, True)
+        assert len(tg_msgs) == 1 and "NORMAL" in tg_msgs[0] and "/boot space low" in tg_msgs[0], tg_msgs
+
+        # 2. Still active 5 minutes later: deduplicated (zero repeat Telegram pages).
+        data["ts"] = t0 + 300.0
+        _, _, st2 = evaluate(data, st1, True)
+        assert len(tg_msgs) == 1, tg_msgs
+
+        # 3. Escalation from boot-warn (normal) -> boot-crit (critical) fires immediately
+        #    without emitting a bogus RESOLVED for boot-warn.
+        data["ts"] = t0 + 600.0
+        data["storage"]["boot_free_mib"] = 20.0
+        _, _, st3 = evaluate(data, st2, True)
+        assert len(tg_msgs) == 2 and "ESCALATED CRITICAL" in tg_msgs[1], tg_msgs
+
+        # 4. Reminder after TELEGRAM_REPEAT_COOLDOWN_S (6h) fires STILL ACTIVE once.
+        data["ts"] = t0 + 600.0 + 21600.0
+        _, _, st4 = evaluate(data, st3, True)
+        assert len(tg_msgs) == 3 and "STILL ACTIVE" in tg_msgs[2], tg_msgs
+
+        # 5. Recovery emits RESOLVED once and clears active state.
+        data["ts"] = t0 + 600.0 + 22000.0
+        data["storage"]["boot_free_mib"] = 128.0
+        _, _, st5 = evaluate(data, st4, True)
+        assert len(tg_msgs) == 4 and "RESOLVED boot" in tg_msgs[3], tg_msgs
+
+        # 6. Next healthy tick stays silent.
+        data["ts"] = t0 + 600.0 + 22120.0
+        _, _, st6 = evaluate(data, st5, True)
+        assert len(tg_msgs) == 4, tg_msgs
+
+        # 7. Btrfs unallocated alert on cooldown tick stays active (no false RESOLVED).
+        tg_msgs.clear()
+        data["storage"]["btrfs"] = low_unalloc_warn
+        data["ts"] = t0 + 30000.0
+        _, _, sb1 = evaluate(data, {}, True)
+        assert len(tg_msgs) == 1 and "Btrfs device unallocated low" in tg_msgs[0], tg_msgs
+        data["ts"] = t0 + 30120.0
+        _, _, sb2 = evaluate(data, sb1, True)
+        assert len(tg_msgs) == 1, tg_msgs  # no false RESOLVED while cooldown suppresses systemd-cat
+        data["storage"]["btrfs"] = ample_unalloc
+        data["ts"] = t0 + 30240.0
+        _, _, sb3 = evaluate(data, sb2, True)
+        assert len(tg_msgs) == 2 and "RESOLVED btrfs-unallocated" in tg_msgs[1], tg_msgs
+        data["storage"]["btrfs"] = None
+
+        # 8. Adding a second failed unit notifies immediately; clearing one keeps alert active without re-paging.
+        tg_msgs.clear()
+        data["services"]["failed_user"] = ["a.service"]
+        data["ts"] = t0 + 40000.0
+        _, _, sf1 = evaluate(data, {}, True)
+        assert len(tg_msgs) == 1 and "a.service" in tg_msgs[0], tg_msgs
+        data["services"]["failed_user"] = ["a.service", "b.service"]
+        data["ts"] = t0 + 40120.0
+        _, _, sf2 = evaluate(data, sf1, True)
+        assert len(tg_msgs) == 2 and "b.service" in tg_msgs[1], tg_msgs
+        data["services"]["failed_user"] = ["b.service"]
+        data["ts"] = t0 + 40240.0
+        _, _, sf3 = evaluate(data, sf2, True)
+        assert len(tg_msgs) == 2, tg_msgs
+        data["services"]["failed_user"] = []
+        data["ts"] = t0 + 40360.0
+        _, _, sf4 = evaluate(data, sf3, True)
+        assert len(tg_msgs) == 3 and "RESOLVED failed-units" in tg_msgs[2], tg_msgs
+
+    # 9. Desktop session with working notify-send does NOT duplicate alerts to Telegram.
+    tg_msgs.clear()
+    data["storage"]["boot_free_mib"] = 40.0
+    tg_env_desktop = {"RG_HEALTH_GUARD_TELEGRAM_BIN": str(fake_tg), "WAYLAND_DISPLAY": "wayland-1"}
+    with patch.dict(os.environ, tg_env_desktop), \
+         patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+         patch("subprocess.run", side_effect=fake_run_tg), \
+         patch("shutil.which", return_value="/usr/bin/notify-send"):
+        data["ts"] = t0 + 50000.0
+        _, _, sd1 = evaluate(data, {}, True)
+        data["ts"] = t0 + 50120.0
+        _, _, sd2 = evaluate(data, sd1, True)
+        assert len(tg_msgs) == 0, tg_msgs
+    data["storage"]["boot_free_mib"] = 128.0
 PY
 
 printf 'ok\n'

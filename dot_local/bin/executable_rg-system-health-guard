@@ -54,6 +54,8 @@ BTRFS_UNALLOCATED_CRIT_BYTES = int(1 * GiB)
 STORAGE_DROP_WINDOW_S = 600.0
 STORAGE_DROP_ALERT_GIB = 3.0
 ALERT_COOLDOWN_S = 900.0
+TELEGRAM_REPEAT_COOLDOWN_S = 21600.0
+TELEGRAM_ONE_SHOT_KEYS = frozenset({"thermal-stepdown", "grok-leader-wedged"})
 SWEEP_COOLDOWN_S = 1800.0
 HEAVY_DU_CACHE_S = 1800.0
 HEAVY_DU_SPIKE_DROP_GIB = 1.5
@@ -1098,6 +1100,132 @@ def has_active_build_lease() -> bool:
         return False
 
 
+def has_graphical_session() -> bool:
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
+def telegram_notifier_binary() -> Path | None:
+    override = os.environ.get("RG_HEALTH_GUARD_TELEGRAM_BIN")
+    if override is not None:
+        cleaned = override.strip()
+        if not cleaned or cleaned.lower() in ("0", "off", "false", "none"):
+            return None
+        cand = Path(cleaned)
+    else:
+        cand = Path.home() / ".local/share/terra-observability/bin/terra-notify-telegram"
+    if cand.is_file() and os.access(cand, os.X_OK):
+        return cand
+    return None
+
+
+def telegram_alert_family(key: str) -> str:
+    if key.startswith("btrfs-metadata-"):
+        return "btrfs-metadata"
+    if key.startswith("btrfs-unallocated-"):
+        return "btrfs-unallocated"
+    if key in ("storage-warn", "storage-crit"):
+        return "storage"
+    if key in ("boot-warn", "boot-crit"):
+        return "boot"
+    if key in ("scratch-warn", "scratch-crit"):
+        return "scratch"
+    return key
+
+
+def _extract_unit_names(text: str) -> set[str]:
+    return set(re.findall(r"[A-Za-z0-9_.@-]+\.(?:service|timer|socket|mount|target|path|scope)", text))
+
+
+def dispatch_telegram_transitions(
+    active_alerts: dict[str, tuple[str, str, str]],
+    prev_tg_state: dict[str, Any],
+    now: float,
+    desktop_owned: set[str],
+) -> dict[str, Any]:
+    tg_active: dict[str, dict[str, Any]] = {
+        k: dict(v)
+        for k, v in (prev_tg_state.get("active") or {}).items()
+        if isinstance(v, dict)
+    }
+    tg_last_sent: dict[str, float] = {
+        k: float(v)
+        for k, v in (prev_tg_state.get("last_sent") or {}).items()
+    }
+    tg_bin = telegram_notifier_binary()
+    if tg_bin is None:
+        return {"active": tg_active, "last_sent": tg_last_sent}
+
+    host = socket.gethostname().split(".")[0] or "host"
+
+    def send_tg(msg: str) -> None:
+        try:
+            subprocess.run(
+                [str(tg_bin), msg],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+        except (subprocess.SubprocessError, OSError):
+            pass
+
+    for family, (urgency, title, body) in sorted(active_alerts.items()):
+        if family in desktop_owned:
+            continue
+        if family in TELEGRAM_ONE_SHOT_KEYS:
+            if family not in tg_last_sent or (now - tg_last_sent[family] >= ALERT_COOLDOWN_S):
+                send_tg(f"[{host}] {urgency.upper()} {title}: {body}")
+                tg_last_sent[family] = now
+            continue
+        prev_entry = tg_active.get(family)
+        if prev_entry is None:
+            if family not in tg_last_sent or (now - tg_last_sent[family] >= ALERT_COOLDOWN_S):
+                send_tg(f"[{host}] {urgency.upper()} {title}: {body}")
+                tg_last_sent[family] = now
+                tg_active[family] = {
+                    "urgency": urgency,
+                    "title": title,
+                    "body": body,
+                    "sent_at": now,
+                }
+            continue
+        prev_urg = str(prev_entry.get("urgency", "normal"))
+        prev_body = str(prev_entry.get("body", ""))
+        prev_sent_at = float(prev_entry.get("sent_at", 0.0))
+        escalated = prev_urg != "critical" and urgency == "critical"
+        new_failed_unit = False
+        if family == "failed-units" and body != prev_body:
+            cur_units = _extract_unit_names(body)
+            prev_units = _extract_unit_names(prev_body)
+            new_failed_unit = bool(cur_units - prev_units) if (cur_units or prev_units) else True
+        repeat_due = (now - prev_sent_at) >= TELEGRAM_REPEAT_COOLDOWN_S
+        if escalated:
+            send_tg(f"[{host}] ESCALATED CRITICAL {title}: {body}")
+            tg_last_sent[family] = now
+            tg_active[family] = {"urgency": urgency, "title": title, "body": body, "sent_at": now}
+        elif new_failed_unit:
+            send_tg(f"[{host}] {urgency.upper()} {title}: {body}")
+            tg_last_sent[family] = now
+            tg_active[family] = {"urgency": urgency, "title": title, "body": body, "sent_at": now}
+        elif repeat_due:
+            send_tg(f"[{host}] STILL ACTIVE ({urgency.upper()}) {title}: {body}")
+            tg_last_sent[family] = now
+            tg_active[family] = {"urgency": urgency, "title": title, "body": body, "sent_at": now}
+        else:
+            prev_entry["urgency"] = urgency
+            prev_entry["title"] = title
+            prev_entry["body"] = body
+
+    for family in sorted(list(tg_active.keys())):
+        if family not in active_alerts and family not in desktop_owned:
+            prev_title = str(tg_active[family].get("title") or family)
+            send_tg(f"[{host}] RESOLVED {family}: {prev_title}")
+            del tg_active[family]
+
+    return {"active": tg_active, "last_sent": tg_last_sent}
+
+
 def log_and_notify(
     key: str,
     urgency: str,
@@ -1105,7 +1233,12 @@ def log_and_notify(
     body: str,
     alerts_sent: dict[str, float],
     now: float,
+    active_alerts: dict[str, tuple[str, str, str]] | None = None,
+    desktop_owned: set[str] | None = None,
 ) -> bool:
+    family = telegram_alert_family(key)
+    if active_alerts is not None:
+        active_alerts[family] = (urgency, title, body)
     try:
         subprocess.run(
             ["systemd-cat", "-t", "rg-health-guard", "-p", "warning" if urgency != "critical" else "err"],
@@ -1117,8 +1250,11 @@ def log_and_notify(
     except (subprocess.SubprocessError, OSError):
         pass
 
+    notify = shutil.which("notify-send")
     last = float(alerts_sent.get(key, 0.0))
     if now - last < ALERT_COOLDOWN_S:
+        if desktop_owned is not None and has_graphical_session() and notify:
+            desktop_owned.add(family)
         return False
     alerts_sent[key] = now
     if key.startswith("backup-") and os.environ.get("RG_BACKUP_NOTIFY") == "ntfy":
@@ -1133,14 +1269,15 @@ def log_and_notify(
                 )
             except (subprocess.SubprocessError, OSError):
                 pass
-    notify = shutil.which("notify-send")
     if notify:
         try:
-            subprocess.run(
+            res = subprocess.run(
                 [notify, "-a", "rg-health-guard", "-u", urgency, title, body],
                 timeout=4,
                 check=False,
             )
+            if desktop_owned is not None and has_graphical_session() and getattr(res, "returncode", 0) == 0:
+                desktop_owned.add(family)
         except (subprocess.SubprocessError, OSError):
             pass
     return True
@@ -1283,10 +1420,24 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
     warnings: list[str] = []
     actions: list[str] = []
     alerts_sent: dict[str, float] = dict(prev.get("alerts_sent", {}))
+    active_alerts: dict[str, tuple[str, str, str]] = {}
+    desktop_owned: set[str] = set()
     hot_streak = int(prev.get("hot_streak", 0))
     last_sweep = float(prev.get("last_sweep_at", 0.0))
     leader_unhealthy_streak = int(prev.get("leader_unhealthy_streak", 0))
     last_leader_restart = float(prev.get("last_leader_restart_at", 0.0))
+
+    def emit_alert(key: str, urgency: str, title: str, body: str) -> bool:
+        return log_and_notify(
+            key,
+            urgency,
+            title,
+            body,
+            alerts_sent,
+            now,
+            active_alerts=active_alerts,
+            desktop_owned=desktop_owned,
+        )
 
     cpu_c = snap["thermal"]["cpu_c"]
     nvme_c = snap["thermal"]["nvme_c"]
@@ -1321,23 +1472,19 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
             level, detail = step_down_to_cool_profile(snap["power"].get("ac_online"))
             if level:
                 actions.append(f"stepped profile down to {level} ({detail})")
-                log_and_notify(
+                emit_alert(
                     "thermal-stepdown",
                     "normal",
                     "Thermal/Fan Guard stepped down boost",
                     f"CPU {cpu_c}C, fan {max_fan} RPM, load {load1} -> {level}",
-                    alerts_sent,
-                    now,
                 )
 
     if mutate and cpu_c is not None and cpu_c >= CPU_CRIT_C:
-        log_and_notify(
+        emit_alert(
             "cpu-crit",
             "critical",
             f"CPU temperature {cpu_c}C",
             f"Fan {max_fan} RPM, load {load1}",
-            alerts_sent,
-            now,
         )
 
     # 2. Load / agent slice containment / OOM protection
@@ -1351,13 +1498,11 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
     if mem_avail < MEM_AVAIL_WARN_GIB:
         warnings.append(f"low MemAvailable: {mem_avail} GiB")
         if mutate:
-            log_and_notify(
+            emit_alert(
                 "mem-low",
                 "critical",
                 f"Low memory: {mem_avail} GiB free",
                 f"Load {load1}, SwapFree {snap['load']['swap_free_gib']} GiB",
-                alerts_sent,
-                now,
             )
 
     pl1_watts = snap["power"].get("pl1_watts")
@@ -1369,26 +1514,22 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
     ):
         warnings.append(f"PL1 power clamp {pl1_watts}W on AC under load {load1}")
         if mutate:
-            log_and_notify(
+            emit_alert(
                 "pl1-clamp",
                 "normal",
                 f"CPU PL1 clamped at {pl1_watts}W",
                 f"Load {load1}, CPU {cpu_c}C, fan {max_fan} RPM",
-                alerts_sent,
-                now,
             )
 
     zswpin_rate = snap["load"].get("zswpin_per_s")
     if zswpin_rate is not None and zswpin_rate >= ZSWPIN_WARN_PER_S:
         warnings.append(f"heavy zswap thrash: zswpin {zswpin_rate}/s")
         if mutate:
-            log_and_notify(
+            emit_alert(
                 "zswap-thrash",
                 "normal",
                 f"Heavy zswap thrashing ({zswpin_rate}/s)",
                 f"Load {load1}, MemAvail {mem_avail} GiB",
-                alerts_sent,
-                now,
             )
 
     for svc, unit_name in (
@@ -1399,13 +1540,11 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
         if unit_enabled(unit_name) and snap["services"][svc] != "active":
             warnings.append(f"{svc} is {snap['services'][svc]}")
             if mutate:
-                log_and_notify(
+                emit_alert(
                     f"svc-{svc}",
                     "critical",
                     f"Protection daemon {svc} inactive",
                     f"State: {snap['services'][svc]}",
-                    alerts_sent,
-                    now,
                 )
 
     gl = snap["services"].get("grok_leader") or {}
@@ -1428,9 +1567,9 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
                 leader_unhealthy_streak = 0
                 warnings.append(f"shared service restart deferred: {hold}")
                 if mutate:
-                    log_and_notify(
+                    emit_alert(
                         "shared-service-stalled", "normal", "Shared service restart deferred",
-                        str(hold), alerts_sent, now,
+                        str(hold),
                     )
             needed_streak = (
                 LEADER_UNHEALTHY_STREAK_WITH_CLIENTS
@@ -1465,13 +1604,11 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
                     actions.append(f"restarted wedged grok-leader.service ({detail})")
                 else:
                     actions.append(f"attempted grok-leader.service restart (rc={rc})")
-                log_and_notify(
+                emit_alert(
                     "grok-leader-wedged",
                     "critical" if rc != 0 else "normal",
                     "grok-leader.service watchdog restart",
                     f"Reason: {detail}; restart rc={rc}",
-                    alerts_sent,
-                    now,
                 )
         else:
             leader_unhealthy_streak = 0
@@ -1484,13 +1621,11 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
         if gl.get("enabled"):
             warnings.append(f"grok-leader is {gl_unit}")
             if mutate:
-                log_and_notify(
+                emit_alert(
                     "svc-grok-leader",
                     "critical",
                     "Shared grok-leader.service inactive",
                     f"State: {gl_unit}",
-                    alerts_sent,
-                    now,
                 )
     else:
         leader_unhealthy_streak = 0
@@ -1500,13 +1635,11 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
         summary = ", ".join(f"{d['comm']}(pid={d['pid']}, {d['unit']})" for d in trapped)
         warnings.append(f"trapped host daemon(s) in agent.slice: {summary}")
         if mutate:
-            log_and_notify(
+            emit_alert(
                 "trapped-agent-daemons",
                 "normal",
                 "Host daemon trapped in agent.slice",
                 summary,
-                alerts_sent,
-                now,
             )
 
     failed_sys = snap["services"]["failed_system"]
@@ -1515,13 +1648,11 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
         summary = f"sys={failed_sys} user={failed_usr}"
         warnings.append(f"failed units: {summary}")
         if mutate:
-            log_and_notify(
+            emit_alert(
                 "failed-units",
                 "normal",
                 "Failed systemd unit(s)",
                 summary,
-                alerts_sent,
-                now,
             )
 
     # 2b. Workstation backup freshness and timer checks
@@ -1539,57 +1670,49 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
             if age is None:
                 warnings.append(f"{label} unavailable")
                 if mutate:
-                    log_and_notify(
+                    emit_alert(
                         key, "critical", "Backup evidence missing",
-                        f"The {label} is missing or invalid.", alerts_sent, now,
+                        f"The {label} is missing or invalid.",
                     )
         if b_verified is not True:
             age_note = f" (last verified {lv_age}h ago, max {max_age:g}h)" if lv_age is not None else ""
             warnings.append(f"backup unverified: {b_detail}{age_note}")
             if mutate:
                 urgency = "critical" if (lv_age is not None and lv_age > max_age * 2.0) else "normal"
-                log_and_notify(
+                emit_alert(
                     "backup-unverified",
                     urgency,
                     "Workstation backup unverified",
                     f"{b_detail}{age_note}",
-                    alerts_sent,
-                    now,
                 )
         elif lv_age is not None and lv_age > max_age:
             warnings.append(f"backup stale: last verified {lv_age}h ago (> {max_age:g}h)")
             if mutate:
                 urgency = "critical" if lv_age > max_age * 2.0 else "normal"
-                log_and_notify(
+                emit_alert(
                     "backup-stale",
                     urgency,
                     "Workstation backup stale",
                     f"Last verified {lv_age}h ago (max {max_age:g}h)",
-                    alerts_sent,
-                    now,
                 )
         if mf_age is not None and mf_age > max_age:
             warnings.append(f"recovery manifest stale: {mf_age}h old (> {max_age:g}h)")
             if mutate:
-                log_and_notify(
+                emit_alert(
                     "backup-manifest-stale",
                     "normal",
                     "Recovery manifest stale",
                     f"MANIFEST.sha256 is {mf_age}h old (max {max_age:g}h)",
-                    alerts_sent,
-                    now,
                 )
         for timer_name, timer_state in sorted((backups.get("timers") or {}).items()):
             if timer_state != "active":
                 warnings.append(f"backup timer {timer_name} is {timer_state}")
                 if mutate:
-                    log_and_notify(
+                    emit_alert(
                         f"backup-timer-{timer_name}",
                         "critical" if timer_state == "failed" else "normal",
                         f"Backup timer {timer_name} {timer_state}",
                         f"State: {timer_state}",
-                        alerts_sent,
-                        now,
                     )
 
     # 3. Storage threshold & sudden growth spike check
@@ -1599,11 +1722,12 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
         warnings.append(f"Btrfs: {detail}")
         if mutate and btrfs.get("alert"):
             key = "btrfs-metadata-" + btrfs["alert"]
+            family = telegram_alert_family(key)
+            active_alerts[family] = (btrfs["alert"], "Btrfs metadata pressure", detail)
             if now - alerts_sent.get(key, 0) >= ALERT_COOLDOWN_S:
-                log_and_notify(
-                    key, btrfs["alert"], "Btrfs metadata pressure",
-                    detail, alerts_sent, now,
-                )
+                emit_alert(key, btrfs["alert"], "Btrfs metadata pressure", detail)
+            elif has_graphical_session() and shutil.which("notify-send"):
+                desktop_owned.add(family)
     elif btrfs and btrfs.get("unallocated_alert"):
         detail = describe_btrfs(btrfs)
         unalloc_level = btrfs["unallocated_alert"]
@@ -1614,15 +1738,12 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
             warnings.append(f"Btrfs low device unallocated: {unalloc_mib:.1f} MiB ({detail})")
         if mutate:
             key = "btrfs-unallocated-" + unalloc_level
+            family = telegram_alert_family(key)
+            active_alerts[family] = (unalloc_level, "Btrfs device unallocated low", detail)
             if now - alerts_sent.get(key, 0) >= ALERT_COOLDOWN_S:
-                log_and_notify(
-                    key,
-                    unalloc_level,
-                    "Btrfs device unallocated low",
-                    detail,
-                    alerts_sent,
-                    now,
-                )
+                emit_alert(key, unalloc_level, "Btrfs device unallocated low", detail)
+            elif has_graphical_session() and shutil.which("notify-send"):
+                desktop_owned.add(family)
     if drop_10m >= STORAGE_DROP_ALERT_GIB:
         top = sorted(
             snap["storage"]["hotspots_gib"].items(), key=lambda kv: kv[1], reverse=True
@@ -1630,25 +1751,21 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
         top_str = ", ".join(f"{k}={v}G" for k, v in top)
         warnings.append(f"sudden storage spike: -{drop_10m} GiB in <=10m ({top_str})")
         if mutate:
-            log_and_notify(
+            emit_alert(
                 "storage-spike",
                 "critical",
                 f"Storage dropped {drop_10m} GiB in 10 min",
                 f"Free: {free_gib} GiB ({snap['storage']['root_used_pct']}% used). Top: {top_str}",
-                alerts_sent,
-                now,
             )
 
     if free_gib < STORAGE_CRIT_FREE_GIB:
         warnings.append(f"CRITICAL low disk free: {free_gib} GiB ({snap['storage']['root_used_pct']}%)")
         if mutate:
-            log_and_notify(
+            emit_alert(
                 "storage-crit",
                 "critical",
                 f"Disk critically full: {free_gib} GiB free",
                 f"Root {snap['storage']['root_used_pct']}% full",
-                alerts_sent,
-                now,
             )
     elif free_gib < STORAGE_WARN_FREE_GIB:
         warnings.append(
@@ -1659,13 +1776,11 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
                 snap["storage"]["hotspots_gib"].items(), key=lambda kv: kv[1], reverse=True
             )[:3]
             top_str = ", ".join(f"{k}={v}G" for k, v in top)
-            log_and_notify(
+            emit_alert(
                 "storage-warn",
                 "normal",
                 f"Disk space low: {free_gib} GiB free ({snap['storage']['root_used_pct']}%)",
                 f"Largest tracked trees: {top_str}",
-                alerts_sent,
-                now,
             )
 
     boot_free_mib = snap["storage"].get("boot_free_mib")
@@ -1673,24 +1788,20 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
         if boot_free_mib < BOOT_CRIT_FREE_MIB:
             warnings.append(f"CRITICAL low /boot free: {boot_free_mib} MiB")
             if mutate:
-                log_and_notify(
+                emit_alert(
                     "boot-crit",
                     "critical",
                     f"/boot critically full: {boot_free_mib} MiB free",
                     "Free space in /boot before the next kernel/initramfs upgrade",
-                    alerts_sent,
-                    now,
                 )
         elif boot_free_mib < BOOT_WARN_FREE_MIB:
             warnings.append(f"low /boot free: {boot_free_mib} MiB")
             if mutate:
-                log_and_notify(
+                emit_alert(
                     "boot-warn",
                     "normal",
                     f"/boot space low: {boot_free_mib} MiB free",
                     "Check old kernels or initramfs images in /boot before upgrading",
-                    alerts_sent,
-                    now,
                 )
 
     scratch_gib = snap["storage"]["hotspots_gib"].get("var_scratch")
@@ -1708,15 +1819,14 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
             warnings.append(f"~/var/scratch large: {scratch_gib} GiB (>= {threshold_gib} GiB)")
             key = "scratch-warn"
             title = f"~/var/scratch large: {scratch_gib} GiB"
-        if mutate and now - alerts_sent.get(key, 0.0) >= ALERT_COOLDOWN_S:
-            log_and_notify(
-                key,
-                urgency,
-                title,
-                f"Threshold {threshold_gib} GiB on {root_total_gib} GiB root (free {free_gib} GiB)",
-                alerts_sent,
-                now,
-            )
+        if mutate:
+            family = telegram_alert_family(key)
+            body = f"Threshold {threshold_gib} GiB on {root_total_gib} GiB root (free {free_gib} GiB)"
+            active_alerts[family] = (urgency, title, body)
+            if now - alerts_sent.get(key, 0.0) >= ALERT_COOLDOWN_S:
+                emit_alert(key, urgency, title, body)
+            elif has_graphical_session() and shutil.which("notify-send"):
+                desktop_owned.add(family)
 
     if mutate and free_gib < STORAGE_SWEEP_FREE_GIB and (now - last_sweep >= SWEEP_COOLDOWN_S):
         try:
@@ -1731,6 +1841,13 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
             actions.append("triggered rg-space-sweep.service (--no-block)")
         except (subprocess.SubprocessError, OSError):
             pass
+
+    prev_tg_state = prev.get("telegram_alerts") if isinstance(prev.get("telegram_alerts"), dict) else {}
+    tg_state = (
+        dispatch_telegram_transitions(active_alerts, prev_tg_state, now, desktop_owned)
+        if mutate
+        else prev_tg_state
+    )
 
     samples: list[dict[str, float]] = [
         s
@@ -1748,6 +1865,7 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
         "leader_unhealthy_streak": leader_unhealthy_streak,
         "last_leader_restart_at": last_leader_restart,
         "alerts_sent": alerts_sent,
+        "telegram_alerts": tg_state,
         "root_free_gib": snap["storage"]["root_free_gib"],
         "free_samples": samples[-60:],
         "dir_sizes_gib": snap["storage"]["hotspots_gib"],

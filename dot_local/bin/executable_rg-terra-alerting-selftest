@@ -67,14 +67,29 @@ awk '
   END { exit !found }
 ' "${NETDATA_DIR}/cpu.conf" || fail "10min_cpu_usage must route to silent"
 
-# btrfs.conf must silence btrfs_data and keep btrfs_metadata on sysadmin.
+# btrfs.conf must silence btrfs_data, keep btrfs_metadata on sysadmin, and route
+# all five Btrfs device integrity error alarms to critical_hw as crit.
 awk '
   /template:[[:space:]]*btrfs_data/ { in_d = 1; next }
   in_d && /^[[:space:]]*to:[[:space:]]*silent/ { data_ok = 1; in_d = 0 }
   /template:[[:space:]]*btrfs_metadata/ { in_m = 1; next }
   in_m && /^[[:space:]]*to:[[:space:]]*sysadmin/ { meta_ok = 1; in_m = 0 }
   END { exit !(data_ok && meta_ok) }
-' "${NETDATA_DIR}/btrfs.conf" || fail "btrfs.conf must silence btrfs_data and page on btrfs_metadata"
+' "${NETDATA_DIR}/btrfs.conf" || fail "btrfs.conf must silence btrfs_data and keep btrfs_metadata on sysadmin"
+for err_alarm in \
+  btrfs_device_read_errors \
+  btrfs_device_write_errors \
+  btrfs_device_flush_errors \
+  btrfs_device_corruption_errors \
+  btrfs_device_generation_errors; do
+  awk -v target="$err_alarm" '
+    $1 == "template:" && $2 == target { in_blk = 1; next }
+    in_blk && /^[[:space:]]*crit:/ { has_crit = 1 }
+    in_blk && /^[[:space:]]*to:[[:space:]]*critical_hw/ { has_role = 1; exit }
+    in_blk && /^(template|alarm):/ { exit 1 }
+    END { exit !(has_crit && has_role) }
+  ' "${NETDATA_DIR}/btrfs.conf" || fail "btrfs.conf must route ${err_alarm} as crit to critical_hw"
+done
 
 # swap.conf must smooth used_swap over 2m with 3m up delay.
 rg -q 'lookup: average -2m unaligned percentage of used' "${NETDATA_DIR}/swap.conf" \
@@ -82,7 +97,7 @@ rg -q 'lookup: average -2m unaligned percentage of used' "${NETDATA_DIR}/swap.co
 rg -q 'delay:.*up 3m' "${NETDATA_DIR}/swap.conf" \
   || fail "swap.conf must require 3m up delay"
 
-# systemdunits.conf must monitor core services without .service suffix.
+# systemdunits.conf must monitor core services without .service suffix and route to critical_hw.
 for svc in slurmd slurmctld munge dovecot unbound ctrld sshd tailscaled systemd-oomd nix-daemon; do
   rg -q "chart labels: unit_name=.*\\b${svc}\\b" "${NETDATA_DIR}/systemdunits.conf" \
     || fail "systemdunits.conf missing ${svc}"
@@ -90,6 +105,12 @@ done
 if rg -q 'chart labels: unit_name=.*\.service' "${NETDATA_DIR}/systemdunits.conf"; then
   fail "systemdunits.conf must omit .service suffix in unit_name labels"
 fi
+awk '
+  /template:[[:space:]]*systemd_service_unit_failed_state/ { in_blk = 1; next }
+  in_blk && /^[[:space:]]*to:[[:space:]]*critical_hw/ { found = 1; exit }
+  in_blk && /^(template|alarm):/ { exit 1 }
+  END { exit !found }
+' "${NETDATA_DIR}/systemdunits.conf" || fail "systemd_service_unit_failed_state must route to critical_hw"
 
 # ram.conf must silence ram_in_use, ram_available, and oom_kill.
 for alarm in ram_in_use ram_available oom_kill; do
@@ -101,7 +122,8 @@ for alarm in ram_in_use ram_available oom_kill; do
   ' "${NETDATA_DIR}/ram.conf" || fail "ram.conf must silence ${alarm}"
 done
 
-# terra-real-faults.conf must define all ten host-fault alerts.
+# terra-real-faults.conf must define all ten host-fault alerts, routing only NVMe
+# hardware/SMART faults to critical_hw while keeping Zazu-owned alarms on sysadmin.
 for alarm in \
   terra_kernel_cpu_thrash \
   terra_memory_full_pressure \
@@ -109,12 +131,24 @@ for alarm in \
   terra_non_slab_available_memory \
   terra_cpu_tctl_temperature \
   terra_gpu_temperature \
-  terra_nvme_temperature \
+  terra_nvme_temperature; do
+  awk -v target="$alarm" '
+    ($1 == "template:" || $1 == "alarm:") && $2 == target { in_blk = 1; next }
+    in_blk && /^[[:space:]]*to:[[:space:]]*sysadmin/ { found = 1; exit }
+    in_blk && /^[[:space:]]*to:/ { exit 1 }
+    END { exit !found }
+  ' "${NETDATA_DIR}/terra-real-faults.conf" || fail "terra-real-faults.conf must keep ${alarm} on sysadmin"
+done
+for alarm in \
   terra_nvme_available_spare \
   terra_nvme_media_errors \
   terra_nvme_smart_failed; do
-  rg -q "(template|alarm):[[:space:]]*${alarm}" "${NETDATA_DIR}/terra-real-faults.conf" \
-    || fail "terra-real-faults.conf missing ${alarm}"
+  awk -v target="$alarm" '
+    ($1 == "template:" || $1 == "alarm:") && $2 == target { in_blk = 1; next }
+    in_blk && /^[[:space:]]*to:[[:space:]]*critical_hw/ { found = 1; exit }
+    in_blk && /^[[:space:]]*to:/ { exit 1 }
+    END { exit !found }
+  ' "${NETDATA_DIR}/terra-real-faults.conf" || fail "terra-real-faults.conf must route ${alarm} to critical_hw"
 done
 
 # 2. Verify user.slice, nix-daemon, and apply-terra-slurm defaults.
@@ -129,23 +163,44 @@ rg -q 'TERRA_HOST_RESERVE_MB:-12288' "$SLURM_APPLY" \
 rg -q 'nix-daemon\.service\.d/50-terra-memory\.conf' "$SLURM_APPLY" \
   || fail "apply-terra-slurm.sh must install nix-daemon memory drop-in"
 
-# 3. Verify apply script idempotency in an isolated staging tree.
+# 3. Verify apply script idempotency and CRITICAL-only Telegram notify rendering.
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf -- "$tmp_dir"' EXIT
+
+dummy_env="${tmp_dir}/terra-obs.env"
+cat >"$dummy_env" <<'EOF'
+TERRA_TELEGRAM_BOT_TOKEN=123456:fake-test-token
+TERRA_TELEGRAM_CHAT_ID=987654321
+EOF
+chmod 0600 "$dummy_env"
 
 out1="$(bash "$APPLY_SCRIPT" \
   --src-dir "$NETDATA_DIR" \
   --user-slice-conf "$USER_SLICE" \
   --netdata-dir "$tmp_dir/etc/netdata/health.d" \
   --systemd-dir "$tmp_dir/etc/systemd/system/user.slice.d" \
+  --notify-conf "$tmp_dir/etc/netdata/health_alarm_notify.conf" \
+  --env-file "$dummy_env" \
   --no-reload)"
-rg -q 'changed=9' <<<"$out1" || fail "first apply expected changed=9, got: $out1"
+rg -q 'changed=10' <<<"$out1" || fail "first apply expected changed=10, got: $out1"
+if rg -q 'fake-test-token' <<<"$out1"; then
+  fail "apply script must never echo Telegram bot token"
+fi
+notify_conf="${tmp_dir}/etc/netdata/health_alarm_notify.conf"
+[[ -f "$notify_conf" ]] || fail "health_alarm_notify.conf was not rendered"
+[[ "$(stat -c '%a' "$notify_conf")" == "640" ]] || fail "health_alarm_notify.conf mode must be 640"
+rg -q '^SEND_TELEGRAM="YES"$' "$notify_conf" || fail "missing SEND_TELEGRAM=YES"
+rg -q '^DEFAULT_RECIPIENT_TELEGRAM="disabled"$' "$notify_conf" || fail "DEFAULT_RECIPIENT_TELEGRAM must be disabled"
+rg -q '^role_recipients_telegram\[sysadmin\]="disabled"$' "$notify_conf" || fail "sysadmin telegram recipient must be disabled"
+rg -q '^role_recipients_telegram\[critical_hw\]="987654321\|critical"$' "$notify_conf" || fail "critical_hw must route to chat|critical"
 
 out2="$(bash "$APPLY_SCRIPT" \
   --src-dir "$NETDATA_DIR" \
   --user-slice-conf "$USER_SLICE" \
   --netdata-dir "$tmp_dir/etc/netdata/health.d" \
   --systemd-dir "$tmp_dir/etc/systemd/system/user.slice.d" \
+  --notify-conf "$tmp_dir/etc/netdata/health_alarm_notify.conf" \
+  --env-file "$dummy_env" \
   --no-reload)"
 rg -q 'changed=0' <<<"$out2" || fail "second apply must be idempotent (changed=0), got: $out2"
 
@@ -273,5 +328,104 @@ TERRA_OOM_WATCH_STATE_DIR="${tmp_dir}/state" \
 [[ "$(wc -l <"$notify_log")" -eq 1 ]] || fail "second run must notify on global OOM"
 rg -q 'global=1' "$notify_log" || fail "second run missing global=1"
 rg -q 's=seed-cursor-2' "${tmp_dir}/state/oom-watch.cursor" || fail "cursor did not advance"
+
+# 6. Verify OnFailure=terra-notify-failure@%n.service wiring on Terra user services.
+for svc_file in \
+  "${REPO}/dot_config/systemd/user/rg-terra-backup.service" \
+  "${REPO}/dot_config/systemd/user/rg-ttech-backup.service" \
+  "${REPO}/dot_config/systemd/user/rg-terra-slurm-reaper.service" \
+  "${REPO}/dot_config/systemd/user/rg-space-sweep.service.tmpl" \
+  "${REPO}/dot_config/systemd/user/rg-trash-floor.service.tmpl" \
+  "${REPO}/dot_config/systemd/user/rg-mail-pcloud-backup.service.tmpl" \
+  "${REPO}/dot_config/systemd/user/tt-mirror.service.tmpl" \
+  "${REPO}/dot_config/systemd/user/zazu-agent-push.service.tmpl" \
+  "${REPO}/dot_config/systemd/user/rg-tmp-sweep.service.tmpl" \
+  "${REPO}/dot_config/systemd/user/rg-nix-gc-safe.service.tmpl" \
+  "${REPO}/dot_config/systemd/user/rg-reframe-cicb.service.tmpl"; do
+  [[ -r "$svc_file" ]] || fail "missing service unit: $svc_file"
+  rg -q '^OnFailure=terra-notify-failure@%n\.service$' "$svc_file" \
+    || fail "${svc_file##*/} missing OnFailure=terra-notify-failure@%n.service"
+done
+
+# 7. Render terra-canary-hermetic and verify busy-queue deferral vs real failure.
+CANARY_TMPL="${REPO}/dot_local/share/terra-observability/bin/executable_terra-canary-hermetic.tmpl"
+canary_script="${tmp_dir}/terra-canary-hermetic"
+sed '1d;$d' "$CANARY_TMPL" >"$canary_script"
+chmod 0755 "$canary_script"
+bash -n "$canary_script" || fail "terra-canary-hermetic bash syntax error"
+
+fake_bin="${tmp_dir}/fake-bin"
+mkdir -p "$fake_bin"
+printf '#!/usr/bin/env bash\nexit 0\n' >"${fake_bin}/nix-shell"
+printf '#!/usr/bin/env bash\nexit 0\n' >"${fake_bin}/apptainer"
+chmod 0755 "${fake_bin}/nix-shell" "${fake_bin}/apptainer"
+fake_slurm_conf="${tmp_dir}/slurm.conf"
+printf 'ClusterName=terra\n' >"$fake_slurm_conf"
+
+# 7a. Busy queue with healthy alloc node defers cleanly (exit 0, zero Telegram pages).
+: >"$notify_log"
+cat >"${fake_bin}/srun-busy" <<'EOF'
+#!/usr/bin/env bash
+echo "srun: error: Unable to allocate resources: Requested nodes are busy" >&2
+exit 1
+EOF
+cat >"${fake_bin}/sinfo-alloc" <<'EOF'
+#!/usr/bin/env bash
+echo "alloc"
+EOF
+chmod 0755 "${fake_bin}/srun-busy" "${fake_bin}/sinfo-alloc"
+
+busy_out="$(PATH="${fake_bin}:$PATH" \
+  SLURM_CONF="$fake_slurm_conf" \
+  TMPDIR="${tmp_dir}/builds-tmp" \
+  TERRA_CANARY_ENV_FILE="${tmp_dir}/no-env" \
+  TERRA_CANARY_SRUN="${fake_bin}/srun-busy" \
+  TERRA_CANARY_SINFO="${fake_bin}/sinfo-alloc" \
+  TERRA_CANARY_NOTIFY="$fake_notify" \
+  "$canary_script")"
+rg -q 'DEFERRED' <<<"$busy_out" || fail "busy healthy Slurm node must defer, got: $busy_out"
+[[ ! -s "$notify_log" ]] || fail "busy-queue deferral must not page Telegram, got: $(cat "$notify_log")"
+
+# 7b. Busy/refused queue when node is drained MUST fail and notify.
+: >"$notify_log"
+cat >"${fake_bin}/sinfo-drain" <<'EOF'
+#!/usr/bin/env bash
+echo "drain"
+EOF
+chmod 0755 "${fake_bin}/sinfo-drain"
+
+if PATH="${fake_bin}:$PATH" \
+  SLURM_CONF="$fake_slurm_conf" \
+  TMPDIR="${tmp_dir}/builds-tmp" \
+  TERRA_CANARY_ENV_FILE="${tmp_dir}/no-env" \
+  TERRA_CANARY_SRUN="${fake_bin}/srun-busy" \
+  TERRA_CANARY_SINFO="${fake_bin}/sinfo-drain" \
+  TERRA_CANARY_NOTIFY="$fake_notify" \
+  "$canary_script" >/dev/null 2>&1; then
+  fail "drained Slurm node must fail terra-canary-hermetic"
+fi
+[[ "$(wc -l <"$notify_log")" -eq 1 ]] || fail "drained node failure must notify once"
+
+# 7c. Non-busy runtime error inside srun MUST fail and notify.
+: >"$notify_log"
+cat >"${fake_bin}/srun-err" <<'EOF'
+#!/usr/bin/env bash
+echo "error: nix-daemon socket refused" >&2
+exit 1
+EOF
+chmod 0755 "${fake_bin}/srun-err"
+
+if PATH="${fake_bin}:$PATH" \
+  SLURM_CONF="$fake_slurm_conf" \
+  TMPDIR="${tmp_dir}/builds-tmp" \
+  TERRA_CANARY_ENV_FILE="${tmp_dir}/no-env" \
+  TERRA_CANARY_SRUN="${fake_bin}/srun-err" \
+  TERRA_CANARY_SINFO="${fake_bin}/sinfo-alloc" \
+  TERRA_CANARY_NOTIFY="$fake_notify" \
+  "$canary_script" >/dev/null 2>&1; then
+  fail "nix runtime error must fail terra-canary-hermetic"
+fi
+[[ "$(wc -l <"$notify_log")" -eq 1 ]] || fail "nix runtime error must notify once"
+rg -q 'nix hello failed inside Slurm' "$notify_log" || fail "unexpected failure message: $(cat "$notify_log")"
 
 printf 'rg-terra-alerting-selftest: ok\n'

@@ -2,7 +2,7 @@
 #!/usr/bin/env bash
 # Hermetic buildbot readiness: Slurm cgroup + nix + apptainer; off-box notify on fail.
 set -euo pipefail
-ENV_FILE="${HOME}/.config/terra-observability/env"
+ENV_FILE="${TERRA_CANARY_ENV_FILE:-${HOME}/.config/terra-observability/env}"
 # shellcheck disable=SC1090
 [[ -f "$ENV_FILE" ]] && set -a && source "$ENV_FILE" && set +a
 SLURM_CONF="${SLURM_CONF:-/etc/slurm-llnl/slurm.conf}"
@@ -10,29 +10,65 @@ export SLURM_CONF
 export TMPDIR="${TMPDIR:-/var/lib/builds/tmp}"
 mkdir -p "$TMPDIR" 2>/dev/null || true
 
+SRUN_BIN="${TERRA_CANARY_SRUN:-srun}"
+SINFO_BIN="${TERRA_CANARY_SINFO:-sinfo}"
+NOTIFY_BIN="${TERRA_CANARY_NOTIFY:-${HOME}/.local/share/terra-observability/bin/terra-notify-telegram}"
+
 fail() {
   local msg=$1
+  local host
+  host="$(hostname -s 2>/dev/null || echo terra)"
   echo "terra-canary-hermetic: $msg" >&2
-  if [[ -n "${TERRA_TELEGRAM_BOT_TOKEN:-}" && -n "${TERRA_TELEGRAM_CHAT_ID:-}" ]]; then
+  if [[ -x "$NOTIFY_BIN" ]]; then
+    "$NOTIFY_BIN" "terra-canary-hermetic FAIL ${host}: ${msg}" >/dev/null 2>&1 || true
+  elif [[ -n "${TERRA_TELEGRAM_BOT_TOKEN:-}" && -n "${TERRA_TELEGRAM_CHAT_ID:-}" ]]; then
     curl -fsS -X POST "https://api.telegram.org/bot${TERRA_TELEGRAM_BOT_TOKEN}/sendMessage" \
       --data-urlencode "chat_id=${TERRA_TELEGRAM_CHAT_ID}" \
-      --data-urlencode "text=terra-canary-hermetic FAIL $(hostname -s 2>/dev/null || echo terra): $msg" >/dev/null || true
+      --data-urlencode "text=terra-canary-hermetic FAIL ${host}: ${msg}" >/dev/null || true
   fi
   exit 1
 }
 
+slurm_partition_healthy() {
+  local state
+  state="$("$SINFO_BIN" -h -p cpu -o "%t" 2>/dev/null | tr '\n' ' ' | xargs || true)"
+  [[ -n "$state" ]] || return 1
+  if grep -Eiq '\b(down|drain|drng|fail|failg|unk)\b' <<<"$state"; then
+    return 1
+  fi
+  grep -Eiq '\b(alloc|mix|idle|comp)\b' <<<"$state"
+}
+
 run_isolated() {
-  if command -v srun >/dev/null 2>&1 && [[ -r "$SLURM_CONF" ]]; then
-    srun -p cpu -c 2 --mem=2G -t 5 --immediate=60 -J terra-canary-hermetic "$@"
+  local label=$1
+  shift
+  local out=""
+  local rc=0
+  if command -v "$SRUN_BIN" >/dev/null 2>&1 && [[ -r "$SLURM_CONF" ]]; then
+    if out=$("$SRUN_BIN" -p cpu -c 1 --mem=512M -t 3 --immediate=120 -J terra-canary-hermetic "$@" 2>&1); then
+      return 0
+    else
+      rc=$?
+    fi
+    if grep -Eiq 'Requested nodes are busy|Immediate execution impossible|Unable to allocate resources:.*busy' <<<"$out"; then
+      if slurm_partition_healthy; then
+        echo "terra-canary-hermetic: DEFERRED (${label}: Slurm cpu partition busy, node healthy)"
+        exit 0
+      fi
+      fail "${label}: Slurm cpu partition unavailable (${out})"
+    fi
+    fail "${label} failed inside Slurm (rc=${rc}): ${out}"
   else
-    systemd-run --user --scope --collect --quiet --property=MemoryMax=2G -- "$@"
+    if ! out=$(systemd-run --user --scope --collect --quiet --property=MemoryMax=2G -- "$@" 2>&1); then
+      rc=$?
+      fail "${label} failed inside user scope (rc=${rc}): ${out}"
+    fi
   fi
 }
 
 # Nix smoke
 if command -v nix-shell >/dev/null 2>&1 || command -v nix >/dev/null 2>&1; then
-  run_isolated /bin/bash -c 'command -v nix-shell >/dev/null && nix-shell -p hello --run hello || nix run nixpkgs#hello --' >/dev/null \
-    || fail "nix hello inside Slurm/scope failed"
+  run_isolated "nix hello" /bin/bash -c 'command -v nix-shell >/dev/null && nix-shell -p hello --run hello || nix run nixpkgs#hello --'
 else
   fail "nix/nix-shell not installed"
 fi
@@ -43,8 +79,7 @@ command -v apptainer >/dev/null 2>&1 || APPT=singularity
 command -v "$APPT" >/dev/null 2>&1 || fail "apptainer/singularity missing"
 export APPTAINER_CACHEDIR="${APPTAINER_CACHEDIR:-/var/lib/apptainer-cache}"
 export SINGULARITY_CACHEDIR="${SINGULARITY_CACHEDIR:-$APPTAINER_CACHEDIR}"
-run_isolated "$APPT" exec docker://alpine:3.19 echo ok >/dev/null \
-  || fail "apptainer alpine exec inside Slurm/scope failed"
+run_isolated "apptainer alpine exec" "$APPT" exec docker://alpine:3.19 echo ok
 
 echo "terra-canary-hermetic: ok (nix + apptainer via Slurm)"
 exit 0
