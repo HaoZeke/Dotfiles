@@ -152,6 +152,48 @@ for name in grok agent; do
     [ "$got" = "$want" ] \
         || fail "$name starts the screen at nice $got, not behind its helper"
 done
+# The program does not find a chat that is packed. Both launchers bring back the
+# one they are asked for, and start nothing when that fails.
+chat=11111111-2222-4333-8444-555555555555
+chat_dir="$shim_home/.grok/agent-host/sessions/$chat"
+mkdir -p "$chat_dir"
+cat >"$shim_home/.local/bin/rg-session-pack" <<'EOF'
+#!/bin/sh
+echo "$*" >>"$HOME/pack.calls"
+[ ! -e "$HOME/pack.fails" ] && mv "$DIR/$2/session.sqlite.zst" "$DIR/$2/session.sqlite"
+EOF
+printf '#!/bin/sh\nls "%s"\n' "$chat_dir" >"$shim_home/.local/bin/rg-grok"
+chmod 755 "$shim_home/.local/bin/rg-session-pack"
+for name in grok agent; do
+    launcher="$REPO/dot_local/libexec/rg-grok-shim/executable_$name"
+    for asked in "--resume $chat" "--resume=$chat" "-r $chat" "--unified --fork $chat"; do
+        rm -f "${chat_dir:?}"/* "$shim_home/pack.calls"
+        : >"$chat_dir/session.sqlite.zst"
+        # shellcheck disable=SC2086
+        got=$(HOME="$shim_home" bash "$launcher" $asked 2>/dev/null) \
+            || fail "$name $asked does not start the program"
+        [ "$got" = session.sqlite ] \
+            || fail "$name $asked starts the program while the chat is packed"
+        # shellcheck disable=SC2086
+        HOME="$shim_home" bash "$launcher" $asked >/dev/null
+        [ "$(cat "$shim_home/pack.calls")" = "unpack $chat" ] \
+            || fail "$name $asked unpacks a chat that is not packed"
+    done
+    rm -f "${chat_dir:?}"/* "$shim_home/pack.calls"
+    : >"$chat_dir/session.sqlite.zst"
+    for asked in "" "--resume" "--resume=-2" "--resume some-name" "-- --resume $chat"; do
+        # shellcheck disable=SC2086
+        HOME="$shim_home" bash "$launcher" $asked >/dev/null
+        [ ! -e "$shim_home/pack.calls" ] || fail "$name $asked names no chat, and one is unpacked"
+    done
+    : >"$shim_home/pack.fails"
+    if got=$(HOME="$shim_home" bash "$launcher" --resume "$chat" 2>/dev/null) || [ -n "$got" ]; then
+        fail "$name starts an empty chat in place of one that stays packed"
+    fi
+    rm -f "$shim_home/pack.fails"
+done
+rm -rf -- "$shim_home/.grok"
+unset chat chat_dir launcher asked
 # Verify shared leader and interactive window launchers normalize to identical
 # fingerprinted environments when shared_daemon is enabled.
 mkdir -p "$shim_home/.grok" "$shim_home/.config/herdr" "$shim_home/.config/shellrc/posix.d" \
