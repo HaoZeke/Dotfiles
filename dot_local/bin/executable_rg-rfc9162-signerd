@@ -1,0 +1,844 @@
+#!/usr/bin/env python3
+"""Isolated RFC 9162 / C2SP checkpoint signer daemon and witness cosigner.
+
+Keeps Ed25519 private keys outside untrusted build steps (SLSA v1.2 Level 3):
+  - `serve` binds a Unix-domain socket authenticated via Linux SO_PEERCRED and
+    strict realpath containment under `--allow-root`, invoking
+    `rfc9162-sidecar snapshot` with a private key unreadable by job UIDs.
+  - `request` sends a JSON request to a running signer socket.
+  - `witness-keygen`, `witness-cosign`, and `witness-verify` implement C2SP
+    `tlog-cosignature` v1 (type 0x04) with monotonic anti-rollback and
+    anti-equivocation state so a remote witness can cosign checkpoints.
+  - `render-systemd` writes an idempotent systemd unit, Slurm Epilog hook, and
+    root installer script for UID-isolated signing (`User=rfc9162-signer`,
+    mode 0400 key).
+
+Uses only Python 3 stdlib, OpenSSL 3+, and `rfc9162-sidecar`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+ED25519_LOG = 0x01
+ED25519_COSIGNATURE = 0x04
+SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
+DASH = "\u2014 "
+SO_PEERCRED = getattr(socket, "SO_PEERCRED", 17)
+MAX_REQUEST_BYTES = 256 * 1024
+
+
+def trash_path(path: Path) -> None:
+    """Move a path to rtrash when available; fall back to unlink/rmdir."""
+    if not path.exists() and not path.is_symlink():
+        return
+    rtrash_bin = shutil.which("rtrash")
+    if rtrash_bin:
+        cmd = [rtrash_bin, "put", "--plain", "--in-use=ignore", "-rf"]
+        trash_dir = os.environ.get("RG_JOB_LOG_TRASH_DIR", "").strip()
+        if trash_dir:
+            cmd.append(f"--trash-dir={trash_dir}")
+        cmd.extend(["--", str(path)])
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode == 0 and not path.exists() and not path.is_symlink():
+            return
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path, ignore_errors=True)
+    else:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def check_key_name(name: str) -> None:
+    if not name or any(ch.isspace() or ch == "+" for ch in name):
+        raise ValueError(f"invalid C2SP key name: {name!r}")
+
+
+def c2sp_key_id(name: str, kind: int, pub32: bytes) -> bytes:
+    if len(pub32) != 32:
+        raise ValueError(f"expected 32-byte Ed25519 public key, got {len(pub32)}")
+    return hashlib.sha256(name.encode("utf-8") + bytes([0x0A, kind]) + pub32).digest()[:4]
+
+
+def format_verifier(name: str, kind: int, pub32: bytes) -> str:
+    check_key_name(name)
+    kid = c2sp_key_id(name, kind, pub32).hex()
+    payload = base64.b64encode(bytes([kind]) + pub32).decode("ascii")
+    return f"{name}+{kid}+{payload}"
+
+
+def parse_verifier(line: str) -> tuple[str, int, bytes, bytes]:
+    parts = line.strip().split("+", 2)
+    if len(parts) != 3:
+        raise ValueError(f"malformed C2SP verifier line: {line!r}")
+    name, kid_hex, encoded = parts
+    check_key_name(name)
+    raw = base64.b64decode(encoded, validate=True)
+    if len(raw) != 33:
+        raise ValueError(f"invalid verifier key length ({len(raw)} bytes)")
+    kind = raw[0]
+    pub32 = raw[1:]
+    if kind not in (ED25519_LOG, ED25519_COSIGNATURE):
+        raise ValueError(f"unsupported verifier key type: 0x{kind:02x}")
+    expected_kid = c2sp_key_id(name, kind, pub32)
+    if len(kid_hex) != 8 or expected_kid.hex() != kid_hex.lower():
+        raise ValueError(
+            f"verifier key id {kid_hex!r} does not match expected {expected_kid.hex()}"
+        )
+    return name, kind, expected_kid, pub32
+
+
+def pubkey_from_pem(pem_path: Path) -> bytes:
+    proc = subprocess.run(
+        ["openssl", "pkey", "-in", str(pem_path), "-pubout", "-outform", "DER"],
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", "replace").strip()
+        raise RuntimeError(f"openssl pkey failed for {pem_path}: {err}")
+    der = proc.stdout
+    if len(der) != 44 or not der.startswith(SPKI_PREFIX):
+        raise RuntimeError(f"unexpected Ed25519 SPKI DER ({len(der)} bytes)")
+    return der[12:]
+
+
+def pub32_to_pem(pub32: bytes) -> str:
+    b64 = base64.b64encode(SPKI_PREFIX + pub32).decode("ascii")
+    lines = [b64[i : i + 64] for i in range(0, len(b64), 64)]
+    return "-----BEGIN PUBLIC KEY-----\n" + "\n".join(lines) + "\n-----END PUBLIC KEY-----\n"
+
+
+def ed25519_sign(pem_path: Path, message: bytes) -> bytes:
+    td = Path(tempfile.mkdtemp(prefix="rg-rfc9162-sign-"))
+    try:
+        os.chmod(td, 0o700)
+        msg_path = td / "msg"
+        sig_path = td / "sig"
+        msg_path.write_bytes(message)
+        proc = subprocess.run(
+            [
+                "openssl",
+                "pkeyutl",
+                "-sign",
+                "-rawin",
+                "-inkey",
+                str(pem_path),
+                "-in",
+                str(msg_path),
+                "-out",
+                str(sig_path),
+            ],
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err = proc.stderr.decode("utf-8", "replace").strip()
+            raise RuntimeError(f"openssl sign failed: {err}")
+        sig = sig_path.read_bytes()
+        if len(sig) != 64:
+            raise RuntimeError(f"unexpected Ed25519 signature length: {len(sig)}")
+        return sig
+    finally:
+        trash_path(td)
+
+
+def ed25519_verify(pub32: bytes, message: bytes, signature: bytes) -> bool:
+    if len(signature) != 64:
+        return False
+    td = Path(tempfile.mkdtemp(prefix="rg-rfc9162-vfy-"))
+    try:
+        os.chmod(td, 0o700)
+        pub_path = td / "pub.pem"
+        msg_path = td / "msg"
+        sig_path = td / "sig"
+        pub_path.write_text(pub32_to_pem(pub32), encoding="utf-8")
+        msg_path.write_bytes(message)
+        sig_path.write_bytes(signature)
+        proc = subprocess.run(
+            [
+                "openssl",
+                "pkeyutl",
+                "-verify",
+                "-rawin",
+                "-pubin",
+                "-inkey",
+                str(pub_path),
+                "-in",
+                str(msg_path),
+                "-sigfile",
+                str(sig_path),
+            ],
+            capture_output=True,
+            check=False,
+        )
+        return proc.returncode == 0
+    finally:
+        trash_path(td)
+
+
+def parse_note(text: str) -> tuple[str, list[tuple[str, bytes, bytes]]]:
+    for ch in text:
+        if ord(ch) < 32 and ch != "\n":
+            raise ValueError("note contains disallowed control character")
+    split = text.rfind("\n\n")
+    if split == -1:
+        raise ValueError("note has no blank line separating body and signatures")
+    body = text[: split + 1]
+    rest = text[split + 2 :]
+    if len(body) < 2:
+        raise ValueError("note body is empty")
+    if not rest.endswith("\n"):
+        raise ValueError("note signatures do not end with newline")
+    sigs: list[tuple[str, bytes, bytes]] = []
+    for line in rest.splitlines():
+        if not line.startswith(DASH):
+            raise ValueError(f"malformed signature line: {line!r}")
+        rem = line[len(DASH) :]
+        if " " not in rem:
+            raise ValueError(f"malformed signature line: {line!r}")
+        name, encoded = rem.split(" ", 1)
+        check_key_name(name)
+        payload = base64.b64decode(encoded, validate=True)
+        if len(payload) <= 4:
+            raise ValueError(f"short signature payload for {name}")
+        sigs.append((name, payload[:4], payload[4:]))
+    if not sigs:
+        raise ValueError("note has no signature lines")
+    return body, sigs
+
+
+def parse_checkpoint(body: str) -> tuple[str, int, bytes, list[str]]:
+    if not body.endswith("\n"):
+        raise ValueError("checkpoint body must end with newline")
+    lines = body[:-1].split("\n")
+    if len(lines) < 3:
+        raise ValueError("checkpoint needs at least origin, size, and root")
+    origin, size_str, root_b64 = lines[0], lines[1], lines[2]
+    check_key_name(origin)
+    if not size_str or not size_str.isdigit() or (size_str != "0" and size_str.startswith("0")):
+        raise ValueError(f"non-canonical checkpoint size: {size_str!r}")
+    size = int(size_str)
+    root = base64.b64decode(root_b64, validate=True)
+    if len(root) != 32:
+        raise ValueError("checkpoint root is not a 32-byte hash")
+    exts = lines[3:]
+    if any(not ext for ext in exts):
+        raise ValueError("checkpoint contains empty extension line")
+    return origin, size, root, exts
+
+
+def verify_log_note(note_text: str, trusted_lines: list[str]) -> tuple[str, int, bytes, str]:
+    body, sigs = parse_note(note_text)
+    origin, size, root, _ = parse_checkpoint(body)
+    verifiers = [parse_verifier(line) for line in trusted_lines]
+    matched_origin = False
+    verified_any = False
+    for sig_name, sig_kid, sig_payload in sigs:
+        for v_name, v_kind, v_kid, v_pub in verifiers:
+            if v_kind != ED25519_LOG:
+                continue
+            if sig_name == v_name and sig_kid == v_kid:
+                if not ed25519_verify(v_pub, body.encode("utf-8"), sig_payload):
+                    raise ValueError(f"invalid Ed25519 log signature from {v_name}")
+                verified_any = True
+                if v_name == origin:
+                    matched_origin = True
+    if not verified_any:
+        raise ValueError("no trusted log key signed this checkpoint")
+    if not matched_origin:
+        raise ValueError(f"checkpoint origin {origin!r} not signed by a trusted key of that name")
+    return origin, size, root, body
+
+
+def verify_witness_note(
+    note_text: str, trusted_lines: list[str], witness_lines: list[str]
+) -> dict[str, Any]:
+    origin, size, root, body = verify_log_note(note_text, trusted_lines)
+    _, sigs = parse_note(note_text)
+    witnesses = [parse_verifier(line) for line in witness_lines]
+    verified_witnesses: list[dict[str, Any]] = []
+    seen: set[tuple[str, bytes]] = set()
+    for sig_name, sig_kid, sig_payload in sigs:
+        for w_name, w_kind, w_kid, w_pub in witnesses:
+            if w_kind != ED25519_COSIGNATURE:
+                continue
+            if sig_name == w_name and sig_kid == w_kid:
+                if len(sig_payload) != 72:
+                    raise ValueError(f"invalid cosignature payload length for {w_name}")
+                ts = struct.unpack(">Q", sig_payload[:8])[0]
+                sig = sig_payload[8:]
+                msg = f"cosignature/v1\ntime {ts}\n{body}".encode("utf-8")
+                if not ed25519_verify(w_pub, msg, sig):
+                    raise ValueError(f"invalid C2SP cosignature/v1 from witness {w_name}")
+                key = (w_name, w_kid)
+                if key not in seen:
+                    seen.add(key)
+                    verified_witnesses.append({"name": w_name, "timestamp": ts})
+    if not verified_witnesses:
+        raise ValueError("no trusted witness cosigned this checkpoint")
+    return {
+        "origin": origin,
+        "size": size,
+        "root": root.hex(),
+        "witnesses": verified_witnesses,
+    }
+
+
+def extract_checkpoint_note(log_dir: Path) -> str | None:
+    """Extract the signed C2SP checkpoint note via `rfc9162-sidecar prove`."""
+    tree_proc = subprocess.run(
+        ["rfc9162-sidecar", "tree", "--dir", str(log_dir)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if tree_proc.returncode != 0:
+        return None
+    first_path = None
+    for line in tree_proc.stdout.splitlines():
+        if "\t" in line:
+            first_path = line.split("\t", 1)[0]
+            if first_path:
+                break
+    if not first_path:
+        return None
+    prove_proc = subprocess.run(
+        ["rfc9162-sidecar", "prove", "--dir", str(log_dir), "--path", first_path],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if prove_proc.returncode != 0:
+        return None
+    data = json.loads(prove_proc.stdout)
+    note = data.get("checkpoint")
+    return note if isinstance(note, str) else None
+
+
+def resolve_allowed_dir(raw_dir: str, allow_roots: list[Path]) -> Path:
+    if not raw_dir or "\x00" in raw_dir:
+        raise ValueError("invalid directory path")
+    candidate = Path(raw_dir)
+    if not candidate.is_absolute():
+        raise ValueError("dir must be an absolute path")
+    resolved = candidate.resolve(strict=True)
+    if not resolved.is_dir():
+        raise ValueError(f"not a directory: {resolved}")
+    for root in allow_roots:
+        try:
+            resolved.relative_to(root)
+            return resolved
+        except ValueError:
+            continue
+    raise PermissionError(f"directory {resolved} is outside allowed signing roots")
+
+
+def do_snapshot(log_dir: Path, key_path: Path, origin: str) -> dict[str, Any]:
+    sidecar_pack = log_dir / ".sidecar" / "pack"
+    if not sidecar_pack.is_file():
+        raise FileNotFoundError(f"sidecar pack missing at {sidecar_pack}")
+    lock_path = log_dir / ".sidecar.flock"
+    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        proc = subprocess.run(
+            [
+                "rfc9162-sidecar",
+                "snapshot",
+                "--dir",
+                str(log_dir),
+                "--key",
+                str(key_path),
+                "--origin",
+                origin,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).strip()
+            raise RuntimeError(f"rfc9162-sidecar snapshot failed: {err}")
+        out = proc.stdout.strip()
+        m = re.match(r"^snapshot\s+(\S+)\s+size\s+(\d+)\s+root\s+([0-9a-f]{64})$", out)
+        if not m:
+            raise RuntimeError(f"unexpected snapshot output: {out!r}")
+        note = extract_checkpoint_note(log_dir)
+        if note:
+            note_file = log_dir / ".sidecar" / "checkpoint.note"
+            tmp_file = log_dir / ".sidecar" / f".checkpoint.note.{os.getpid()}.tmp"
+            tmp_file.write_text(note, encoding="utf-8")
+            os.chmod(tmp_file, 0o644)
+            os.replace(tmp_file, note_file)
+        return {
+            "ok": True,
+            "origin": m.group(1),
+            "size": int(m.group(2)),
+            "root": m.group(3),
+            "checkpoint": note,
+        }
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    key_path = Path(args.key).resolve(strict=True)
+    pub32 = pubkey_from_pem(key_path)
+    verifier_line = format_verifier(args.origin, ED25519_LOG, pub32)
+    allow_roots = [Path(r).resolve() for r in args.allow_root]
+    if not allow_roots:
+        raise ValueError("at least one --allow-root is required")
+    allow_uids = set(args.allow_uid) if args.allow_uid else {os.geteuid()}
+    sock_path = Path(args.socket)
+    sock_path.parent.mkdir(parents=True, exist_ok=True)
+    if sock_path.exists() or sock_path.is_symlink():
+        trash_path(sock_path)
+
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    old_umask = os.umask(0o177)
+    try:
+        srv.bind(str(sock_path))
+    finally:
+        os.umask(old_umask)
+    os.chmod(sock_path, int(args.socket_mode, 8))
+    srv.listen(32)
+    srv.settimeout(0.5)
+
+    pid_file = Path(args.pid_file) if args.pid_file else None
+    if pid_file:
+        pid_file.parent.mkdir(parents=True, exist_ok=True)
+        pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
+
+    stop = False
+
+    def handle_sig(_signum: int, _frame: Any) -> None:
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGINT, handle_sig)
+    signal.signal(signal.SIGTERM, handle_sig)
+
+    sys.stdout.write(
+        json.dumps(
+            {
+                "ready": True,
+                "socket": str(sock_path),
+                "origin": args.origin,
+                "trusted": verifier_line,
+                "allow_uids": sorted(allow_uids),
+                "allow_roots": [str(r) for r in allow_roots],
+            }
+        )
+        + "\n"
+    )
+    sys.stdout.flush()
+
+    try:
+        while not stop:
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                if stop:
+                    break
+                raise
+            with conn:
+                conn.settimeout(10.0)
+                try:
+                    cred = conn.getsockopt(socket.SOL_SOCKET, SO_PEERCRED, struct.calcsize("3i"))
+                    peer_pid, peer_uid, _peer_gid = struct.unpack("3i", cred)
+                    if peer_uid not in allow_uids:
+                        resp: dict[str, Any] = {
+                            "ok": False,
+                            "error": f"unauthorized peer uid {peer_uid} (pid {peer_pid})",
+                        }
+                    else:
+                        chunks: list[bytes] = []
+                        total = 0
+                        while total < MAX_REQUEST_BYTES:
+                            buf = conn.recv(4096)
+                            if not buf:
+                                break
+                            chunks.append(buf)
+                            total += len(buf)
+                            if b"\n" in buf:
+                                break
+                        raw = b"".join(chunks).split(b"\n", 1)[0].decode("utf-8", "strict")
+                        req = json.loads(raw)
+                        op = req.get("op")
+                        if op == "health":
+                            resp = {
+                                "ok": True,
+                                "origin": args.origin,
+                                "trusted": verifier_line,
+                                "pid": os.getpid(),
+                                "uid": os.geteuid(),
+                            }
+                        elif op == "snapshot":
+                            target_dir = resolve_allowed_dir(str(req.get("dir", "")), allow_roots)
+                            resp = do_snapshot(target_dir, key_path, args.origin)
+                        else:
+                            resp = {"ok": False, "error": f"unsupported op: {op!r}"}
+                except Exception as exc:  # noqa: BLE001
+                    resp = {"ok": False, "error": str(exc)}
+                conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+    finally:
+        srv.close()
+        trash_path(sock_path)
+        if pid_file and pid_file.exists():
+            trash_path(pid_file)
+    return 0
+
+
+def cmd_request(args: argparse.Namespace) -> int:
+    payload: dict[str, Any] = {"op": args.op}
+    if args.dir:
+        payload["dir"] = os.path.abspath(args.dir)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as cli:
+        cli.settimeout(args.timeout)
+        cli.connect(args.socket)
+        cli.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        chunks: list[bytes] = []
+        while True:
+            buf = cli.recv(4096)
+            if not buf:
+                break
+            chunks.append(buf)
+            if b"\n" in buf:
+                break
+    raw = b"".join(chunks).split(b"\n", 1)[0].decode("utf-8", "strict")
+    resp = json.loads(raw)
+    if args.json:
+        sys.stdout.write(json.dumps(resp) + "\n")
+    if not resp.get("ok"):
+        sys.stderr.write(f"rg-rfc9162-signerd: {resp.get('error', 'request failed')}\n")
+        return 1
+    if not args.json:
+        if args.op == "snapshot":
+            sys.stdout.write(
+                f"snapshot {resp['origin']} size {resp['size']} root {resp['root']}\n"
+            )
+        else:
+            sys.stdout.write(json.dumps(resp) + "\n")
+    return 0
+
+
+def cmd_witness_keygen(args: argparse.Namespace) -> int:
+    check_key_name(args.name)
+    key_path = Path(args.key)
+    pub_path = Path(args.pub) if args.pub else key_path.with_suffix(".pub")
+    if key_path.exists():
+        sys.stderr.write(f"witness-keygen: refusing to overwrite {key_path}\n")
+        return 1
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    pub_path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(key_path.parent, 0o700)
+    old_umask = os.umask(0o077)
+    try:
+        proc = subprocess.run(
+            ["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(key_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    finally:
+        os.umask(old_umask)
+    if proc.returncode != 0:
+        sys.stderr.write(f"witness-keygen: openssl failed: {proc.stderr}\n")
+        return 1
+    os.chmod(key_path, 0o600)
+    pub32 = pubkey_from_pem(key_path)
+    verifier = format_verifier(args.name, ED25519_COSIGNATURE, pub32)
+    pub_path.write_text(verifier + "\n", encoding="utf-8")
+    os.chmod(pub_path, 0o644)
+    sys.stdout.write(f"key={key_path}\npub={pub_path}\nwitness={verifier}\n")
+    return 0
+
+
+def cmd_witness_cosign(args: argparse.Namespace) -> int:
+    check_key_name(args.name)
+    key_path = Path(args.key).resolve(strict=True)
+    note_text = (
+        Path(args.infile).read_text(encoding="utf-8") if args.infile else sys.stdin.read()
+    )
+    origin, size, root, body = verify_log_note(note_text, args.trusted)
+    root_hex = root.hex()
+
+    state_dir = Path(args.state_dir)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(state_dir, 0o700)
+    state_id = hashlib.sha256(origin.encode("utf-8")).hexdigest()[:24]
+    state_file = state_dir / f"{state_id}.json"
+    lock_file = state_dir / f"{state_id}.flock"
+
+    with open(lock_file, "a+", encoding="utf-8") as lfh:
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        if state_file.exists():
+            prev = json.loads(state_file.read_text(encoding="utf-8"))
+            prev_size = int(prev["size"])
+            prev_root = str(prev["root"])
+            if size < prev_size:
+                raise ValueError(
+                    f"rollback refused for {origin}: size {size} < witnessed {prev_size}"
+                )
+            if size == prev_size and root_hex != prev_root:
+                raise ValueError(
+                    f"split-view equivocation refused for {origin} at size {size}: "
+                    f"{root_hex} != witnessed {prev_root}"
+                )
+        ts = int(args.timestamp) if args.timestamp is not None else int(time.time())
+        pub32 = pubkey_from_pem(key_path)
+        kid = c2sp_key_id(args.name, ED25519_COSIGNATURE, pub32)
+        msg = f"cosignature/v1\ntime {ts}\n{body}".encode("utf-8")
+        sig = ed25519_sign(key_path, msg)
+        payload = kid + struct.pack(">Q", ts) + sig
+        sig_line = f"{DASH}{args.name} {base64.b64encode(payload).decode('ascii')}\n"
+        cosigned = note_text if note_text.endswith("\n") else note_text + "\n"
+        cosigned += sig_line
+
+        tmp_state = state_dir / f".{state_id}.{os.getpid()}.tmp"
+        tmp_state.write_text(
+            json.dumps(
+                {
+                    "origin": origin,
+                    "size": size,
+                    "root": root_hex,
+                    "witness": args.name,
+                    "timestamp": ts,
+                },
+                sort_keys=True,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        os.chmod(tmp_state, 0o600)
+        os.replace(tmp_state, state_file)
+
+    if args.outfile:
+        out_path = Path(args.outfile)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(cosigned, encoding="utf-8")
+    else:
+        sys.stdout.write(cosigned)
+    return 0
+
+
+def cmd_witness_verify(args: argparse.Namespace) -> int:
+    note_text = Path(args.note).read_text(encoding="utf-8")
+    info = verify_witness_note(note_text, args.trusted, args.witness)
+    w_summary = ", ".join(f"{w['name']}@{w['timestamp']}" for w in info["witnesses"])
+    sys.stdout.write(
+        f"verified cosigned checkpoint {info['origin']} size {info['size']} "
+        f"root {info['root']} witnesses=[{w_summary}]\n"
+    )
+    return 0
+
+
+def cmd_checkpoint_read(args: argparse.Namespace) -> int:
+    log_dir = Path(args.dir).resolve(strict=True)
+    cached = log_dir / ".sidecar" / "checkpoint.note"
+    note = extract_checkpoint_note(log_dir)
+    if note is None and cached.is_file():
+        note = cached.read_text(encoding="utf-8")
+    if note is None:
+        sys.stderr.write(f"checkpoint-read: no signed checkpoint in {log_dir}\n")
+        return 1
+    if args.out:
+        Path(args.out).write_text(note, encoding="utf-8")
+    else:
+        sys.stdout.write(note)
+    return 0
+
+
+def cmd_render_systemd(args: argparse.Namespace) -> int:
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    allow_root_flags = " \\\n    ".join(f"--allow-root {r}" for r in args.allow_root)
+    allow_uid_flags = " \\\n    ".join(f"--allow-uid {u}" for u in args.allow_uid)
+
+    service_text = f"""[Unit]
+Description=Isolated RFC 9162 / C2SP Checkpoint Signer Daemon (SLSA L3)
+After=local-fs.target
+
+[Service]
+Type=simple
+User={args.user}
+Group={args.group}
+RuntimeDirectory=rg-rfc9162-signer
+RuntimeDirectoryMode=0750
+ExecStart={args.signerd_bin} serve \\
+    --socket /run/rg-rfc9162-signer/signer.sock \\
+    --socket-mode 0660 \\
+    --key {args.key} \\
+    --origin {args.origin} \\
+    {allow_root_flags} \\
+    {allow_uid_flags}
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths={' '.join(args.allow_root)} /run/rg-rfc9162-signer
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallFilter=@system-service
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+    epilog_text = """#!/usr/bin/env bash
+# Slurm Epilog hook: seal any deferred rg-job-log sidecar directories outside
+# the untrusted job step boundary via the isolated signer socket.
+set -euo pipefail
+
+SIGNER_SOCKET="${RFC9162_SIGNER_SOCKET:-/run/rg-rfc9162-signer/signer.sock}"
+LOG_ROOT="${RG_JOB_LOG_ROOT:-/home/${SLURM_JOB_USER:-root}/logs/runs}"
+
+[ -S "$SIGNER_SOCKET" ] || exit 0
+[ -d "$LOG_ROOT" ] || exit 0
+
+while IFS= read -r -d '' marker; do
+    run_dir="$(dirname "$marker")"
+    rg-job-log seal --dir "$run_dir" --signer-socket "$SIGNER_SOCKET" >/dev/null 2>&1 || true
+done < <(find "$LOG_ROOT" -maxdepth 4 -name '.pending-seal' -print0 2>/dev/null)
+"""
+
+    installer_text = f"""#!/usr/bin/env bash
+# Idempotent root installer for UID-isolated RFC 9162 signing (SLSA L3).
+set -euo pipefail
+
+[ "$(id -u)" -eq 0 ] || {{ echo "Run as root (sudo $0)" >&2; exit 1; }}
+
+SIGNER_USER="{args.user}"
+SIGNER_GROUP="{args.group}"
+KEY_DIR="$(dirname "{args.key}")"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${{BASH_SOURCE[0]}}")" && pwd)"
+
+if ! getent group "$SIGNER_GROUP" >/dev/null 2>&1; then
+    groupadd --system "$SIGNER_GROUP"
+fi
+if ! id "$SIGNER_USER" >/dev/null 2>&1; then
+    useradd --system --no-create-home --shell /usr/sbin/nologin -g "$SIGNER_GROUP" "$SIGNER_USER"
+fi
+
+install -d -m 0750 -o "$SIGNER_USER" -g "$SIGNER_GROUP" "$KEY_DIR"
+if [ ! -e "{args.key}" ]; then
+    echo "Place or generate the Ed25519 signing key at {args.key} (owner $SIGNER_USER, mode 0400)." >&2
+else
+    chown "$SIGNER_USER:$SIGNER_GROUP" "{args.key}"
+    chmod 0400 "{args.key}"
+fi
+
+install -m 0644 "$SCRIPT_DIR/rg-rfc9162-signer.service" /etc/systemd/system/rg-rfc9162-signer.service
+install -m 0755 "$SCRIPT_DIR/epilog-rg-job-log.sh" /etc/slurm/epilog.d/50-rg-job-log.sh
+systemctl daemon-reload
+echo "Installed unit and Epilog hook. Add build user to group $SIGNER_GROUP, then enable rg-rfc9162-signer.service."
+"""
+
+    (out_dir / "rg-rfc9162-signer.service").write_text(service_text, encoding="utf-8")
+    epilog_path = out_dir / "epilog-rg-job-log.sh"
+    epilog_path.write_text(epilog_text, encoding="utf-8")
+    os.chmod(epilog_path, 0o755)
+    inst_path = out_dir / "install-rg-rfc9162-signer.sh"
+    inst_path.write_text(installer_text, encoding="utf-8")
+    os.chmod(inst_path, 0o755)
+    sys.stdout.write(f"rendered={out_dir}\n")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="rg-rfc9162-signerd")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("serve", help="Run isolated Unix-socket checkpoint signer daemon")
+    s.add_argument("--socket", required=True)
+    s.add_argument("--key", required=True)
+    s.add_argument("--origin", required=True)
+    s.add_argument("--allow-root", action="append", required=True)
+    s.add_argument("--allow-uid", action="append", type=int, default=[])
+    s.add_argument("--socket-mode", default="0660")
+    s.add_argument("--pid-file")
+    s.set_defaults(func=cmd_serve)
+
+    r = sub.add_parser("request", help="Send one JSON request to a running signer socket")
+    r.add_argument("--socket", required=True)
+    r.add_argument("--op", choices=["health", "snapshot"], required=True)
+    r.add_argument("--dir")
+    r.add_argument("--timeout", type=float, default=30.0)
+    r.add_argument("--json", action="store_true")
+    r.set_defaults(func=cmd_request)
+
+    wk = sub.add_parser("witness-keygen", help="Generate C2SP tlog-cosignature witness key")
+    wk.add_argument("--key", required=True)
+    wk.add_argument("--pub")
+    wk.add_argument("--name", required=True)
+    wk.set_defaults(func=cmd_witness_keygen)
+
+    wc = sub.add_parser("witness-cosign", help="Verify and cosign a C2SP checkpoint note")
+    wc.add_argument("--key", required=True)
+    wc.add_argument("--name", required=True)
+    wc.add_argument("--trusted", action="append", required=True)
+    wc.add_argument("--state-dir", required=True)
+    wc.add_argument("--in", dest="infile")
+    wc.add_argument("--out", dest="outfile")
+    wc.add_argument("--timestamp", type=int)
+    wc.set_defaults(func=cmd_witness_cosign)
+
+    wv = sub.add_parser("witness-verify", help="Verify log signature and C2SP witness cosignature")
+    wv.add_argument("--note", required=True)
+    wv.add_argument("--trusted", action="append", required=True)
+    wv.add_argument("--witness", action="append", required=True)
+    wv.set_defaults(func=cmd_witness_verify)
+
+    cr = sub.add_parser("checkpoint-read", help="Read signed checkpoint note from sidecar dir")
+    cr.add_argument("--dir", required=True)
+    cr.add_argument("--out")
+    cr.set_defaults(func=cmd_checkpoint_read)
+
+    rs = sub.add_parser("render-systemd", help="Render UID-isolated systemd + Slurm Epilog assets")
+    rs.add_argument("--out-dir", required=True)
+    rs.add_argument("--user", default="rfc9162-signer")
+    rs.add_argument("--group", default="rfc9162-signer")
+    rs.add_argument("--key", default="/etc/rg-rfc9162-signer/host.pem")
+    rs.add_argument("--origin", default="host.local/logs")
+    rs.add_argument("--signerd-bin", default="/usr/local/bin/rg-rfc9162-signerd")
+    rs.add_argument("--allow-root", action="append", required=True)
+    rs.add_argument("--allow-uid", action="append", type=int, required=True)
+    rs.set_defaults(func=cmd_render_systemd)
+
+    return p
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        return args.func(args)
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write(f"rg-rfc9162-signerd: {exc}\n")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
