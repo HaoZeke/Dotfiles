@@ -44,12 +44,37 @@ SO_PEERCRED = getattr(socket, "SO_PEERCRED", 17)
 MAX_REQUEST_BYTES = 256 * 1024
 
 
+def find_tool(name: str, env_override: str | None = None) -> str:
+    """Resolve an executable on PATH or standard user/system tool directories."""
+    if env_override:
+        cand = os.environ.get(env_override, "").strip()
+        if cand and os.access(cand, os.X_OK):
+            return cand
+    found = shutil.which(name)
+    if found:
+        return found
+    for prefix in (
+        Path.home() / ".local/bin",
+        Path.home() / ".cargo/bin",
+        Path("/usr/local/bin"),
+        Path("/usr/bin"),
+    ):
+        cand_path = prefix / name
+        if cand_path.is_file() and os.access(cand_path, os.X_OK):
+            return str(cand_path)
+    return name
+
+
+def sidecar_bin() -> str:
+    return find_tool("rfc9162-sidecar", "RFC9162_SIDECAR_BIN")
+
+
 def trash_path(path: Path) -> None:
     """Move a path to rtrash when available; fall back to unlink/rmdir."""
     if not path.exists() and not path.is_symlink():
         return
-    rtrash_bin = shutil.which("rtrash")
-    if rtrash_bin:
+    rtrash_bin = find_tool("rtrash")
+    if os.access(rtrash_bin, os.X_OK):
         cmd = [rtrash_bin, "put", "--plain", "--in-use=ignore", "-rf"]
         trash_dir = os.environ.get("RG_JOB_LOG_TRASH_DIR", "").strip()
         if trash_dir:
@@ -306,7 +331,7 @@ def verify_witness_note(
 def extract_checkpoint_note(log_dir: Path) -> str | None:
     """Extract the signed C2SP checkpoint note via `rfc9162-sidecar prove`."""
     tree_proc = subprocess.run(
-        ["rfc9162-sidecar", "tree", "--dir", str(log_dir)],
+        [sidecar_bin(), "tree", "--dir", str(log_dir)],
         capture_output=True,
         text=True,
         check=False,
@@ -322,7 +347,7 @@ def extract_checkpoint_note(log_dir: Path) -> str | None:
     if not first_path:
         return None
     prove_proc = subprocess.run(
-        ["rfc9162-sidecar", "prove", "--dir", str(log_dir), "--path", first_path],
+        [sidecar_bin(), "prove", "--dir", str(log_dir), "--path", first_path],
         capture_output=True,
         text=True,
         check=False,
@@ -401,7 +426,7 @@ def do_snapshot(log_dir: Path, key_path: Path, origin: str) -> dict[str, Any]:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
         proc = subprocess.run(
             [
-                "rfc9162-sidecar",
+                sidecar_bin(),
                 "snapshot",
                 "--dir",
                 str(log_dir),
@@ -451,7 +476,7 @@ def do_provenance_slsa(
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         cmd = [
-            "rfc9162-sidecar",
+            sidecar_bin(),
             "provenance-slsa",
             "--dir",
             str(log_dir),
@@ -503,7 +528,7 @@ def do_cache_admit(
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
         if not (ledger_dir / ".sidecar" / "pack").is_file():
             init_proc = subprocess.run(
-                ["rfc9162-sidecar", "init", "--dir", str(ledger_dir)],
+                [sidecar_bin(), "init", "--dir", str(ledger_dir)],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -513,7 +538,7 @@ def do_cache_admit(
                     f"rfc9162-sidecar init failed: {(init_proc.stderr or init_proc.stdout).strip()}"
                 )
         cmd = [
-            "rfc9162-sidecar",
+            sidecar_bin(),
             "cache-admit",
             "--dir",
             str(ledger_dir),
@@ -573,7 +598,7 @@ def do_append_ledger(
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
         if not (ledger_dir / ".sidecar" / "pack").is_file():
             init_proc = subprocess.run(
-                ["rfc9162-sidecar", "init", "--dir", str(ledger_dir)],
+                [sidecar_bin(), "init", "--dir", str(ledger_dir)],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -591,7 +616,7 @@ def do_append_ledger(
         os.replace(tmp_dest, dest)
 
         sync_cmd = [
-            "rfc9162-sidecar",
+            sidecar_bin(),
             "sync",
             "--dir",
             str(ledger_dir),
@@ -609,7 +634,7 @@ def do_append_ledger(
             )
         snap_proc = subprocess.run(
             [
-                "rfc9162-sidecar",
+                sidecar_bin(),
                 "snapshot",
                 "--dir",
                 str(ledger_dir),
