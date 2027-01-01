@@ -1,6 +1,6 @@
 {{- if eq .chezmoi.hostname "rgam5terra" -}}
 [Unit]
-Description=Keep build-host root free space above 80 GiB by purging aged and oldest Trash items
+Description=Keep build-host root free space above 120 GiB by purging dangling, aged, and oldest Trash items
 Documentation=https://github.com/HaoZeke/dotfiles
 ConditionPathExists=%h/.local/bin/rtrash
 
@@ -12,11 +12,14 @@ IOSchedulingPriority=7
 MemoryAccounting=yes
 MemoryHigh=512M
 MemoryMax=1G
+# Clear dangling .trashinfo records whose payload is already gone.
+ExecStartPre=-%h/.local/bin/rtrash empty --dangling --plain --force
 # Purge build outputs from Trash after 1 hour before touching non-build items.
 ExecStartPre=-%h/.local/bin/rg-storage trash-sweep sweep 1
-# Purge oldest Trash items across root, builds, and /tmp until 80 GiB is free.
-# Exit 1 means Trash was emptied while the filesystem remained below 80 GiB;
-# option or usage errors still exit 2 and fail the unit.
-ExecStart=%h/.local/bin/rtrash empty --plain --force --until-free=80G -v --trash-dir=%h/.local/share/Trash --trash-dir=/var/lib/builds/.Trash-1000 --trash-dir=/tmp/.Trash-1000
+# Purge oldest Trash items across home and all mounted/nested Btrfs subvolume
+# trashes (including var/scratch/YYYY-MM/.Trash-1000 and /var/lib/builds/.Trash-1000)
+# until 120 GiB is free. Exit 1 means Trash was emptied while the filesystem
+# remained below 120 GiB; option or usage errors still exit 2 and fail the unit.
+ExecStart=%h/.local/bin/rtrash empty --plain --force --until-free=120G -v
 SuccessExitStatus=0 1
 {{ end -}}

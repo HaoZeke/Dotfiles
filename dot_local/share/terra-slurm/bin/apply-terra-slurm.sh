@@ -57,7 +57,11 @@ SlurmctldAddr=127.0.0.1" "$TMP"
 sudo install -m 644 -o root -g root "$TMP" "$ETC/slurm.conf"
 sudo install -m 644 -o root -g root "$SHARE/etc/gres.conf" "$ETC/gres.conf"
 sudo install -m 644 -o root -g root "$SHARE/etc/cgroup.conf" "$ETC/cgroup.conf"
-rm -f "$TMP"
+sudo install -m 755 -o root -g root "$SHARE/etc/rg-slurm-prolog.sh" "$ETC/rg-slurm-prolog.sh"
+sudo install -m 755 -o root -g root "$SHARE/etc/rg-slurm-epilog.sh" "$ETC/rg-slurm-epilog.sh"
+if command -v rtrash >/dev/null 2>&1; then
+  rtrash put --plain --in-use=ignore -f -- "$TMP" >/dev/null 2>&1 || true
+fi
 sudo install -D -m 644 -o root -g root "$SHARE/etc/user-slice-memory.conf" \
   /etc/systemd/system/user.slice.d/50-terra-memory.conf
 sudo install -D -m 644 -o root -g root "$SHARE/etc/nix-daemon-memory.conf" \

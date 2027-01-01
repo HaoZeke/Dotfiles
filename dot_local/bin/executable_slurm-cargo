@@ -2,9 +2,10 @@
 # Run any cargo subcommand (build, test, clippy, publish, ...) inside a Slurm step.
 # Usage:
 #   slurm-cargo [-c CPUS] [-m MEM] [-t TIME] [-J NAME] [--shared]
-#               [--kache] [--trim-paths] [--allow-cross-worktree]
-#               [--no-singleton] [--no-gc] [--reflink-from DIR]
-#               [--dry-run] -- <cargo args...>
+#               [--kache|--no-kache] [--cow-sandbox NAME|--no-cow-sandbox]
+#               [--epilog-clean|--no-epilog-clean] [--trim-paths]
+#               [--allow-cross-worktree] [--no-singleton] [--no-gc]
+#               [--reflink-from DIR] [--dry-run] -- <cargo args...>
 set -euo pipefail
 
 c=8
@@ -12,7 +13,17 @@ m=16G
 t=01:00:00
 job_name=""
 shared=0
-use_kache=0
+use_kache="auto"
+if [ "${SLURM_CARGO_NO_KACHE:-0}" = "1" ]; then
+    use_kache="0"
+fi
+cow_sandbox="${SLURM_CARGO_COW_SANDBOX:-}"
+epilog_clean="auto"
+if [ "${SLURM_CARGO_EPILOG_CLEAN:-}" = "1" ]; then
+    epilog_clean="1"
+elif [ "${SLURM_CARGO_EPILOG_CLEAN:-}" = "0" ]; then
+    epilog_clean="0"
+fi
 trim_paths=0
 allow_cross=0
 singleton=1
@@ -27,7 +38,12 @@ while [ "$#" -gt 0 ]; do
         -t) t="$2"; shift 2 ;;
         -J) job_name="$2"; shift 2 ;;
         --shared) shared=1; shift ;;
-        --kache) use_kache=1; shift ;;
+        --kache) use_kache="1"; shift ;;
+        --no-kache) use_kache="0"; shift ;;
+        --cow-sandbox) cow_sandbox="$2"; shift 2 ;;
+        --no-cow-sandbox) cow_sandbox=""; shift ;;
+        --epilog-clean) epilog_clean="1"; shift ;;
+        --no-epilog-clean) epilog_clean="0"; shift ;;
         --trim-paths) trim_paths=1; shift ;;
         --allow-cross-worktree) allow_cross=1; shift ;;
         --no-singleton) singleton=0; shift ;;
@@ -35,7 +51,7 @@ while [ "$#" -gt 0 ]; do
         --reflink-from) reflink_from="$2"; shift 2 ;;
         --dry-run) dry_run=1; shift ;;
         -h|--help)
-            sed -n '2,8p' "$0"
+            sed -n '2,9p' "$0"
             exit 0
             ;;
         --) shift; break ;;
@@ -57,6 +73,21 @@ case ":$PATH:" in
     *) export PATH="$PATH:$HOME/.cargo/bin" ;;
 esac
 export CARGO_BUILD_JOBS="$c"
+
+# Auto-select kache when present unless opted out via --no-kache or SLURM_CARGO_NO_KACHE=1.
+kache_resolved=""
+if [ "$use_kache" = "auto" ]; then
+    if kache_resolved="$(command -v kache 2>/dev/null || true)" && [ -n "$kache_resolved" ]; then
+        use_kache="1"
+    elif [ -x "$HOME/.local/bin/kache" ]; then
+        kache_resolved="$HOME/.local/bin/kache"
+        use_kache="1"
+    else
+        use_kache="0"
+    fi
+elif [ "$use_kache" = "1" ]; then
+    kache_resolved="$(command -v kache 2>/dev/null || echo "$HOME/.local/bin/kache")"
+fi
 
 srun_args=(-p cpu -c "$c" --mem="$m" -t "$t" "--chdir=$PWD")
 
@@ -99,9 +130,8 @@ if [ -n "$reflink_from" ]; then
     fi
 fi
 
-if [ "$use_kache" -eq 1 ]; then
-    KACHE_BIN="$(command -v kache || echo "$HOME/.local/bin/kache")"
-    export RUSTC_WRAPPER="$KACHE_BIN"
+if [ "$use_kache" = "1" ]; then
+    export RUSTC_WRAPPER="$kache_resolved"
     export KACHE_DIR="${KACHE_DIR:-$HOME/.cache/kache}"
     export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1700000000}"
     if [ "$dry_run" -eq 0 ] && [ "$auto_gc" -eq 1 ] && command -v rg-kache >/dev/null 2>&1; then
@@ -116,20 +146,78 @@ if [ "$trim_paths" -eq 1 ]; then
     export CARGO_TRIM_PATHS="${CARGO_TRIM_PATHS:-all}"
 fi
 
+# Resolve opt-out post-job target/debug reclaim: enabled by default when kache
+# backs ephemeral scratch test/check/clippy runs (not --shared, not --cow-sandbox),
+# or whenever --epilog-clean / SLURM_CARGO_EPILOG_CLEAN=1 is requested.
+do_epilog_clean=0
+if [ "$epilog_clean" = "1" ] && [ "$shared" -eq 0 ] && [ -z "$cow_sandbox" ]; then
+    do_epilog_clean=1
+elif [ "$epilog_clean" = "auto" ] && [ "$use_kache" = "1" ] && [ "$shared" -eq 0 ] && [ -z "$cow_sandbox" ]; then
+    abs_pwd_clean="$(pwd -P)"
+    abs_home_clean="$(cd -- "$HOME" 2>/dev/null && pwd -P || printf '%s' "$HOME")"
+    case "$abs_pwd_clean" in
+        "$abs_home_clean/var/scratch/"*)
+            case "${1:-}" in
+                test|check|clippy) do_epilog_clean=1 ;;
+            esac
+            ;;
+    esac
+fi
+
+epilog_debug_dir="${CARGO_TARGET_DIR:-$PWD/target}/debug"
+
+payload_cmd=(cargo "$@")
+if [ -n "$cow_sandbox" ]; then
+    payload_cmd=(rg-cow-sandbox run --name "$cow_sandbox" --canonical "$PWD" -- cargo "$@")
+fi
+
 if [ "$dry_run" -eq 1 ]; then
     if [ -n "${CARGO_BUILD_BUILD_DIR:-}" ]; then
         printf 'CARGO_BUILD_BUILD_DIR=%q ' "$CARGO_BUILD_BUILD_DIR"
     fi
-    if [ "$use_kache" -eq 1 ]; then
+    if [ "$use_kache" = "1" ]; then
         printf 'RUSTC_WRAPPER=%q KACHE_DIR=%q SOURCE_DATE_EPOCH=%q ' "$RUSTC_WRAPPER" "$KACHE_DIR" "$SOURCE_DATE_EPOCH"
     fi
     if [ "$trim_paths" -eq 1 ]; then
         printf 'RUSTFLAGS=%q CARGO_TRIM_PATHS=%q ' "$RUSTFLAGS" "$CARGO_TRIM_PATHS"
     fi
+    if [ "$do_epilog_clean" -eq 1 ]; then
+        printf 'SLURM_CARGO_EPILOG_CLEAN=1 EPILOG_DEBUG_DIR=%q ' "$epilog_debug_dir"
+    fi
     printf 'srun'
-    printf ' %q' "${srun_args[@]}" cargo "$@"
+    printf ' %q' "${srun_args[@]}" "${payload_cmd[@]}"
     printf '\n'
     exit 0
 fi
 
-exec srun "${srun_args[@]}" cargo "$@"
+if [ "$do_epilog_clean" -eq 1 ]; then
+    epilog_state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/rg-slurm-epilog"
+    epilog_marker=""
+    if [ -n "${SLURM_JOB_ID:-}" ]; then
+        mkdir -p "$epilog_state_dir"
+        epilog_marker="$epilog_state_dir/${SLURM_JOB_ID}.target"
+        printf '%s\n' "$epilog_debug_dir" >"$epilog_marker"
+    fi
+    cleanup_epilog() {
+        if [ -d "$epilog_debug_dir" ] && command -v rtrash >/dev/null 2>&1; then
+            local trash_cmd=(rtrash put --plain --in-use=warn -rf)
+            if [ -n "${RG_CARGO_TRASH_DIR:-}" ]; then
+                trash_cmd+=("--trash-dir=${RG_CARGO_TRASH_DIR}")
+            fi
+            trash_cmd+=(-- "$epilog_debug_dir")
+            "${trash_cmd[@]}" >/dev/null 2>&1 || true
+        fi
+        if [ -n "$epilog_marker" ] && [ -e "$epilog_marker" ] && command -v rtrash >/dev/null 2>&1; then
+            rtrash put --plain --in-use=ignore -f -- "$epilog_marker" >/dev/null 2>&1 || true
+        fi
+    }
+    trap cleanup_epilog EXIT
+    rc=0
+    set +e
+    srun "${srun_args[@]}" "${payload_cmd[@]}"
+    rc=$?
+    set -e
+    exit "$rc"
+fi
+
+exec srun "${srun_args[@]}" "${payload_cmd[@]}"

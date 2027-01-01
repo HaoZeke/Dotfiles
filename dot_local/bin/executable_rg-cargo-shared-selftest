@@ -199,6 +199,51 @@ check "gc trashed stale dir via rtrash" bash -c 'test ! -e "$1/stale-0002" && te
 check "gc preserved fresh active dir" test -d "$RG_CARGO_BUILD_ROOT/fresh-0003"
 check "gc skipped locked orphaned dir" test -d "$RG_CARGO_BUILD_ROOT/locked-0004"
 
+# 8. slurm-cargo kache default, --no-kache opt-out, --cow-sandbox, and opt-out --epilog-clean.
+cat > "$tmp/bin/kache" <<'EOF'
+#!/usr/bin/env bash
+exec "$@"
+EOF
+chmod +x "$tmp/bin/kache"
+
+kache_def="$(cd "$tmp/repo-ssh" && unset CARGO_BUILD_BUILD_DIR SLURM_CARGO_NO_KACHE && PATH="$tmp/bin:$PATH" "$SLURM_CARGO" -c 2 -m 2G -t 00:05:00 --dry-run -- check)"
+check "slurm-cargo defaults to kache when kache is on PATH" bash -c '[[ "$1" == *"RUSTC_WRAPPER=$2/bin/kache"* ]]' _ "$kache_def" "$tmp"
+
+kache_off="$(cd "$tmp/repo-ssh" && unset CARGO_BUILD_BUILD_DIR && PATH="$tmp/bin:$PATH" "$SLURM_CARGO" -c 2 -m 2G -t 00:05:00 --no-kache --dry-run -- check)"
+check "slurm-cargo --no-kache disables kache wrapper" bash -c '[[ "$1" != *"RUSTC_WRAPPER="* ]]' _ "$kache_off"
+
+cow_out="$(cd "$tmp/repo-ssh" && unset CARGO_BUILD_BUILD_DIR && PATH="$tmp/bin:$PATH" "$SLURM_CARGO" -c 2 -m 2G -t 00:05:00 --cow-sandbox demo-ws --dry-run -- test)"
+check "slurm-cargo --cow-sandbox wraps payload in rg-cow-sandbox run" bash -c '[[ "$1" == *"rg-cow-sandbox run --name demo-ws --canonical "* ]]' _ "$cow_out"
+
+mkdir -p "$tmp/fakehome/var/scratch/2026-12/demo/target/debug"
+printf 'bin\n' > "$tmp/fakehome/var/scratch/2026-12/demo/target/debug/blob"
+scratch_epilog="$(cd "$tmp/fakehome/var/scratch/2026-12/demo" && unset CARGO_BUILD_BUILD_DIR && HOME="$tmp/fakehome" PATH="$tmp/bin:$PATH" "$SLURM_CARGO" -c 2 -m 2G -t 00:05:00 --dry-run -- test)"
+check "slurm-cargo enables opt-out epilog-clean by default for scratch kache test" bash -c '[[ "$1" == *"SLURM_CARGO_EPILOG_CLEAN=1"* ]]' _ "$scratch_epilog"
+
+scratch_no_epilog="$(cd "$tmp/fakehome/var/scratch/2026-12/demo" && unset CARGO_BUILD_BUILD_DIR && HOME="$tmp/fakehome" PATH="$tmp/bin:$PATH" "$SLURM_CARGO" -c 2 -m 2G -t 00:05:00 --no-epilog-clean --dry-run -- test)"
+check "slurm-cargo --no-epilog-clean opts out of scratch target/debug reclaim" bash -c '[[ "$1" != *"SLURM_CARGO_EPILOG_CLEAN=1"* ]]' _ "$scratch_no_epilog"
+
+cat > "$tmp/bin/srun" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "$tmp/bin/srun"
+(
+    cd "$tmp/fakehome/var/scratch/2026-12/demo"
+    HOME="$tmp/fakehome" RG_CARGO_TRASH_DIR="$tmp/epilog-trash" PATH="$tmp/bin:$PATH" \
+        "$SLURM_CARGO" -c 2 -m 2G -t 00:05:00 --epilog-clean -- test
+)
+check "slurm-cargo --epilog-clean stages target/debug via rtrash" bash -c 'test ! -e "$1/target/debug" && test -d "$2/files/debug"' _ "$tmp/fakehome/var/scratch/2026-12/demo" "$tmp/epilog-trash"
+
+# 9. Verify terra-slurm Prolog/Epilog scripts pass bash -n and slurm.conf names them.
+if [ -n "${REPO:-}" ] && [ -d "$REPO/dot_local/share/terra-slurm/etc" ]; then
+    check "terra-slurm slurm.conf declares Prolog" rg -q '^Prolog=/etc/slurm-llnl/rg-slurm-prolog\.sh$' "$REPO/dot_local/share/terra-slurm/etc/slurm.conf"
+    check "terra-slurm slurm.conf declares Epilog" rg -q '^Epilog=/etc/slurm-llnl/rg-slurm-epilog\.sh$' "$REPO/dot_local/share/terra-slurm/etc/slurm.conf"
+    check "rg-slurm-prolog.sh syntax check" bash -n "$REPO/dot_local/share/terra-slurm/etc/rg-slurm-prolog.sh"
+    check "rg-slurm-epilog.sh syntax check" bash -n "$REPO/dot_local/share/terra-slurm/etc/rg-slurm-epilog.sh"
+    check "rg-slurm-epilog.sh uses rtrash with zero bare rm" bash -c '! rg -q "(^|[;&|[:space:]])rm[[:space:]]" "$1"' _ "$REPO/dot_local/share/terra-slurm/etc/rg-slurm-epilog.sh"
+fi
+
 if [ "$fail" -ne 0 ]; then
     printf '%d check(s) failed\n' "$fail" >&2
     exit 1
