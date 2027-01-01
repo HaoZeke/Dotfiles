@@ -72,6 +72,13 @@ def run_git(repo: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
     )
 
 
+def is_git_repo(path: Path) -> bool:
+    dot_git = path / ".git"
+    if dot_git.is_file():
+        return True
+    return dot_git.is_dir() and (dot_git / "HEAD").is_file()
+
+
 def discover_repos(roots: list[Path]) -> list[Path]:
     found: list[Path] = []
     seen: set[Path] = set()
@@ -79,7 +86,7 @@ def discover_repos(roots: list[Path]) -> list[Path]:
         resolved = root.expanduser().resolve()
         if not resolved.exists():
             continue
-        if (resolved / ".git").exists():
+        if is_git_repo(resolved):
             if resolved not in seen:
                 seen.add(resolved)
                 found.append(resolved)
@@ -87,7 +94,7 @@ def discover_repos(roots: list[Path]) -> list[Path]:
         if not resolved.is_dir():
             continue
         for child in sorted(resolved.iterdir()):
-            if child.is_dir() and (child / ".git").is_dir():
+            if child.is_dir() and (child / ".git").is_dir() and (child / ".git" / "HEAD").is_file():
                 r = child.resolve()
                 if r not in seen:
                     seen.add(r)

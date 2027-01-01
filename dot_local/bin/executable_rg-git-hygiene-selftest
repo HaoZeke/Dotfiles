@@ -175,6 +175,14 @@ def main() -> int:
         )
         assert "origin/feat/merged-old" not in remaining_rem, remaining_rem
 
+        # Empty stray .git/ directory in a parent folder must not hide child repos
+        org_dir = root / "org-with-empty-dotgit"
+        (org_dir / ".git").mkdir(parents=True)
+        child_repo = org_dir / "child"
+        git(org_dir, "clone", str(origin), str(child_repo))
+        org_audit = run_tool("audit", "--root", str(org_dir), "--json")
+        assert Path(org_audit["repo"]).resolve() == child_repo.resolve(), org_audit
+
     print("rg-git-hygiene-selftest: PASS")
     return 0
 
