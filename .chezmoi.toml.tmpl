@@ -156,7 +156,7 @@ claude_profile = {{ $claude_profile | quote }}
 mmanager = {{ $mmanager | quote }}
 {{- end }}
 {{- if ne .chezmoi.os "windows" }}
-{{- range list "apply" "edit" "init" "update" }}
+{{- range list "apply" "edit" "init" "merge" "merge-all" "update" }}
 
 [hooks.{{ . }}.pre]
 command = "sh"
@@ -168,13 +168,23 @@ git remote get-url origin >/dev/null 2>&1
 lacking=$(git rev-list --count HEAD..refs/remotes/origin/HEAD)
 [ "$lacking" != 0 ] || exit 0
 {{- if eq . "update" }}
-[ -z "$lacking" ] || [ "$(git rev-parse --symbolic-full-name "@{upstream}")" != "$(git symbolic-ref refs/remotes/origin/HEAD)" ] || exit 0
+landed=$(git symbolic-ref refs/remotes/origin/HEAD) && [ "$(git rev-parse --symbolic-full-name "@{upstream}")" = "$landed" ] && exit 0
 {{- end }}
 echo "chezmoi: {{ . }} is refused, because it would put old files back from this checkout: $PWD" >&2
-echo "Commits of origin/HEAD that it lacks: ${lacking:-unknown}. Run there first: git fetch && git merge origin/HEAD" >&2
+echo "Commits of origin/HEAD that it lacks: ${lacking:-unknown}. Run there first: git fetch && git remote set-head origin --auto && git merge origin/HEAD" >&2
 exit 1
 ''']
 {{- end }}
+
+[hooks.read-source-state.pre]
+command = "sh"
+args = ["-c", '''
+case "$CHEZMOI_COMMAND" in apply | edit | merge | merge-all | update) cd "${CHEZMOI_SOURCE_DIR:-$HOME/.local/share/chezmoi}" || exit 1 ;; *) exit 0 ;; esac
+for variable in $(git rev-parse --local-env-vars); do unset "$variable"; done
+[ -n "$(git ls-files --unmerged 2>/dev/null)" ] || exit 0
+echo "chezmoi: the command is refused, because of unmerged files in this checkout: $PWD" >&2
+exit 1
+''']
 {{- end }}
 
 [merge]

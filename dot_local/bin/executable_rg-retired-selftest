@@ -119,10 +119,13 @@ left() { # DIRECTORY LIST: which names of the list are there
         if [ -e "$1/$name" ] || [ -L "$1/$name" ]; then echo "$name"; fi
     done <"$2"
 }
-apply() { # WHERE: one apply, and nothing retired is left
+manage() { # DESTINATION
     env -i HOME="$home" PATH="$tmp/bin:$PATH" TMPDIR="$tmp" VAULT="$tmp/vault" "$manager" --config "$tmp/config.toml" \
-        --source "$src" --destination "$home" --persistent-state "$tmp/state.boltdb" --cache "$tmp/cache" \
-        --no-tty --force apply >"$tmp/said" 2>&1 || fail "$1: the apply fails: $(cat "$tmp/said")"
+        --source "$src" --destination "$1" --persistent-state "$tmp/state.boltdb" --cache "$tmp/cache" \
+        --no-tty --force apply >"$tmp/said" 2>&1
+}
+apply() { # WHERE: one apply, and nothing retired is left
+    manage "$home" || fail "$1: the apply fails: $(cat "$tmp/said")"
     [ ! -e "$home/ran" ] || fail "$1: a retired installer ran: $(cat "$home/ran")"
     [ -z "$(left "$home" "$tmp/targets")" ] || fail "$1: these stay in the home: $(left "$home" "$tmp/targets")"
     [ -z "$(left "$src" "$tmp/sealed")" ] || fail "$1: their plaintext stays: $(left "$src" "$tmp/sealed")"
@@ -145,5 +148,11 @@ sed -i 's/^encrypted = "yes"$/encrypted = "no"/' "$tmp/config.toml"
 copies_in_the_home
 plaintexts_in "$src"
 apply "on a machine that unseals nothing"
+copies_in_the_home
+plaintexts_in "$src"
+mkdir "$tmp/elsewhere"
+manage "$tmp/elsewhere" || fail "an apply to another folder fails: $(cat "$tmp/said")"
+[ "$(left "$home" "$tmp/targets")" = "$(cat "$tmp/targets")" ] \
+    || fail "an apply to another folder deletes from the home"
 
 printf 'ok\n'
