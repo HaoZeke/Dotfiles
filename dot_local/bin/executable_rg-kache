@@ -9,6 +9,7 @@
 #   rg-kache gc [--dir DIR] [--max-gib N] [--max-age-days N] [--dry-run] [--quiet]
 #   rg-kache reset [--dir DIR] --yes
 set -euo pipefail
+export PATH="${PATH:-/usr/local/bin:/usr/bin:/bin}:$HOME/.local/bin:$HOME/.cargo/bin"
 
 DEFAULT_DIR="${KACHE_DIR:-$HOME/.cache/kache}"
 DEFAULT_ADMIT_LEDGER="${RG_KACHE_LEDGER_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/rg-kache/admissions}"
@@ -147,7 +148,7 @@ cmd_gc() {
   [ -d "$dir" ] || { [ "$quiet" -eq 1 ] || log "gc: $dir absent (nothing to prune)"; return 0; }
 
   local indexed_store=0
-  if [ -f "$dir/index.db" ] && command -v kache >/dev/null 2>&1; then
+  if [ -f "$dir/index.db" ]; then
     indexed_store=1
   fi
 
@@ -181,7 +182,16 @@ cmd_gc() {
     if [ "$max_gib" -gt 0 ] && [ "$cur_bytes" -gt "$max_bytes" ]; then
       local excess=$(( cur_bytes - max_bytes ))
       local reclaimed=0
-      while IFS=$'\t' read -r _mtime fsize fpath; do
+      local -a aged_entries=()
+      mapfile -t aged_entries < <(
+        find "$dir" -type f \
+          ! -name '*.lock' ! -name 'config.toml' ! -name '*.sqlite*' ! -name '*.db*' \
+          ! -name 'events.jsonl*' ! -name 'gc_stats.json' ! -name 'kache.log' ! -name '*.stamp' \
+          -mtime +"$max_age" -printf '%T@\t%s\t%p\n' 2>/dev/null | sort -n
+      )
+      local line _mtime fsize fpath
+      for line in "${aged_entries[@]}"; do
+        IFS=$'\t' read -r _mtime fsize fpath <<<"$line"
         [ -n "$fpath" ] || continue
         if [ "$reclaimed" -ge "$excess" ]; then
           break
@@ -193,15 +203,18 @@ cmd_gc() {
           trashed=$((trashed + 1))
         fi
         reclaimed=$((reclaimed + fsize))
-      done < <(
-        find "$dir" -type f \
-          ! -name '*.lock' ! -name 'config.toml' ! -name '*.sqlite*' ! -name '*.db*' \
-          ! -name 'events.jsonl*' ! -name 'gc_stats.json' ! -name 'kache.log' ! -name '*.stamp' \
-          -mtime +"$max_age" -printf '%T@\t%s\t%p\n' 2>/dev/null | sort -n
-      )
+      done
       # If still over budget after max_age sweep, evict oldest regular blobs regardless of age.
       if [ "$reclaimed" -lt "$excess" ]; then
-        while IFS=$'\t' read -r _mtime fsize fpath; do
+        local -a all_entries=()
+        mapfile -t all_entries < <(
+          find "$dir" -type f \
+            ! -name '*.lock' ! -name 'config.toml' ! -name '*.sqlite*' ! -name '*.db*' \
+            ! -name 'events.jsonl*' ! -name 'gc_stats.json' ! -name 'kache.log' ! -name '*.stamp' \
+            -printf '%T@\t%s\t%p\n' 2>/dev/null | sort -n
+        )
+        for line in "${all_entries[@]}"; do
+          IFS=$'\t' read -r _mtime fsize fpath <<<"$line"
           [ -n "$fpath" ] || continue
           [ -e "$fpath" ] || continue
           if [ "$reclaimed" -ge "$excess" ]; then
@@ -214,12 +227,7 @@ cmd_gc() {
             trashed=$((trashed + 1))
           fi
           reclaimed=$((reclaimed + fsize))
-        done < <(
-          find "$dir" -type f \
-            ! -name '*.lock' ! -name 'config.toml' ! -name '*.sqlite*' ! -name '*.db*' \
-            ! -name 'events.jsonl*' ! -name 'gc_stats.json' ! -name 'kache.log' ! -name '*.stamp' \
-            -printf '%T@\t%s\t%p\n' 2>/dev/null | sort -n
-        )
+        done
       fi
     fi
   fi
