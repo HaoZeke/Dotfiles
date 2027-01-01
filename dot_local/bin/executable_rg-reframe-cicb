@@ -1,0 +1,1516 @@
+#!/usr/bin/env python3
+"""Portable ReFrame + bless CI/CB tamper-evident performance ledger,
+deterministic SBOM emitter, RFC 7519/9421/8446 transport hardening, and
+rtrash-backed stage cleanup.
+
+Subcommands:
+  init-config   Emit a portable ReFrame v4 site configuration (local + Slurm)
+  run           Run a ReFrame check or direct command with bless + rfc9162
+  check-ledger  Verify Merkle proofs and performance regressions in a ledger
+  sbom          Emit a byte-deterministic CycloneDX 1.5 or SPDX 2.3 JSON SBOM
+  jwt-mint      Mint an RFC 7519 JWT (HS256 for slurmrestd, or EdDSA)
+  jwt-verify    Verify an RFC 7519 JWT (rejects alg=none, expiry, tampering)
+  http-sign     Sign an HTTP request per RFC 9421 (Ed25519) + RFC 9530 digest
+  http-verify   Verify an RFC 9421 HTTP Message Signature + Content-Digest
+  mtls-check    Validate RFC 8446 TLS 1.3 mTLS certificates or live endpoint
+  gc            Sweep aged ReFrame stage/output dirs through rtrash
+
+Uses only Python 3 stdlib, OpenSSL 3+, rtrash, and optional bless /
+rfc9162-sidecar / reframe. Never performs bare filesystem deletion.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+DEFAULT_WORK_ROOT = Path(
+    os.environ.get(
+        "RG_REFRAME_WORK_ROOT",
+        str(Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "reframe-cicb"),
+    )
+)
+UUID_NAMESPACE_SBOM = uuid.UUID("7f3b5c4e-9d1a-5e2b-8c6d-1a2b3c4d5e6f")
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"rg-reframe-cicb: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def b64url_decode(text: str) -> bytes:
+    pad = "=" * ((4 - len(text) % 4) % 4)
+    return base64.urlsafe_b64decode((text + pad).encode("ascii"))
+
+
+def jcs_dumps(obj: Any) -> str:
+    """Deterministic RFC 8785-compatible JSON serialization for ASCII/UTF-8 data."""
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def trash_path(path: Path, in_use: str = "ignore") -> None:
+    """Remove a path strictly through rtrash; never perform bare deletion."""
+    if not path.exists() and not path.is_symlink():
+        return
+    rtrash_bin = shutil.which("rtrash")
+    if not rtrash_bin:
+        die(f"rtrash not found on PATH; refusing bare deletion of {path}")
+    cmd = [rtrash_bin, "put", "--plain", f"--in-use={in_use}", "-rf"]
+    trash_dir = os.environ.get("RG_REFRAME_TRASH_DIR", "").strip()
+    if trash_dir:
+        cmd.append(f"--trash-dir={trash_dir}")
+        try:
+            td = Path(trash_dir)
+            td.mkdir(parents=True, exist_ok=True)
+            if path.lstat().st_dev != td.stat().st_dev:
+                cmd.append("--allow-cross-device")
+        except OSError:
+            pass
+    cmd.extend(["--", str(path)])
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        # Handle cross-subvolume Btrfs trash (same filesystem, distinct st_dev)
+        if "--allow-cross-device" in (proc.stderr or "") and "--allow-cross-device" not in cmd:
+            retry_cmd = [*cmd[:-2], "--allow-cross-device", "--", str(path)]
+            proc = subprocess.run(retry_cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            die(f"rtrash failed for {path}: {proc.stderr.strip() or proc.stdout.strip()}")
+
+
+def make_ephemeral_dir(prefix: str, root: Path | None = None) -> Path:
+    base = root if root is not None else (
+        Path(
+            os.environ.get(
+                "RG_REFRAME_WORK_ROOT",
+                str(DEFAULT_WORK_ROOT),
+            )
+        )
+        / "tmp"
+    )
+    base.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix=prefix, dir=str(base)))
+
+
+def openssl_ed25519_sign(key_pem: Path, message: bytes) -> bytes:
+    tmp = make_ephemeral_dir("sign-")
+    try:
+        msg_path = tmp / "msg.bin"
+        sig_path = tmp / "sig.bin"
+        msg_path.write_bytes(message)
+        proc = subprocess.run(
+            [
+                "openssl",
+                "pkeyutl",
+                "-sign",
+                "-inkey",
+                str(key_pem),
+                "-rawin",
+                "-in",
+                str(msg_path),
+                "-out",
+                str(sig_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            die(f"openssl ed25519 sign failed: {proc.stderr.strip()}")
+        return sig_path.read_bytes()
+    finally:
+        trash_path(tmp)
+
+
+def openssl_extract_pubkey(pem_path: Path, out_pub: Path) -> None:
+    text = pem_path.read_text(encoding="utf-8", errors="replace")
+    if "BEGIN PUBLIC KEY" in text:
+        out_pub.write_text(text, encoding="utf-8")
+        return
+    proc = subprocess.run(
+        ["openssl", "pkey", "-in", str(pem_path), "-pubout", "-out", str(out_pub)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        die(f"openssl pubkey extraction failed for {pem_path}: {proc.stderr.strip()}")
+
+
+def openssl_ed25519_verify(pub_or_key_pem: Path, message: bytes, signature: bytes) -> bool:
+    tmp = make_ephemeral_dir("verify-")
+    try:
+        pub_path = tmp / "pub.pem"
+        msg_path = tmp / "msg.bin"
+        sig_path = tmp / "sig.bin"
+        openssl_extract_pubkey(pub_or_key_pem, pub_path)
+        msg_path.write_bytes(message)
+        sig_path.write_bytes(signature)
+        proc = subprocess.run(
+            [
+                "openssl",
+                "pkeyutl",
+                "-verify",
+                "-pubin",
+                "-inkey",
+                str(pub_path),
+                "-rawin",
+                "-in",
+                str(msg_path),
+                "-sigfile",
+                str(sig_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return proc.returncode == 0
+    finally:
+        trash_path(tmp)
+
+
+def default_origin() -> str:
+    env_origin = os.environ.get("RFC9162_ORIGIN", "").strip()
+    if env_origin:
+        return env_origin
+    host = socket.gethostname().split(".")[0].lower()
+    host = re.sub(r"[^a-z0-9.-]+", "-", host).strip("-") or "host"
+    return f"{host}.local/cicb"
+
+
+def sanitize_label(raw: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", raw).strip("-")
+    return (cleaned or "bench")[:64]
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: init-config (ReFrame v4 portable site configuration)
+# ---------------------------------------------------------------------------
+
+
+def cmd_init_config(args: argparse.Namespace) -> int:
+    part = args.partition
+    acct_line = f"                    '--account={args.account}',\n" if args.account else ""
+    content = f'''# Portable ReFrame v4 site configuration generated by rg-reframe-cicb.
+# Supports both local execution and Slurm cgroup/v2 allocations across
+# single-node build hosts and multi-node HPC clusters.
+import os
+
+_SLURM_PARTITION = os.environ.get('REFRAME_PARTITION', {part!r})
+_SLURM_ACCOUNT = os.environ.get('REFRAME_ACCOUNT', {args.account!r})
+_SLURM_ACCESS = [f'--partition={{_SLURM_PARTITION}}']
+if _SLURM_ACCOUNT:
+    _SLURM_ACCESS.append(f'--account={{_SLURM_ACCOUNT}}')
+
+site_configuration = {{
+    'systems': [
+        {{
+            'name': {args.site!r},
+            'descr': 'Portable Slurm/local CI/CB target',
+            'hostnames': ['.*'],
+            'modules_system': 'nomod',
+            'partitions': [
+                {{
+                    'name': 'local',
+                    'descr': 'Direct local execution inside an existing Slurm step',
+                    'scheduler': 'local',
+                    'launcher': 'local',
+                    'environs': ['builtin'],
+                }},
+                {{
+                    'name': 'slurm-cpu',
+                    'descr': 'Slurm CPU partition',
+                    'scheduler': 'slurm',
+                    'launcher': 'srun',
+                    'access': _SLURM_ACCESS,
+                    'environs': ['builtin'],
+                    'max_jobs': 8,
+                }},
+                {{
+                    'name': 'slurm-gpu',
+                    'descr': 'Slurm GPU partition',
+                    'scheduler': 'slurm',
+                    'launcher': 'srun',
+                    'access': [
+                        '--partition=' + os.environ.get('REFRAME_GPU_PARTITION', 'gpu'),
+{acct_line}                    ],
+                    'environs': ['builtin'],
+                    'max_jobs': 4,
+                }},
+            ],
+        }},
+    ],
+    'environments': [
+        {{
+            'name': 'builtin',
+            'cc': 'cc',
+            'cxx': 'c++',
+            'ftn': 'gfortran',
+        }},
+    ],
+    'logging': [
+        {{
+            'handlers': [
+                {{
+                    'type': 'stream',
+                    'name': 'stdout',
+                    'level': 'info',
+                    'format': '%(message)s',
+                }},
+            ],
+            'handlers_perflog': [
+                {{
+                    'type': 'filelog',
+                    'prefix': '%(check_system)s/%(check_partition)s',
+                    'level': 'info',
+                    'format': (
+                        '%(check_job_completion_time)s|reframe %(version)s|'
+                        '%(check_info)s|%(check_perf_var)s=%(check_perf_value)s '
+                        '%(check_perf_unit)s'
+                    ),
+                    'append': True,
+                }},
+            ],
+        }},
+    ],
+}}
+'''
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(content, encoding="utf-8")
+        print(f"wrote ReFrame config: {out_path}")
+    else:
+        sys.stdout.write(content)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: run (ReFrame / bless CI/CB run -> rfc9162 ledger + rtrash stage)
+# ---------------------------------------------------------------------------
+
+
+def decode_bless_receipt(receipt_path: Path, bless_bin: str | None) -> dict[str, Any]:
+    """Decode Cap'n Proto RunReceipt JSON via `bless receipt --json`."""
+    if not bless_bin or not receipt_path.is_file():
+        return {}
+    proc = subprocess.run(
+        [bless_bin, "receipt", "--json", str(receipt_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return {}
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for src, dst in (
+        ("max_rss_kib", "max_rss_kib"),
+        ("maxRssKib", "max_rss_kib"),
+        ("duration_ms", "duration_ms"),
+        ("durationMs", "duration_ms"),
+        ("exit_code", "exit_code"),
+        ("exitCode", "exit_code"),
+    ):
+        val = data.get(src)
+        if isinstance(val, int):
+            out[dst] = val
+    return out
+
+
+def parse_reframe_report(report_path: Path) -> list[dict[str, Any]]:
+    """Extract structured test & performance metrics from a ReFrame v4 JSON report."""
+    if not report_path.is_file():
+        return []
+    data = json.loads(report_path.read_text(encoding="utf-8"))
+    results: list[dict[str, Any]] = []
+    for run in data.get("runs", []):
+        for tc in run.get("testcases", []):
+            perf_vars: dict[str, dict[str, Any]] = {}
+            for pv in tc.get("perfvars") or []:
+                name = pv.get("name")
+                if name:
+                    perf_vars[name] = {
+                        "value": pv.get("value"),
+                        "unit": pv.get("unit", ""),
+                        "reference": pv.get("reference"),
+                        "thres_lower": pv.get("thres_lower"),
+                        "thres_upper": pv.get("thres_upper"),
+                        "result": pv.get("result"),
+                    }
+            results.append(
+                {
+                    "name": tc.get("name"),
+                    "system": tc.get("system"),
+                    "partition": tc.get("partition"),
+                    "environ": tc.get("environ"),
+                    "result": tc.get("result"),
+                    "time_total": tc.get("time_total"),
+                    "perfvars": perf_vars,
+                }
+            )
+    return results
+
+
+def sync_and_seal_ledger(
+    ledger_dir: Path,
+    meta: dict[str, str],
+    key: Path | None,
+    signer_socket: Path | None,
+    defer_sign: bool,
+    origin: str,
+) -> dict[str, Any]:
+    sidecar = shutil.which("rfc9162-sidecar")
+    if not sidecar:
+        return {"synced": False, "reason": "rfc9162-sidecar not on PATH"}
+
+    pack_dir = ledger_dir / ".sidecar"
+    if not pack_dir.exists():
+        subprocess.run([sidecar, "init", "--dir", str(ledger_dir)], check=True, capture_output=True)
+
+    sync_cmd = [sidecar, "sync", "--dir", str(ledger_dir), "--skip", ".pending-seal"]
+    for k, v in sorted(meta.items()):
+        sync_cmd.extend(["--meta", f"{k}={v}"])
+    sync_proc = subprocess.run(sync_cmd, capture_output=True, text=True, check=False)
+    if sync_proc.returncode != 0:
+        die(f"rfc9162-sidecar sync failed: {sync_proc.stderr.strip()}")
+
+    state: dict[str, Any] = {
+        "synced": True,
+        "sync_output": sync_proc.stdout.strip(),
+        "sealed": False,
+    }
+
+    if defer_sign:
+        pending = ledger_dir / ".pending-seal"
+        pending.write_text(
+            jcs_dumps({"origin": origin, "requested_at": int(time.time()), "meta": meta}) + "\n",
+            encoding="utf-8",
+        )
+        state["deferred"] = True
+        return state
+
+    if signer_socket:
+        signerd = shutil.which("rg-rfc9162-signerd")
+        if not signerd:
+            die("rg-rfc9162-signerd not found on PATH for --signer-socket")
+        req_proc = subprocess.run(
+            [
+                signerd,
+                "request",
+                "--socket",
+                str(signer_socket),
+                "--dir",
+                str(ledger_dir),
+                "--origin",
+                origin,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if req_proc.returncode != 0:
+            die(f"signer-socket seal failed: {req_proc.stderr.strip()}")
+        state["sealed"] = True
+        state["seal_mode"] = "signer-socket"
+        state["seal_output"] = req_proc.stdout.strip()
+        return state
+
+    if key and key.is_file():
+        snap_proc = subprocess.run(
+            [
+                sidecar,
+                "snapshot",
+                "--dir",
+                str(ledger_dir),
+                "--key",
+                str(key),
+                "--origin",
+                origin,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if snap_proc.returncode != 0:
+            die(f"rfc9162-sidecar snapshot failed: {snap_proc.stderr.strip()}")
+        state["sealed"] = True
+        state["seal_mode"] = "local-key"
+        state["seal_output"] = snap_proc.stdout.strip()
+
+    return state
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    ledger_dir = Path(args.ledger_dir).resolve()
+    runs_dir = ledger_dir / "runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+
+    work_root = Path(args.work_root) if args.work_root else DEFAULT_WORK_ROOT
+    label = sanitize_label(args.label or os.environ.get("SLURM_JOB_NAME", "cicb"))
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    job_tag = os.environ.get("SLURM_JOB_ID", str(os.getpid()))
+    run_id = f"{ts}-{label}-{job_tag}"
+    stage_root = make_ephemeral_dir(f"run-{run_id}-", root=work_root / "runs")
+
+    bless_bin = shutil.which("bless")
+    receipt_path = runs_dir / f"{run_id}.capnp.bin"
+    log_gz_path = runs_dir / f"{run_id}.log.gz"
+    report_path = stage_root / "reframe-report.json"
+
+    direct_cmd = list(args.command or [])
+    if direct_cmd and direct_cmd[0] == "--":
+        direct_cmd = direct_cmd[1:]
+
+    if args.direct:
+        if not direct_cmd:
+            die("--direct requires a command after --")
+        inner_cmd = direct_cmd
+        mode = "direct"
+    else:
+        if not args.check:
+            die("provide at least one --check FILE, or use --direct -- CMD...")
+        reframe_bin = shutil.which("reframe")
+        if reframe_bin:
+            base_rfm = [reframe_bin]
+        else:
+            uv_bin = shutil.which("uv")
+            if not uv_bin:
+                die("neither reframe nor uv found on PATH")
+            base_rfm = [uv_bin, "run", "--with", "reframe-hpc", "reframe"]
+
+        cfg_path = Path(args.reframe_config) if args.reframe_config else (stage_root / "reframe_settings.py")
+        if not args.reframe_config:
+            init_ns = argparse.Namespace(
+                out=str(cfg_path),
+                site=args.site,
+                partition=args.partition,
+                account=args.account,
+            )
+            cmd_init_config(init_ns)
+
+        inner_cmd = [
+            *base_rfm,
+            "-C",
+            str(cfg_path),
+            "--system",
+            f"{args.site}:{args.reframe_partition}",
+            "--stage",
+            str(stage_root / "stage"),
+            "--output",
+            str(stage_root / "output"),
+            "--perflogdir",
+            str(stage_root / "perflogs"),
+            "--report-file",
+            str(report_path),
+            "--nocolor",
+            "-r",
+        ]
+        for chk in args.check:
+            inner_cmd.extend(["-c", str(Path(chk).resolve())])
+        mode = "reframe"
+
+    t0 = time.monotonic()
+    max_rss_kib: int | None = None
+    receipt_sha256: str | None = None
+    log_sha256: str | None = None
+    try:
+        if bless_bin and not args.no_bless:
+            run_cmd = [
+                bless_bin,
+                "--output",
+                str(log_gz_path),
+                "--receipt",
+                str(receipt_path),
+                "--",
+                *inner_cmd,
+            ]
+        else:
+            run_cmd = inner_cmd
+
+        proc = subprocess.run(run_cmd, capture_output=True, text=True, check=False)
+        wall_ms = int((time.monotonic() - t0) * 1000)
+
+        bless_info = decode_bless_receipt(receipt_path, bless_bin)
+        if "max_rss_kib" in bless_info:
+            max_rss_kib = bless_info["max_rss_kib"]
+        if receipt_path.is_file():
+            receipt_sha256 = sha256_file(receipt_path)
+        if log_gz_path.is_file():
+            log_sha256 = sha256_file(log_gz_path)
+
+        reframe_cases = parse_reframe_report(report_path) if mode == "reframe" else []
+
+        # Collect optional numeric metrics printed as `CICB_METRIC key=value unit`
+        stdout_metrics: dict[str, dict[str, Any]] = {}
+        for line in proc.stdout.splitlines():
+            m = re.match(r"^CICB_METRIC\s+([A-Za-z0-9._-]+)=([0-9eE.+-]+)(?:\s+(\S+))?$", line.strip())
+            if m:
+                stdout_metrics[m.group(1)] = {
+                    "value": float(m.group(2)),
+                    "unit": m.group(3) or "",
+                }
+
+        violations: list[str] = []
+        if proc.returncode != 0:
+            violations.append(f"command exited with status {proc.returncode}")
+        if args.max_wall_ms_limit is not None and wall_ms > args.max_wall_ms_limit:
+            violations.append(
+                f"wall_ms {wall_ms} exceeded limit {args.max_wall_ms_limit}"
+            )
+        if (
+            args.max_rss_kib_limit is not None
+            and max_rss_kib is not None
+            and max_rss_kib > args.max_rss_kib_limit
+        ):
+            violations.append(
+                f"max_rss_kib {max_rss_kib} exceeded limit {args.max_rss_kib_limit}"
+            )
+
+        if args.baseline:
+            base_doc = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
+            base_wall = base_doc.get("wall_ms")
+            if isinstance(base_wall, (int, float)) and base_wall > 0:
+                allowed = base_wall * (1.0 + args.max_regression_pct / 100.0)
+                if wall_ms > allowed:
+                    violations.append(
+                        f"wall_ms {wall_ms} regressed > {args.max_regression_pct}% over baseline {base_wall}"
+                    )
+
+        record = {
+            "schema": "rg-reframe-cicb/v1",
+            "run_id": run_id,
+            "label": label,
+            "mode": mode,
+            "recorded_at_utc": ts,
+            "slurm_job_id": os.environ.get("SLURM_JOB_ID", ""),
+            "command": inner_cmd,
+            "exit_code": proc.returncode,
+            "wall_ms": wall_ms,
+            "max_rss_kib": max_rss_kib,
+            "receipt_file": receipt_path.name if receipt_path.is_file() else None,
+            "receipt_sha256": receipt_sha256,
+            "log_file": log_gz_path.name if log_gz_path.is_file() else None,
+            "log_sha256": log_sha256,
+            "reframe_cases": reframe_cases,
+            "metrics": stdout_metrics,
+            "violations": violations,
+            "status": "fail" if violations else "pass",
+        }
+        perf_path = runs_dir / f"{run_id}.perf.json"
+        perf_path.write_text(jcs_dumps(record) + "\n", encoding="utf-8")
+
+        origin = args.origin or default_origin()
+        seal_state = sync_and_seal_ledger(
+            ledger_dir=ledger_dir,
+            meta={
+                "run_id": run_id,
+                "label": label,
+                "mode": mode,
+                "status": record["status"],
+            },
+            key=Path(args.key) if args.key else None,
+            signer_socket=Path(args.signer_socket) if args.signer_socket else None,
+            defer_sign=args.defer_sign,
+            origin=origin,
+        )
+        record["ledger"] = seal_state
+        print(jcs_dumps(record))
+        return 1 if violations else 0
+    finally:
+        if not args.keep_stage:
+            trash_path(stage_root)
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: check-ledger (Verify rfc9162 checkpoint + performance trend)
+# ---------------------------------------------------------------------------
+
+
+def cmd_check_ledger(args: argparse.Namespace) -> int:
+    ledger_dir = Path(args.ledger_dir).resolve()
+    sidecar = shutil.which("rfc9162-sidecar")
+    if not sidecar:
+        die("rfc9162-sidecar not found on PATH")
+
+    verify_cmd = [sidecar, "verify", "--dir", str(ledger_dir)]
+    for trusted in args.trusted:
+        verify_cmd.extend(["--trusted", trusted])
+    proc = subprocess.run(verify_cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        die(f"ledger Merkle verification failed: {proc.stderr.strip() or proc.stdout.strip()}")
+
+    runs_dir = ledger_dir / "runs"
+    records: list[dict[str, Any]] = []
+    if runs_dir.is_dir():
+        for p in sorted(runs_dir.glob("*.perf.json")):
+            rec = json.loads(p.read_text(encoding="utf-8"))
+            if args.label and rec.get("label") != args.label:
+                continue
+            records.append(rec)
+
+    regressions: list[str] = []
+    if len(records) >= 2 and args.max_regression_pct is not None:
+        baseline = records[0].get("wall_ms")
+        latest = records[-1].get("wall_ms")
+        if isinstance(baseline, (int, float)) and baseline > 0 and isinstance(latest, (int, float)):
+            allowed = baseline * (1.0 + args.max_regression_pct / 100.0)
+            if latest > allowed:
+                regressions.append(
+                    f"latest wall_ms {latest} regressed > {args.max_regression_pct}% vs first run {baseline}"
+                )
+
+    summary = {
+        "verified": True,
+        "checkpoint": proc.stdout.strip(),
+        "runs_inspected": len(records),
+        "regressions": regressions,
+    }
+    print(jcs_dumps(summary))
+    return 1 if regressions else 0
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: sbom (Deterministic CycloneDX 1.5 / SPDX 2.3 JSON)
+# ---------------------------------------------------------------------------
+
+
+def collect_cargo_components(project_dir: Path) -> tuple[str, list[dict[str, Any]]]:
+    cargo = shutil.which("cargo")
+    if not cargo:
+        die("cargo not found on PATH for Cargo project SBOM")
+    proc = subprocess.run(
+        [
+            cargo,
+            "metadata",
+            "--locked",
+            "--offline",
+            "--format-version",
+            "1",
+            "--manifest-path",
+            str(project_dir / "Cargo.toml"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        # Retry without --offline when vendor cache isn't pre-populated
+        proc = subprocess.run(
+            [
+                cargo,
+                "metadata",
+                "--locked",
+                "--format-version",
+                "1",
+                "--manifest-path",
+                str(project_dir / "Cargo.toml"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    if proc.returncode != 0:
+        die(f"cargo metadata failed: {proc.stderr.strip()}")
+    meta = json.loads(proc.stdout)
+    comps: list[dict[str, Any]] = []
+    for pkg in meta.get("packages", []):
+        name = pkg["name"]
+        ver = pkg["version"]
+        src = pkg.get("source") or "workspace"
+        lic = pkg.get("license") or "NOASSERTION"
+        purl = f"pkg:cargo/{name}@{ver}"
+        comps.append(
+            {
+                "name": name,
+                "version": ver,
+                "purl": purl,
+                "license": lic,
+                "source": src,
+            }
+        )
+    comps.sort(key=lambda c: (c["name"], c["version"], c["purl"]))
+    root_name = project_dir.name
+    return root_name, comps
+
+
+def build_cyclonedx(
+    root_name: str,
+    components: list[dict[str, Any]],
+    artifact: Path | None,
+    closure_items: list[dict[str, Any]],
+) -> dict[str, Any]:
+    cdx_components: list[dict[str, Any]] = []
+    for c in components:
+        entry: dict[str, Any] = {
+            "bom-ref": c["purl"],
+            "type": "library",
+            "name": c["name"],
+            "version": c["version"],
+            "purl": c["purl"],
+        }
+        if c.get("license") and c["license"] != "NOASSERTION":
+            entry["licenses"] = [{"expression": c["license"]}]
+        if c.get("sha256"):
+            entry["hashes"] = [{"alg": "SHA-256", "content": c["sha256"]}]
+        cdx_components.append(entry)
+
+    for item in closure_items:
+        cdx_components.append(
+            {
+                "bom-ref": item.get("purl") or f"pkg:generic/{item['name']}@{item.get('version', '0')}",
+                "type": "application",
+                "name": item["name"],
+                "version": item.get("version", "0"),
+                "hashes": [{"alg": "SHA-256", "content": item["sha256"]}] if item.get("sha256") else [],
+            }
+        )
+
+    if artifact and artifact.is_file():
+        art_hash = sha256_file(artifact)
+        cdx_components.append(
+            {
+                "bom-ref": f"artifact:{artifact.name}:{art_hash[:16]}",
+                "type": "file",
+                "name": artifact.name,
+                "version": "0",
+                "hashes": [{"alg": "SHA-256", "content": art_hash}],
+            }
+        )
+
+    cdx_components.sort(key=lambda x: (x["bom-ref"], x["name"], x["version"]))
+    canonical_seed = jcs_dumps({"root": root_name, "components": cdx_components})
+    serial = f"urn:uuid:{uuid.uuid5(UUID_NAMESPACE_SBOM, canonical_seed)}"
+    return {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.5",
+        "serialNumber": serial,
+        "version": 1,
+        "metadata": {
+            "component": {
+                "type": "application",
+                "name": root_name,
+            },
+            "tools": [
+                {
+                    "vendor": "rg-reframe-cicb",
+                    "name": "rg-reframe-cicb-sbom",
+                    "version": "1.0.0",
+                }
+            ],
+        },
+        "components": cdx_components,
+    }
+
+
+def build_spdx(
+    root_name: str,
+    components: list[dict[str, Any]],
+    artifact: Path | None,
+    closure_items: list[dict[str, Any]],
+) -> dict[str, Any]:
+    packages: list[dict[str, Any]] = []
+    for idx, c in enumerate(components):
+        spdx_id = f"SPDXRef-Pkg-{idx}-{re.sub(r'[^A-Za-z0-9.-]', '-', c['name'])}"
+        pkg: dict[str, Any] = {
+            "SPDXID": spdx_id,
+            "name": c["name"],
+            "versionInfo": c["version"],
+            "downloadLocation": "NOASSERTION",
+            "filesAnalyzed": False,
+            "licenseConcluded": c.get("license", "NOASSERTION"),
+            "externalRefs": [
+                {
+                    "referenceCategory": "PACKAGE-MANAGER",
+                    "referenceType": "purl",
+                    "referenceLocator": c["purl"],
+                }
+            ],
+        }
+        if c.get("sha256"):
+            pkg["checksums"] = [{"algorithm": "SHA256", "checksumValue": c["sha256"]}]
+        packages.append(pkg)
+
+    for idx, item in enumerate(closure_items):
+        pkg = {
+            "SPDXID": f"SPDXRef-Closure-{idx}-{re.sub(r'[^A-Za-z0-9.-]', '-', item['name'])}",
+            "name": item["name"],
+            "versionInfo": item.get("version", "0"),
+            "downloadLocation": "NOASSERTION",
+            "filesAnalyzed": False,
+            "licenseConcluded": "NOASSERTION",
+        }
+        if item.get("sha256"):
+            pkg["checksums"] = [{"algorithm": "SHA256", "checksumValue": item["sha256"]}]
+        packages.append(pkg)
+
+    if artifact and artifact.is_file():
+        art_hash = sha256_file(artifact)
+        packages.append(
+            {
+                "SPDXID": f"SPDXRef-Artifact-{re.sub(r'[^A-Za-z0-9.-]', '-', artifact.name)}",
+                "name": artifact.name,
+                "versionInfo": "0",
+                "downloadLocation": "NOASSERTION",
+                "filesAnalyzed": False,
+                "licenseConcluded": "NOASSERTION",
+                "checksums": [{"algorithm": "SHA256", "checksumValue": art_hash}],
+            }
+        )
+
+    packages.sort(key=lambda p: (p["name"], p["versionInfo"], p["SPDXID"]))
+    seed = jcs_dumps({"root": root_name, "packages": packages})
+    doc_uuid = uuid.uuid5(UUID_NAMESPACE_SBOM, seed)
+    return {
+        "spdxVersion": "SPDX-2.3",
+        "dataLicense": "CC0-1.0",
+        "SPDXID": "SPDXRef-DOCUMENT",
+        "name": root_name,
+        "documentNamespace": f"https://spdx.org/spdxdocs/{root_name}-{doc_uuid}",
+        "creationInfo": {
+            "created": "1970-01-01T00:00:00Z",
+            "creators": ["Tool: rg-reframe-cicb-1.0.0"],
+        },
+        "packages": packages,
+    }
+
+
+def cmd_sbom(args: argparse.Namespace) -> int:
+    components: list[dict[str, Any]] = []
+    root_name = args.name or "artifact"
+    if args.project_dir:
+        proj = Path(args.project_dir).resolve()
+        if (proj / "Cargo.toml").is_file():
+            root_name, components = collect_cargo_components(proj)
+        else:
+            root_name = args.name or proj.name
+
+    closure_items: list[dict[str, Any]] = []
+    if args.closure:
+        raw = json.loads(Path(args.closure).read_text(encoding="utf-8"))
+        if isinstance(raw, list):
+            closure_items = raw
+        elif isinstance(raw, dict) and isinstance(raw.get("packages"), list):
+            closure_items = raw["packages"]
+
+    artifact = Path(args.artifact).resolve() if args.artifact else None
+    if args.format == "cyclonedx":
+        doc = build_cyclonedx(root_name, components, artifact, closure_items)
+    else:
+        doc = build_spdx(root_name, components, artifact, closure_items)
+
+    text = jcs_dumps(doc) + "\n"
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(text, encoding="utf-8")
+    else:
+        sys.stdout.write(text)
+
+    if args.ledger_dir:
+        ledger_dir = Path(args.ledger_dir).resolve()
+        sbom_dir = ledger_dir / "sboms"
+        sbom_dir.mkdir(parents=True, exist_ok=True)
+        sbom_file = sbom_dir / f"{sanitize_label(root_name)}.{args.format}.json"
+        sbom_file.write_text(text, encoding="utf-8")
+        sync_and_seal_ledger(
+            ledger_dir=ledger_dir,
+            meta={"sbom_format": args.format, "sbom_sha256": digest},
+            key=Path(args.key) if args.key else None,
+            signer_socket=Path(args.signer_socket) if args.signer_socket else None,
+            defer_sign=args.defer_sign,
+            origin=args.origin or default_origin(),
+        )
+
+    if args.out:
+        print(
+            jcs_dumps(
+                {
+                    "format": args.format,
+                    "out": str(args.out),
+                    "sha256": digest,
+                    "components": len(components) + len(closure_items),
+                }
+            )
+        )
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Subcommands: jwt-mint / jwt-verify (RFC 7519: HS256 & EdDSA)
+# ---------------------------------------------------------------------------
+
+
+def cmd_jwt_mint(args: argparse.Namespace) -> int:
+    alg = args.alg
+    if alg not in ("HS256", "EdDSA"):
+        die(f"unsupported JWT algorithm: {alg}")
+
+    now = int(args.now) if args.now is not None else int(time.time())
+    header: dict[str, Any] = {"alg": alg, "typ": "JWT"}
+    if args.kid:
+        header["kid"] = args.kid
+
+    payload: dict[str, Any] = {
+        "sub": args.sub,
+        "iat": now,
+        "nbf": now,
+        "exp": now + args.ttl_secs,
+    }
+    if args.iss:
+        payload["iss"] = args.iss
+    if args.aud:
+        payload["aud"] = args.aud
+    for item in args.claim or []:
+        if "=" not in item:
+            die(f"invalid --claim {item!r}; expected K=V")
+        k, v = item.split("=", 1)
+        payload[k] = v
+
+    signing_input = f"{b64url_encode(jcs_dumps(header).encode('utf-8'))}.{b64url_encode(jcs_dumps(payload).encode('utf-8'))}"
+    if alg == "HS256":
+        if not args.hmac_secret_file:
+            die("HS256 requires --hmac-secret-file")
+        secret = Path(args.hmac_secret_file).read_bytes()
+        sig = hmac.new(secret, signing_input.encode("ascii"), hashlib.sha256).digest()
+    else:
+        if not args.key:
+            die("EdDSA requires --key PEM")
+        sig = openssl_ed25519_sign(Path(args.key), signing_input.encode("ascii"))
+
+    print(f"{signing_input}.{b64url_encode(sig)}")
+    return 0
+
+
+def cmd_jwt_verify(args: argparse.Namespace) -> int:
+    token = args.token.strip()
+    parts = token.split(".")
+    if len(parts) != 3:
+        die("malformed JWT: expected 3 dot-separated segments")
+
+    try:
+        header = json.loads(b64url_decode(parts[0]).decode("utf-8"))
+        payload = json.loads(b64url_decode(parts[1]).decode("utf-8"))
+        sig = b64url_decode(parts[2])
+    except Exception as exc:
+        die(f"failed to decode JWT: {exc}")
+
+    alg = header.get("alg")
+    if not alg or alg.lower() == "none":
+        die("refusing insecure JWT alg=none")
+    if args.alg and alg != args.alg:
+        die(f"JWT algorithm mismatch: expected {args.alg}, got {alg}")
+
+    signing_input = f"{parts[0]}.{parts[1]}".encode("ascii")
+    if alg == "HS256":
+        if not args.hmac_secret_file:
+            die("HS256 verification requires --hmac-secret-file")
+        secret = Path(args.hmac_secret_file).read_bytes()
+        expected = hmac.new(secret, signing_input, hashlib.sha256).digest()
+        if not hmac.compare_digest(sig, expected):
+            die("invalid HS256 JWT signature")
+    elif alg == "EdDSA":
+        key_ref = args.pub or args.key
+        if not key_ref:
+            die("EdDSA verification requires --pub or --key PEM")
+        if not openssl_ed25519_verify(Path(key_ref), signing_input, sig):
+            die("invalid EdDSA JWT signature")
+    else:
+        die(f"unsupported JWT algorithm: {alg}")
+
+    now = int(args.now) if args.now is not None else int(time.time())
+    leeway = int(args.leeway_secs)
+    exp = payload.get("exp")
+    if not isinstance(exp, (int, float)) or now > int(exp) + leeway:
+        die("JWT is expired or missing numeric exp claim")
+    nbf = payload.get("nbf")
+    if isinstance(nbf, (int, float)) and now + leeway < int(nbf):
+        die("JWT is not yet valid (nbf in future)")
+    if args.iss and payload.get("iss") != args.iss:
+        die(f"JWT iss mismatch: expected {args.iss!r}, got {payload.get('iss')!r}")
+    if args.aud:
+        aud = payload.get("aud")
+        ok = aud == args.aud or (isinstance(aud, list) and args.aud in aud)
+        if not ok:
+            die(f"JWT aud mismatch: expected {args.aud!r}, got {aud!r}")
+
+    print(jcs_dumps({"valid": True, "header": header, "payload": payload}))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Subcommands: http-sign / http-verify (RFC 9421 + RFC 9530 Content-Digest)
+# ---------------------------------------------------------------------------
+
+
+def parse_header_list(raw_headers: list[str] | None) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    for item in raw_headers or []:
+        if ":" not in item:
+            die(f"invalid --header {item!r}; expected Name:Value")
+        name, val = item.split(":", 1)
+        headers[name.strip().lower()] = val.strip()
+    return headers
+
+
+def compute_content_digest(body: bytes) -> str:
+    digest = hashlib.sha256(body).digest()
+    return f"sha-256=:{base64.b64encode(digest).decode('ascii')}:"
+
+
+def build_rfc9421_base(
+    method: str,
+    target_uri: str,
+    headers: dict[str, str],
+    covered: list[str],
+    sig_params: str,
+) -> bytes:
+    parsed = urllib.parse.urlsplit(target_uri)
+    authority = parsed.netloc
+    path = parsed.path or "/"
+    query = f"?{parsed.query}" if parsed.query else "?"
+
+    lines: list[str] = []
+    for comp in covered:
+        if comp == "@method":
+            val = method.upper()
+        elif comp == "@authority":
+            val = authority
+        elif comp == "@path":
+            val = path
+        elif comp == "@query":
+            val = query
+        elif comp == "@target-uri":
+            val = target_uri
+        else:
+            if comp not in headers:
+                die(f"RFC 9421 covered header {comp!r} missing from request")
+            val = headers[comp]
+        lines.append(f'"{comp}": {val}')
+    lines.append(f'"@signature-params": {sig_params}')
+    return "\n".join(lines).encode("utf-8")
+
+
+def cmd_http_sign(args: argparse.Namespace) -> int:
+    headers = parse_header_list(args.header)
+    covered = ["@method", "@authority", "@path"]
+    parsed = urllib.parse.urlsplit(args.target_uri)
+    if parsed.query:
+        covered.append("@query")
+
+    content_digest = ""
+    if args.body_file:
+        body = Path(args.body_file).read_bytes()
+        content_digest = compute_content_digest(body)
+        headers["content-digest"] = content_digest
+        covered.append("content-digest")
+
+    for name in sorted(headers.keys()):
+        if name not in covered:
+            covered.append(name)
+
+    created = int(args.created) if args.created is not None else int(time.time())
+    comp_list = " ".join(f'"{c}"' for c in covered)
+    sig_params = f'({comp_list});created={created};keyid="{args.key_id}";alg="ed25519"'
+    base = build_rfc9421_base(args.method, args.target_uri, headers, covered, sig_params)
+    sig = openssl_ed25519_sign(Path(args.key), base)
+    label = args.label
+    out = {
+        "Signature-Input": f"{label}={sig_params}",
+        "Signature": f"{label}=:{base64.b64encode(sig).decode('ascii')}:",
+        "Content-Digest": content_digest,
+        "covered": covered,
+    }
+    print(jcs_dumps(out))
+    return 0
+
+
+def cmd_http_verify(args: argparse.Namespace) -> int:
+    headers = parse_header_list(args.header)
+    if args.content_digest:
+        headers["content-digest"] = args.content_digest.strip()
+    if args.body_file:
+        body = Path(args.body_file).read_bytes()
+        expected_cd = compute_content_digest(body)
+        if "content-digest" not in headers:
+            die("body provided without Content-Digest header")
+        if not hmac.compare_digest(headers["content-digest"], expected_cd):
+            die("RFC 9530 Content-Digest mismatch")
+
+    sig_input = args.signature_input.strip()
+    sig_hdr = args.signature.strip()
+    m_in = re.match(r"^([a-z0-9_.-]+)=(\(([^)]*)\)(;.*)?)$", sig_input)
+    if not m_in:
+        die(f"malformed Signature-Input header: {sig_input!r}")
+    label = m_in.group(1)
+    sig_params = m_in.group(2)
+    comp_raw = m_in.group(3)
+    param_tail = m_in.group(4) or ""
+
+    covered = re.findall(r'"([^"]+)"', comp_raw)
+    if not covered:
+        die("Signature-Input covers zero components")
+
+    m_created = re.search(r";created=(\d+)", param_tail)
+    if m_created and args.max_age_secs is not None:
+        created = int(m_created.group(1))
+        now = int(args.now) if args.now is not None else int(time.time())
+        if abs(now - created) > args.max_age_secs:
+            die(f"RFC 9421 signature timestamp outside +/-{args.max_age_secs}s window")
+
+    m_sig = re.match(rf"^{re.escape(label)}=:([A-Za-z0-9+/=]+):$", sig_hdr)
+    if not m_sig:
+        die(f"malformed Signature header for label {label!r}")
+    sig_bytes = base64.b64decode(m_sig.group(1).encode("ascii"))
+
+    base = build_rfc9421_base(args.method, args.target_uri, headers, covered, sig_params)
+    key_ref = args.pub or args.key
+    if not key_ref:
+        die("http-verify requires --pub or --key PEM")
+    if not openssl_ed25519_verify(Path(key_ref), base, sig_bytes):
+        die("invalid RFC 9421 Ed25519 signature")
+
+    print(jcs_dumps({"valid": True, "label": label, "covered": covered}))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: mtls-check (RFC 8446 TLS 1.3 / mTLS certificate & endpoint check)
+# ---------------------------------------------------------------------------
+
+
+def cmd_mtls_check(args: argparse.Namespace) -> int:
+    ca_path = Path(args.ca)
+    if not ca_path.is_file():
+        die(f"CA certificate not found: {ca_path}")
+
+    report: dict[str, Any] = {"tls_min_version": "TLSv1.3", "checks": []}
+
+    if args.cert:
+        cert_path = Path(args.cert)
+        if not cert_path.is_file():
+            die(f"certificate not found: {cert_path}")
+        verify_cmd = ["openssl", "verify", "-CAfile", str(ca_path)]
+        if args.purpose:
+            verify_cmd.extend(["-purpose", args.purpose])
+        verify_cmd.append(str(cert_path))
+        proc = subprocess.run(verify_cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            die(f"X.509 chain verification failed: {proc.stderr.strip() or proc.stdout.strip()}")
+        report["checks"].append("x509-chain-valid")
+
+        if args.key:
+            key_path = Path(args.key)
+            tmp = make_ephemeral_dir("mtls-")
+            try:
+                p1 = subprocess.run(
+                    ["openssl", "x509", "-in", str(cert_path), "-pubkey", "-noout"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout.strip()
+                p2 = subprocess.run(
+                    ["openssl", "pkey", "-in", str(key_path), "-pubout"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout.strip()
+                if p1 != p2:
+                    die("mTLS private key does not match certificate public key")
+                report["checks"].append("cert-key-match")
+            finally:
+                trash_path(tmp)
+
+        end_proc = subprocess.run(
+            ["openssl", "x509", "-in", str(cert_path), "-checkend", "0", "-noout"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if end_proc.returncode != 0:
+            die("certificate is expired")
+        report["checks"].append("not-expired")
+
+    if args.connect:
+        host, port_s = args.connect.rsplit(":", 1)
+        port = int(port_s)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.check_hostname = not args.no_hostname_check
+        ctx.load_verify_locations(cafile=str(ca_path))
+        if args.cert and args.key:
+            ctx.load_cert_chain(certfile=str(args.cert), keyfile=str(args.key))
+        server_hostname = args.hostname or host
+        with socket.create_connection((host, port), timeout=args.timeout_secs) as raw_sock:
+            with ctx.wrap_socket(raw_sock, server_hostname=server_hostname) as tls_sock:
+                version = tls_sock.version()
+                cipher = tls_sock.cipher()
+                if version != "TLSv1.3":
+                    die(f"expected TLSv1.3, negotiated {version!r}")
+                report["negotiated_version"] = version
+                report["cipher"] = cipher[0] if cipher else None
+                report["checks"].append("tls13-mtls-handshake")
+
+    if not report["checks"]:
+        die("provide --cert and/or --connect")
+    report["valid"] = True
+    print(jcs_dumps(report))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: gc (rtrash-backed self-cleanup of aged stages & outputs)
+# ---------------------------------------------------------------------------
+
+
+def dir_size_bytes(path: Path) -> int:
+    total = 0
+    if path.is_file() or path.is_symlink():
+        try:
+            return path.lstat().st_size
+        except OSError:
+            return 0
+    for root, _dirs, files in os.walk(path):
+        for fn in files:
+            try:
+                total += (Path(root) / fn).lstat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def cmd_gc(args: argparse.Namespace) -> int:
+    work_root = Path(args.work_root) if args.work_root else DEFAULT_WORK_ROOT
+    now = time.time()
+    max_age_secs = args.max_age_days * 86400
+    candidates: list[tuple[float, int, Path]] = []
+
+    for sub in ("runs", "tmp", "stage", "output"):
+        base = work_root / sub
+        if not base.is_dir():
+            continue
+        for entry in base.iterdir():
+            try:
+                mtime = entry.lstat().st_mtime
+            except OSError:
+                continue
+            size = dir_size_bytes(entry)
+            candidates.append((mtime, size, entry))
+
+    candidates.sort(key=lambda item: item[0])
+    trashed: list[str] = []
+    reclaimed = 0
+    remaining: list[tuple[float, int, Path]] = []
+
+    for mtime, size, path in candidates:
+        if (now - mtime) >= max_age_secs:
+            if not args.dry_run:
+                trash_path(path, in_use="warn")
+            trashed.append(str(path))
+            reclaimed += size
+        else:
+            remaining.append((mtime, size, path))
+
+    total_rem = sum(sz for _, sz, _ in remaining)
+    if args.max_bytes is not None and total_rem > args.max_bytes:
+        for _mtime, size, path in remaining:
+            if total_rem <= args.max_bytes:
+                break
+            if not args.dry_run:
+                trash_path(path, in_use="warn")
+            trashed.append(str(path))
+            reclaimed += size
+            total_rem -= size
+
+    if not args.quiet:
+        print(
+            jcs_dumps(
+                {
+                    "work_root": str(work_root),
+                    "dry_run": args.dry_run,
+                    "trashed_count": len(trashed),
+                    "reclaimed_bytes": reclaimed,
+                    "remaining_bytes": total_rem,
+                }
+            )
+        )
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# CLI Entry Point
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="rg-reframe-cicb", description=__doc__)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp = sub.add_parser("init-config", help="Generate portable ReFrame v4 site config")
+    sp.add_argument("--out", help="Output Python path (default: stdout)")
+    sp.add_argument("--site", default="slurm-ci", help="ReFrame system name")
+    sp.add_argument("--partition", default="cpu", help="Default Slurm CPU partition")
+    sp.add_argument("--account", default="", help="Optional Slurm account")
+    sp.set_defaults(func=cmd_init_config)
+
+    sp = sub.add_parser("run", help="Run ReFrame check or direct command into rfc9162 ledger")
+    sp.add_argument("--ledger-dir", required=True, help="Append-only performance ledger directory")
+    sp.add_argument("--label", help="Benchmark label")
+    sp.add_argument("--work-root", help="Ephemeral ReFrame stage/output root")
+    sp.add_argument("--reframe-config", help="Existing ReFrame settings file")
+    sp.add_argument("--site", default="slurm-ci")
+    sp.add_argument("--partition", default="cpu")
+    sp.add_argument("--reframe-partition", default="local", help="ReFrame partition (local|slurm-cpu|slurm-gpu)")
+    sp.add_argument("--account", default="")
+    sp.add_argument("--check", action="append", default=[], help="ReFrame check file (repeatable)")
+    sp.add_argument("--direct", action="store_true", help="Run direct command instead of ReFrame")
+    sp.add_argument("--no-bless", action="store_true", help="Skip bless wrapper")
+    sp.add_argument("--key", help="Ed25519 signing key PEM for local snapshot")
+    sp.add_argument("--signer-socket", help="SLSA L3 rg-rfc9162-signerd Unix socket")
+    sp.add_argument("--defer-sign", action="store_true", help="Defer signing to Epilog/cleanup_exec")
+    sp.add_argument("--origin", help="C2SP checkpoint origin")
+    sp.add_argument("--max-wall-ms-limit", type=int)
+    sp.add_argument("--max-rss-kib-limit", type=int)
+    sp.add_argument("--baseline", help="Baseline .perf.json for regression gating")
+    sp.add_argument("--max-regression-pct", type=float, default=15.0)
+    sp.add_argument("--keep-stage", action="store_true", help="Retain stage dir instead of rtrash sweep")
+    sp.add_argument("command", nargs=argparse.REMAINDER)
+    sp.set_defaults(func=cmd_run)
+
+    sp = sub.add_parser("check-ledger", help="Verify rfc9162 ledger proofs and perf trend")
+    sp.add_argument("--ledger-dir", required=True)
+    sp.add_argument("--trusted", action="append", required=True, help="C2SP trusted key line")
+    sp.add_argument("--label", help="Filter runs by label")
+    sp.add_argument("--max-regression-pct", type=float, default=15.0)
+    sp.set_defaults(func=cmd_check_ledger)
+
+    sp = sub.add_parser("sbom", help="Generate deterministic CycloneDX 1.5 or SPDX 2.3 JSON SBOM")
+    sp.add_argument("--project-dir", help="Cargo project directory")
+    sp.add_argument("--name", help="Root component name")
+    sp.add_argument("--format", choices=("cyclonedx", "spdx"), default="cyclonedx")
+    sp.add_argument("--artifact", help="Built artifact file to hash into SBOM")
+    sp.add_argument("--closure", help="Optional JSON closure list (e.g. EasyBuild/Nix closure)")
+    sp.add_argument("--out", help="Output SBOM JSON path")
+    sp.add_argument("--ledger-dir", help="Optional rfc9162 ledger directory to record SBOM")
+    sp.add_argument("--key", help="Signing key PEM for ledger snapshot")
+    sp.add_argument("--signer-socket", help="SLSA L3 signer socket")
+    sp.add_argument("--defer-sign", action="store_true")
+    sp.add_argument("--origin")
+    sp.set_defaults(func=cmd_sbom)
+
+    sp = sub.add_parser("jwt-mint", help="Mint an RFC 7519 JWT (HS256 or EdDSA)")
+    sp.add_argument("--alg", choices=("HS256", "EdDSA"), default="HS256")
+    sp.add_argument("--key", help="Ed25519 private key PEM (EdDSA)")
+    sp.add_argument("--hmac-secret-file", help="Shared secret file (HS256)")
+    sp.add_argument("--sub", required=True)
+    sp.add_argument("--iss")
+    sp.add_argument("--aud")
+    sp.add_argument("--kid")
+    sp.add_argument("--ttl-secs", type=int, default=300)
+    sp.add_argument("--now", type=int)
+    sp.add_argument("--claim", action="append", default=[])
+    sp.set_defaults(func=cmd_jwt_mint)
+
+    sp = sub.add_parser("jwt-verify", help="Verify an RFC 7519 JWT")
+    sp.add_argument("--token", required=True)
+    sp.add_argument("--alg", choices=("HS256", "EdDSA"))
+    sp.add_argument("--pub", help="Ed25519 public key PEM")
+    sp.add_argument("--key", help="Ed25519 private key PEM (public derived)")
+    sp.add_argument("--hmac-secret-file", help="Shared secret file (HS256)")
+    sp.add_argument("--iss")
+    sp.add_argument("--aud")
+    sp.add_argument("--leeway-secs", type=int, default=5)
+    sp.add_argument("--now", type=int)
+    sp.set_defaults(func=cmd_jwt_verify)
+
+    sp = sub.add_parser("http-sign", help="Sign an HTTP request per RFC 9421 + RFC 9530")
+    sp.add_argument("--key", required=True, help="Ed25519 private key PEM")
+    sp.add_argument("--key-id", required=True)
+    sp.add_argument("--method", required=True)
+    sp.add_argument("--target-uri", required=True)
+    sp.add_argument("--header", action="append", default=[])
+    sp.add_argument("--body-file")
+    sp.add_argument("--label", default="sig1")
+    sp.add_argument("--created", type=int)
+    sp.set_defaults(func=cmd_http_sign)
+
+    sp = sub.add_parser("http-verify", help="Verify an RFC 9421 HTTP Message Signature")
+    sp.add_argument("--pub", help="Ed25519 public key PEM")
+    sp.add_argument("--key", help="Ed25519 private key PEM")
+    sp.add_argument("--method", required=True)
+    sp.add_argument("--target-uri", required=True)
+    sp.add_argument("--signature-input", required=True)
+    sp.add_argument("--signature", required=True)
+    sp.add_argument("--content-digest")
+    sp.add_argument("--header", action="append", default=[])
+    sp.add_argument("--body-file")
+    sp.add_argument("--max-age-secs", type=int, default=300)
+    sp.add_argument("--now", type=int)
+    sp.set_defaults(func=cmd_http_verify)
+
+    sp = sub.add_parser("mtls-check", help="Validate RFC 8446 TLS 1.3 / mTLS certs or endpoint")
+    sp.add_argument("--ca", required=True, help="Trusted CA bundle PEM")
+    sp.add_argument("--cert", help="Leaf/client certificate PEM")
+    sp.add_argument("--key", help="Leaf/client private key PEM")
+    sp.add_argument("--purpose", choices=("sslclient", "sslserver"))
+    sp.add_argument("--connect", help="HOST:PORT to perform live TLS 1.3 mTLS handshake")
+    sp.add_argument("--hostname", help="SNI / certificate hostname override")
+    sp.add_argument("--no-hostname-check", action="store_true")
+    sp.add_argument("--timeout-secs", type=float, default=5.0)
+    sp.set_defaults(func=cmd_mtls_check)
+
+    sp = sub.add_parser("gc", help="Sweep aged ReFrame stage/output dirs through rtrash")
+    sp.add_argument("--work-root", help="Work root to sweep")
+    sp.add_argument("--max-age-days", type=float, default=3.0)
+    sp.add_argument("--max-bytes", type=int, default=2 * 1024 * 1024 * 1024)
+    sp.add_argument("--dry-run", action="store_true")
+    sp.add_argument("--quiet", action="store_true")
+    sp.set_defaults(func=cmd_gc)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
