@@ -352,6 +352,46 @@ def resolve_allowed_dir(raw_dir: str, allow_roots: list[Path]) -> Path:
     raise PermissionError(f"directory {resolved} is outside allowed signing roots")
 
 
+def resolve_allowed_path(raw_path: str, allow_roots: list[Path], must_exist: bool = False) -> Path:
+    if not raw_path or "\x00" in raw_path:
+        raise ValueError("invalid file path")
+    candidate = Path(raw_path)
+    if not candidate.is_absolute():
+        raise ValueError("path must be absolute")
+    resolved = candidate.resolve(strict=must_exist)
+    for root in allow_roots:
+        try:
+            resolved.relative_to(root)
+            return resolved
+        except ValueError:
+            continue
+    raise PermissionError(f"path {resolved} is outside allowed signing roots")
+
+
+def default_origin_from_key(key_path: Path) -> str:
+    env_origin = os.environ.get("RFC9162_ORIGIN", "").strip()
+    if env_origin:
+        return env_origin
+    pub_path = key_path.with_suffix(".pub")
+    if pub_path.is_file():
+        first = pub_path.read_text(encoding="utf-8").splitlines()[0].strip()
+        if "+" in first:
+            return first.split("+", 1)[0]
+    host = socket.gethostname().split(".")[0].lower()
+    host = re.sub(r"[^a-z0-9.-]+", "-", host).strip("-") or "host"
+    return f"{host}.local/logs"
+
+
+def write_checkpoint_note(log_dir: Path, note: str | None) -> None:
+    if not note:
+        return
+    note_file = log_dir / ".sidecar" / "checkpoint.note"
+    tmp_file = log_dir / ".sidecar" / f".checkpoint.note.{os.getpid()}.tmp"
+    tmp_file.write_text(note, encoding="utf-8")
+    os.chmod(tmp_file, 0o644)
+    os.replace(tmp_file, note_file)
+
+
 def do_snapshot(log_dir: Path, key_path: Path, origin: str) -> dict[str, Any]:
     sidecar_pack = log_dir / ".sidecar" / "pack"
     if not sidecar_pack.is_file():
@@ -382,12 +422,7 @@ def do_snapshot(log_dir: Path, key_path: Path, origin: str) -> dict[str, Any]:
         if not m:
             raise RuntimeError(f"unexpected snapshot output: {out!r}")
         note = extract_checkpoint_note(log_dir)
-        if note:
-            note_file = log_dir / ".sidecar" / "checkpoint.note"
-            tmp_file = log_dir / ".sidecar" / f".checkpoint.note.{os.getpid()}.tmp"
-            tmp_file.write_text(note, encoding="utf-8")
-            os.chmod(tmp_file, 0o644)
-            os.replace(tmp_file, note_file)
+        write_checkpoint_note(log_dir, note)
         return {
             "ok": True,
             "origin": m.group(1),
@@ -397,11 +432,227 @@ def do_snapshot(log_dir: Path, key_path: Path, origin: str) -> dict[str, Any]:
         }
 
 
+def do_provenance_slsa(
+    log_dir: Path,
+    rel_path: str,
+    builder_id: str,
+    build_type: str | None,
+    subject_file: Path | None,
+    out_path: Path,
+    key_path: Path,
+    origin: str,
+) -> dict[str, Any]:
+    if not rel_path or rel_path.startswith("/") or ".." in Path(rel_path).parts:
+        raise ValueError(f"invalid relative path: {rel_path!r}")
+    if not builder_id:
+        raise ValueError("builder_id is required")
+    lock_path = log_dir / ".sidecar.flock"
+    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            "rfc9162-sidecar",
+            "provenance-slsa",
+            "--dir",
+            str(log_dir),
+            "--path",
+            rel_path,
+            "--key",
+            str(key_path),
+            "--origin",
+            origin,
+            "--builder-id",
+            builder_id,
+            "--out",
+            str(out_path),
+        ]
+        if build_type:
+            cmd.extend(["--build-type", build_type])
+        if subject_file is not None:
+            cmd.extend(["--subject-file", str(subject_file)])
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).strip()
+            raise RuntimeError(f"rfc9162-sidecar provenance-slsa failed: {err}")
+        return {
+            "ok": True,
+            "origin": origin,
+            "path": rel_path,
+            "out": str(out_path),
+            "output": proc.stdout.strip(),
+        }
+
+
+def do_cache_admit(
+    ledger_dir: Path,
+    cache_kind: str,
+    cache_key: str,
+    artifact: Path,
+    builder_id: str,
+    out_path: Path | None,
+    key_path: Path,
+    origin: str,
+) -> dict[str, Any]:
+    if cache_kind not in ("kache", "nix", "spack", "easybuild"):
+        raise ValueError(f"unsupported cache_kind: {cache_kind!r}")
+    if not cache_key or not builder_id:
+        raise ValueError("cache_key and builder_id are required")
+    ledger_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = ledger_dir / ".sidecar.flock"
+    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        if not (ledger_dir / ".sidecar" / "pack").is_file():
+            init_proc = subprocess.run(
+                ["rfc9162-sidecar", "init", "--dir", str(ledger_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if init_proc.returncode != 0:
+                raise RuntimeError(
+                    f"rfc9162-sidecar init failed: {(init_proc.stderr or init_proc.stdout).strip()}"
+                )
+        cmd = [
+            "rfc9162-sidecar",
+            "cache-admit",
+            "--dir",
+            str(ledger_dir),
+            "--cache-kind",
+            cache_kind,
+            "--cache-key",
+            cache_key,
+            "--artifact",
+            str(artifact),
+            "--builder-id",
+            builder_id,
+            "--key",
+            str(key_path),
+            "--origin",
+            origin,
+        ]
+        if out_path is not None:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            cmd.extend(["--out", str(out_path)])
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).strip()
+            raise RuntimeError(f"rfc9162-sidecar cache-admit failed: {err}")
+        note = extract_checkpoint_note(ledger_dir)
+        write_checkpoint_note(ledger_dir, note)
+        return {
+            "ok": True,
+            "origin": origin,
+            "cache_kind": cache_kind,
+            "cache_key": cache_key,
+            "out": str(out_path) if out_path else None,
+            "output": proc.stdout.strip(),
+            "checkpoint": note,
+        }
+
+
+def do_append_ledger(
+    ledger_dir: Path,
+    rel_path: str,
+    content_bytes: bytes,
+    meta: dict[str, str],
+    key_path: Path,
+    origin: str,
+) -> dict[str, Any]:
+    rel = Path(rel_path)
+    if (
+        not rel_path
+        or rel.is_absolute()
+        or ".." in rel.parts
+        or not rel.parts
+        or rel.parts[0] == ".sidecar"
+    ):
+        raise ValueError(f"invalid ledger relative path: {rel_path!r}")
+    ledger_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = ledger_dir / ".sidecar.flock"
+    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        if not (ledger_dir / ".sidecar" / "pack").is_file():
+            init_proc = subprocess.run(
+                ["rfc9162-sidecar", "init", "--dir", str(ledger_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if init_proc.returncode != 0:
+                raise RuntimeError(
+                    f"rfc9162-sidecar init failed: {(init_proc.stderr or init_proc.stdout).strip()}"
+                )
+        dest = (ledger_dir / rel).resolve()
+        dest.relative_to(ledger_dir.resolve())
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp_dest = dest.parent / f".{dest.name}.{os.getpid()}.tmp"
+        tmp_dest.write_bytes(content_bytes)
+        os.chmod(tmp_dest, 0o644)
+        os.replace(tmp_dest, dest)
+
+        sync_cmd = [
+            "rfc9162-sidecar",
+            "sync",
+            "--dir",
+            str(ledger_dir),
+            "--skip",
+            ".sidecar.flock",
+            "--skip",
+            ".pending-seal",
+        ]
+        for k, v in sorted(meta.items()):
+            sync_cmd.extend(["--meta", f"{k}={v}"])
+        sync_proc = subprocess.run(sync_cmd, capture_output=True, text=True, check=False)
+        if sync_proc.returncode != 0:
+            raise RuntimeError(
+                f"rfc9162-sidecar sync failed: {(sync_proc.stderr or sync_proc.stdout).strip()}"
+            )
+        snap_proc = subprocess.run(
+            [
+                "rfc9162-sidecar",
+                "snapshot",
+                "--dir",
+                str(ledger_dir),
+                "--key",
+                str(key_path),
+                "--origin",
+                origin,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if snap_proc.returncode != 0:
+            raise RuntimeError(
+                f"rfc9162-sidecar snapshot failed: {(snap_proc.stderr or snap_proc.stdout).strip()}"
+            )
+        out = snap_proc.stdout.strip()
+        m = re.match(r"^snapshot\s+(\S+)\s+size\s+(\d+)\s+root\s+([0-9a-f]{64})$", out)
+        if not m:
+            raise RuntimeError(f"unexpected snapshot output: {out!r}")
+        note = extract_checkpoint_note(ledger_dir)
+        write_checkpoint_note(ledger_dir, note)
+        return {
+            "ok": True,
+            "origin": m.group(1),
+            "size": int(m.group(2)),
+            "root": m.group(3),
+            "rel_path": str(rel),
+            "checkpoint": note,
+        }
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     key_path = Path(args.key).resolve(strict=True)
+    origin = default_origin_from_key(key_path) if args.origin == "auto" else args.origin
     pub32 = pubkey_from_pem(key_path)
-    verifier_line = format_verifier(args.origin, ED25519_LOG, pub32)
-    allow_roots = [Path(r).resolve() for r in args.allow_root]
+    verifier_line = format_verifier(origin, ED25519_LOG, pub32)
+    allow_roots: list[Path] = []
+    for raw_root in args.allow_root:
+        rp = Path(raw_root).expanduser()
+        if args.create_roots:
+            rp.mkdir(parents=True, exist_ok=True)
+        allow_roots.append(rp.resolve())
     if not allow_roots:
         raise ValueError("at least one --allow-root is required")
     allow_uids = set(args.allow_uid) if args.allow_uid else {os.geteuid()}
@@ -439,7 +690,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             {
                 "ready": True,
                 "socket": str(sock_path),
-                "origin": args.origin,
+                "origin": origin,
                 "trusted": verifier_line,
                 "allow_uids": sorted(allow_uids),
                 "allow_roots": [str(r) for r in allow_roots],
@@ -460,7 +711,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
                     break
                 raise
             with conn:
-                conn.settimeout(10.0)
+                conn.settimeout(30.0)
                 try:
                     cred = conn.getsockopt(socket.SOL_SOCKET, SO_PEERCRED, struct.calcsize("3i"))
                     peer_pid, peer_uid, _peer_gid = struct.unpack("3i", cred)
@@ -486,14 +737,71 @@ def cmd_serve(args: argparse.Namespace) -> int:
                         if op == "health":
                             resp = {
                                 "ok": True,
-                                "origin": args.origin,
+                                "origin": origin,
                                 "trusted": verifier_line,
                                 "pid": os.getpid(),
                                 "uid": os.geteuid(),
                             }
                         elif op == "snapshot":
                             target_dir = resolve_allowed_dir(str(req.get("dir", "")), allow_roots)
-                            resp = do_snapshot(target_dir, key_path, args.origin)
+                            resp = do_snapshot(target_dir, key_path, origin)
+                        elif op == "provenance-slsa":
+                            target_dir = resolve_allowed_dir(str(req.get("dir", "")), allow_roots)
+                            raw_out = str(req.get("out") or (target_dir / ".sidecar" / "provenance-slsa.scitt.json"))
+                            out_path = resolve_allowed_path(raw_out, allow_roots, must_exist=False)
+                            raw_subj = req.get("subject_file")
+                            subj_path = (
+                                resolve_allowed_path(str(raw_subj), allow_roots, must_exist=True)
+                                if raw_subj
+                                else None
+                            )
+                            resp = do_provenance_slsa(
+                                log_dir=target_dir,
+                                rel_path=str(req.get("path", "")),
+                                builder_id=str(req.get("builder_id", "")),
+                                build_type=str(req["build_type"]) if req.get("build_type") else None,
+                                subject_file=subj_path,
+                                out_path=out_path,
+                                key_path=key_path,
+                                origin=origin,
+                            )
+                        elif op == "cache-admit":
+                            target_dir = resolve_allowed_path(str(req.get("dir", "")), allow_roots, must_exist=False)
+                            art_path = resolve_allowed_path(str(req.get("artifact", "")), allow_roots, must_exist=True)
+                            raw_out = req.get("out")
+                            out_path = (
+                                resolve_allowed_path(str(raw_out), allow_roots, must_exist=False)
+                                if raw_out
+                                else None
+                            )
+                            resp = do_cache_admit(
+                                ledger_dir=target_dir,
+                                cache_kind=str(req.get("cache_kind", "")),
+                                cache_key=str(req.get("cache_key", "")),
+                                artifact=art_path,
+                                builder_id=str(req.get("builder_id", "")),
+                                out_path=out_path,
+                                key_path=key_path,
+                                origin=origin,
+                            )
+                        elif op == "append-ledger":
+                            target_dir = resolve_allowed_path(str(req.get("dir", "")), allow_roots, must_exist=False)
+                            content_b64 = str(req.get("content_b64", ""))
+                            if not content_b64:
+                                raise ValueError("content_b64 is required")
+                            content_bytes = base64.b64decode(content_b64, validate=True)
+                            raw_meta = req.get("meta") or {}
+                            if not isinstance(raw_meta, dict):
+                                raise ValueError("meta must be a JSON object")
+                            meta = {str(k): str(v) for k, v in raw_meta.items()}
+                            resp = do_append_ledger(
+                                ledger_dir=target_dir,
+                                rel_path=str(req.get("rel_path", "")),
+                                content_bytes=content_bytes,
+                                meta=meta,
+                                key_path=key_path,
+                                origin=origin,
+                            )
                         else:
                             resp = {"ok": False, "error": f"unsupported op: {op!r}"}
                 except Exception as exc:  # noqa: BLE001
@@ -511,6 +819,35 @@ def cmd_request(args: argparse.Namespace) -> int:
     payload: dict[str, Any] = {"op": args.op}
     if args.dir:
         payload["dir"] = os.path.abspath(args.dir)
+    if args.path:
+        payload["path"] = args.path
+    if args.builder_id:
+        payload["builder_id"] = args.builder_id
+    if args.build_type:
+        payload["build_type"] = args.build_type
+    if args.subject_file:
+        payload["subject_file"] = os.path.abspath(args.subject_file)
+    if args.out:
+        payload["out"] = os.path.abspath(args.out)
+    if args.cache_kind:
+        payload["cache_kind"] = args.cache_kind
+    if args.cache_key:
+        payload["cache_key"] = args.cache_key
+    if args.artifact:
+        payload["artifact"] = os.path.abspath(args.artifact)
+    if args.rel_path:
+        payload["rel_path"] = args.rel_path
+    if args.content_file:
+        content = Path(args.content_file).read_bytes()
+        payload["content_b64"] = base64.b64encode(content).decode("ascii")
+    if args.meta:
+        meta_map: dict[str, str] = {}
+        for item in args.meta:
+            if "=" not in item:
+                raise ValueError(f"invalid --meta entry (expected K=V): {item!r}")
+            k, v = item.split("=", 1)
+            meta_map[k] = v
+        payload["meta"] = meta_map
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as cli:
         cli.settimeout(args.timeout)
         cli.connect(args.socket)
@@ -531,7 +868,7 @@ def cmd_request(args: argparse.Namespace) -> int:
         sys.stderr.write(f"rg-rfc9162-signerd: {resp.get('error', 'request failed')}\n")
         return 1
     if not args.json:
-        if args.op == "snapshot":
+        if args.op in ("snapshot", "append-ledger"):
             sys.stdout.write(
                 f"snapshot {resp['origin']} size {resp['size']} root {resp['root']}\n"
             )
@@ -774,8 +1111,9 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("serve", help="Run isolated Unix-socket checkpoint signer daemon")
     s.add_argument("--socket", required=True)
     s.add_argument("--key", required=True)
-    s.add_argument("--origin", required=True)
+    s.add_argument("--origin", default="auto")
     s.add_argument("--allow-root", action="append", required=True)
+    s.add_argument("--create-roots", action="store_true")
     s.add_argument("--allow-uid", action="append", type=int, default=[])
     s.add_argument("--socket-mode", default="0660")
     s.add_argument("--pid-file")
@@ -783,8 +1121,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     r = sub.add_parser("request", help="Send one JSON request to a running signer socket")
     r.add_argument("--socket", required=True)
-    r.add_argument("--op", choices=["health", "snapshot"], required=True)
+    r.add_argument(
+        "--op",
+        choices=["health", "snapshot", "provenance-slsa", "cache-admit", "append-ledger"],
+        required=True,
+    )
     r.add_argument("--dir")
+    r.add_argument("--path")
+    r.add_argument("--builder-id")
+    r.add_argument("--build-type")
+    r.add_argument("--subject-file")
+    r.add_argument("--out")
+    r.add_argument("--cache-kind", choices=["kache", "nix", "spack", "easybuild"])
+    r.add_argument("--cache-key")
+    r.add_argument("--artifact")
+    r.add_argument("--rel-path")
+    r.add_argument("--content-file")
+    r.add_argument("--meta", action="append", default=[])
     r.add_argument("--timeout", type=float, default=30.0)
     r.add_argument("--json", action="store_true")
     r.set_defaults(func=cmd_request)

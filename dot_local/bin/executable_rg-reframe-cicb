@@ -385,6 +385,20 @@ def parse_reframe_report(report_path: Path) -> list[dict[str, Any]]:
     return results
 
 
+def discover_signer_socket() -> Path | None:
+    env_sock = os.environ.get("RFC9162_SIGNER_SOCKET", "").strip()
+    if env_sock and Path(env_sock).is_socket():
+        return Path(env_sock)
+    sys_sock = Path("/run/rg-rfc9162-signer/signer.sock")
+    if sys_sock.is_socket() and os.access(sys_sock, os.W_OK):
+        return sys_sock
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+    user_sock = runtime / "rg-rfc9162-signerd.sock"
+    if user_sock.is_socket():
+        return user_sock
+    return None
+
+
 def sync_and_seal_ledger(
     ledger_dir: Path,
     meta: dict[str, str],
@@ -401,7 +415,16 @@ def sync_and_seal_ledger(
     if not pack_dir.exists():
         subprocess.run([sidecar, "init", "--dir", str(ledger_dir)], check=True, capture_output=True)
 
-    sync_cmd = [sidecar, "sync", "--dir", str(ledger_dir), "--skip", ".pending-seal"]
+    sync_cmd = [
+        sidecar,
+        "sync",
+        "--dir",
+        str(ledger_dir),
+        "--skip",
+        ".sidecar.flock",
+        "--skip",
+        ".pending-seal",
+    ]
     for k, v in sorted(meta.items()):
         sync_cmd.extend(["--meta", f"{k}={v}"])
     sync_proc = subprocess.run(sync_cmd, capture_output=True, text=True, check=False)
@@ -423,8 +446,18 @@ def sync_and_seal_ledger(
         state["deferred"] = True
         return state
 
+    if signer_socket is None and key is None:
+        signer_socket = discover_signer_socket()
+
     if signer_socket:
-        signerd = shutil.which("rg-rfc9162-signerd")
+        here = Path(__file__).resolve().parent
+        signerd = None
+        for cand in (here / "rg-rfc9162-signerd", here / "executable_rg-rfc9162-signerd"):
+            if cand.is_file() and os.access(cand, os.X_OK):
+                signerd = str(cand)
+                break
+        if not signerd:
+            signerd = shutil.which("rg-rfc9162-signerd")
         if not signerd:
             die("rg-rfc9162-signerd not found on PATH for --signer-socket")
         req_proc = subprocess.run(
@@ -433,10 +466,10 @@ def sync_and_seal_ledger(
                 "request",
                 "--socket",
                 str(signer_socket),
+                "--op",
+                "snapshot",
                 "--dir",
                 str(ledger_dir),
-                "--origin",
-                origin,
             ],
             capture_output=True,
             text=True,
@@ -447,6 +480,66 @@ def sync_and_seal_ledger(
         state["sealed"] = True
         state["seal_mode"] = "signer-socket"
         state["seal_output"] = req_proc.stdout.strip()
+        # Also extend the single monotonic host ledger when enabled and inside allow-roots.
+        if os.environ.get("RG_HOST_LEDGER_DISABLE", "0") != "1":
+            host_ledger = Path(
+                os.environ.get(
+                    "RG_HOST_LEDGER_DIR",
+                    str(
+                        Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
+                        / "rg-job-log"
+                        / "host-ledger"
+                    ),
+                )
+            )
+            if host_ledger.resolve() != ledger_dir.resolve():
+                tmp_entry = make_ephemeral_dir("host-ledger-")
+                try:
+                    ts_utc = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                    tag = sanitize_label(meta.get("label") or meta.get("sbom_format") or "cicb")
+                    digest_short = hashlib.sha256(
+                        f"{ledger_dir}:{state['seal_output']}".encode("utf-8")
+                    ).hexdigest()[:12]
+                    entry_file = tmp_entry / "entry.json"
+                    entry_file.write_text(
+                        jcs_dumps(
+                            {
+                                "schema": "rg-host-ledger/v1",
+                                "kind": "reframe-cicb",
+                                "recorded_at_utc": ts_utc,
+                                "ledger_dir": str(ledger_dir),
+                                "seal_output": state["seal_output"],
+                                "meta": meta,
+                            }
+                        )
+                        + "\n",
+                        encoding="utf-8",
+                    )
+                    hl_proc = subprocess.run(
+                        [
+                            signerd,
+                            "request",
+                            "--socket",
+                            str(signer_socket),
+                            "--op",
+                            "append-ledger",
+                            "--dir",
+                            str(host_ledger),
+                            "--rel-path",
+                            f"entries/cicb/{ts_utc}-{tag[:32]}-{digest_short}.json",
+                            "--content-file",
+                            str(entry_file),
+                            "--meta",
+                            "kind=reframe-cicb",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if hl_proc.returncode == 0:
+                        state["host_ledger"] = hl_proc.stdout.strip()
+                finally:
+                    trash_path(tmp_entry)
         return state
 
     if key and key.is_file():

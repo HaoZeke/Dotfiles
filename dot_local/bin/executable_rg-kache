@@ -5,11 +5,14 @@
 # Subcommands:
 #   rg-kache env [--repo DIR] [--trim-paths] [--source-date-epoch SEC]
 #   rg-kache audit [--dir DIR]
+#   rg-kache admit [--dir DIR] [--ledger-dir DIR] [--events FILE] [--signer-socket SOCK] [--key PEM] [--pub PUB] [--max-events N] [--dry-run] [--quiet]
 #   rg-kache gc [--dir DIR] [--max-gib N] [--max-age-days N] [--dry-run] [--quiet]
 #   rg-kache reset [--dir DIR] --yes
 set -euo pipefail
 
 DEFAULT_DIR="${KACHE_DIR:-$HOME/.cache/kache}"
+DEFAULT_ADMIT_LEDGER="${RG_KACHE_LEDGER_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/rg-kache/admissions}"
+DEFAULT_HOST_LEDGER="${RG_HOST_LEDGER_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/rg-job-log/host-ledger}"
 DEFAULT_MAX_GIB="${RG_KACHE_MAX_GIB:-40}"
 DEFAULT_MAX_AGE_DAYS="${RG_KACHE_MAX_AGE_DAYS:-30}"
 DEFAULT_EPOCH="${SOURCE_DATE_EPOCH:-1700000000}"
@@ -22,11 +25,13 @@ usage() {
 Usage:
   rg-kache env [--repo DIR] [--trim-paths] [--source-date-epoch SEC]
   rg-kache audit [--dir DIR]
+  rg-kache admit [--dir DIR] [--ledger-dir DIR] [--events FILE] [--signer-socket SOCK] [--key PEM] [--pub PUB] [--max-events N] [--dry-run] [--quiet]
   rg-kache gc [--dir DIR] [--max-gib N] [--max-age-days N] [--dry-run] [--quiet]
   rg-kache reset [--dir DIR] --yes
 
 Environment:
   KACHE_DIR                 Cache root (default: ~/.cache/kache)
+  RG_KACHE_LEDGER_DIR       RFC 9162/SCITT cache admission ledger (default: ~/.local/state/rg-kache/admissions)
   RG_KACHE_MAX_GIB          Soft CAS budget in GiB for gc (default: 40)
   RG_KACHE_MAX_AGE_DAYS     Age threshold for stale temp/CAS entries (default: 30)
   RG_KACHE_TRASH_DIR        Optional explicit --trash-dir for rtrash (testing)
@@ -124,12 +129,13 @@ cmd_audit() {
 }
 
 cmd_gc() {
-  local dir="$DEFAULT_DIR" max_gib="$DEFAULT_MAX_GIB" max_age="$DEFAULT_MAX_AGE_DAYS" dry_run=0 quiet=0
+  local dir="$DEFAULT_DIR" max_gib="$DEFAULT_MAX_GIB" max_age="$DEFAULT_MAX_AGE_DAYS" dry_run=0 quiet=0 force_raw=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --dir) dir="$2"; shift 2 ;;
       --max-gib) max_gib="$2"; shift 2 ;;
       --max-age-days) max_age="$2"; shift 2 ;;
+      --force-raw-evict) force_raw=1; shift ;;
       --dry-run) dry_run=1; shift ;;
       --quiet) quiet=1; shift ;;
       -h|--help) usage; exit 0 ;;
@@ -139,6 +145,11 @@ cmd_gc() {
   case "$max_gib" in ''|*[!0-9]*) die "--max-gib must be a non-negative integer" ;; esac
   case "$max_age" in ''|*[!0-9]*) die "--max-age-days must be a non-negative integer" ;; esac
   [ -d "$dir" ] || { [ "$quiet" -eq 1 ] || log "gc: $dir absent (nothing to prune)"; return 0; }
+
+  local indexed_store=0
+  if [ -f "$dir/index.db" ] && command -v kache >/dev/null 2>&1; then
+    indexed_store=1
+  fi
 
   # 1. Invoke native kache eviction if available and not dry-run.
   if [ "$dry_run" -eq 0 ] && command -v kache >/dev/null 2>&1; then
@@ -158,42 +169,25 @@ cmd_gc() {
   done < <(find "$dir" -maxdepth 3 \( -name '*.tmp' -o -name 'tmp.*' -o -name '.staging-*' \) -mtime +0 -print0 2>/dev/null)
 
   # 3. Enforce soft byte budget by trashing oldest non-lock blob files when
-  #    directory usage exceeds max_gib.
-  local max_bytes=$(( max_gib * 1024 * 1024 * 1024 ))
-  local cur_bytes
-  cur_bytes=$(du -sb -- "$dir" 2>/dev/null | awk '{print $1}')
-  cur_bytes="${cur_bytes:-0}"
+  #    directory usage exceeds max_gib. For SQLite-indexed kache stores
+  #    (index.db present), defer blob eviction to native `kache gc` unless
+  #    --force-raw-evict is passed so SQLite refcounts and events.jsonl stay intact.
+  local cur_bytes=0
+  if [ "$indexed_store" -eq 0 ] || [ "$force_raw" -eq 1 ]; then
+    local max_bytes=$(( max_gib * 1024 * 1024 * 1024 ))
+    cur_bytes=$(du -sb -- "$dir" 2>/dev/null | awk '{print $1}')
+    cur_bytes="${cur_bytes:-0}"
 
-  if [ "$max_gib" -gt 0 ] && [ "$cur_bytes" -gt "$max_bytes" ]; then
-    local excess=$(( cur_bytes - max_bytes ))
-    local reclaimed=0
-    while IFS=$'\t' read -r _mtime fsize fpath; do
-      [ -n "$fpath" ] || continue
-      if [ "$reclaimed" -ge "$excess" ]; then
-        break
-      fi
-      if [ "$dry_run" -eq 1 ]; then
-        [ "$quiet" -eq 1 ] || log "gc dry-run: would trash aged blob $fpath ($fsize bytes)"
-      else
-        trash_path "$fpath"
-        trashed=$((trashed + 1))
-      fi
-      reclaimed=$((reclaimed + fsize))
-    done < <(
-      find "$dir" -type f \
-        ! -name '*.lock' ! -name 'config.toml' ! -name '*.sqlite*' ! -name '*.db*' \
-        -mtime +"$max_age" -printf '%T@\t%s\t%p\n' 2>/dev/null | sort -n
-    )
-    # If still over budget after max_age sweep, evict oldest regular blobs regardless of age.
-    if [ "$reclaimed" -lt "$excess" ]; then
+    if [ "$max_gib" -gt 0 ] && [ "$cur_bytes" -gt "$max_bytes" ]; then
+      local excess=$(( cur_bytes - max_bytes ))
+      local reclaimed=0
       while IFS=$'\t' read -r _mtime fsize fpath; do
         [ -n "$fpath" ] || continue
-        [ -e "$fpath" ] || continue
         if [ "$reclaimed" -ge "$excess" ]; then
           break
         fi
         if [ "$dry_run" -eq 1 ]; then
-          [ "$quiet" -eq 1 ] || log "gc dry-run: would evict blob $fpath ($fsize bytes)"
+          [ "$quiet" -eq 1 ] || log "gc dry-run: would trash aged blob $fpath ($fsize bytes)"
         else
           trash_path "$fpath"
           trashed=$((trashed + 1))
@@ -202,12 +196,35 @@ cmd_gc() {
       done < <(
         find "$dir" -type f \
           ! -name '*.lock' ! -name 'config.toml' ! -name '*.sqlite*' ! -name '*.db*' \
-          -printf '%T@\t%s\t%p\n' 2>/dev/null | sort -n
+          ! -name 'events.jsonl*' ! -name 'gc_stats.json' ! -name 'kache.log' ! -name '*.stamp' \
+          -mtime +"$max_age" -printf '%T@\t%s\t%p\n' 2>/dev/null | sort -n
       )
+      # If still over budget after max_age sweep, evict oldest regular blobs regardless of age.
+      if [ "$reclaimed" -lt "$excess" ]; then
+        while IFS=$'\t' read -r _mtime fsize fpath; do
+          [ -n "$fpath" ] || continue
+          [ -e "$fpath" ] || continue
+          if [ "$reclaimed" -ge "$excess" ]; then
+            break
+          fi
+          if [ "$dry_run" -eq 1 ]; then
+            [ "$quiet" -eq 1 ] || log "gc dry-run: would evict blob $fpath ($fsize bytes)"
+          else
+            trash_path "$fpath"
+            trashed=$((trashed + 1))
+          fi
+          reclaimed=$((reclaimed + fsize))
+        done < <(
+          find "$dir" -type f \
+            ! -name '*.lock' ! -name 'config.toml' ! -name '*.sqlite*' ! -name '*.db*' \
+            ! -name 'events.jsonl*' ! -name 'gc_stats.json' ! -name 'kache.log' ! -name '*.stamp' \
+            -printf '%T@\t%s\t%p\n' 2>/dev/null | sort -n
+        )
+      fi
     fi
   fi
 
-  [ "$quiet" -eq 1 ] || log "gc: dir=$dir used_bytes=$cur_bytes budget_gib=$max_gib trashed=$trashed"
+  [ "$quiet" -eq 1 ] || log "gc: dir=$dir indexed=$indexed_store used_bytes=$cur_bytes budget_gib=$max_gib trashed=$trashed"
 }
 
 cmd_reset() {
@@ -228,12 +245,421 @@ cmd_reset() {
   log "reset: retired previous store via rtrash and recreated $dir"
 }
 
+cmd_admit() {
+  local dir="$DEFAULT_DIR"
+  local ledger_dir="$DEFAULT_ADMIT_LEDGER"
+  local host_ledger="$DEFAULT_HOST_LEDGER"
+  local events_file=""
+  local signer_sock="${RFC9162_SIGNER_SOCKET:-}"
+  local key_path="${RFC9162_SIGNING_KEY:-$HOME/.config/rfc9162/host.pem}"
+  local key_explicit=0
+  local pub_path="${RFC9162_TRUSTED_PUB:-$HOME/.config/rfc9162/host.pub}"
+  local origin="${RFC9162_ORIGIN:-}"
+  local builder_id="${RG_BUILDER_ID:-}"
+  local max_events="64"
+  local dry_run=0
+  local quiet=0
+
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --dir) dir="$2"; shift 2 ;;
+      --ledger-dir) ledger_dir="$2"; shift 2 ;;
+      --host-ledger) host_ledger="$2"; shift 2 ;;
+      --events) events_file="$2"; shift 2 ;;
+      --signer-socket) signer_sock="$2"; shift 2 ;;
+      --key) key_path="$2"; key_explicit=1; shift 2 ;;
+      --pub) pub_path="$2"; shift 2 ;;
+      --origin) origin="$2"; shift 2 ;;
+      --builder-id) builder_id="$2"; shift 2 ;;
+      --max-events) max_events="$2"; shift 2 ;;
+      --dry-run) dry_run=1; shift ;;
+      --quiet) quiet=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "admit: unknown argument: $1" ;;
+    esac
+  done
+
+  case "$max_events" in ''|*[!0-9]*) die "--max-events must be a non-negative integer" ;; esac
+  [ -n "$events_file" ] || events_file="$dir/events.jsonl"
+  if [ ! -f "$events_file" ]; then
+    [ "$quiet" -eq 1 ] || log "admit: events file absent ($events_file); nothing to admit"
+    return 0
+  fi
+
+  if [ "$signer_sock" = "none" ]; then
+    signer_sock=""
+  elif [ -z "$signer_sock" ] && [ "$key_explicit" -eq 0 ]; then
+    if [ -S "/run/rg-rfc9162-signer/signer.sock" ] && [ -w "/run/rg-rfc9162-signer/signer.sock" ]; then
+      signer_sock="/run/rg-rfc9162-signer/signer.sock"
+    elif [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/rg-rfc9162-signerd.sock" ]; then
+      signer_sock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/rg-rfc9162-signerd.sock"
+    fi
+  fi
+
+  if [ -z "$signer_sock" ] && [ ! -r "$key_path" ]; then
+    [ "$quiet" -eq 1 ] || log "admit: no signer socket or readable key available; skipping"
+    return 0
+  fi
+
+  if [ -z "$builder_id" ]; then
+    local host_short
+    host_short="$(hostname -s 2>/dev/null || hostname 2>/dev/null || printf 'host')"
+    host_short="$(printf '%s' "$host_short" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9.-' '-')"
+    builder_id="https://${host_short:-host}.local/kache/v1"
+  fi
+  if [ -z "$origin" ] && [ -r "$pub_path" ]; then
+    local first_line
+    first_line="$(head -n 1 "$pub_path" | tr -d '\r\n')"
+    if [[ "$first_line" == *+*+* ]]; then
+      origin="${first_line%%+*}"
+    fi
+  fi
+  if [ -z "$origin" ]; then
+    local host_short
+    host_short="$(hostname -s 2>/dev/null || hostname 2>/dev/null || printf 'host')"
+    host_short="$(printf '%s' "$host_short" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9.-' '-')"
+    origin="${host_short:-host}.local/logs"
+  fi
+
+  local script_dir signerd_bin=""
+  script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+  if [ -x "$script_dir/rg-rfc9162-signerd" ]; then
+    signerd_bin="$script_dir/rg-rfc9162-signerd"
+  elif [ -x "$script_dir/executable_rg-rfc9162-signerd" ]; then
+    signerd_bin="$script_dir/executable_rg-rfc9162-signerd"
+  elif command -v rg-rfc9162-signerd >/dev/null 2>&1; then
+    signerd_bin="$(command -v rg-rfc9162-signerd)"
+  fi
+
+  command -v python3 >/dev/null 2>&1 || die "admit requires python3"
+  command -v rfc9162-sidecar >/dev/null 2>&1 || {
+    [ "$quiet" -eq 1 ] || log "admit: rfc9162-sidecar not on PATH; skipping"
+    return 0
+  }
+
+  python3 - "$events_file" "$ledger_dir" "$host_ledger" "$signer_sock" "$signerd_bin" \
+    "$key_path" "$pub_path" "$origin" "$builder_id" "$max_events" "$dry_run" "$quiet" <<'PY'
+import datetime
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+(
+    events_file_s,
+    ledger_dir_s,
+    host_ledger_s,
+    signer_sock,
+    signerd_bin,
+    key_path_s,
+    pub_path_s,
+    origin,
+    builder_id,
+    max_events_s,
+    dry_run_s,
+    quiet_s,
+) = sys.argv[1:13]
+
+events_file = Path(events_file_s)
+ledger_dir = Path(ledger_dir_s).resolve()
+host_ledger = Path(host_ledger_s).resolve() if host_ledger_s else None
+pub_path = Path(pub_path_s)
+max_events = int(max_events_s)
+dry_run = dry_run_s == "1"
+quiet = quiet_s == "1"
+trash_dir = os.environ.get("RG_KACHE_TRASH_DIR", "").strip()
+
+
+def trash(path: Path) -> None:
+    if not path.exists() and not path.is_symlink():
+        return
+    rtrash = shutil.which("rtrash")
+    if not rtrash:
+        raise RuntimeError(f"rtrash required to remove {path}")
+    cmd = [rtrash, "put", "--plain", "--in-use=ignore", "-rf"]
+    if trash_dir:
+        cmd.append(f"--trash-dir={trash_dir}")
+    cmd.extend(["--", str(path)])
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"rtrash failed for {path}: {proc.stderr.strip()}")
+
+
+ledger_dir.mkdir(parents=True, exist_ok=True)
+cursor_path = ledger_dir / ".events.cursor.json"
+cursor = {"inode": 0, "offset": 0, "seen": []}
+if cursor_path.is_file():
+    try:
+        cursor = json.loads(cursor_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        pass
+
+st = events_file.stat()
+offset = int(cursor.get("offset", 0))
+if int(cursor.get("inode", 0)) != st.st_ino or offset > st.st_size:
+    offset = 0
+seen_list = list(cursor.get("seen") or [])
+seen_set = set(seen_list)
+
+candidates = []
+with events_file.open("rb") as fh:
+    fh.seek(offset)
+    data = fh.read()
+    new_offset = fh.tell()
+
+for raw_line in data.splitlines():
+    if not raw_line.strip():
+        continue
+    try:
+        ev = json.loads(raw_line.decode("utf-8", "replace"))
+    except json.JSONDecodeError:
+        continue
+    if ev.get("result") != "miss":
+        continue
+    ckey = str(ev.get("cache_key") or "").strip()
+    if not ckey or ckey in seen_set:
+        continue
+    seen_set.add(ckey)
+    candidates.append(ev)
+
+selected = candidates[-max_events:] if max_events > 0 else candidates
+
+if dry_run:
+    if not quiet:
+        print(
+            f"rg-kache: admit dry-run events_new_misses={len(candidates)} "
+            f"would_admit={len(selected)} ledger={ledger_dir}"
+        )
+    sys.exit(0)
+
+if not selected:
+    tmp_cur = ledger_dir / f".events.cursor.{os.getpid()}.tmp"
+    tmp_cur.write_text(
+        json.dumps(
+            {"inode": st.st_ino, "offset": new_offset, "seen": seen_list[-4096:]},
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    os.replace(tmp_cur, cursor_path)
+    if not quiet:
+        print(f"rg-kache: admit admitted=0 ledger={ledger_dir}")
+    sys.exit(0)
+
+trusted_line = ""
+if pub_path.is_file():
+    trusted_line = pub_path.read_text(encoding="utf-8").splitlines()[0].strip()
+
+staging_dir = ledger_dir / "staging"
+staging_dir.mkdir(parents=True, exist_ok=True)
+receipt_out = ledger_dir / ".sidecar" / "last-admit.scitt.json"
+admitted_keys: list[str] = []
+
+for ev in selected:
+    ckey = str(ev["cache_key"]).strip()
+    rebuilt_hashes: dict[str, str] = {}
+    for p_str in ev.get("rebuilt_paths") or []:
+        p = Path(str(p_str))
+        try:
+            if p.is_file() and p.stat().st_size <= 32 * 1024 * 1024:
+                h = hashlib.sha256()
+                with p.open("rb") as af:
+                    for chunk in iter(lambda: af.read(65536), b""):
+                        h.update(chunk)
+                rebuilt_hashes[str(p)] = h.hexdigest()
+        except OSError:
+            pass
+
+    descriptor = {
+        "schema": "rg-kache-admission/v1",
+        "cache_key": ckey,
+        "crate_name": ev.get("crate_name"),
+        "kache_version": ev.get("version"),
+        "ts": ev.get("ts"),
+        "size": ev.get("size"),
+        "store_reflinked_bytes": ev.get("store_reflinked_bytes"),
+        "key_fields": ev.get("key_fields"),
+        "rebuilt_paths": ev.get("rebuilt_paths") or [],
+        "rebuilt_files_sha256": rebuilt_hashes,
+    }
+    safe_key = "".join(c if c.isalnum() or c in "._-" else "_" for c in ckey)[:80]
+    art_file = staging_dir / f"{safe_key}.json"
+    art_file.write_text(
+        json.dumps(descriptor, sort_keys=True, separators=(",", ":")) + "\n",
+        encoding="utf-8",
+    )
+    try:
+        if signer_sock:
+            if not signerd_bin:
+                raise RuntimeError("rg-rfc9162-signerd not found for --signer-socket")
+            proc = subprocess.run(
+                [
+                    signerd_bin,
+                    "request",
+                    "--socket",
+                    signer_sock,
+                    "--op",
+                    "cache-admit",
+                    "--dir",
+                    str(ledger_dir),
+                    "--cache-kind",
+                    "kache",
+                    "--cache-key",
+                    ckey,
+                    "--artifact",
+                    str(art_file),
+                    "--builder-id",
+                    builder_id,
+                    "--out",
+                    str(receipt_out),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"cache-admit socket failed: {proc.stderr.strip() or proc.stdout.strip()}")
+        else:
+            if not (ledger_dir / ".sidecar" / "pack").is_file():
+                subprocess.run(
+                    ["rfc9162-sidecar", "init", "--dir", str(ledger_dir)],
+                    check=True,
+                    capture_output=True,
+                )
+            proc = subprocess.run(
+                [
+                    "rfc9162-sidecar",
+                    "cache-admit",
+                    "--dir",
+                    str(ledger_dir),
+                    "--cache-kind",
+                    "kache",
+                    "--cache-key",
+                    ckey,
+                    "--artifact",
+                    str(art_file),
+                    "--builder-id",
+                    builder_id,
+                    "--key",
+                    key_path_s,
+                    "--origin",
+                    origin,
+                    "--out",
+                    str(receipt_out),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"cache-admit failed: {proc.stderr.strip() or proc.stdout.strip()}")
+
+        if trusted_line and receipt_out.is_file():
+            vfy = subprocess.run(
+                [
+                    "rfc9162-sidecar",
+                    "verify-scitt",
+                    "--receipt",
+                    str(receipt_out),
+                    "--trusted",
+                    trusted_line,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if vfy.returncode != 0:
+                raise RuntimeError(f"verify-scitt failed: {vfy.stderr.strip() or vfy.stdout.strip()}")
+        admitted_keys.append(ckey)
+        seen_list.append(ckey)
+    finally:
+        trash(art_file)
+
+# Append one compact batch summary to the single monotonic host transparency ledger.
+host_ledger_status = "skipped"
+if (
+    admitted_keys
+    and signer_sock
+    and signerd_bin
+    and host_ledger is not None
+    and os.environ.get("RG_HOST_LEDGER_DISABLE", "0") != "1"
+    and host_ledger != ledger_dir
+):
+    now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    batch_digest = hashlib.sha256(",".join(admitted_keys).encode("utf-8")).hexdigest()[:12]
+    summary_file = staging_dir / f"batch-{now_utc}-{batch_digest}.json"
+    summary_file.write_text(
+        json.dumps(
+            {
+                "schema": "rg-host-ledger/v1",
+                "kind": "kache-admit-batch",
+                "recorded_at_utc": now_utc,
+                "ledger_dir": str(ledger_dir),
+                "admitted_count": len(admitted_keys),
+                "sample_keys": admitted_keys[:8],
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    try:
+        hl_proc = subprocess.run(
+            [
+                signerd_bin,
+                "request",
+                "--socket",
+                signer_sock,
+                "--op",
+                "append-ledger",
+                "--dir",
+                str(host_ledger),
+                "--rel-path",
+                f"entries/kache/{now_utc}-{batch_digest}.json",
+                "--content-file",
+                str(summary_file),
+                "--meta",
+                "kind=kache-admit-batch",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if hl_proc.returncode == 0:
+            host_ledger_status = "appended"
+    finally:
+        trash(summary_file)
+
+tmp_cur = ledger_dir / f".events.cursor.{os.getpid()}.tmp"
+tmp_cur.write_text(
+    json.dumps(
+        {"inode": st.st_ino, "offset": new_offset, "seen": seen_list[-4096:]},
+        sort_keys=True,
+    )
+    + "\n",
+    encoding="utf-8",
+)
+os.replace(tmp_cur, cursor_path)
+if not quiet:
+    print(
+        f"rg-kache: admit admitted={len(admitted_keys)} verified={bool(trusted_line)} "
+        f"host_ledger={host_ledger_status} ledger={ledger_dir}"
+    )
+PY
+}
+
 sub="${1:-}"
 [ -n "$sub" ] || { usage; exit 2; }
 shift
 case "$sub" in
   env) cmd_env "$@" ;;
   audit) cmd_audit "$@" ;;
+  admit) cmd_admit "$@" ;;
   gc) cmd_gc "$@" ;;
   reset) cmd_reset "$@" ;;
   -h|--help) usage ;;

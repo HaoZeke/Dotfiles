@@ -204,6 +204,30 @@ check "cicb-perf-json-recorded" bash -c "ls '$WORK/ledger/runs/'*.perf.json >/de
 check "cicb-stage-swept-to-rtrash" bash -c "[ -z \"\$(ls -A '$WORK/workroot/runs' 2>/dev/null)\" ]"
 check "cicb-ledger-merkle-verify" "$TOOL" check-ledger --ledger-dir "$WORK/ledger" --trusted "$TRUSTED_LINE" --label micro-sha >/dev/null
 
+# 8b. Signer-socket sealing + host-ledger extension via rg-rfc9162-signerd
+SIGNERD="$SCRIPT_DIR/executable_rg-rfc9162-signerd"
+[ -x "$SIGNERD" ] || SIGNERD="$(command -v rg-rfc9162-signerd || true)"
+if [ -x "$SIGNERD" ]; then
+    SOCK_LEDGER="$WORK/sock-ledger"
+    HOST_LEDGER="$WORK/host-ledger"
+    SOCK_PATH="$WORK/signerd.sock"
+    mkdir -p "$SOCK_LEDGER" "$HOST_LEDGER"
+    "$SIGNERD" serve --socket "$SOCK_PATH" --key "$WORK/ed25519.pem" --origin "selftest.local/cicb" \
+        --allow-root "$WORK" --allow-uid "$(id -u)" >"$WORK/signerd.ready" 2>"$WORK/signerd.err" &
+    SIGNERD_PID=$!
+    for _ in $(seq 1 40); do [ -S "$SOCK_PATH" ] && break; sleep 0.05; done
+    PATH="$SCRIPT_DIR:$PATH" RG_HOST_LEDGER_DIR="$HOST_LEDGER" "$TOOL" run \
+        --ledger-dir "$SOCK_LEDGER" \
+        --work-root "$WORK/workroot" \
+        --label micro-sock \
+        --signer-socket "$SOCK_PATH" \
+        --direct -- python3 -c 'print("CICB_METRIC throughput_mb_s=600.0 MB/s")' >/dev/null
+    kill "$SIGNERD_PID" 2>/dev/null || true
+    wait "$SIGNERD_PID" 2>/dev/null || true
+    check "cicb-signer-socket-merkle-verify" "$TOOL" check-ledger --ledger-dir "$SOCK_LEDGER" --trusted "$TRUSTED_LINE" --label micro-sock >/dev/null
+    check "cicb-host-ledger-extended" test -s "$HOST_LEDGER/.sidecar/checkpoint.note"
+fi
+
 # 9. GC aged-stage sweep through rtrash
 mkdir -p "$WORK/workroot/runs/aged-stage"
 echo "stale" > "$WORK/workroot/runs/aged-stage/file.bin"

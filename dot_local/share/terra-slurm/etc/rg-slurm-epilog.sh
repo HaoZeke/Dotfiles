@@ -48,6 +48,24 @@ run_as_user bash -euo pipefail -c '
         done <"$marker"
         rtrash put --plain --in-use=ignore -f -- "$marker" >/dev/null 2>&1 || true
     fi
+    # SLSA L3 out-of-band sealing of deferred rg-job-log runs via isolated signer socket.
+    signer_sock=""
+    if [ -S "/run/rg-rfc9162-signer/signer.sock" ] && [ -w "/run/rg-rfc9162-signer/signer.sock" ]; then
+        signer_sock="/run/rg-rfc9162-signer/signer.sock"
+    elif [ -S "/run/user/$(id -u)/rg-rfc9162-signerd.sock" ]; then
+        signer_sock="/run/user/$(id -u)/rg-rfc9162-signerd.sock"
+    fi
+    if [ -n "$signer_sock" ] && [ -x "$HOME/.local/bin/rg-job-log" ]; then
+        for log_root in "$HOME/logs/runs" "${XDG_STATE_HOME:-$HOME/.local/state}/rg-job-log"; do
+            [ -d "$log_root" ] || continue
+            while IFS= read -r -d "" pending; do
+                run_dir="$(dirname "$pending")"
+                if grep -Fq "job=${job_id}" "$pending" 2>/dev/null; then
+                    "$HOME/.local/bin/rg-job-log" seal --dir "$run_dir" --signer-socket "$signer_sock" >/dev/null 2>&1 || true
+                fi
+            done < <(find "$log_root" -maxdepth 4 -name ".pending-seal" -print0 2>/dev/null)
+        done
+    fi
 ' -- "$job_id" 2>&1 | logger -t rg-slurm-epilog || true
 
 exit 0
