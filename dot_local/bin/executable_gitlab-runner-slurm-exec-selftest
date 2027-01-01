@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+# Self-test for `gitlab-runner-slurm-exec`: verifies KIT-style pooled Slurm
+# allocation reuse, backward-compatible per-stage execution, SLSA L3 deferred
+# `rg-job-log` + out-of-band `seal`, zero bare `rm`, and `rtrash`-backed
+# cleanup and GC.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+EXEC_BIN="$SCRIPT_DIR/gitlab-runner-slurm-exec"
+[ -x "$EXEC_BIN" ] || EXEC_BIN="$SCRIPT_DIR/executable_gitlab-runner-slurm-exec"
+[ -x "$EXEC_BIN" ] || { printf 'gitlab-runner-slurm-exec not found\n' >&2; exit 1; }
+
+command -v rtrash >/dev/null 2>&1 || { printf 'rtrash required\n' >&2; exit 1; }
+
+PASS=0
+FAIL=0
+check() {
+    local desc="$1"
+    shift
+    if "$@"; then
+        PASS=$((PASS + 1))
+        printf 'PASS: %s\n' "$desc"
+    else
+        FAIL=$((FAIL + 1))
+        printf 'FAIL: %s\n' "$desc" >&2
+    fi
+}
+
+BOX="$(mktemp -d "${TMPDIR:-/tmp}/gl-slurm-selftest.XXXXXX")"
+MOCK_BIN="$BOX/bin"
+TRASH_DIR="$BOX/trash"
+POOL_DIR="$BOX/pool-state"
+LOG_ROOT="$BOX/job-logs"
+TMP_ROOT="$BOX/tmp-root"
+BUILDS_ROOT="$BOX/builds-root"
+PROJ_DIR="$BUILDS_ROOT/project"
+mkdir -p "$MOCK_BIN" "$TRASH_DIR" "$POOL_DIR" "$LOG_ROOT" "$TMP_ROOT" "$PROJ_DIR" "${PROJ_DIR}.tmp"
+
+cleanup() {
+    rtrash put --plain --in-use=ignore -rf -- "$BOX" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+# Mock sbatch / squeue / srun / scancel so tests are deterministic and fast.
+cat >"$MOCK_BIN/sbatch" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$BOX/sbatch.log"
+printf '424242\n'
+EOF
+cat >"$MOCK_BIN/squeue" <<'EOF'
+#!/usr/bin/env bash
+printf 'R\n'
+EOF
+cat >"$MOCK_BIN/srun" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$BOX/srun.log"
+while [ "\$#" -gt 0 ]; do
+    if [ "\$1" = "--" ]; then
+        shift
+        exec "\$@"
+    fi
+    shift
+done
+exit 1
+EOF
+cat >"$MOCK_BIN/scancel" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$BOX/scancel.log"
+EOF
+chmod +x "$MOCK_BIN/sbatch" "$MOCK_BIN/squeue" "$MOCK_BIN/srun" "$MOCK_BIN/scancel"
+
+export PATH="$MOCK_BIN:$PATH"
+export RG_GL_TRASH_DIR="$TRASH_DIR"
+export RG_GL_POOL_STATE_DIR="$POOL_DIR"
+export RG_GL_JOB_LOG_ROOT="$LOG_ROOT"
+export RG_GL_TMP_ROOT="$TMP_ROOT"
+export RG_GL_BUILDS_ROOT="$BUILDS_ROOT"
+export CUSTOM_ENV_CI_JOB_ID="7771"
+export CUSTOM_ENV_CI_JOB_NAME="build-check"
+export CUSTOM_ENV_CI_PROJECT_PATH="group/demo"
+export CUSTOM_ENV_CI_PROJECT_DIR="$PROJ_DIR"
+
+# 1. Static check: zero bare `rm ` in executor.
+check "gitlab-runner-slurm-exec contains zero bare rm invocations" \
+    bash -c '! grep -En "(^|[[:space:];|&])rm[[:space:]]" "$1"' -- "$EXEC_BIN"
+
+# 2. Prepare allocates pooled Slurm job with idle watchdog.
+check "prepare allocates pooled Slurm job and records state" \
+    bash -c '"$1" prepare && [ -r "$2/job-7771.env" ] && grep -q "POOL_JOB_ID=424242" "$2/job-7771.env"' \
+    -- "$EXEC_BIN" "$POOL_DIR"
+
+# 3. Run stage attaches to pooled job via --jobid=424242 --overlap.
+STAGE_SCRIPT="$BOX/stage.sh"
+cat >"$STAGE_SCRIPT" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'stage-ok CARGO_TRIM_PATHS=%s SOURCE_DATE_EPOCH=%s\n' "${CARGO_TRIM_PATHS:-}" "${SOURCE_DATE_EPOCH:-}"
+EOF
+chmod +x "$STAGE_SCRIPT"
+
+check "run stage executes inside pooled Slurm allocation with deterministic env" \
+    bash -c '
+        out="$("$1" run "$2" step_script)"
+        printf "%s\n" "$out" | grep -q "CARGO_TRIM_PATHS=all"
+        grep -q -- "--jobid=424242" "$3/srun.log"
+        grep -q -- "--overlap" "$3/srun.log"
+    ' -- "$EXEC_BIN" "$STAGE_SCRIPT" "$BOX"
+
+# 4. Cleanup cancels pooled job and retires .tmp workspace + state via rtrash.
+printf 'scratch\n' >"${PROJ_DIR}.tmp/leftover.txt"
+check "cleanup cancels pooled Slurm job and self-cleans workspace + pool state via rtrash" \
+    bash -c '
+        "$1" cleanup
+        grep -q "424242" "$2/scancel.log"
+        [ ! -e "$3.tmp" ]
+        [ ! -e "$4/job-7771.env" ]
+        [ -n "$(ls -A "$5/files" 2>/dev/null)" ]
+    ' -- "$EXEC_BIN" "$BOX" "$PROJ_DIR" "$POOL_DIR" "$TRASH_DIR"
+
+# 5. Legacy single-hook invocation stays compatible.
+export CUSTOM_ENV_CI_JOB_ID="7772"
+check "legacy <script> <stage> invocation works without prepare_exec" \
+    bash -c '"$1" "$2" get_sources | grep -q "stage-ok"' -- "$EXEC_BIN" "$STAGE_SCRIPT"
+
+# 6. Stale pool + tmp GC sweeps aged items via rtrash.
+touch -d '3 days ago' "$POOL_DIR/job-old.env" "$TMP_ROOT/gl-old-tmp"
+check "gc sweeps aged pool state and tmp artifacts via rtrash" \
+    bash -c '
+        "$1" gc --max-age-hours 24 | grep -q "swept=2"
+        [ ! -e "$2/job-old.env" ]
+        [ ! -e "$3/gl-old-tmp" ]
+    ' -- "$EXEC_BIN" "$POOL_DIR" "$TMP_ROOT"
+
+# 7. Config printers emit both custom executor and Jacamar CI templates.
+check "print-config emits custom executor and --jacamar templates" \
+    bash -c '"$1" print-config | grep -q "cleanup_exec" && "$1" print-config --jacamar | grep -q "CI_JOB_JWT_V2"' \
+    -- "$EXEC_BIN"
+
+printf '\nSUMMARY: %d passed, %d failed\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]

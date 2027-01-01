@@ -1,82 +1,469 @@
 #!/usr/bin/env bash
-# Minimal GitLab Runner custom executor (run_exec): runs every CI stage inside
-# a bounded Slurm allocation (cgroup v2 CPU/RAM/swap/device caps).
+# GitLab Runner Custom Executor over Slurm with KIT-style pooled allocation
+# reuse (default 100s idle self-termination), SLSA L3 deferred `rg-job-log`
+# (`bless` + `rfc9162-sidecar`) wrapping, `kache` CoW reflink caching, and
+# automatic `rtrash`-backed workspace & pool-state self-cleanup (zero bare rm).
+#
+# Supports BOTH:
+#   1. Full custom executor hooks (recommended):
+#        prepare_exec = "$HOME/.local/bin/gitlab-runner-slurm-exec"
+#        prepare_args = ["prepare"]
+#        run_exec     = "$HOME/.local/bin/gitlab-runner-slurm-exec"
+#        run_args     = ["run"]
+#        cleanup_exec = "$HOME/.local/bin/gitlab-runner-slurm-exec"
+#        cleanup_args = ["cleanup"]
+#   2. Legacy single-hook invocation (backward compatible):
+#        gitlab-runner-slurm-exec <script_path> <stage_name>
+#   3. Admin / portability utilities:
+#        gitlab-runner-slurm-exec gc [--max-age-hours N] [--dry-run]
+#        gitlab-runner-slurm-exec print-config [--jacamar]
 set -euo pipefail
 
-script="${1:?missing script path}"
-stage="${2:-unknown}"
-
 export SLURM_CONF="${SLURM_CONF:-/etc/slurm-llnl/slurm.conf}"
-export PATH="$HOME/.local/bin:$HOME/.pixi/bin:$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
-export TMPDIR="/var/lib/builds/tmp"
-export PIXI_CACHE_DIR="/var/lib/builds/gitlab-runner/pixi-cache"
-export SCCACHE_DIR="/var/cache/sccache"
-export SCCACHE_CACHE_SIZE="50G"
-export SCCACHE_IDLE_TIMEOUT="0"
-export RUSTC_WRAPPER="sccache"
-mkdir -p "$TMPDIR" "$PIXI_CACHE_DIR"
+export PATH="${PATH:+$PATH:}$HOME/.local/bin:$HOME/.pixi/bin:$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
 
-partition="cpu"
-ci_job="${CUSTOM_ENV_CI_JOB_NAME:-ci}"
-ci_id="${CUSTOM_ENV_CI_JOB_ID:-0}"
-safe_job="$(printf %s "${ci_job}" | tr -cd A-Za-z0-9._-)"
-job_name="gl-${safe_job:0:20}-${ci_id}"
+BUILDS_ROOT="${RG_GL_BUILDS_ROOT:-/var/lib/builds/gitlab-runner}"
+TMP_ROOT="${RG_GL_TMP_ROOT:-/var/lib/builds/tmp}"
+POOL_STATE_DIR="${RG_GL_POOL_STATE_DIR:-${XDG_RUNTIME_DIR:-/tmp}/gitlab-runner-slurm-pool}"
+JOB_LOG_ROOT="${RG_GL_JOB_LOG_ROOT:-${XDG_STATE_HOME:-$HOME/.local/state}/rg-job-log/gitlab-runner}"
+POOL_IDLE_SECS="${CUSTOM_ENV_SLURM_POOL_IDLE_SECS:-100}"
+POOL_MODE="${CUSTOM_ENV_SLURM_POOL_MODE:-auto}"
+WORKSPACE_MAX_AGE_HOURS="${RG_GL_WORKSPACE_MAX_AGE_HOURS:-24}"
 
-measure=()
-case "$stage" in
-  step_script|build_script)
-    # The job log ends with the memory the stage used, for the next --mem.
-    if command -v rg-job-peak >/dev/null; then measure=(rg-job-peak); fi
-    case "$ci_job" in
-      validate)
-        cpus="${CUSTOM_ENV_SLURM_CPUS:-4}"
-        mem="${CUSTOM_ENV_SLURM_MEM:-8G}"
-        time_limit="${CUSTOM_ENV_SLURM_TIME:-01:00:00}"
-        ;;
-      *)
-        # The full page build peaks at 3.8 GiB. A larger request only keeps
-        # other jobs waiting: all jobs on this host share 34 GiB.
-        cpus="${CUSTOM_ENV_SLURM_CPUS:-4}"
-        mem="${CUSTOM_ENV_SLURM_MEM:-5G}"
-        time_limit="${CUSTOM_ENV_SLURM_TIME:-02:30:00}"
-        ;;
+trash_path() {
+    local target="$1"
+    local mode="${2:-warn}"
+    [ -e "$target" ] || [ -L "$target" ] || return 0
+    if command -v rtrash >/dev/null 2>&1; then
+        local cmd=(rtrash put --plain "--in-use=$mode" -rf)
+        if [ -n "${RG_GL_TRASH_DIR:-}" ]; then
+            cmd+=("--trash-dir=${RG_GL_TRASH_DIR}")
+        fi
+        cmd+=(-- "$target")
+        "${cmd[@]}" >/dev/null
+    else
+        printf 'gitlab-runner-slurm-exec: rtrash missing; refusing bare deletion of %s\n' "$target" >&2
+        return 1
+    fi
+}
+
+sanitize_token() {
+    printf '%s' "$1" | tr -cd 'A-Za-z0-9._-'
+}
+
+compute_resources() {
+    local stage="$1"
+    local ci_job="${CUSTOM_ENV_CI_JOB_NAME:-ci}"
+    local cpus mem time_limit
+
+    case "$stage" in
+        pool|step_script|build_script)
+            case "$ci_job" in
+                validate)
+                    cpus="${CUSTOM_ENV_SLURM_CPUS:-4}"
+                    mem="${CUSTOM_ENV_SLURM_MEM:-8G}"
+                    time_limit="${CUSTOM_ENV_SLURM_TIME:-01:00:00}"
+                    ;;
+                *)
+                    cpus="${CUSTOM_ENV_SLURM_CPUS:-4}"
+                    mem="${CUSTOM_ENV_SLURM_MEM:-5G}"
+                    time_limit="${CUSTOM_ENV_SLURM_TIME:-02:30:00}"
+                    ;;
+            esac
+            if ! [[ "$cpus" =~ ^[0-9]+$ ]] || (( cpus < 1 )); then cpus=4; fi
+            if (( cpus > 8 )); then cpus=8; fi
+            ;;
+        *)
+            cpus=2
+            mem="2G"
+            time_limit="00:20:00"
+            ;;
     esac
-    # Clamp CPUs to 1..8 so CI never starves interactive/HPC work on Terra.
-    if ! [[ "$cpus" =~ ^[0-9]+$ ]] || (( cpus < 1 )); then cpus=4; fi
-    if (( cpus > 8 )); then cpus=8; fi
-    ;;
-  *)
-    cpus=2
-    mem="2G"
-    time_limit="00:20:00"
-    ;;
-esac
+    printf '%s %s %s\n' "$cpus" "$mem" "$time_limit"
+}
 
-export CARGO_BUILD_JOBS="$cpus"
+configure_build_env() {
+    local cpus="$1"
+    export TMPDIR="$TMP_ROOT"
+    export PIXI_CACHE_DIR="${PIXI_CACHE_DIR:-$BUILDS_ROOT/pixi-cache}"
+    export CARGO_BUILD_JOBS="$cpus"
+    export CARGO_TRIM_PATHS="${CARGO_TRIM_PATHS:-all}"
+    export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1704067200}"
+    mkdir -p "$TMPDIR" "$PIXI_CACHE_DIR"
 
-/usr/bin/srun \
-  --job-name="$job_name" \
-  --partition="$partition" \
-  --cpus-per-task="$cpus" \
-  --mem="$mem" \
-  --time="$time_limit" \
-  -- "${measure[@]}" /usr/bin/bash "$script" </dev/null &
-child=$!
+    if [ "${CUSTOM_ENV_USE_KACHE:-1}" != "0" ] && command -v kache >/dev/null 2>&1; then
+        export RUSTC_WRAPPER="kache"
+        export KACHE_DIR="${KACHE_DIR:-$HOME/.cache/kache}"
+        mkdir -p "$KACHE_DIR"
+    else
+        export SCCACHE_DIR="${SCCACHE_DIR:-/var/cache/sccache}"
+        export SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-50G}"
+        export SCCACHE_IDLE_TIMEOUT="0"
+        export RUSTC_WRAPPER="sccache"
+    fi
+}
 
-trap 'kill -TERM "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; exit 143' TERM INT
+pool_state_file() {
+    local ci_id
+    ci_id="$(sanitize_token "${CUSTOM_ENV_CI_JOB_ID:-0}")"
+    printf '%s/job-%s.env' "$POOL_STATE_DIR" "${ci_id:-0}"
+}
 
-set +e
-wait "$child"
-rc=$?
-set -e
+pool_job_alive() {
+    local slurm_id="$1"
+    [ -n "$slurm_id" ] || return 1
+    local st
+    st="$(squeue -h -j "$slurm_id" -o '%t' 2>/dev/null | head -n 1 || true)"
+    [ "$st" = "R" ] || [ "$st" = "CG" ]
+}
 
-if (( rc != 0 )); then
-  case "$stage" in
-    prepare_script|get_sources|restore_cache|download_artifacts)
-      exit "${SYSTEM_FAILURE_EXIT_CODE:-2}"
-      ;;
-    *)
-      exit "${BUILD_FAILURE_EXIT_CODE:-1}"
-      ;;
-  esac
-fi
+wait_pool_running() {
+    local slurm_id="$1"
+    local max_wait="${RG_GL_POOL_START_WAIT_SECS:-900}"
+    local waited=0
+    while (( waited < max_wait )); do
+        local st
+        st="$(squeue -h -j "$slurm_id" -o '%t' 2>/dev/null | head -n 1 || true)"
+        case "$st" in
+            R) return 0 ;;
+            PD|CF) sleep 1; waited=$((waited + 1)) ;;
+            *) return 1 ;;
+        esac
+    done
+    return 1
+}
+
+cmd_prepare() {
+    local ci_job="${CUSTOM_ENV_CI_JOB_NAME:-ci}"
+    local ci_id="${CUSTOM_ENV_CI_JOB_ID:-0}"
+    local safe_job
+    safe_job="$(sanitize_token "$ci_job")"
+    local job_name="gl-pool-${safe_job:0:16}-${ci_id}"
+    local partition="${CUSTOM_ENV_SLURM_PARTITION:-cpu}"
+
+    mkdir -p "$POOL_STATE_DIR" "$JOB_LOG_ROOT"
+    local state_file hb_file safe_ci_id log_dir
+    state_file="$(pool_state_file)"
+    hb_file="${state_file%.env}.hb"
+    safe_ci_id="$(sanitize_token "$ci_id")"
+    log_dir="$JOB_LOG_ROOT/job-${safe_ci_id}"
+    mkdir -p "$log_dir"
+
+    if [ "$POOL_MODE" = "per-stage" ]; then
+        {
+            printf 'POOL_ENABLED=0\n'
+            printf 'POOL_JOB_ID=\n'
+            printf 'POOL_HB_FILE=%q\n' "$hb_file"
+            printf 'JOB_LOG_DIR=%q\n' "$log_dir"
+            printf 'CI_JOB_ID=%q\n' "$ci_id"
+            printf 'CREATED_EPOCH=%q\n' "$(date +%s)"
+        } >"$state_file"
+        return 0
+    fi
+
+    local cpus mem time_limit
+    read -r cpus mem time_limit <<<"$(compute_resources pool)"
+    date +%s >"$hb_file"
+
+    local slurm_id
+    slurm_id="$(
+        sbatch --parsable \
+            --job-name="$job_name" \
+            --partition="$partition" \
+            --cpus-per-task="$cpus" \
+            --mem="$mem" \
+            --time="$time_limit" \
+            --output="$log_dir/pool-alloc-%j.out" \
+            --wrap="
+                hb='$hb_file'
+                idle='$POOL_IDLE_SECS'
+                while true; do
+                    sleep 5
+                    [ -f \"\$hb\" ] || exit 0
+                    last=\$(cat \"\$hb\" 2>/dev/null || echo 0)
+                    now=\$(date +%s)
+                    if (( now - last >= idle )); then
+                        exit 0
+                    fi
+                done
+            "
+    )"
+    slurm_id="${slurm_id%%;*}"
+
+    {
+        printf 'POOL_ENABLED=1\n'
+        printf 'POOL_JOB_ID=%q\n' "$slurm_id"
+        printf 'POOL_CPUS=%q\n' "$cpus"
+        printf 'POOL_MEM=%q\n' "$mem"
+        printf 'POOL_HB_FILE=%q\n' "$hb_file"
+        printf 'JOB_LOG_DIR=%q\n' "$log_dir"
+        printf 'CI_JOB_ID=%q\n' "$ci_id"
+        printf 'CREATED_EPOCH=%q\n' "$(date +%s)"
+    } >"$state_file"
+
+    if ! wait_pool_running "$slurm_id"; then
+        scancel "$slurm_id" >/dev/null 2>&1 || true
+        exit "${SYSTEM_FAILURE_EXIT_CODE:-2}"
+    fi
+}
+
+cmd_run() {
+    local script="${1:?missing script path}"
+    local stage="${2:-unknown}"
+
+    local partition="${CUSTOM_ENV_SLURM_PARTITION:-cpu}"
+    local ci_job="${CUSTOM_ENV_CI_JOB_NAME:-ci}"
+    local ci_id="${CUSTOM_ENV_CI_JOB_ID:-0}"
+    local safe_job
+    safe_job="$(sanitize_token "$ci_job")"
+    local job_name="gl-${safe_job:0:20}-${ci_id}"
+
+    local cpus mem time_limit
+    read -r cpus mem time_limit <<<"$(compute_resources "$stage")"
+    configure_build_env "$cpus"
+
+    local state_file
+    state_file="$(pool_state_file)"
+    local POOL_ENABLED=0 POOL_JOB_ID="" POOL_HB_FILE="" JOB_LOG_DIR=""
+    if [ -r "$state_file" ]; then
+        # shellcheck disable=SC1090
+        source "$state_file"
+    fi
+    if [ -z "$JOB_LOG_DIR" ]; then
+        JOB_LOG_DIR="$JOB_LOG_ROOT/job-$(sanitize_token "$ci_id")"
+        mkdir -p "$JOB_LOG_DIR"
+    fi
+
+    local runner_cmd=(/usr/bin/bash "$script")
+    case "$stage" in
+        step_script|build_script)
+            if [ "${CUSTOM_ENV_RG_JOB_LOG_DISABLE:-0}" != "1" ] && command -v rg-job-log >/dev/null 2>&1; then
+                # SLSA L3: untrusted CI steps never read signing keys; --defer-sign
+                # syncs the sidecar and leaves sealing to cleanup_exec/Epilog.
+                runner_cmd=(
+                    rg-job-log
+                    --defer-sign
+                    --dir "$JOB_LOG_DIR"
+                    --label "${job_name}-${stage}"
+                    --meta "ci_job_id=${ci_id}"
+                    --meta "ci_job_name=${ci_job}"
+                    --meta "ci_project=${CUSTOM_ENV_CI_PROJECT_PATH:-unknown}"
+                    --meta "ci_stage=${stage}"
+                    -- /usr/bin/bash "$script"
+                )
+            elif command -v rg-job-peak >/dev/null 2>&1; then
+                runner_cmd=(rg-job-peak /usr/bin/bash "$script")
+            fi
+            ;;
+    esac
+
+    local srun_cmd=(srun)
+    if [ "$POOL_ENABLED" = "1" ] && [ -n "$POOL_JOB_ID" ] && pool_job_alive "$POOL_JOB_ID"; then
+        [ -n "$POOL_HB_FILE" ] && date +%s >"$POOL_HB_FILE"
+        srun_cmd+=(
+            --jobid="$POOL_JOB_ID"
+            --overlap
+            --exact
+            --ntasks=1
+            --cpus-per-task="$cpus"
+            -- "${runner_cmd[@]}"
+        )
+    else
+        srun_cmd+=(
+            --job-name="$job_name"
+            --partition="$partition"
+            --cpus-per-task="$cpus"
+            --mem="$mem"
+            --time="$time_limit"
+            -- "${runner_cmd[@]}"
+        )
+    fi
+
+    "${srun_cmd[@]}" </dev/null &
+    local child=$!
+
+    trap 'kill -TERM "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; exit 143' TERM INT
+
+    set +e
+    wait "$child"
+    local rc=$?
+    set -e
+
+    [ -n "$POOL_HB_FILE" ] && [ -f "$POOL_HB_FILE" ] && date +%s >"$POOL_HB_FILE"
+
+    if (( rc != 0 )); then
+        case "$stage" in
+            prepare_script|get_sources|restore_cache|download_artifacts)
+                exit "${SYSTEM_FAILURE_EXIT_CODE:-2}"
+                ;;
+            *)
+                exit "${BUILD_FAILURE_EXIT_CODE:-1}"
+                ;;
+        esac
+    fi
+}
+
+cmd_cleanup() {
+    local state_file
+    state_file="$(pool_state_file)"
+    local POOL_ENABLED=0 POOL_JOB_ID="" POOL_HB_FILE="" JOB_LOG_DIR=""
+    if [ -r "$state_file" ]; then
+        # shellcheck disable=SC1090
+        source "$state_file"
+    fi
+
+    # 1. Release pooled Slurm allocation immediately.
+    if [ "$POOL_ENABLED" = "1" ] && [ -n "$POOL_JOB_ID" ]; then
+        scancel "$POOL_JOB_ID" >/dev/null 2>&1 || true
+    fi
+
+    # 2. Out-of-band SLSA L3 sealing (key/socket stays outside untrusted CI step).
+    if [ -n "$JOB_LOG_DIR" ] && [ -f "$JOB_LOG_DIR/.pending-seal" ] && command -v rg-job-log >/dev/null 2>&1; then
+        local seal_args=(seal --dir "$JOB_LOG_DIR")
+        if [ -n "${RFC9162_SIGNER_SOCKET:-}" ] && [ -S "${RFC9162_SIGNER_SOCKET}" ]; then
+            seal_args+=(--signer-socket "$RFC9162_SIGNER_SOCKET")
+        fi
+        rg-job-log "${seal_args[@]}" >/dev/null 2>&1 || true
+    fi
+
+    # 3. Tear down any CoW sandboxes owned by the pooled Slurm job.
+    if [ -n "$POOL_JOB_ID" ] && command -v rg-cow-sandbox >/dev/null 2>&1; then
+        rg-cow-sandbox epilog --job-id "$POOL_JOB_ID" >/dev/null 2>&1 || true
+    fi
+
+    # 4. Self-clean temporary CI workspace artifacts & pool state via rtrash.
+    if [ -n "${CUSTOM_ENV_CI_PROJECT_DIR:-}" ] && [ "${CUSTOM_ENV_SLURM_KEEP_WORKSPACE:-0}" != "1" ]; then
+        local tmp_ws="${CUSTOM_ENV_CI_PROJECT_DIR}.tmp"
+        if [ -d "$tmp_ws" ]; then
+            trash_path "$tmp_ws" ignore || true
+        fi
+    fi
+    [ -n "$POOL_HB_FILE" ] && [ -e "$POOL_HB_FILE" ] && trash_path "$POOL_HB_FILE" ignore || true
+    [ -e "$state_file" ] && trash_path "$state_file" ignore || true
+
+    # 5. Opportunistic GC of stale pool files and kache CAS.
+    cmd_gc --max-age-hours "$WORKSPACE_MAX_AGE_HOURS" --quiet || true
+    if command -v rg-kache >/dev/null 2>&1; then
+        rg-kache gc --quiet >/dev/null 2>&1 || true
+    fi
+}
+
+cmd_gc() {
+    local max_age_hours="$WORKSPACE_MAX_AGE_HOURS"
+    local dry_run=0
+    local quiet=0
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --max-age-hours) max_age_hours="$2"; shift 2 ;;
+            --dry-run) dry_run=1; shift ;;
+            --quiet) quiet=1; shift ;;
+            *) printf 'gitlab-runner-slurm-exec gc: unknown option %s\n' "$1" >&2; return 2 ;;
+        esac
+    done
+
+    local now max_secs swept=0
+    now="$(date +%s)"
+    max_secs=$((max_age_hours * 3600))
+
+    if [ -d "$POOL_STATE_DIR" ]; then
+        local f
+        for f in "$POOL_STATE_DIR"/job-*.env; do
+            [ -r "$f" ] || continue
+            local mtime age
+            mtime="$(stat -c %Y "$f" 2>/dev/null || printf '%s' "$now")"
+            age=$((now - mtime))
+            if (( age >= max_secs )); then
+                local hb="${f%.env}.hb"
+                if [ "$dry_run" -eq 1 ]; then
+                    [ "$quiet" -eq 1 ] || printf 'would-gc %s\n' "$f"
+                else
+                    [ -e "$hb" ] && trash_path "$hb" ignore || true
+                    trash_path "$f" ignore || true
+                fi
+                swept=$((swept + 1))
+            fi
+        done
+    fi
+
+    if [ -d "$TMP_ROOT" ]; then
+        local tmp_item
+        for tmp_item in "$TMP_ROOT"/gl-*; do
+            [ -e "$tmp_item" ] || continue
+            local mtime age
+            mtime="$(stat -c %Y "$tmp_item" 2>/dev/null || printf '%s' "$now")"
+            age=$((now - mtime))
+            if (( age >= max_secs )); then
+                if [ "$dry_run" -eq 1 ]; then
+                    [ "$quiet" -eq 1 ] || printf 'would-gc %s\n' "$tmp_item"
+                else
+                    trash_path "$tmp_item" warn || true
+                fi
+                swept=$((swept + 1))
+            fi
+        done
+    fi
+
+    [ "$quiet" -eq 1 ] || printf 'gitlab-runner-slurm-exec gc swept=%d dry_run=%d\n' "$swept" "$dry_run"
+}
+
+cmd_print_config() {
+    if [ "${1:-}" = "--jacamar" ]; then
+        cat <<'EOF'
+# Multi-host HPC Jacamar CI configuration template (RFC 7519 JWT + Slurm).
+# Use on multi-tenant HPC clusters where downscoping/setuid isolation is required;
+# on a single-user workstation, gitlab-runner-slurm-exec stays ~44 MiB RSS with
+# zero privileged jacamar-auth daemon.
+[general]
+  executor = "slurm"
+  data_dir = "$HOME/var/scratch/jacamar"
+  retain_build_dir = false
+  kill_timeout = "30s"
+
+[auth]
+  downscope = "none"
+  jwt_env_variable = "CI_JOB_JWT_V2"
+
+[batch]
+  arguments_variable = ["SCHEDULER_PARAMETERS"]
+  command_delay = "5s"
+  nfs_timeout = "10s"
+EOF
+    else
+        local exec_path="$HOME/.local/bin/gitlab-runner-slurm-exec"
+        cat <<EOF
+  [runners.custom]
+    prepare_exec = "${exec_path}"
+    prepare_args = ["prepare"]
+    run_exec = "${exec_path}"
+    run_args = ["run"]
+    cleanup_exec = "${exec_path}"
+    cleanup_args = ["cleanup"]
+    graceful_kill_timeout = 30
+    force_kill_timeout = 30
+EOF
+    fi
+}
+
+main() {
+    if [ "$#" -lt 1 ]; then
+        printf 'usage: gitlab-runner-slurm-exec [prepare|run <script> <stage>|cleanup|gc|print-config|--help]\n' >&2
+        exit 2
+    fi
+
+    case "$1" in
+        prepare) shift; cmd_prepare "$@" ;;
+        run) shift; cmd_run "$@" ;;
+        cleanup) shift; cmd_cleanup "$@" ;;
+        gc) shift; cmd_gc "$@" ;;
+        print-config) shift; cmd_print_config "$@" ;;
+        -h|--help)
+            sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+            ;;
+        *)
+            # Backward-compatible legacy invocation: <script> <stage>
+            cmd_run "$@"
+            ;;
+    esac
+}
+
+main "$@"
