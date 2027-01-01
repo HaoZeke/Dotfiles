@@ -1,0 +1,363 @@
+#!/usr/bin/env bash
+# Slurm-integrated Nix helper: routes Nix builds through Slurm cgroups,
+# generates `nix-scheduler-hook` (nsh) + local Harmonia/Attic cache configs,
+# and performs safe aged Nix store & GC-root cleanup with `rtrash` (never
+# running bare `nix-collect-garbage` while Slurm jobs are active).
+#
+# Usage:
+#   rg-nix-slurm audit
+#   rg-nix-slurm run [--cpus N] [--mem SIZE] [--time T] [--partition PART] -- <nix-args...>
+#   rg-nix-slurm gc-safe [--days N] [--roots-dir DIR] [--dry-run] [--quiet]
+#   rg-nix-slurm build-hook-config [--nsh-bin PATH] [--partition PART] [--cpus N] [--mem SIZE]
+#   rg-nix-slurm cache-config [--backend harmonia|attic|nixbot] [--port PORT]
+set -euo pipefail
+
+export PATH="$PATH:$HOME/.local/bin:$HOME/.cargo/bin"
+
+STATE_ROOT="${RG_NIX_SLURM_STATE:-${XDG_CACHE_HOME:-$HOME/.cache}/nix-slurm}"
+ROOTS_DIR_DEFAULT="$STATE_ROOT/roots"
+TMP_ROOT_DEFAULT="$STATE_ROOT/tmp"
+
+usage() {
+    sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+die() {
+    printf 'rg-nix-slurm: %s\n' "$*" >&2
+    exit 1
+}
+
+trash_path() {
+    local target="$1"
+    local mode="${2:-warn}"
+    [ -e "$target" ] || [ -L "$target" ] || return 0
+    command -v rtrash >/dev/null 2>&1 || die "rtrash missing on PATH; refusing bare deletion of $target"
+    local cmd=(rtrash put --plain "--in-use=$mode" -rf)
+    if [ -n "${RG_NIX_SLURM_TRASH_DIR:-}" ]; then
+        cmd+=("--trash-dir=${RG_NIX_SLURM_TRASH_DIR}")
+    fi
+    cmd+=(-- "$target")
+    "${cmd[@]}" >/dev/null
+}
+
+active_slurm_count() {
+    if [ -n "${RG_NIX_SLURM_MOCK_ACTIVE_JOBS:-}" ]; then
+        printf '%s' "$RG_NIX_SLURM_MOCK_ACTIVE_JOBS"
+        return 0
+    fi
+    if ! command -v squeue >/dev/null 2>&1; then
+        printf '0'
+        return 0
+    fi
+    local count
+    count="$(squeue -h -u "${USER:-$(id -un)}" -t R,CG 2>/dev/null | wc -l | tr -d '[:space:]')"
+    printf '%s' "${count:-0}"
+}
+
+cmd_audit() {
+    local failures=0
+    if command -v nix >/dev/null 2>&1; then
+        printf 'PASS nix=%s\n' "$(nix --version 2>/dev/null | head -n 1)"
+    else
+        printf 'FAIL nix not found\n' >&2
+        failures=$((failures + 1))
+    fi
+
+    if command -v rtrash >/dev/null 2>&1; then
+        printf 'PASS rtrash=%s\n' "$(command -v rtrash)"
+    else
+        printf 'FAIL rtrash missing\n' >&2
+        failures=$((failures + 1))
+    fi
+
+    if [ -r /usr/lib/libslurm.so ] || [ -r /usr/lib64/libslurm.so ]; then
+        printf 'PASS libslurm=present\n'
+    else
+        printf 'WARN libslurm not found in /usr/lib (use slurmrestd JWT backend for nsh)\n'
+    fi
+
+    if command -v nsh >/dev/null 2>&1 || command -v nix-scheduler-hook >/dev/null 2>&1; then
+        printf 'PASS nix-scheduler-hook=installed\n'
+    else
+        printf 'INFO nix-scheduler-hook not yet on PATH (use rg-nix-slurm run or install nixpkgs#nix-scheduler-hook)\n'
+    fi
+
+    if [ -r /etc/nix/nix.conf ]; then
+        if grep -Eq '^[[:space:]]*auto-optimise-store[[:space:]]*=[[:space:]]*true' /etc/nix/nix.conf; then
+            printf 'PASS nix.conf auto-optimise-store=true\n'
+        else
+            printf 'WARN nix.conf missing auto-optimise-store=true\n'
+        fi
+        if grep -Eq '^[[:space:]]*min-free[[:space:]]*=' /etc/nix/nix.conf; then
+            printf 'PASS nix.conf min-free configured\n'
+        else
+            printf 'WARN nix.conf missing min-free floor\n'
+        fi
+    fi
+
+    local active
+    active="$(active_slurm_count)"
+    printf 'INFO active_slurm_jobs=%s\n' "$active"
+    [ "$failures" -eq 0 ]
+}
+
+cmd_run() {
+    local cpus="${RG_NIX_SLURM_CPUS:-4}"
+    local mem="${RG_NIX_SLURM_MEM:-8G}"
+    local time_limit="${RG_NIX_SLURM_TIME:-01:00:00}"
+    local partition="${RG_NIX_SLURM_PARTITION:-cpu}"
+    local job_name="${RG_NIX_SLURM_JOB_NAME:-nix-build}"
+
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --cpus) cpus="$2"; shift 2 ;;
+            --mem) mem="$2"; shift 2 ;;
+            --time) time_limit="$2"; shift 2 ;;
+            --partition) partition="$2"; shift 2 ;;
+            --job-name) job_name="$2"; shift 2 ;;
+            --) shift; break ;;
+            -h|--help) usage; exit 0 ;;
+            *) die "run: unknown option: $1 (pass nix command after --)" ;;
+        esac
+    done
+
+    [ "$#" -gt 0 ] || die "run: command required after --"
+
+    mkdir -p "$ROOTS_DIR_DEFAULT" "$TMP_ROOT_DEFAULT"
+    local run_tmp
+    run_tmp="$(mktemp -d "$TMP_ROOT_DEFAULT/run.XXXXXX")"
+    cleanup_run() {
+        trash_path "$run_tmp" ignore || true
+    }
+    trap cleanup_run EXIT INT TERM
+
+    if [ -n "${SLURM_JOB_ID:-}" ]; then
+        # Already inside a Slurm cgroup allocation: bound Nix cores directly.
+        TMPDIR="$run_tmp" NIX_BUILD_CORES="$cpus" "$@"
+    else
+        command -v srun >/dev/null 2>&1 || die "srun not found on PATH"
+        TMPDIR="$run_tmp" srun \
+            --job-name="$job_name" \
+            --partition="$partition" \
+            --cpus-per-task="$cpus" \
+            --mem="$mem" \
+            --time="$time_limit" \
+            -- env TMPDIR="$run_tmp" NIX_BUILD_CORES="$cpus" "$@"
+    fi
+}
+
+cmd_gc_safe() {
+    local days=7
+    local roots_dir="$ROOTS_DIR_DEFAULT"
+    local tmp_dir="$TMP_ROOT_DEFAULT"
+    local dry_run=0
+    local quiet=0
+    local skip_store=0
+
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --days) days="$2"; shift 2 ;;
+            --roots-dir) roots_dir="$2"; shift 2 ;;
+            --tmp-dir) tmp_dir="$2"; shift 2 ;;
+            --dry-run) dry_run=1; shift ;;
+            --quiet) quiet=1; shift ;;
+            --skip-store) skip_store=1; shift ;;
+            -h|--help) usage; exit 0 ;;
+            *) die "gc-safe: unknown option: $1" ;;
+        esac
+    done
+
+    local now max_secs swept_roots=0 swept_tmp=0 deleted_store=0
+    now="$(date +%s)"
+    max_secs=$((days * 86400))
+
+    # 1. Always safe: retire aged temporary GC-root symlinks & build scratch via rtrash.
+    if [ -d "$roots_dir" ]; then
+        local item
+        for item in "$roots_dir"/*; do
+            [ -e "$item" ] || [ -L "$item" ] || continue
+            local mtime age
+            mtime="$(stat -c %Y "$item" 2>/dev/null || printf '%s' "$now")"
+            age=$((now - mtime))
+            if (( age >= max_secs )); then
+                if [ "$dry_run" -eq 1 ]; then
+                    [ "$quiet" -eq 1 ] || printf 'would-trash-root %s\n' "$item"
+                else
+                    trash_path "$item" ignore
+                fi
+                swept_roots=$((swept_roots + 1))
+            fi
+        done
+    fi
+
+    if [ -d "$tmp_dir" ]; then
+        local titem
+        for titem in "$tmp_dir"/*; do
+            [ -e "$titem" ] || [ -L "$titem" ] || continue
+            local mtime age
+            mtime="$(stat -c %Y "$titem" 2>/dev/null || printf '%s' "$now")"
+            age=$((now - mtime))
+            if (( age >= 3600 )); then
+                if [ "$dry_run" -eq 1 ]; then
+                    [ "$quiet" -eq 1 ] || printf 'would-trash-tmp %s\n' "$titem"
+                else
+                    trash_path "$titem" warn
+                fi
+                swept_tmp=$((swept_tmp + 1))
+            fi
+        done
+    fi
+
+    # 2. Store GC: NEVER run bare `nix-collect-garbage` while Slurm jobs are active.
+    local active
+    active="$(active_slurm_count)"
+    if [ "$skip_store" -eq 1 ]; then
+        [ "$quiet" -eq 1 ] || printf 'gc-safe swept_roots=%d swept_tmp=%d store_skipped=1\n' "$swept_roots" "$swept_tmp"
+        return 0
+    fi
+
+    if [ "$active" != "0" ]; then
+        [ "$quiet" -eq 1 ] || printf 'gc-safe deferred-store-gc active_slurm_jobs=%s swept_roots=%d swept_tmp=%d (never run bare nix-collect-garbage while Slurm is active)\n' \
+            "$active" "$swept_roots" "$swept_tmp"
+        return 0
+    fi
+
+    # When idle, delete ONLY dead store paths older than --days (nix-old-unused.sh pattern).
+    if command -v nix-store >/dev/null 2>&1; then
+        local dead_path
+        local aged_paths=()
+        while IFS= read -r dead_path; do
+            [ -n "$dead_path" ] || continue
+            [ -e "$dead_path" ] || continue
+            local mtime age
+            mtime="$(stat -c %Y "$dead_path" 2>/dev/null || printf '%s' "$now")"
+            age=$((now - mtime))
+            if (( age >= max_secs )); then
+                aged_paths+=("$dead_path")
+            fi
+        done < <(nix-store --gc --print-dead 2>/dev/null || true)
+
+        if [ "${#aged_paths[@]}" -gt 0 ]; then
+            if [ "$dry_run" -eq 1 ]; then
+                deleted_store="${#aged_paths[@]}"
+                [ "$quiet" -eq 1 ] || printf 'would-delete-store-paths count=%d days=%d\n' "$deleted_store" "$days"
+            else
+                if nix-store --delete "${aged_paths[@]}" >/dev/null 2>&1; then
+                    deleted_store="${#aged_paths[@]}"
+                fi
+            fi
+        fi
+    fi
+
+    [ "$quiet" -eq 1 ] || printf 'gc-safe swept_roots=%d swept_tmp=%d deleted_store=%d dry_run=%d\n' \
+        "$swept_roots" "$swept_tmp" "$deleted_store" "$dry_run"
+}
+
+cmd_build_hook_config() {
+    local nsh_bin="$HOME/.local/bin/nix-scheduler-hook"
+    local partition="cpu"
+    local cpus="4"
+    local mem="8G"
+
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --nsh-bin) nsh_bin="$2"; shift 2 ;;
+            --partition) partition="$2"; shift 2 ;;
+            --cpus) cpus="$2"; shift 2 ;;
+            --mem) mem="$2"; shift 2 ;;
+            -h|--help) usage; exit 0 ;;
+            *) shift ;;
+        esac
+    done
+
+    cat <<EOF
+# /etc/nix/nix.conf drop-in for Slurm-scheduled Nix builds via nix-scheduler-hook (nsh).
+# Routes Nix derivations through Slurm cgroups (native libslurm or slurmrestd JWT)
+# so CPU/RAM accounting is visible to the Slurm scheduler and reaper without
+# hiding builds inside nix-daemon.service.
+build-hook = ${nsh_bin}
+extra-experimental-features = nix-command flakes
+auto-optimise-store = true
+min-free = 85899345920
+max-free = 161061273600
+
+# /etc/nix/nsh.toml (or ~/.config/nix-scheduler-hook/config.toml):
+# [slurm]
+# partition = "${partition}"
+# default_cpus = ${cpus}
+# default_memory = "${mem}"
+# job_name_prefix = "nix-drv"
+EOF
+}
+
+cmd_cache_config() {
+    local backend="harmonia"
+    local port="5000"
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --backend) backend="$2"; shift 2 ;;
+            --port) port="$2"; shift 2 ;;
+            -h|--help) usage; exit 0 ;;
+            *) die "cache-config: unknown option: $1" ;;
+        esac
+    done
+
+    case "$backend" in
+        harmonia)
+            cat <<EOF
+# Harmonia local Nix binary cache (Rust, ~15 MiB RSS, serves /nix/store directly).
+# 1. Generate signing key once:
+#      nix-store --generate-binary-cache-key local-cache-1 ~/.config/harmonia/cache.sec ~/.config/harmonia/cache.pub
+# 2. User unit (~/.config/systemd/user/harmonia.service):
+#      ExecStart=%h/.local/bin/harmonia
+#      Environment=BIND=127.0.0.1:${port}
+#      Environment=SIGN_KEY_PATH=%h/.config/harmonia/cache.sec
+# 3. Client nix.conf:
+#      extra-substituters = http://127.0.0.1:${port}
+#      extra-trusted-public-keys = <contents of cache.pub>
+EOF
+            ;;
+        attic)
+            cat <<EOF
+# Attic chunked/deduplicated Nix binary cache (content-defined CDC chunking).
+# Ideal for pushing/pulling Nix closures across workstation + build host + clusters:
+#   atticd -f ~/.config/attic/server.toml
+#   attic login local http://127.0.0.1:${port} <jwt-token>
+#   attic cache create main
+#   attic push main ./result
+EOF
+            ;;
+        nixbot)
+            cat <<'EOF'
+# Mic92/nixbot (successor to archived buildbot-nix):
+# - Keyed by post-merge git tree hash (avoids redundant rebuilds on rebase/comment).
+# - Runs flake evaluation inside cgroup-capped bubblewrap (`bwrap`) sandboxes.
+# - Pairs cleanly with nix-scheduler-hook (nsh) so actual derivations run inside Slurm
+#   while Harmonia/Attic caches the realized store paths.
+EOF
+            ;;
+        *)
+            die "cache-config: unknown backend $backend (expected harmonia|attic|nixbot)"
+            ;;
+    esac
+}
+
+main() {
+    if [ "$#" -lt 1 ]; then
+        usage
+        exit 2
+    fi
+    local sub="$1"
+    shift
+    case "$sub" in
+        audit) cmd_audit "$@" ;;
+        run) cmd_run "$@" ;;
+        gc-safe) cmd_gc_safe "$@" ;;
+        build-hook-config) cmd_build_hook_config "$@" ;;
+        cache-config) cmd_cache_config "$@" ;;
+        -h|--help) usage ;;
+        *) die "unknown subcommand: $sub" ;;
+    esac
+}
+
+main "$@"

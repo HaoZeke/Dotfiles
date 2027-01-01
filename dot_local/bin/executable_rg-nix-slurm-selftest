@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Self-test for `rg-nix-slurm`: verifies zero bare `rm`, safe GC deferral
+# when Slurm jobs are active, rtrash-backed sweeping of aged temp GC roots
+# and build scratch, and config generation for nsh/harmonia/attic/nixbot.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+TOOL="$SCRIPT_DIR/rg-nix-slurm"
+[ -x "$TOOL" ] || TOOL="$SCRIPT_DIR/executable_rg-nix-slurm"
+[ -x "$TOOL" ] || { printf 'rg-nix-slurm not found\n' >&2; exit 1; }
+
+command -v rtrash >/dev/null 2>&1 || { printf 'rtrash required\n' >&2; exit 1; }
+
+PASS=0
+FAIL=0
+check() {
+    local desc="$1"
+    shift
+    if "$@"; then
+        PASS=$((PASS + 1))
+        printf 'PASS: %s\n' "$desc"
+    else
+        FAIL=$((FAIL + 1))
+        printf 'FAIL: %s\n' "$desc" >&2
+    fi
+}
+
+BOX="$(mktemp -d "${TMPDIR:-/tmp}/rg-nix-slurm-selftest.XXXXXX")"
+TRASH_DIR="$BOX/trash"
+ROOTS_DIR="$BOX/roots"
+TMP_DIR="$BOX/tmp"
+mkdir -p "$TRASH_DIR" "$ROOTS_DIR" "$TMP_DIR"
+export RG_NIX_SLURM_TRASH_DIR="$TRASH_DIR"
+export RG_NIX_SLURM_STATE="$BOX/state"
+
+cleanup() {
+    rtrash put --plain --in-use=ignore -rf -- "$BOX" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+# 1. Static check: zero bare `rm ` in rg-nix-slurm.
+check "rg-nix-slurm contains zero bare rm invocations" \
+    bash -c '! grep -En "(^|[[:space:];|&])rm[[:space:]]" "$1"' -- "$TOOL"
+
+# 2. Safe GC defers store GC when Slurm jobs are active while sweeping aged roots & tmp via rtrash.
+touch -d '10 days ago' "$ROOTS_DIR/old-root"
+touch "$ROOTS_DIR/fresh-root"
+mkdir -p "$TMP_DIR/old-build" "$TMP_DIR/fresh-build"
+touch -d '2 hours ago' "$TMP_DIR/old-build"
+
+check "gc-safe defers store GC when Slurm active and trashes only aged roots/tmp" \
+    bash -c '
+        out="$(RG_NIX_SLURM_MOCK_ACTIVE_JOBS=2 "$1" gc-safe --days 7 --roots-dir "$2" --tmp-dir "$3")"
+        printf "%s\n" "$out" | grep -q "deferred-store-gc active_slurm_jobs=2"
+        printf "%s\n" "$out" | grep -q "swept_roots=1 swept_tmp=1"
+        [ ! -e "$2/old-root" ]
+        [ -e "$2/fresh-root" ]
+        [ ! -e "$3/old-build" ]
+        [ -e "$3/fresh-build" ]
+        [ -n "$(ls -A "$4/files" 2>/dev/null)" ]
+    ' -- "$TOOL" "$ROOTS_DIR" "$TMP_DIR" "$TRASH_DIR"
+
+# 3. Config emitters work for nsh, harmonia, attic, and nixbot.
+check "build-hook-config emits nsh build-hook stanza" \
+    bash -c '"$1" build-hook-config | grep -q "build-hook ="' -- "$TOOL"
+
+check "cache-config emits harmonia, attic, and nixbot configs" \
+    bash -c '
+        "$1" cache-config --backend harmonia | grep -q "SIGN_KEY_PATH" &&
+        "$1" cache-config --backend attic | grep -q "attic push" &&
+        "$1" cache-config --backend nixbot | grep -q "tree hash"
+    ' -- "$TOOL"
+
+# 4. In-allocation `run` executes command with isolated TMPDIR and cleans TMPDIR via rtrash.
+check "run inside SLURM_JOB_ID executes with isolated TMPDIR and self-cleans via rtrash" \
+    bash -c '
+        out="$(SLURM_JOB_ID=9999 "$1" run --cpus 2 -- bash -c "printf \"%s:%s\" \"\$NIX_BUILD_CORES\" \"\$TMPDIR\" && touch \"\$TMPDIR/probe\"")"
+        printf "%s\n" "$out" | grep -q "^2:"
+        tmp_used="${out#2:}"
+        [ ! -e "$tmp_used" ]
+    ' -- "$TOOL"
+
+printf '\nSUMMARY: %d passed, %d failed\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]
