@@ -21,6 +21,14 @@ Managed by dotfiles (dot_local/bin/executable_rg-sessions).
       --between-steps           also stop a running turn between two steps, reopen the
                                 window and tell it to go on
       --dry-run                 only say what would happen
+  rg-sessions follow            keep on record which chat each window shows
+      --dry-run                 only say what would change
+
+After a restart the window manager opens every pane again with the chat it has on
+record. It hears of a chat that a window starts anew, but not of one opened with
+/resume, and a program that runs inside a session can put its own chat there.
+`follow` corrects the record from the program's list of open chats. It runs when
+that list changes, once a minute, and before every refresh.
 
 A window reads its settings when it starts. A reopened one redraws less often,
 starts fewer helper processes and begins with a small heap. Only a window at
@@ -39,6 +47,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -1928,6 +1937,137 @@ def cmd_layers(_: argparse.Namespace) -> int:
     return 0
 
 
+# --- follow -------------------------------------------------------------------
+
+# The program's list of open chats, and the folder that holds them.
+OPEN_CHATS = Path.home() / ".grok/active_sessions.json"
+CHATS = Path.home() / ".grok/agent-host/sessions"
+CHAT_ID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+# What the history of a chat without a single message hashes to.
+NO_HISTORY = hashlib.sha256(b"").hexdigest()
+# A window title cuts the name of its chat after some forty characters.
+NAME_SHOWN = 30
+
+
+def started_at(pid: int) -> int:
+    """When a process started, in clock ticks since boot, or 0 once it is gone."""
+    fields = proc(pid, "stat").rpartition(") ")[2].split()
+    return int(fields[19]) if len(fields) > 19 else 0
+
+
+def open_chats() -> dict[int, list[str]]:
+    """The chats that each Grok process has open, in the order it opened them.
+
+    A chat that another window has opened since belongs to that window. A row of a
+    process that has ended does not count, even when its number is in use again.
+    """
+    try:
+        rows = json.loads(OPEN_CHATS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    known = []
+    for row in rows if isinstance(rows, list) else []:
+        row = row if isinstance(row, dict) else {}
+        chat, pid, opened = row.get("session_id"), row.get("pid"), row.get("opened_at")
+        if not isinstance(chat, str) or not CHAT_ID.fullmatch(chat):
+            continue
+        if type(pid) is not int or not isinstance(opened, str):
+            continue
+        started = started_at(pid)
+        if started and row.get("pid_start", started) == started:
+            known.append((opened, pid, chat))
+    known.sort()
+    owner = {chat: pid for _, pid, chat in known}
+    found: dict[int, list[str]] = {}
+    for _, pid, chat in known:
+        if owner[chat] == pid:
+            chats = found.setdefault(pid, [])
+            if chat in chats:
+                chats.remove(chat)
+            chats.append(chat)
+    return found
+
+
+def chat_facts(chat: str) -> dict:
+    """What the program notes about a chat besides its messages, such as its name."""
+    try:
+        facts = json.loads((CHATS / chat / "meta.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return facts if isinstance(facts, dict) else {}
+
+
+def never_used(chat: str) -> bool:
+    facts = chat_facts(chat)
+    return facts.get("latestRootBlobIdHex") == NO_HISTORY and not facts.get("title") and "updatedAtMs" not in facts
+
+
+def asked_for(pid: int) -> str:
+    """The chat that a window was started to resume, or nothing. A fork is another chat."""
+    words = proc(pid, "cmdline").split("\0")
+    if any(word.startswith("--fork") for word in words):
+        return ""
+    for word, after in zip(words, [*words[1:], ""]):
+        flag, _, value = word.partition("=")
+        if flag in ("--resume", "-r"):
+            value = value or after
+            return value if CHAT_ID.fullmatch(value) else ""
+    return ""
+
+
+def shown_chat(window: Window, opened: dict[int, list[str]]) -> str:
+    """The chat that a Grok window shows, or nothing when the program does not say.
+
+    Going back to a chat that is still open leaves the list as it is, but the title
+    of the window names it. When the title names none of them, the newest counts.
+
+    A chat that was never used does not count. The program opens one when it cannot
+    find the chat it was started for, and that chat is still the one to come back to.
+    """
+    mine = opened.get(window.pid, [])
+    used = [chat for chat in reversed(mine) if not never_used(chat)]
+
+    def fit(chat: str) -> int:
+        name = str(chat_facts(chat).get("title") or "")[:NAME_SHOWN]
+        return len(name) if name in window.title else 0
+
+    if used:
+        return max(used, key=fit)
+    asked = asked_for(window.pid) if mine else ""
+    elsewhere = any(asked in chats for pid, chats in opened.items() if pid != window.pid)
+    return asked if asked and not elsewhere and (CHATS / asked).is_dir() else ""
+
+
+def put_on_record(window: Window, chat: str) -> bool:
+    """Tell the window manager the chat of a window. It replaces one only for a `new` chat."""
+    report = f"--source herdr:grok --agent grok --session-start-source new --seq {time.time_ns()}"
+    herdr("pane", "report-agent-session", window.pane, *report.split(), "--agent-session-id", chat)
+    pane = api("pane", "get", window.pane)["pane"]
+    return (pane.get("agent_session") or {}).get("value") == chat
+
+
+def follow(dry_run: bool = False) -> int:
+    """Correct the record of every Grok window that shows another chat. Returns how many stay wrong."""
+    opened = open_chats()
+    wrong = 0
+    for window in windows() if opened else []:
+        if window.program != "grok":
+            continue
+        locate(window)
+        chat = shown_chat(window, opened)
+        if not chat or chat == window.session:
+            continue
+        kept = dry_run or put_on_record(window, chat)
+        wrong += not kept
+        change = f"{window.session[:8] or 'none'} -> {chat[:8]}"
+        print(f"{window.pane}: {change}{'' if kept else ', but the record did not change'} | {window.title[:60]}")
+    return wrong
+
+
+def cmd_follow(args: argparse.Namespace) -> int:
+    return 1 if follow(args.dry_run) else 0
+
+
 # --- refresh ------------------------------------------------------------------
 
 
@@ -2136,6 +2276,9 @@ def replacement_pass(shell: int) -> AllowPass | None:
 
 def reopen(window: Window) -> tuple[bool, str]:
     """Close one window and open the conversation again in the same place."""
+    shown = shown_chat(window, open_chats())
+    if shown and shown != window.session:
+        return False, "left open: it shows another chat by now"
     # Capacity can change while a turn stops. Check again before quitting.
     why = refresh_hold(window) or close(window)
     if why:
@@ -2294,6 +2437,8 @@ def restart_leader_service() -> tuple[bool, str]:
 def cmd_refresh(args: argparse.Namespace) -> int:
     if bool(args.panes) == args.all:
         sys.exit("rg-sessions: name the windows to reopen, or --all")
+    # A window is reopened with the chat on record, so that has to be the one it shows.
+    follow(args.dry_run)
     found = windows()
     daemon = measure(found, 0)
     waiting = {window.pane: window for window in choose(found, args)}
@@ -2441,6 +2586,9 @@ def main() -> int:
     )
     anew.add_argument("--dry-run", action="store_true", help="only say what would happen")
     anew.set_defaults(run=cmd_refresh)
+    record = commands.add_parser("follow", help="keep on record which chat each window shows")
+    record.add_argument("--dry-run", action="store_true", help="only say what would change")
+    record.set_defaults(run=cmd_follow)
     args = parser.parse_args()
     try:
         return args.run(args)

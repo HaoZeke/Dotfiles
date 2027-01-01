@@ -26,8 +26,9 @@
 # A chat whose process ended without closing it has its last changes in a write-ahead
 # log. SQLite puts them into the store first, as it does when the program opens the chat.
 #
-# Left alone: a chat that a process has open or locked, and one that was used within
-# its days.
+# Left alone: a chat that a process has open or locked, one that was used within its
+# days, and one that a pane of the window manager holds. After a restart it opens the
+# chats of its panes again, and the program would open empty ones for those packed.
 #
 # A snapshot keeps the original until it expires, so the space comes back then.
 set -u
@@ -51,6 +52,10 @@ KEEP_FREE_MIB=${KEEP_FREE_MIB:-15360}
 SWEEP_MIN_AGE_SECS=${SWEEP_MIN_AGE_SECS:-60}
 ZSTD_THREADS=${ZSTD_THREADS:-1}
 DAEMON_LOG_MAX_MIB=${DAEMON_LOG_MAX_MIB:-256}
+# What the window manager opens again after a restart.
+PANES=${PANES:-${XDG_CONFIG_HOME:-$HOME/.config}/herdr/session.json}
+# How long to wait for a run that packs before a chat can come back.
+UNPACK_WAIT_SECS=${UNPACK_WAIT_SECS:-900}
 STORE=session.sqlite
 
 say() { printf '%s\n' "$*"; }
@@ -80,7 +85,15 @@ locked() {
 # description is missing or cannot be read counts as a chat of its own.
 is_run() { jq -e '(.title // "") == ""' "$1/meta.json" > /dev/null 2>&1; }
 
-# SIZE FOLDER of every chat that can be packed, the largest first.
+# The chats that the panes of the window manager hold, one id per line. Fails when
+# its file does not tell them in the way that is known here.
+held_by_panes() {
+  [ -e "$PANES" ] || return 0
+  jq -r '.workspaces[].tabs[].panes[].agent_session | select(.) | .value' "$PANES" 2> /dev/null
+}
+
+# SIZE FOLDER of every chat that can be packed, the largest first. HELD names the
+# chats that the panes hold.
 candidates() {
   local days=$1 run_days=$2 least now busy size used late dir need
   least=$((days < run_days ? days : run_days))
@@ -90,6 +103,7 @@ candidates() {
     sort -rn |
     while read -r size used dir; do
       grep -qxF -- "$dir" <<< "$busy" && continue
+      grep -qxF -- "${dir##*/}" <<< "$HELD" && continue
       if [ -s "$dir/$STORE-wal" ]; then
         late=$(stat -c %Y -- "$dir/$STORE-wal") || continue
         [ "$late" -le "$used" ] || used=$late
@@ -102,12 +116,12 @@ candidates() {
     done
 }
 
-# One run at a time. What a run that was cut off has left is put right: the
-# original goes back to its place, half-written files go.
+# One run at a time, with SECONDS to wait for another one. What a run that was cut off
+# has left is put right: the original goes back to its place, half-written files go.
 begin() {
   local held new
   exec 9< "$DIR"
-  flock -n 9 || stop "another run is at work"
+  flock -w "${1:-0}" 9 || stop "another run is at work"
   for held in "$DIR"/*/"$STORE.packing"; do
     [ -f "$held" ] && [ ! -e "${held%.packing}" ] || continue
     mv -n -- "$held" "${held%.packing}" && rm -f -- "${held%.packing}.zst"
@@ -203,7 +217,7 @@ unpack() {
   for id in "$@"; do
     case $id in all) ;; '' | *[!0-9a-f-]*) stop "$id is not the id of a chat" ;; esac
   done
-  begin
+  begin "$UNPACK_WAIT_SECS"
   for id in "$@"; do
     [ "$id" = all ] && id=
     found=0
@@ -494,6 +508,7 @@ case $what in
     days=${1:-3}
     run_days=${2:-$days}
     [[ $days$run_days =~ ^[0-9]+$ ]] || stop "DAYS and RUN_DAYS are numbers"
+    HELD=$(held_by_panes) || stop "cannot tell which chats the panes hold: $PANES"
     "$what" $((10#$days)) $((10#$run_days)) ;;
   packed) packed ;;
   unpack) [ $# -gt 0 ] || stop "which chats? give ids, or all"; unpack "$@" ;;
