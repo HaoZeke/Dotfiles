@@ -52,9 +52,7 @@ KEEP_FREE_MIB=${KEEP_FREE_MIB:-15360}
 SWEEP_MIN_AGE_SECS=${SWEEP_MIN_AGE_SECS:-60}
 ZSTD_THREADS=${ZSTD_THREADS:-1}
 DAEMON_LOG_MAX_MIB=${DAEMON_LOG_MAX_MIB:-256}
-# What the window manager opens again after a restart.
 PANES=${PANES:-${XDG_CONFIG_HOME:-$HOME/.config}/herdr/session.json}
-# How long to wait for a run that packs before a chat can come back.
 UNPACK_WAIT_SECS=${UNPACK_WAIT_SECS:-900}
 STORE=session.sqlite
 
@@ -85,15 +83,12 @@ locked() {
 # description is missing or cannot be read counts as a chat of its own.
 is_run() { jq -e '(.title // "") == ""' "$1/meta.json" > /dev/null 2>&1; }
 
-# The chats that the panes of the window manager hold, one id per line. Fails when
-# its file does not tell them in the way that is known here.
 held_by_panes() {
   [ -e "$PANES" ] || return 0
   jq -r '.workspaces[].tabs[].panes[].agent_session | select(.) | .value' "$PANES" 2> /dev/null
 }
 
-# SIZE FOLDER of every chat that can be packed, the largest first. HELD names the
-# chats that the panes hold.
+# SIZE FOLDER of every chat that can be packed, the largest first.
 candidates() {
   local days=$1 run_days=$2 least now busy size used late dir need
   least=$((days < run_days ? days : run_days))
@@ -116,12 +111,12 @@ candidates() {
     done
 }
 
-# One run at a time, with SECONDS to wait for another one. What a run that was cut off
-# has left is put right: the original goes back to its place, half-written files go.
+# One run at a time. What a run that was cut off has left is put right: the
+# original goes back to its place, half-written files go.
 begin() {
-  local held new
+  local held new wait_secs=${1:-0}
   exec 9< "$DIR"
-  flock -w "${1:-0}" 9 || stop "another run is at work"
+  flock -w "$wait_secs" 9 || stop "another run is at work"
   for held in "$DIR"/*/"$STORE.packing"; do
     [ -f "$held" ] && [ ! -e "${held%.packing}" ] || continue
     mv -n -- "$held" "${held%.packing}" && rm -f -- "${held%.packing}.zst"

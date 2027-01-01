@@ -198,9 +198,7 @@ rg_grok_configure_node_args() {
     fi
 }
 
-# A chat that rests for days is packed, and the program does not find a packed one:
-# it opens an empty chat instead. Bring back the chat that the arguments name.
-rg_grok_unpack_chat() {
+rg_grok_unpack_requested_chat() {
     local arg before="" chat="" folder="${GROK_HOME:-$HOME/.grok}/agent-host/sessions"
     for arg in "$@"; do
         case "$before" in
@@ -216,7 +214,6 @@ rg_grok_unpack_chat() {
     if [ ! -e "$folder/$chat/session.sqlite.zst" ] || [ -e "$folder/$chat/session.sqlite" ]; then
         return 0
     fi
-    # Another window can have brought it back in the meantime.
     DIR="$folder" "$HOME/.local/bin/rg-session-pack" unpack "$chat" >&2 || [ -e "$folder/$chat/session.sqlite" ]
 }
 

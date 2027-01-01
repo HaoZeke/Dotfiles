@@ -1937,16 +1937,11 @@ def cmd_layers(_: argparse.Namespace) -> int:
     return 0
 
 
-# --- follow -------------------------------------------------------------------
-
-# The program's list of open chats, and the folder that holds them.
 OPEN_CHATS = Path.home() / ".grok/active_sessions.json"
 CHATS = Path.home() / ".grok/agent-host/sessions"
 CHAT_ID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
-# What the history of a chat without a single message hashes to.
-NO_HISTORY = hashlib.sha256(b"").hexdigest()
-# A window title cuts the name of its chat after some forty characters.
-NAME_SHOWN = 30
+EMPTY_HISTORY_HASH = hashlib.sha256(b"").hexdigest()
+NAME_CHARACTERS_IN_TITLE = 30
 
 
 def started_at(pid: int) -> int:
@@ -1956,10 +1951,9 @@ def started_at(pid: int) -> int:
 
 
 def open_chats() -> dict[int, list[str]]:
-    """The chats that each Grok process has open, in the order it opened them.
+    """The chats that each live process has open, the oldest first.
 
-    A chat that another window has opened since belongs to that window. A row of a
-    process that has ended does not count, even when its number is in use again.
+    A chat that several have opened belongs to the last of them.
     """
     try:
         rows = json.loads(OPEN_CHATS.read_text(encoding="utf-8"))
@@ -1999,7 +1993,8 @@ def chat_facts(chat: str) -> dict:
 
 def never_used(chat: str) -> bool:
     facts = chat_facts(chat)
-    return facts.get("latestRootBlobIdHex") == NO_HISTORY and not facts.get("title") and "updatedAtMs" not in facts
+    empty = facts.get("latestRootBlobIdHex") == EMPTY_HISTORY_HASH
+    return empty and not facts.get("title") and "updatedAtMs" not in facts
 
 
 def asked_for(pid: int) -> str:
@@ -2016,19 +2011,16 @@ def asked_for(pid: int) -> str:
 
 
 def shown_chat(window: Window, opened: dict[int, list[str]]) -> str:
-    """The chat that a Grok window shows, or nothing when the program does not say.
+    """The chat that a window shows: the one its title names, or else the newest one in use.
 
-    Going back to a chat that is still open leaves the list as it is, but the title
-    of the window names it. When the title names none of them, the newest counts.
-
-    A chat that was never used does not count. The program opens one when it cannot
-    find the chat it was started for, and that chat is still the one to come back to.
+    A window that has used none shows the chat it was started to resume, unless that chat
+    is open elsewhere. Nothing when the program does not say.
     """
     mine = opened.get(window.pid, [])
     used = [chat for chat in reversed(mine) if not never_used(chat)]
 
     def fit(chat: str) -> int:
-        name = str(chat_facts(chat).get("title") or "")[:NAME_SHOWN]
+        name = str(chat_facts(chat).get("title") or "")[:NAME_CHARACTERS_IN_TITLE]
         return len(name) if name in window.title else 0
 
     if used:
@@ -2039,15 +2031,16 @@ def shown_chat(window: Window, opened: dict[int, list[str]]) -> str:
 
 
 def put_on_record(window: Window, chat: str) -> bool:
-    """Tell the window manager the chat of a window. It replaces one only for a `new` chat."""
-    report = f"--source herdr:grok --agent grok --session-start-source new --seq {time.time_ns()}"
+    """Make a chat the one that the window manager reopens in this window. False when it keeps another."""
+    replace = "--session-start-source new"
+    report = f"--source herdr:grok --agent grok {replace} --seq {time.time_ns()}"
     herdr("pane", "report-agent-session", window.pane, *report.split(), "--agent-session-id", chat)
     pane = api("pane", "get", window.pane)["pane"]
     return (pane.get("agent_session") or {}).get("value") == chat
 
 
-def follow(dry_run: bool = False) -> int:
-    """Correct the record of every Grok window that shows another chat. Returns how many stay wrong."""
+def record_shown_chats(dry_run: bool = False) -> int:
+    """Put the chat that each window shows on record. Returns how many windows keep another one."""
     opened = open_chats()
     wrong = 0
     for window in windows() if opened else []:
@@ -2065,7 +2058,7 @@ def follow(dry_run: bool = False) -> int:
 
 
 def cmd_follow(args: argparse.Namespace) -> int:
-    return 1 if follow(args.dry_run) else 0
+    return 1 if record_shown_chats(args.dry_run) else 0
 
 
 # --- refresh ------------------------------------------------------------------
@@ -2437,8 +2430,7 @@ def restart_leader_service() -> tuple[bool, str]:
 def cmd_refresh(args: argparse.Namespace) -> int:
     if bool(args.panes) == args.all:
         sys.exit("rg-sessions: name the windows to reopen, or --all")
-    # A window is reopened with the chat on record, so that has to be the one it shows.
-    follow(args.dry_run)
+    record_shown_chats(args.dry_run)
     found = windows()
     daemon = measure(found, 0)
     waiting = {window.pane: window for window in choose(found, args)}
