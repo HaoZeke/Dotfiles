@@ -670,6 +670,7 @@ pass_env() {
     [ -n "${!name+x}" ] && args+=(--setenv "$name" "${!name}")
     return 0
 }
+_sbx_non_http_proxy=0
 for name in PATH USER LOGNAME SHELL TERM COLORTERM LANG LANGUAGE TZ \
     EDITOR VISUAL PAGER NO_COLOR \
     HTTPS_PROXY HTTP_PROXY ALL_PROXY NO_PROXY https_proxy http_proxy all_proxy no_proxy \
@@ -700,6 +701,20 @@ for name in PATH USER LOGNAME SHELL TERM COLORTERM LANG LANGUAGE TZ \
                 ;;
         esac
     fi
+    case "$name" in
+        HTTPS_PROXY|HTTP_PROXY|https_proxy|http_proxy)
+            if [ -n "${!name:-}" ]; then
+                case "${!name}" in
+                    http://*|https://*) ;;
+                    *) _sbx_non_http_proxy=1 ;;
+                esac
+            fi
+            ;;
+        NODE_USE_ENV_PROXY)
+            # Node.js stops at startup on such a proxy: https://github.com/nodejs/undici/issues/6082
+            [ "$_sbx_non_http_proxy" -eq 0 ] || continue
+            ;;
+    esac
     if [ "$door_port" = "11082" ] || [ "$net_mode" = "door" ]; then
         case "$name" in
             NO_PROXY|no_proxy)
@@ -734,6 +749,8 @@ if [ "$net_mode" = "door" ] \
     for name in NO_PROXY no_proxy; do
         [ -n "${!name:-}" ] || args+=(--setenv "$name" "localhost,127.0.0.1,::1")
     done
+    args+=(--setenv NODE_USE_ENV_PROXY 1)
+elif [ "$net_mode" = "door" ] && [ -z "${NODE_USE_ENV_PROXY:-}" ] && [ "$_sbx_non_http_proxy" -eq 0 ]; then
     args+=(--setenv NODE_USE_ENV_PROXY 1)
 fi
 _env_re='^(LC_[A-Z_]+|GROK_[A-Z0-9_]+|RG_GROK_[A-Z0-9_]+)$'
@@ -955,7 +972,7 @@ else
     # commit-signing key is deliberately absent, so signing is switched off for
     # this process tree only; the hooks still run.
     for p in "$home/.local/libexec/rg-git-shim" "$home/.local/libexec/rg-grok-shim" \
-        "$home/.local/libexec/rg-cursor-shim" \
+        "$home/.local/libexec/rg-grok-bot-shim" "$home/.local/libexec/rg-cursor-shim" \
         "$home/.gitconfig" "$home/.config/git" "$home/.config/leakguard"; do
         ro_if_present "$p"
     done

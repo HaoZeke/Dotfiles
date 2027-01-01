@@ -527,10 +527,10 @@ class Panes:
         if args[1] == "get":
             return json.dumps({"result": {"pane": {"agent_session": {"value": entry["session"]}}}})
         if args[1] == "report-agent-session":
-            # The real one takes any report with success, and replaces a chat only for the cause `new`.
             told = dict(zip(args[3::2], args[4::2]))
             same((told["--source"], told["--agent"]), ("herdr:grok", "grok"), "the record names the program")
-            if told["--session-start-source"] == "new" and not entry.get("stubborn"):
+            replaces = told["--session-start-source"] == "new"
+            if replaces and not entry.get("stubborn"):
                 entry["session"] = told["--agent-session-id"]
             return ""
         if args[1] == "read" and entry.get("loading", 0) > 0:
@@ -1564,11 +1564,11 @@ same((code, panes.opened()), (0, ["b:1", "b:2"]), "with patience every window is
 same([panes.panes[pane]["loading"] for pane in panes.panes], [0, 0], "reopened means loaded")
 
 
-# Which chat a window shows, and which one is on record for it.
 def chat(number, name="", used=True):
     """A chat on the disk. One that was never used has no name, no change and no history."""
     ident = f"{number:08x}-0000-4000-8000-000000000000"
-    facts = {"latestRootBlobIdHex": "ab" * 32, "updatedAtMs": 1} if used else {"latestRootBlobIdHex": tool.NO_HISTORY}
+    untouched = {"latestRootBlobIdHex": tool.EMPTY_HISTORY_HASH}
+    facts = {"latestRootBlobIdHex": "ab" * 32, "updatedAtMs": 1} if used else untouched
     (tool.CHATS / ident).mkdir(parents=True, exist_ok=True)
     (tool.CHATS / ident / "meta.json").write_text(json.dumps(facts | ({"title": name} if name else {})))
     return ident
@@ -1648,7 +1648,6 @@ chats_of(panes, ("c:1", PARSER), ("c:1", REVIEW), ("c:2", REVIEW))
 same(on_record(panes)[:2], (0, PARSER), "a chat belongs to the window that opened it last")
 same(panes.panes["c:2"]["session"], REVIEW, "and goes on record there")
 
-# What the list does not say is left alone.
 for text, what in (
     (None, "no list"),
     ("[{", "a list that is cut off"),
@@ -1676,7 +1675,6 @@ panes.panes["c:1"]["stubborn"] = True
 code, kept, text = on_record(panes)
 same((code, kept, "the record did not change" in text), (1, PARSER, True), "a report without effect is an error")
 
-# A refresh opens the chat that the window shows, whatever was on record.
 panes = one_window(PARSER, PARSER, REVIEW, title="Review the release notes - grok")
 code, text = run(panes, "refresh", "c:1", "--dry-run")
 same((panes.panes["c:1"]["session"], reports(panes)), (PARSER, []), "a dry refresh leaves the record")

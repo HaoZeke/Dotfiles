@@ -152,8 +152,6 @@ for name in grok agent; do
     [ "$got" = "$want" ] \
         || fail "$name starts the screen at nice $got, not behind its helper"
 done
-# The program does not find a chat that is packed. Both launchers bring back the
-# one they are asked for, and start nothing when that fails.
 chat=11111111-2222-4333-8444-555555555555
 chat_dir="$shim_home/.grok/agent-host/sessions/$chat"
 mkdir -p "$chat_dir"
@@ -167,23 +165,22 @@ chmod 755 "$shim_home/.local/bin/rg-session-pack"
 for name in grok agent; do
     launcher="$REPO/dot_local/libexec/rg-grok-shim/executable_$name"
     for asked in "--resume $chat" "--resume=$chat" "-r $chat" "--unified --fork $chat"; do
+        read -ra words <<<"$asked"
         rm -f "${chat_dir:?}"/* "$shim_home/pack.calls"
         : >"$chat_dir/session.sqlite.zst"
-        # shellcheck disable=SC2086
-        got=$(HOME="$shim_home" bash "$launcher" $asked 2>/dev/null) \
+        got=$(HOME="$shim_home" bash "$launcher" "${words[@]}" 2>/dev/null) \
             || fail "$name $asked does not start the program"
         [ "$got" = session.sqlite ] \
             || fail "$name $asked starts the program while the chat is packed"
-        # shellcheck disable=SC2086
-        HOME="$shim_home" bash "$launcher" $asked >/dev/null
+        HOME="$shim_home" bash "$launcher" "${words[@]}" >/dev/null
         [ "$(cat "$shim_home/pack.calls")" = "unpack $chat" ] \
             || fail "$name $asked unpacks a chat that is not packed"
     done
     rm -f "${chat_dir:?}"/* "$shim_home/pack.calls"
     : >"$chat_dir/session.sqlite.zst"
     for asked in "" "--resume" "--resume=-2" "--resume some-name" "-- --resume $chat"; do
-        # shellcheck disable=SC2086
-        HOME="$shim_home" bash "$launcher" $asked >/dev/null
+        read -ra words <<<"$asked"
+        HOME="$shim_home" bash "$launcher" "${words[@]}" >/dev/null
         [ ! -e "$shim_home/pack.calls" ] || fail "$name $asked names no chat, and one is unpacked"
     done
     : >"$shim_home/pack.fails"
@@ -193,7 +190,7 @@ for name in grok agent; do
     rm -f "$shim_home/pack.fails"
 done
 rm -rf -- "$shim_home/.grok"
-unset chat chat_dir launcher asked
+unset chat chat_dir launcher asked words
 # Verify shared leader and interactive window launchers normalize to identical
 # fingerprinted environments when shared_daemon is enabled.
 mkdir -p "$shim_home/.grok" "$shim_home/.config/herdr" "$shim_home/.config/shellrc/posix.d" \
@@ -605,6 +602,11 @@ run_if_present "$REPO/dot_local/bin/executable_rg-cursor-fleet-selftest" \
 if [ -r "$REPO/dot_local/bin/executable_rg-jobs-selftest" ] && command -v python3 >/dev/null 2>&1; then
     run python3 "$REPO/dot_local/bin/executable_rg-jobs-selftest"
 fi
+run python3 "$REPO/dot_local/bin/executable_rg-job-peak-selftest" "$REPO/dot_local/bin"
+manifest_unit="$HOME/.config/systemd/user/rg-recovery-manifest.service"
+run_if_present "$manifest_unit" \
+    "$REPO/dot_local/bin/executable_rg-recovery-manifest-unit-selftest" \
+    "$REPO/dot_config/systemd/user/rg-recovery-manifest.service.d/50-workers.conf.tmpl" "$manifest_unit"
 # A test that has not run by now and that no other test names, this file included, runs here, so a
 # new one cannot be left out. The exception says itself why only a person may start it.
 selftests=("$REPO"/dot_local/bin/executable_*-selftest)
@@ -632,8 +634,20 @@ done
         dot_config/shellrc/posix.d/*.tmpl
     )
 
+    absent_overlay() {
+        local file
+        for file in $(sed -n 's/.*include "\([^"]*\)".*/\1/p' "$1"); do
+            [ -e "$file" ] || ! git check-ignore -q "$file" || printf '%s\n' "$file"
+        done
+    }
+
     template_bin=chez""moi
     for template in "${bash_templates[@]}"; do
+        absent=$(absent_overlay "$template")
+        if [ -n "$absent" ]; then
+            printf '==> skip (overlay absent): %s needs %s\n' "$template" "$absent"
+            continue
+        fi
         out="$tmp_dir/render-$(basename "$template").sh"
         "$template_bin" --source "$REPO" --no-tty --refresh-externals=never execute-template < "$template" > "$out"
         bash -n "$out"

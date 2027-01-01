@@ -12,7 +12,19 @@
 # $XDG_RUNTIME_DIR is also tmpfs but is cleared only at logout and never
 # aged, so the lock lives exactly as long as the session that owns it.
 set -eu
-unset LD_PRELOAD LD_LIBRARY_PATH ${!PROXYCHAINS_*}
+unset LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH \
+    GLOBAL_AGENT_HTTP_PROXY GLOBAL_AGENT_HTTPS_PROXY GLOBAL_AGENT_NO_PROXY
+while IFS= read -r _name; do
+    case "$_name" in
+        PROXYCHAINS_*) unset "$_name" || true ;;
+    esac
+    case "${_name,,}" in
+        http_proxy|https_proxy|all_proxy|no_proxy|ftp_proxy|socks_proxy|rsync_proxy)
+            unset "$_name" || true
+            ;;
+    esac
+done < <(compgen -e || true)
+unset _name
 runtime="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 if [ -L "$runtime" ] || [ ! -d "$runtime" ] || [ ! -O "$runtime" ]; then
     printf 'rg-enpass: refusing runtime dir\n' >&2
@@ -25,4 +37,43 @@ case "$runtime" in
         ;;
 esac
 export TMPDIR="$runtime"
-exec /opt/enpass/Enpass "$@"
+
+# Route Enpass desktop's own outbound traffic (cloud vault sync, OAuth token
+# exchange, website icons) through the same Livingston proxy as Livingston
+# Vivaldi, while keeping localhost (127.0.0.1:10391 browser extension WS)
+# direct. Fail closed on the proxy address rather than falling back to host LAN.
+if [ "${RG_ENPASS_DIRECT:-0}" != "1" ]; then
+    proxy_addr="${RG_ENPASS_PROXY:-}"
+    if [ -z "$proxy_addr" ]; then
+        if (exec 3<>"/dev/tcp/127.0.0.1/1092") 2>/dev/null; then
+            proxy_addr="127.0.0.1:1092"
+        elif (exec 3<>"/dev/tcp/127.0.0.1/11081") 2>/dev/null; then
+            proxy_addr="127.0.0.1:11081"
+        else
+            proxy_addr="127.0.0.1:1092"
+        fi
+    fi
+    proxy_addr="${proxy_addr#http://}"
+    proxy_addr="${proxy_addr#https://}"
+    proxy_addr="${proxy_addr#socks5h://}"
+    proxy_addr="${proxy_addr#socks5://}"
+    export HTTP_PROXY="http://${proxy_addr}"
+    export HTTPS_PROXY="http://${proxy_addr}"
+    export http_proxy="http://${proxy_addr}"
+    export https_proxy="http://${proxy_addr}"
+    export ALL_PROXY="socks5h://${proxy_addr}"
+    export all_proxy="socks5h://${proxy_addr}"
+    export NO_PROXY="localhost,127.0.0.1,::1"
+    export no_proxy="localhost,127.0.0.1,::1"
+fi
+
+# Keep links and cloud-sync OAuth opened from Enpass desktop inside Livingston
+# Vivaldi instead of the unproxied host browser.
+if [ -d "$HOME/.local/libexec/rg-grok-bot-shim" ]; then
+    export PATH="$HOME/.local/libexec/rg-grok-bot-shim${PATH:+:$PATH}"
+fi
+if [ -x "$HOME/.local/bin/rg-livingston-profile" ]; then
+    export BROWSER="$HOME/.local/bin/rg-livingston-profile vivaldi"
+fi
+
+exec "${RG_ENPASS_BIN:-/opt/enpass/Enpass}" "$@"

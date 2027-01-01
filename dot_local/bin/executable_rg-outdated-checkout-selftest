@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo=${1:?usage: rg-outdated-checkout-selftest SOURCE-DIR}
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+home="$work/home"
+checkout="$home/.local/share/chezmoi"
+origin="$work/origin"
+config="$work/config.toml"
+config_template=$(basename "$repo"/.*.toml.tmpl)
+set_by_a_hook=()
+
+fail() {
+    printf 'FAIL: %s\n' "$*" >&2
+    exit 1
+}
+
+sandboxed() {
+    env -i HOME="$home" PATH="$work/bin:/usr/bin:/bin" \
+        GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.org \
+        GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.org "$@" </dev/null
+}
+
+commit() {
+    printf '%s\n' "$2" >"$1/dot_installed"
+    sandboxed git -C "$1" add -A
+    sandboxed git -C "$1" commit -qm "$2"
+}
+
+dotfiles() {
+    sandboxed env "${set_by_a_hook[@]}" chezmoi --no-tty --force --config "$config" "$@" >"$work/out" 2>&1
+}
+
+installs() {
+    local text=$1
+    shift
+    dotfiles "$@" || fail "'$*' stops: $(cat "$work/out")"
+    [ "$(cat "$home/.installed")" = "$text" ] \
+        || fail "'$*' installs '$(cat "$home/.installed")' instead of '$text'"
+}
+
+refuses() {
+    local before
+    before=$(cat "$home/.installed" "$config")
+    ! dotfiles "$@" || fail "an outdated checkout can run '$*'"
+    grep -q "^chezmoi: .* is refused.*: $checkout\$" "$work/out" \
+        || fail "'$*' stops for another reason: $(cat "$work/out")"
+    [ "$(cat "$home/.installed" "$config")" = "$before" ] \
+        || fail "'$*' changes files before it is refused"
+}
+
+mkdir -p "$work/bin" "$home"
+ln -s "$(type -P true)" "$work/bin/emacsclient"
+
+sandboxed git init -q -b main "$origin"
+: >"$origin/$config_template"
+commit "$origin" old
+sandboxed git -C "$origin" branch old
+cp "$repo/$config_template" "$origin"
+commit "$origin" landed
+sandboxed git clone -q "$origin" "$checkout"
+
+{
+    printf '[data]\n'
+    grep -o 'hasKey \. "[a-z_]*"' "$repo/$config_template" | cut -d '"' -f 2 | sort -u | sed 's/$/ = "no"/'
+} >"$config"
+dotfiles init || fail "the config cannot be written: $(cat "$work/out")"
+installs landed apply
+
+sandboxed git -C "$checkout" checkout -q old
+refuses apply
+refuses apply --exclude=scripts "$home/.installed"
+refuses apply --init
+refuses edit --apply "$home/.installed"
+refuses init
+refuses init --apply
+refuses update
+refuses update --init
+set_by_a_hook=("GIT_DIR=$origin/.git")
+refuses apply
+set_by_a_hook=()
+dotfiles diff --no-pager || fail "an outdated checkout cannot be compared: $(cat "$work/out")"
+grep -qx '+old' "$work/out" || fail "the comparison leaves out what is outdated"
+
+sandboxed git -C "$checkout" checkout -q main
+commit "$origin" newer
+sandboxed git -C "$checkout" fetch -q
+refuses apply
+installs newer update
+
+sandboxed git -C "$checkout" checkout -q -b topic
+commit "$checkout" topic
+installs topic apply
+
+sandboxed git -C "$checkout" remote set-head origin --delete
+refuses apply
+
+printf '#!/bin/sh\nexit 128\n' >"$work/bin/git"
+chmod 755 "$work/bin/git"
+refuses apply
+refuses update
+rm "$work/bin/git"
+
+mkdir "$work/plain"
+printf 'plain\n' >"$work/plain/dot_installed"
+installs plain --source "$work/plain" apply
+sandboxed git init -q "$work/plain"
+commit "$work/plain" "no origin"
+installs "no origin" --source "$work/plain" apply
+
+printf 'ok\n'

@@ -12,17 +12,39 @@ cat >"$work/sshd" <<'EOF'
 # Managed by chezmoi (run_onchange_after_linux_remote_reach.sh).
 ListenAddress 127.0.0.1
 ListenAddress ::1
+AuthenticationMethods publickey
+PubkeyAuthentication yes
 PermitRootLogin no
 PasswordAuthentication no
 KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+PermitUserEnvironment no
+PermitUserRC no
+AllowAgentForwarding no
+X11Forwarding no
+PermitTunnel no
+GatewayPorts no
+LoginGraceTime 30
+MaxAuthTries 4
+MaxStartups 10:30:40
+ClientAliveInterval 300
+ClientAliveCountMax 2
+KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com,curve25519-sha256,curve25519-sha256@libssh.org
+Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com
+MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,umac-128-etm@openssh.com
 EOF
-sudo install -D -m 0644 -o root -g root "$work/sshd" /etc/ssh/sshd_config.d/00-rg-remote.conf
+sshd_changed=0
+if ! sudo cmp -s "$work/sshd" /etc/ssh/sshd_config.d/00-rg-remote.conf; then
+    sudo install -D -m 0644 -o root -g root "$work/sshd" /etc/ssh/sshd_config.d/00-rg-remote.conf
+    sshd_changed=1
+fi
 # sshd keeps the first value it reads for a keyword, and this host's main
 # file reads no drop-in directory: the Include goes on its first line.
 include='Include /etc/ssh/sshd_config.d/00-rg-remote.conf'
 if ! sudo grep -qxF "$include" /etc/ssh/sshd_config; then
     sudo test -e /etc/ssh/sshd_config.pre-rg-remote || sudo cp -p /etc/ssh/sshd_config /etc/ssh/sshd_config.pre-rg-remote
     sudo sed -i "1i $include" /etc/ssh/sshd_config
+    sshd_changed=1
 fi
 sudo sshd -t
 
@@ -37,8 +59,11 @@ if ! sudo cmp -s "$work/resolved" /etc/systemd/resolved.conf.d/90-rg-no-link-nam
     sudo install -D -m 0644 -o root -g root "$work/resolved" /etc/systemd/resolved.conf.d/90-rg-no-link-names.conf
     sudo systemctl try-restart systemd-resolved.service
 fi
-if systemctl is-active --quiet sshd.service \
-    && ss -H -ltn | awk '$4 ~ /:22$/ && $4 !~ /^(127\.0\.0\.1|\[::1\]):22$/ { found = 1 } END { exit !found }'; then
-    sudo systemctl restart sshd.service
+if systemctl is-active --quiet sshd.service; then
+    if ss -H -ltn | awk '$4 ~ /:22$/ && $4 !~ /^(127\.0\.0\.1|\[::1\]):22$/ { found = 1 } END { exit !found }'; then
+        sudo systemctl restart sshd.service
+    elif (( sshd_changed )); then
+        sudo systemctl reload sshd.service
+    fi
 fi
 {{- end }}
