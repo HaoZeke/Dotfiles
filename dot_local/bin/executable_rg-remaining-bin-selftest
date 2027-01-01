@@ -167,4 +167,26 @@ rg -q 'refusing to replace leftover' "$tmp/cache.err" || fail "cache-subvol did 
 [ ! -s "$log" ] || fail "cache-subvol invoked btrfs after refusing"
 ok
 
+# rg-cache-subvol --print-root-script emits nodatacow + require-cow commands without hostnames.
+bash "$BIN/executable_rg-cache-subvol" --print-root-script >"$tmp/root-subvol.sh"
+bash -n "$tmp/root-subvol.sh" || fail "cache-subvol root script failed bash -n"
+rg -q -- '--nodatacow --limit 2GiB /var/lib/systemd/coredump' "$tmp/root-subvol.sh" || fail "root script missing coredump nodatacow cap"
+rg -q -- '--require-cow --limit 16GiB /var/cache/ccache' "$tmp/root-subvol.sh" || fail "root script missing ccache require-cow cap"
+rg -q -- '--nodatacow --limit 32GiB /tmp' "$tmp/root-subvol.sh" || fail "root script missing /tmp nodatacow cap"
+ok
+
+# rg-cache-subvol --audit fails closed when a cache path is not a subvolume (without rg-storage on PATH).
+audit_home=$tmp/audit-home
+mkdir -p "$audit_home/.cache" "$audit_home/wt"
+audit_bin=$tmp/audit-bin
+mkdir -p "$audit_bin"
+ln -s "$tmp/findmnt" "$audit_bin/findmnt"
+ln -s "$tmp/btrfs" "$audit_bin/btrfs"
+if HOME=$audit_home PATH="$audit_bin:/usr/bin:/bin" bash "$BIN/executable_rg-cache-subvol" --audit \
+    >"$tmp/audit.out" 2>"$tmp/audit.err"; then
+    fail "cache-subvol --audit passed on ordinary directories"
+fi
+rg -q 'AUDIT FAIL:' "$tmp/audit.out" || fail "cache-subvol --audit did not report failure"
+ok
+
 printf 'pass=%s fail=0\n' "$n"
