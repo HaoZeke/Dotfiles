@@ -288,6 +288,64 @@ EOF
     check "gc preserves recent run dir" test -d "$run_dir"
     check "rtrash trash-box received trashed artifacts" \
         test -n "$(find "$trash_box" -mindepth 1 -print -quit 2>/dev/null)"
+
+    # 7. rg-rfc9162-witness-sync SSH stdin/push + idempotent restore regression check.
+    WITNESS_SYNC="${RG_WITNESS_SYNC_BIN:-$(dirname -- "$SCRIPT")/executable_rg-rfc9162-witness-sync}"
+    [ -x "$WITNESS_SYNC" ] || WITNESS_SYNC="$(dirname -- "$SCRIPT")/rg-rfc9162-witness-sync"
+    if [ -x "$WITNESS_SYNC" ]; then
+        fake_ssh_bin="$tmp/fake-ssh-bin"
+        mkdir -p "$fake_ssh_bin"
+        cat > "$fake_ssh_bin/ssh" <<'SHIM'
+#!/usr/bin/env bash
+set -euo pipefail
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -o) shift 2 ;;
+        -*) shift ;;
+        *) shift; break ;;
+    esac
+done
+exec "$@"
+SHIM
+        chmod +x "$fake_ssh_bin/ssh"
+
+        ws_state="$tmp/witness-sync/state"
+        ws_local="$tmp/witness-sync/latest.cosigned.note"
+        check "rg-rfc9162-witness-sync pushes valid cosigned checkpoint over SSH stdin" \
+            env PATH="$fake_ssh_bin:$PATH" "$WITNESS_SYNC" \
+                --remote-host mock-terra \
+                --remote-ledger "$host_ledger" \
+                --trusted-pub "$key_pub" \
+                --witness-key "$wit_pem" \
+                --witness-vkey "$wit_pub" \
+                --state-dir "$ws_state" \
+                --local-out "$ws_local" \
+                --strict >/dev/null
+        check "remote checkpoint.cosigned.note is non-empty and verifies" \
+            "$SCRIPT" witness verify \
+                --note "$host_ledger/.sidecar/checkpoint.cosigned.note" \
+                --trusted "$trusted" --witness "$wit_trusted"
+        check "no leaked .checkpoint.cosigned.*.tmp files on remote ledger" \
+            test -z "$(find "$host_ledger/.sidecar" -name '.checkpoint.cosigned.*.tmp' -print -quit)"
+
+        rtrash put --plain --in-use=ignore --trash-dir="$trash_box" -f -- "$host_ledger/.sidecar/checkpoint.cosigned.note"
+        check "rg-rfc9162-witness-sync idempotent branch restores missing remote cosigned note" \
+            env PATH="$fake_ssh_bin:$PATH" "$WITNESS_SYNC" \
+                --remote-host mock-terra \
+                --remote-ledger "$host_ledger" \
+                --trusted-pub "$key_pub" \
+                --witness-key "$wit_pem" \
+                --witness-vkey "$wit_pub" \
+                --state-dir "$ws_state" \
+                --local-out "$ws_local" \
+                --strict >/dev/null
+        check "restored remote checkpoint.cosigned.note verifies cleanly" \
+            "$SCRIPT" witness verify \
+                --note "$host_ledger/.sidecar/checkpoint.cosigned.note" \
+                --trusted "$trusted" --witness "$wit_trusted"
+        check "no leaked .checkpoint.cosigned.*.tmp files after idempotent restore" \
+            test -z "$(find "$host_ledger/.sidecar" -name '.checkpoint.cosigned.*.tmp' -print -quit)"
+    fi
 else
     printf 'skip live bless/rfc9162-sidecar checks (binaries not on PATH)\n'
 fi
