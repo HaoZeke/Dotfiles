@@ -1,16 +1,26 @@
 #!/usr/bin/env bash
 # Derive a deterministic shared Cargo build-dir (`CARGO_BUILD_BUILD_DIR`, Cargo
-# 1.100+) and Slurm singleton job name across all worktrees and clones of the
-# same repository, and support Btrfs CoW reflink seeding for parallel builds.
+# 1.100+) and Slurm singleton job name across worktrees and clones of the same
+# repository, guard against cross-worktree mtime collisions
+# (rust-lang/cargo#17312), support Btrfs CoW reflink seeding for parallel
+# builds, and self-clean orphaned or stale shared build-dirs via `rtrash`.
 #
 # Usage:
 #   rg-cargo-shared dir [PATH]
 #   rg-cargo-shared job-name [PATH]
 #   rg-cargo-shared sbatch-args [PATH]
 #   rg-cargo-shared env [PATH]
+#   rg-cargo-shared status [PATH]
+#   rg-cargo-shared check [--allow-cross-worktree] [--quiet] [PATH]
+#   rg-cargo-shared stamp [PATH]
+#   rg-cargo-shared reset [--dry-run] [PATH]
+#   rg-cargo-shared gc [--max-age-hours N] [--orphaned-only] [--dry-run] [--quiet]
 #   rg-cargo-shared reflink-seed [--require-reflink] SRC_DIR DST_DIR
-#   rg-cargo-shared exec [--force] -- <cargo args...>
+#   rg-cargo-shared exec [--force] [--allow-cross-worktree] [--no-gc] -- <cargo args...>
 set -euo pipefail
+
+META_NAME=".rg-cargo-shared.meta"
+FLOCK_NAME=".rg-cargo-shared.flock"
 
 usage() {
     cat <<'EOF'
@@ -19,9 +29,30 @@ Usage:
   rg-cargo-shared job-name [PATH]
   rg-cargo-shared sbatch-args [PATH]
   rg-cargo-shared env [PATH]
+  rg-cargo-shared status [PATH]
+  rg-cargo-shared check [--allow-cross-worktree] [--quiet] [PATH]
+  rg-cargo-shared stamp [PATH]
+  rg-cargo-shared reset [--dry-run] [PATH]
+  rg-cargo-shared gc [--max-age-hours N] [--orphaned-only] [--dry-run] [--quiet]
   rg-cargo-shared reflink-seed [--require-reflink] SRC_DIR DST_DIR
-  rg-cargo-shared exec [--force] -- <cargo args...>
+  rg-cargo-shared exec [--force] [--allow-cross-worktree] [--no-gc] -- <cargo args...>
 EOF
+}
+
+trash_path() {
+    local target="$1"
+    if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+        return 0
+    fi
+    if ! command -v rtrash >/dev/null 2>&1; then
+        printf 'rg-cargo-shared: rtrash not found on PATH; refusing destructive delete of %s\n' "$target" >&2
+        return 1
+    fi
+    local args=(put --plain --in-use=refuse -rf)
+    if [ -n "${RG_CARGO_TRASH_DIR:-}" ]; then
+        args+=("--trash-dir=${RG_CARGO_TRASH_DIR}")
+    fi
+    rtrash "${args[@]}" -- "$target"
 }
 
 normalize_remote_url() {
@@ -63,6 +94,29 @@ sanitize_slug() {
     printf '%s' "${clean:0:32}"
 }
 
+resolve_checkout_root() {
+    local target="${1:-$PWD}"
+    local abs_target
+    abs_target="$(realpath -m -- "$target")"
+    local toplevel
+    if toplevel="$(git -C "$abs_target" rev-parse --show-toplevel 2>/dev/null)" && [ -n "$toplevel" ]; then
+        realpath -m -- "$toplevel"
+    else
+        printf '%s\n' "$abs_target"
+    fi
+}
+
+resolve_git_meta() {
+    local root="$1"
+    local head="none"
+    local branch="detached"
+    if git -C "$root" rev-parse --git-dir >/dev/null 2>&1; then
+        head="$(git -C "$root" rev-parse HEAD 2>/dev/null || printf 'unborn')"
+        branch="$(git -C "$root" symbolic-ref --short HEAD 2>/dev/null || printf 'detached')"
+    fi
+    printf '%s\t%s\n' "$head" "$branch"
+}
+
 resolve_repo_identity() {
     local target="${1:-$PWD}"
     local abs_target
@@ -102,6 +156,48 @@ resolve_repo_identity() {
     printf '%s\t%s\n' "$slug" "$hash"
 }
 
+read_meta() {
+    local meta_file="$1"
+    META_CHECKOUT_ROOT=""
+    META_GIT_HEAD=""
+    META_GIT_BRANCH=""
+    META_UPDATED_EPOCH=""
+    [ -f "$meta_file" ] || return 1
+    local k v
+    while IFS='=' read -r k v; do
+        case "$k" in
+            checkout_root) META_CHECKOUT_ROOT="$v" ;;
+            git_head) META_GIT_HEAD="$v" ;;
+            git_branch) META_GIT_BRANCH="$v" ;;
+            updated_epoch) META_UPDATED_EPOCH="$v" ;;
+        esac
+    done < "$meta_file"
+    return 0
+}
+
+write_meta() {
+    local bdir="$1"
+    local root="$2"
+    local head branch now tmp_meta
+    IFS=$'\t' read -r head branch < <(resolve_git_meta "$root")
+    now="$(date +%s)"
+    mkdir -p "$bdir"
+    (
+        exec 9>"$bdir/$FLOCK_NAME"
+        if command -v flock >/dev/null 2>&1; then
+            flock -w 30 9
+        fi
+        tmp_meta="$bdir/${META_NAME}.tmp.$$"
+        {
+            printf 'checkout_root=%s\n' "$root"
+            printf 'git_head=%s\n' "$head"
+            printf 'git_branch=%s\n' "$branch"
+            printf 'updated_epoch=%s\n' "$now"
+        } > "$tmp_meta"
+        mv -f -- "$tmp_meta" "$bdir/$META_NAME"
+    )
+}
+
 cmd_dir() {
     local root="${RG_CARGO_BUILD_ROOT:-$HOME/.cache/cargo-build}"
     local slug hash
@@ -134,10 +230,239 @@ check_unlocked() {
     local lock
     while IFS= read -r -d '' lock; do
         if ! flock -n "$lock" true 2>/dev/null; then
-            printf 'rg-cargo-shared: refusing reflink seed while Cargo holds lock %s\n' "$lock" >&2
+            printf 'rg-cargo-shared: refusing operation while Cargo holds lock %s\n' "$lock" >&2
             return 1
         fi
     done < <(find "$src" -maxdepth 3 -type f \( -name '.cargo-lock' -o -name '.cargo-build-lock' -o -name '.cargo-artifact-lock' \) -print0 2>/dev/null)
+}
+
+check_dir_guard() {
+    local bdir="$1"
+    local target="$2"
+    local allow_cross="$3"
+    local quiet="$4"
+    local cur_root
+    cur_root="$(resolve_checkout_root "$target")"
+
+    if [ ! -d "$bdir" ]; then
+        return 0
+    fi
+    if ! read_meta "$bdir/$META_NAME"; then
+        return 0
+    fi
+    if [ -z "$META_CHECKOUT_ROOT" ] || [ "$META_CHECKOUT_ROOT" = "$cur_root" ]; then
+        return 0
+    fi
+
+    local owner_state="present"
+    if [ ! -d "$META_CHECKOUT_ROOT" ]; then
+        owner_state="missing"
+    fi
+
+    if [ "$allow_cross" -eq 1 ] || [ "${RG_CARGO_ALLOW_CROSS_WORKTREE:-0}" = "1" ]; then
+        if [ "$quiet" -eq 0 ]; then
+            printf 'rg-cargo-shared: warning: cross-worktree reuse of %s (recorded=%s [%s, %s@%s], current=%s); Cargo #17312 mtime collisions possible\n' \
+                "$bdir" "$META_CHECKOUT_ROOT" "$owner_state" "${META_GIT_BRANCH:-?}" "${META_GIT_HEAD:0:12}" "$cur_root" >&2
+        fi
+        return 0
+    fi
+
+    if [ "$quiet" -eq 0 ]; then
+        cat >&2 <<EOF
+rg-cargo-shared: refusing cross-worktree reuse of shared build-dir (rust-lang/cargo#17312)
+  shared_dir:        $bdir
+  recorded_checkout: $META_CHECKOUT_ROOT ($owner_state, ${META_GIT_BRANCH:-?}@${META_GIT_HEAD:0:12})
+  current_checkout:  $cur_root
+Cargo hashes workspace crates by relative path and validates freshness by mtime,
+so sharing one mutable build-dir across divergent worktrees can silently reuse
+stale artifacts. Choose one of:
+  1. Seed an isolated target via Btrfs CoW reflink:
+       rg-cargo-shared reflink-seed "$bdir" "$cur_root/target"
+  2. Build with an isolated target/ backed by kache or sccache.
+  3. Move the stale shared build-dir to rtrash and start fresh:
+       rg-cargo-shared reset "$cur_root"
+  4. Override explicitly (serialized, same-branch work only):
+       pass --allow-cross-worktree (or RG_CARGO_ALLOW_CROSS_WORKTREE=1)
+EOF
+    fi
+    return 3
+}
+
+cmd_check() {
+    local allow_cross=0
+    local quiet=0
+    local target="$PWD"
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --allow-cross-worktree) allow_cross=1; shift ;;
+            --quiet|-q) quiet=1; shift ;;
+            --) shift; break ;;
+            -h|--help) usage; return 0 ;;
+            -*)
+                printf 'rg-cargo-shared check: unknown option %s\n' "$1" >&2
+                return 2
+                ;;
+            *)
+                target="$1"
+                shift
+                ;;
+        esac
+    done
+    local bdir="${CARGO_BUILD_BUILD_DIR:-$(cmd_dir "$target")}"
+    check_dir_guard "$bdir" "$target" "$allow_cross" "$quiet"
+}
+
+cmd_stamp() {
+    local target="${1:-$PWD}"
+    local bdir="${CARGO_BUILD_BUILD_DIR:-$(cmd_dir "$target")}"
+    local cur_root
+    cur_root="$(resolve_checkout_root "$target")"
+    write_meta "$bdir" "$cur_root"
+}
+
+cmd_status() {
+    local target="${1:-$PWD}"
+    local bdir jname cur_root
+    bdir="${CARGO_BUILD_BUILD_DIR:-$(cmd_dir "$target")}"
+    jname="$(cmd_job_name "$target")"
+    cur_root="$(resolve_checkout_root "$target")"
+    printf 'shared_dir=%s\n' "$bdir"
+    printf 'job_name=%s\n' "$jname"
+    printf 'current_checkout=%s\n' "$cur_root"
+    if [ ! -d "$bdir" ]; then
+        printf 'state=absent\n'
+        return 0
+    fi
+    local size
+    size="$(du -sh "$bdir" 2>/dev/null | awk '{print $1}')"
+    printf 'size=%s\n' "${size:-unknown}"
+    if read_meta "$bdir/$META_NAME"; then
+        printf 'recorded_checkout=%s\n' "$META_CHECKOUT_ROOT"
+        printf 'recorded_branch=%s\n' "$META_GIT_BRANCH"
+        printf 'recorded_head=%s\n' "$META_GIT_HEAD"
+        printf 'updated_epoch=%s\n' "$META_UPDATED_EPOCH"
+        if [ "$META_CHECKOUT_ROOT" = "$cur_root" ]; then
+            printf 'state=matched\n'
+        elif [ ! -d "$META_CHECKOUT_ROOT" ]; then
+            printf 'state=orphaned-conflict\n'
+        else
+            printf 'state=cross-worktree-conflict\n'
+        fi
+    else
+        printf 'state=unstamped\n'
+    fi
+}
+
+cmd_reset() {
+    local dry_run=0
+    local target="$PWD"
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --dry-run|-n) dry_run=1; shift ;;
+            --) shift; break ;;
+            -h|--help) usage; return 0 ;;
+            -*)
+                printf 'rg-cargo-shared reset: unknown option %s\n' "$1" >&2
+                return 2
+                ;;
+            *)
+                target="$1"
+                shift
+                ;;
+        esac
+    done
+    local bdir="${CARGO_BUILD_BUILD_DIR:-$(cmd_dir "$target")}"
+    if [ ! -d "$bdir" ]; then
+        printf 'rg-cargo-shared reset: nothing to trash (%s absent)\n' "$bdir"
+        return 0
+    fi
+    check_unlocked "$bdir"
+    if [ "$dry_run" -eq 1 ]; then
+        printf 'would trash %s\n' "$bdir"
+        return 0
+    fi
+    trash_path "$bdir"
+    printf 'rg-cargo-shared reset: moved %s to rtrash\n' "$bdir"
+}
+
+cmd_gc() {
+    local max_age_hours="${RG_CARGO_GC_MAX_AGE_HOURS:-168}"
+    local orphaned_only=0
+    local dry_run=0
+    local quiet=0
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --max-age-hours) max_age_hours="$2"; shift 2 ;;
+            --orphaned-only) orphaned_only=1; shift ;;
+            --dry-run|-n) dry_run=1; shift ;;
+            --quiet|-q) quiet=1; shift ;;
+            -h|--help) usage; return 0 ;;
+            *)
+                printf 'rg-cargo-shared gc: unknown option %s\n' "$1" >&2
+                return 2
+                ;;
+        esac
+    done
+    if ! [[ "$max_age_hours" =~ ^[0-9]+$ ]]; then
+        printf 'rg-cargo-shared gc: --max-age-hours must be a non-negative integer (got %q)\n' "$max_age_hours" >&2
+        return 2
+    fi
+
+    local root="${RG_CARGO_BUILD_ROOT:-$HOME/.cache/cargo-build}"
+    if [ ! -d "$root" ]; then
+        [ "$quiet" -eq 0 ] && printf 'rg-cargo-shared gc: trashed=0 skipped_locked=0 kept=0\n'
+        return 0
+    fi
+
+    local now max_age_secs
+    now="$(date +%s)"
+    max_age_secs=$((max_age_hours * 3600))
+
+    local trashed=0
+    local skipped_locked=0
+    local kept=0
+    local entry reason ts age
+    for entry in "${root%/}"/*; do
+        [ -d "$entry" ] || continue
+        reason=""
+        ts=""
+        if read_meta "$entry/$META_NAME"; then
+            if [ -n "$META_CHECKOUT_ROOT" ] && [ ! -d "$META_CHECKOUT_ROOT" ]; then
+                reason="orphaned(${META_CHECKOUT_ROOT})"
+            fi
+            if [[ "$META_UPDATED_EPOCH" =~ ^[0-9]+$ ]]; then
+                ts="$META_UPDATED_EPOCH"
+            fi
+        fi
+        if [ -z "$reason" ] && [ "$orphaned_only" -eq 0 ]; then
+            if [ -z "$ts" ]; then
+                ts="$(stat -c '%Y' "$entry" 2>/dev/null || printf '%s' "$now")"
+            fi
+            age=$((now - ts))
+            if [ "$age" -ge "$max_age_secs" ]; then
+                reason="stale($((age / 3600))h>=${max_age_hours}h)"
+            fi
+        fi
+        if [ -z "$reason" ]; then
+            kept=$((kept + 1))
+            continue
+        fi
+        if ! check_unlocked "$entry" 2>/dev/null; then
+            skipped_locked=$((skipped_locked + 1))
+            [ "$quiet" -eq 0 ] && printf 'skip locked %s (%s)\n' "$entry" "$reason"
+            continue
+        fi
+        if [ "$dry_run" -eq 1 ]; then
+            [ "$quiet" -eq 0 ] && printf 'would trash %s (%s)\n' "$entry" "$reason"
+            trashed=$((trashed + 1))
+        else
+            trash_path "$entry"
+            [ "$quiet" -eq 0 ] && printf 'trashed %s (%s)\n' "$entry" "$reason"
+            trashed=$((trashed + 1))
+        fi
+    done
+
+    [ "$quiet" -eq 0 ] && printf 'rg-cargo-shared gc: trashed=%d skipped_locked=%d kept=%d\n' "$trashed" "$skipped_locked" "$kept"
 }
 
 cmd_reflink_seed() {
@@ -176,28 +501,27 @@ cmd_reflink_seed() {
             printf 'rg-cargo-shared: refusing to overwrite non-empty destination: %s\n' "$dst" >&2
             return 1
         fi
-        rmdir "$dst"
+        trash_path "$dst"
     fi
     check_unlocked "$src"
     mkdir -p "$(dirname -- "$dst")"
     cp -a "--reflink=${mode}" -- "$src" "$dst"
+    # Drop shared-owner metadata inside the seeded private target directory.
+    trash_path "$dst/$META_NAME"
+    trash_path "$dst/$FLOCK_NAME"
 }
 
 cmd_exec() {
     local force=0
+    local allow_cross=0
+    local run_gc=1
     while [ "$#" -gt 0 ]; do
         case "$1" in
-            --force)
-                force=1
-                shift
-                ;;
-            --)
-                shift
-                break
-                ;;
-            *)
-                break
-                ;;
+            --force) force=1; shift ;;
+            --allow-cross-worktree) allow_cross=1; shift ;;
+            --no-gc) run_gc=0; shift ;;
+            --) shift; break ;;
+            *) break ;;
         esac
     done
     if [ "$#" -eq 0 ]; then
@@ -208,7 +532,12 @@ cmd_exec() {
         CARGO_BUILD_BUILD_DIR="$(cmd_dir "$PWD")"
         export CARGO_BUILD_BUILD_DIR
     fi
+    check_dir_guard "$CARGO_BUILD_BUILD_DIR" "$PWD" "$allow_cross" 0
+    if [ "$run_gc" -eq 1 ]; then
+        cmd_gc --orphaned-only --quiet || true
+    fi
     mkdir -p "$CARGO_BUILD_BUILD_DIR"
+    write_meta "$CARGO_BUILD_BUILD_DIR" "$(resolve_checkout_root "$PWD")"
     exec cargo "$@"
 }
 
@@ -234,6 +563,21 @@ case "$sub" in
         ;;
     env)
         cmd_env "${1:-$PWD}"
+        ;;
+    status)
+        cmd_status "${1:-$PWD}"
+        ;;
+    check)
+        cmd_check "$@"
+        ;;
+    stamp)
+        cmd_stamp "${1:-$PWD}"
+        ;;
+    reset)
+        cmd_reset "$@"
+        ;;
+    gc)
+        cmd_gc "$@"
         ;;
     reflink-seed)
         cmd_reflink_seed "$@"
