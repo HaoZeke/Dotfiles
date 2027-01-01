@@ -216,10 +216,26 @@ handle_rfc9162_signer() {
         else
             acl_ok=1
         fi
-        if [ "$acl_ok" -eq 1 ] && command -v getfacl >/dev/null 2>&1 && [ -d "$TARGET_HOME/.local/state/rg-kache" ]; then
-            if ! getfacl -p "$TARGET_HOME/.local/state/rg-kache" 2>/dev/null | grep -Eq "^default:user:${TARGET_USER}:rwx$"; then
+        if [ "$acl_ok" -eq 1 ] && command -v getfacl >/dev/null 2>&1; then
+            if [ -d "$TARGET_HOME/.local/state/rg-kache" ] \
+               && ! getfacl -p "$TARGET_HOME/.local/state/rg-kache" 2>/dev/null | grep -Eq "^default:user:${TARGET_USER}:rwx$"; then
                 acl_ok=0
             fi
+            if [ "$acl_ok" -eq 1 ] && [ -d /run/rg-rfc9162-signer ] \
+               && ! getfacl -p /run/rg-rfc9162-signer 2>/dev/null | grep -Eq "^user:${TARGET_USER}:r-x$"; then
+                acl_ok=0
+            fi
+            if [ "$acl_ok" -eq 1 ] && [ -d "$TARGET_HOME/.local/state/rg-kache/admissions/admissions" ]; then
+                local sample_signer_file=""
+                sample_signer_file="$(find "$TARGET_HOME/.local/state/rg-kache/admissions/admissions" -maxdepth 1 -user "$SIGNER_USER" -type f -print -quit 2>/dev/null || true)"
+                if [ -n "$sample_signer_file" ] \
+                   && ! getfacl -p "$sample_signer_file" 2>/dev/null | grep -Eq "^user:${TARGET_USER}:rw"; then
+                    acl_ok=0
+                fi
+            fi
+        fi
+        if [ "$acl_ok" -eq 1 ] && [ -x "$src_signerd" ] && [ -x /usr/local/bin/rg-rfc9162-signerd ]; then
+            cmp -s "$src_signerd" /usr/local/bin/rg-rfc9162-signerd || acl_ok=0
         fi
     fi
 
@@ -230,7 +246,7 @@ handle_rfc9162_signer() {
 
     if [ "$MODE" = "check" ]; then
         if [ "$active" -eq 1 ]; then
-            report "NEEDS-ROOT-APPLY" "rfc9162-signer" "grant traverse/write POSIX ACLs for $SIGNER_USER on $TARGET_HOME and allowed ledger roots"
+            report "NEEDS-ROOT-APPLY" "rfc9162-signer" "sync signerd binary, grant dual-UID ledger ACLs and socket ACL for $TARGET_USER on /run/rg-rfc9162-signer"
         else
             report "NEEDS-ROOT-APPLY" "rfc9162-signer" "provision system user $SIGNER_USER, mode-0400 $SIGNER_KEY, and enable rg-rfc9162-signer.service"
         fi
@@ -316,6 +332,7 @@ ExecStart=/usr/local/bin/rg-rfc9162-signerd serve \\
   --allow-uid ${TARGET_UID} \\
   --allow-uid 0 \\
   ${root_flags}
+ExecStartPost=+/usr/bin/sh -c '[ -x /usr/bin/setfacl ] || exit 0; /usr/bin/setfacl -m u:${TARGET_USER}:rx /run/rg-rfc9162-signer; i=0; while [ "\$i" -lt 30 ]; do if [ -S /run/rg-rfc9162-signer/signer.sock ]; then exec /usr/bin/setfacl -m u:${TARGET_USER}:rw /run/rg-rfc9162-signer/signer.sock; fi; i=\$((i+1)); sleep 0.1; done'
 Restart=on-failure
 RestartSec=2s
 NoNewPrivileges=yes
@@ -334,10 +351,11 @@ WantedBy=multi-user.target
 EOF
     chmod 0644 "$SIGNER_UNIT"
     systemctl daemon-reload
-    systemctl enable --now rg-rfc9162-signer.service
+    systemctl enable rg-rfc9162-signer.service
+    systemctl restart rg-rfc9162-signer.service
     sleep 1
     /usr/local/bin/rg-rfc9162-signerd request --socket /run/rg-rfc9162-signer/signer.sock --op health >/dev/null
-    report "APPLIED" "rfc9162-signer" "active at /run/rg-rfc9162-signer/signer.sock (re-login $TARGET_USER for group membership)"
+    report "APPLIED" "rfc9162-signer" "active at /run/rg-rfc9162-signer/signer.sock with dual-UID ledger and socket ACLs for $TARGET_USER"
 }
 
 # ---------------------------------------------------------------------------
