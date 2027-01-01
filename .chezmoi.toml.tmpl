@@ -161,11 +161,14 @@ mmanager = {{ $mmanager | quote }}
 [hooks.{{ . }}.pre]
 command = "sh"
 args = ["-c", '''
-cd "${CHEZMOI_SOURCE_DIR:-$HOME/.local/share/chezmoi}" 2>/dev/null && git remote get-url origin >/dev/null 2>&1 || exit 0
+cd "${CHEZMOI_SOURCE_DIR:-$HOME/.local/share/chezmoi}" 2>/dev/null && [ -e "$CHEZMOI_WORKING_TREE/.git" ] || exit 0
+for variable in $(git rev-parse --local-env-vars); do unset "$variable"; done
+git remote get-url origin >/dev/null 2>&1
+[ $? != 2 ] || exit 0
 lacking=$(git rev-list --count HEAD..refs/remotes/origin/HEAD)
 [ "$lacking" != 0 ] || exit 0
 {{- if eq . "update" }}
-[ "$(git rev-parse --symbolic-full-name "@{upstream}")" != "$(git symbolic-ref refs/remotes/origin/HEAD)" ] || exit 0
+[ -z "$lacking" ] || [ "$(git rev-parse --symbolic-full-name "@{upstream}")" != "$(git symbolic-ref refs/remotes/origin/HEAD)" ] || exit 0
 {{- end }}
 echo "chezmoi: {{ . }} is refused, because it would put old files back from this checkout: $PWD" >&2
 echo "Commits of origin/HEAD that it lacks: ${lacking:-unknown}. Run there first: git fetch && git merge origin/HEAD" >&2

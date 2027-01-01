@@ -9,6 +9,7 @@ checkout="$home/.local/share/chezmoi"
 origin="$work/origin"
 config="$work/config.toml"
 config_template=$(basename "$repo"/.*.toml.tmpl)
+set_by_a_hook=()
 
 fail() {
     printf 'FAIL: %s\n' "$*" >&2
@@ -28,7 +29,7 @@ commit() {
 }
 
 dotfiles() {
-    sandboxed chezmoi --no-tty --force --config "$config" "$@" >"$work/out" 2>&1
+    sandboxed env "${set_by_a_hook[@]}" chezmoi --no-tty --force --config "$config" "$@" >"$work/out" 2>&1
 }
 
 installs() {
@@ -76,6 +77,9 @@ refuses init
 refuses init --apply
 refuses update
 refuses update --init
+set_by_a_hook=("GIT_DIR=$origin/.git")
+refuses apply
+set_by_a_hook=()
 dotfiles diff --no-pager || fail "an outdated checkout cannot be compared: $(cat "$work/out")"
 grep -qx '+old' "$work/out" || fail "the comparison leaves out what is outdated"
 
@@ -91,6 +95,12 @@ installs topic apply
 
 sandboxed git -C "$checkout" remote set-head origin --delete
 refuses apply
+
+printf '#!/bin/sh\nexit 128\n' >"$work/bin/git"
+chmod 755 "$work/bin/git"
+refuses apply
+refuses update
+rm "$work/bin/git"
 
 mkdir "$work/plain"
 printf 'plain\n' >"$work/plain/dot_installed"
