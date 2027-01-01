@@ -2,8 +2,9 @@
 # Run any cargo subcommand (build, test, clippy, publish, ...) inside a Slurm step.
 # Usage:
 #   slurm-cargo [-c CPUS] [-m MEM] [-t TIME] [-J NAME] [--shared]
-#               [--allow-cross-worktree] [--no-singleton] [--no-gc]
-#               [--reflink-from DIR] [--dry-run] -- <cargo args...>
+#               [--kache] [--trim-paths] [--allow-cross-worktree]
+#               [--no-singleton] [--no-gc] [--reflink-from DIR]
+#               [--dry-run] -- <cargo args...>
 set -euo pipefail
 
 c=8
@@ -11,6 +12,8 @@ m=16G
 t=01:00:00
 job_name=""
 shared=0
+use_kache=0
+trim_paths=0
 allow_cross=0
 singleton=1
 auto_gc=1
@@ -24,13 +27,15 @@ while [ "$#" -gt 0 ]; do
         -t) t="$2"; shift 2 ;;
         -J) job_name="$2"; shift 2 ;;
         --shared) shared=1; shift ;;
+        --kache) use_kache=1; shift ;;
+        --trim-paths) trim_paths=1; shift ;;
         --allow-cross-worktree) allow_cross=1; shift ;;
         --no-singleton) singleton=0; shift ;;
         --no-gc) auto_gc=0; shift ;;
         --reflink-from) reflink_from="$2"; shift 2 ;;
         --dry-run) dry_run=1; shift ;;
         -h|--help)
-            sed -n '2,7p' "$0"
+            sed -n '2,8p' "$0"
             exit 0
             ;;
         --) shift; break ;;
@@ -94,9 +99,32 @@ if [ -n "$reflink_from" ]; then
     fi
 fi
 
+if [ "$use_kache" -eq 1 ]; then
+    KACHE_BIN="$(command -v kache || echo "$HOME/.local/bin/kache")"
+    export RUSTC_WRAPPER="$KACHE_BIN"
+    export KACHE_DIR="${KACHE_DIR:-$HOME/.cache/kache}"
+    export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1700000000}"
+    if [ "$dry_run" -eq 0 ] && [ "$auto_gc" -eq 1 ] && command -v rg-kache >/dev/null 2>&1; then
+        rg-kache gc --dir "$KACHE_DIR" --quiet || true
+    fi
+fi
+
+if [ "$trim_paths" -eq 1 ]; then
+    abs_pwd="$(pwd -P)"
+    remap_flags="--remap-path-prefix=${abs_pwd}=/src --remap-path-prefix=${HOME}/.cargo=/cargo"
+    export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }${remap_flags}"
+    export CARGO_TRIM_PATHS="${CARGO_TRIM_PATHS:-all}"
+fi
+
 if [ "$dry_run" -eq 1 ]; then
     if [ -n "${CARGO_BUILD_BUILD_DIR:-}" ]; then
         printf 'CARGO_BUILD_BUILD_DIR=%q ' "$CARGO_BUILD_BUILD_DIR"
+    fi
+    if [ "$use_kache" -eq 1 ]; then
+        printf 'RUSTC_WRAPPER=%q KACHE_DIR=%q SOURCE_DATE_EPOCH=%q ' "$RUSTC_WRAPPER" "$KACHE_DIR" "$SOURCE_DATE_EPOCH"
+    fi
+    if [ "$trim_paths" -eq 1 ]; then
+        printf 'RUSTFLAGS=%q CARGO_TRIM_PATHS=%q ' "$RUSTFLAGS" "$CARGO_TRIM_PATHS"
     fi
     printf 'srun'
     printf ' %q' "${srun_args[@]}" cargo "$@"
