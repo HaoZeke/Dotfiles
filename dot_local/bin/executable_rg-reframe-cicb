@@ -88,14 +88,34 @@ def trash_path(path: Path, in_use: str = "ignore") -> None:
     trash_dir = os.environ.get("RG_REFRAME_TRASH_DIR", "").strip()
     if trash_dir:
         cmd.append(f"--trash-dir={trash_dir}")
+        try:
+            td = Path(trash_dir)
+            td.mkdir(parents=True, exist_ok=True)
+            if path.lstat().st_dev != td.stat().st_dev:
+                cmd.append("--allow-cross-device")
+        except OSError:
+            pass
     cmd.extend(["--", str(path)])
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
-        die(f"rtrash failed for {path}: {proc.stderr.strip() or proc.stdout.strip()}")
+        # Handle cross-subvolume Btrfs trash (same filesystem, distinct st_dev)
+        if "--allow-cross-device" in (proc.stderr or "") and "--allow-cross-device" not in cmd:
+            retry_cmd = [*cmd[:-2], "--allow-cross-device", "--", str(path)]
+            proc = subprocess.run(retry_cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            die(f"rtrash failed for {path}: {proc.stderr.strip() or proc.stdout.strip()}")
 
 
 def make_ephemeral_dir(prefix: str, root: Path | None = None) -> Path:
-    base = root if root is not None else (DEFAULT_WORK_ROOT / "tmp")
+    base = root if root is not None else (
+        Path(
+            os.environ.get(
+                "RG_REFRAME_WORK_ROOT",
+                str(DEFAULT_WORK_ROOT),
+            )
+        )
+        / "tmp"
+    )
     base.mkdir(parents=True, exist_ok=True)
     return Path(tempfile.mkdtemp(prefix=prefix, dir=str(base)))
 
