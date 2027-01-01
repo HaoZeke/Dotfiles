@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import gzip
 import hashlib
 import hmac
 import json
@@ -668,9 +669,19 @@ def cmd_run(args: argparse.Namespace) -> int:
         reframe_cases = parse_reframe_report(report_path) if mode == "reframe" else []
 
         # Collect optional numeric metrics printed as `CICB_METRIC key=value unit`
+        # from both direct stdout and bless-captured gzipped logs (which prefix
+        # lines with `[<timestamp> INFO] `).
+        metric_lines: list[str] = list(proc.stdout.splitlines())
+        if log_gz_path.is_file():
+            try:
+                with gzip.open(log_gz_path, "rt", encoding="utf-8", errors="replace") as gzf:
+                    metric_lines.extend(gzf.read().splitlines())
+            except OSError:
+                pass
         stdout_metrics: dict[str, dict[str, Any]] = {}
-        for line in proc.stdout.splitlines():
-            m = re.match(r"^CICB_METRIC\s+([A-Za-z0-9._-]+)=([0-9eE.+-]+)(?:\s+(\S+))?$", line.strip())
+        for line in metric_lines:
+            cleaned = re.sub(r"^\[[^]]+\]\s+", "", line.strip())
+            m = re.match(r"^CICB_METRIC\s+([A-Za-z0-9._-]+)=([0-9eE.+-]+)(?:\s+(\S+))?$", cleaned)
             if m:
                 stdout_metrics[m.group(1)] = {
                     "value": float(m.group(2)),
