@@ -216,6 +216,11 @@ handle_rfc9162_signer() {
         else
             acl_ok=1
         fi
+        if [ "$acl_ok" -eq 1 ] && command -v getfacl >/dev/null 2>&1 && [ -d "$TARGET_HOME/.local/state/rg-kache" ]; then
+            if ! getfacl -p "$TARGET_HOME/.local/state/rg-kache" 2>/dev/null | grep -Eq "^default:user:${TARGET_USER}:rwx$"; then
+                acl_ok=0
+            fi
+        fi
     fi
 
     if [ "$active" -eq 1 ] && [ "$acl_ok" -eq 1 ]; then
@@ -280,8 +285,14 @@ handle_rfc9162_signer() {
     for r in "${allow_roots[@]}"; do
         install -d -m 0775 -o "$TARGET_USER" -g "$SIGNER_GROUP" "$r"
         if command -v setfacl >/dev/null 2>&1; then
-            setfacl -R -m "u:${SIGNER_USER}:rwX" "$r"
-            find "$r" -type d -exec setfacl -m "d:u:${SIGNER_USER}:rwX" {} +
+            if [ "$r" = "$TARGET_HOME/.cache/kache" ]; then
+                # Avoid walking tens of thousands of immutable CAS blobs; keep top-level + default ACLs.
+                setfacl -m "u:${TARGET_USER}:rwX,u:${SIGNER_USER}:rwX" "$r"
+                setfacl -m "d:u:${TARGET_USER}:rwX,d:u:${SIGNER_USER}:rwX" "$r"
+            else
+                setfacl -R -m "u:${TARGET_USER}:rwX,u:${SIGNER_USER}:rwX" "$r"
+                find "$r" -type d -exec setfacl -m "d:u:${TARGET_USER}:rwX,d:u:${SIGNER_USER}:rwX" {} +
+            fi
         fi
         root_flags+=" --allow-root $r"
     done

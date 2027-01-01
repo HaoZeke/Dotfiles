@@ -140,18 +140,22 @@ sys.exit(0 if in_body == out_body else 1)
 PY
     then
         # Ensure remote also has the cosigned copy, then return idempotently.
+        local_b64="$(base64 <"$LOCAL_OUT" | tr -d '\n')"
         ssh -o BatchMode=yes -o ConnectTimeout=10 "$REMOTE_HOST" \
-            bash -s -- "$REMOTE_LEDGER" <"$LOCAL_OUT" <<'REMOTE_ENSURE'
+            bash -s -- "$REMOTE_LEDGER" "$local_b64" <<'REMOTE_ENSURE'
 set -euo pipefail
 ledger="$1"
+note_b64="$2"
 case "$ledger" in
     /*) ;;
     *) ledger="$HOME/$ledger" ;;
 esac
 dest="$ledger/.sidecar/checkpoint.cosigned.note"
-if [ ! -s "$dest" ]; then
+if [ ! -s "$dest" ] || [ "$(base64 <"$dest" | tr -d '\n')" != "$note_b64" ]; then
+    mkdir -p "$ledger/.sidecar"
     tmp="$ledger/.sidecar/.checkpoint.cosigned.$$.tmp"
-    cat >"$tmp"
+    printf '%s\n' "$note_b64" | base64 -d >"$tmp"
+    [ -s "$tmp" ] || { printf 'empty cosigned note\n' >&2; exit 1; }
     chmod 0644 "$tmp"
     mv -f "$tmp" "$dest"
 fi
@@ -177,17 +181,20 @@ verify_out="$("$SIGNERD" witness-verify \
 cp "$NOTE_OUT" "$LOCAL_OUT"
 chmod 0644 "$LOCAL_OUT"
 
+note_b64="$(base64 <"$NOTE_OUT" | tr -d '\n')"
 ssh -o BatchMode=yes -o ConnectTimeout=10 "$REMOTE_HOST" \
-    bash -s -- "$REMOTE_LEDGER" <"$NOTE_OUT" <<'REMOTE_PUSH'
+    bash -s -- "$REMOTE_LEDGER" "$note_b64" <<'REMOTE_PUSH'
 set -euo pipefail
 ledger="$1"
+note_b64="$2"
 case "$ledger" in
     /*) ;;
     *) ledger="$HOME/$ledger" ;;
 esac
 mkdir -p "$ledger/.sidecar"
 tmp="$ledger/.sidecar/.checkpoint.cosigned.$$.tmp"
-cat >"$tmp"
+printf '%s\n' "$note_b64" | base64 -d >"$tmp"
+[ -s "$tmp" ] || { printf 'empty cosigned note\n' >&2; exit 1; }
 chmod 0644 "$tmp"
 mv -f "$tmp" "$ledger/.sidecar/checkpoint.cosigned.note"
 REMOTE_PUSH
