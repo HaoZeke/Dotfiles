@@ -134,4 +134,13 @@ grep -q "indexed=1" <<<"$gc_idx_out" || fail "gc did not detect indexed store: $
 [ -f "$TMP_ROOT/work/indexed-cache/store/blob.bin" ] || fail "gc raw-evicted blob behind index.db"
 ok "gc preserves SQLite-indexed store integrity and delegates blob eviction to native kache gc"
 
+# 8. Stripped systemd PATH (/usr/local/bin:/usr/bin) still resolves ~/.local/bin/rtrash and indexed=1
+printf 'stale-systemd' > "$TMP_ROOT/work/indexed-cache/systemd-orphan.tmp"
+touch -d '3 days ago' "$TMP_ROOT/work/indexed-cache/systemd-orphan.tmp"
+gc_sys_out=$(PATH="/usr/local/bin:/usr/bin" "$RG_KACHE" gc --dir "$TMP_ROOT/work/indexed-cache" --max-gib 1)
+grep -q "indexed=1" <<<"$gc_sys_out" || fail "gc under stripped systemd PATH lost indexed=1: $gc_sys_out"
+[ ! -e "$TMP_ROOT/work/indexed-cache/systemd-orphan.tmp" ] || fail "gc under stripped systemd PATH did not trash temp file"
+[ -f "$TMP_ROOT/work/indexed-cache/store/blob.bin" ] || fail "gc under stripped systemd PATH evicted indexed blob"
+ok "gc under stripped systemd PATH resolves ~/.local/bin/rtrash and preserves indexed store"
+
 printf 'rg-kache-selftest: %d checks passed\n' "$pass"
