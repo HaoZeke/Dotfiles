@@ -3,6 +3,12 @@
 Notable changes to this repository appear in this file.
 
 - - -
+## [v1.0.2](https://github.com/HaoZeke/Dotfiles/compare/e38238eac6ba2795ed5f7d6d12a17fba88068950..v1.0.2) - 2027-01-01
+#### Bug fixes
+- (**permissions**) give the folder of the seat tool one source again - ([e38238e](https://github.com/HaoZeke/Dotfiles/commit/e38238eac6ba2795ed5f7d6d12a17fba88068950)) - [@HaoZeke](https://github.com/HaoZeke)
+
+- - -
+
 ## [v1.0.1](https://github.com/HaoZeke/Dotfiles/compare/2fff9c0ad127c292426d7d94526d38a840032754..v1.0.1) - 2027-01-01
 #### Bug fixes
 - (**permissions**) keep the calendar settings closed and the slurm installer runnable - ([6eb3a3c](https://github.com/HaoZeke/Dotfiles/commit/6eb3a3c8a37af966ec8b406f403b0c8bf01f0730)) - [@HaoZeke](https://github.com/HaoZeke)
