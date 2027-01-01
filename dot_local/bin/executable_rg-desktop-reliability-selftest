@@ -62,6 +62,13 @@ rg -q 'systemd-notify --ready && exec sleep infinity' "$caffeine" \
     || fail "caffeine idle inhibit sleeps before announcing the inhibitor"
 rg -q '^RestartSec=1$' "$caffeine" \
     || fail "caffeine idle inhibit keeps a multi-second restart gap"
+rg -q '^WantedBy=sway-session\.target$' "$caffeine" \
+    || fail "a saved awake mode has no inhibitor after a login"
+rg -q '^ExecCondition=%h/\.local/bin/rg-caffeine enabled$' "$caffeine" \
+    || fail "a login holds the caffeine inhibitor in auto mode"
+rg -q 'systemctl --user enable .*rg-caffeine-idle-inhibit\.service' \
+    "$repo/.chezmoiscripts/run_after_rg-desktop-install.sh.tmpl" \
+    || fail "nothing enables the caffeine inhibitor for the session"
 
 scratch="$repo/dot_config/sway/conf.d/scratchpads"
 rg -q "swaymsg '\[app_id=\"mS\"\] scratchpad show'" "$scratch" \
@@ -143,6 +150,34 @@ wait "$live_pid" 2>/dev/null || true
 if "$socket" wait "$tmp/missing.sock" 1; then
     fail "wait succeeded for a missing foot socket"
 fi
+
+# Run the inhibited command the way systemd-inhibit does: the program is the
+# first word that is not an option, and NOTIFY_SOCKET is missing from its
+# environment. xargs splits the line at the same quotes as systemd.
+mkdir -p "$tmp/inhibit"
+cat > "$tmp/inhibit/systemd-notify" <<'EOF'
+#!/bin/sh
+printf '%s %s\n' "${NOTIFY_SOCKET:-no socket}" "$*" >> "$RG_TEST_LOG"
+EOF
+printf '#!/bin/sh\nexit 0\n' > "$tmp/inhibit/sleep"
+chmod +x "$tmp/inhibit/"*
+mapfile -t words < <(sed -n 's/^ExecStart=//p' "$caffeine" | xargs printf '%s\n')
+[ "${words[0]:-}" = /usr/bin/systemd-inhibit ] \
+    || fail "caffeine idle inhibit does not start systemd-inhibit"
+words=("${words[@]:1}")
+while [[ ${words[0]:-} == --* ]]; do
+    words=("${words[@]:1}")
+done
+[[ ${words[0]:-} == /* ]] \
+    || fail "caffeine idle inhibit runs '${words[0]:-nothing}', a word of its own reason"
+notify_log="$tmp/inhibit.log"
+: > "$notify_log"
+socket_name='${NOTIFY_SOCKET}'
+env -u NOTIFY_SOCKET PATH="$tmp/inhibit:$PATH" RG_TEST_LOG="$notify_log" \
+    "${words[@]//"$socket_name"/$tmp/notify}" \
+    || fail "caffeine idle inhibit cannot run its readiness command"
+[ "$(cat "$notify_log")" = "$tmp/notify --ready" ] \
+    || fail "caffeine idle inhibit announces to '$(cat "$notify_log")', not to its notify socket"
 
 hibernate="$repo/dot_local/bin/executable_rg-idle-hibernate"
 mkdir -p "$tmp/bin" "$tmp/home" "$tmp/power"
