@@ -117,9 +117,25 @@ pool_job_alive() {
     [ "$st" = "R" ] || [ "$st" = "CG" ]
 }
 
+pool_start_wait_secs() {
+    if [ -n "${RG_GL_POOL_START_WAIT_SECS:-}" ] && [[ "$RG_GL_POOL_START_WAIT_SECS" =~ ^[0-9]+$ ]] && (( RG_GL_POOL_START_WAIT_SECS > 0 )); then
+        printf '%s\n' "$RG_GL_POOL_START_WAIT_SECS"
+        return 0
+    fi
+    if [ -n "${CUSTOM_ENV_CI_JOB_TIMEOUT:-}" ] && [[ "$CUSTOM_ENV_CI_JOB_TIMEOUT" =~ ^[0-9]+$ ]] && (( CUSTOM_ENV_CI_JOB_TIMEOUT > 0 )); then
+        local derived=$(( CUSTOM_ENV_CI_JOB_TIMEOUT - 1800 ))
+        if (( derived < 900 )); then derived=900; fi
+        if (( derived > 7200 )); then derived=7200; fi
+        printf '%s\n' "$derived"
+        return 0
+    fi
+    printf '3600\n'
+}
+
 wait_pool_running() {
     local slurm_id="$1"
-    local max_wait="${RG_GL_POOL_START_WAIT_SECS:-900}"
+    local max_wait
+    max_wait="$(pool_start_wait_secs)"
     local waited=0
     while (( waited < max_wait )); do
         local st
@@ -201,10 +217,16 @@ cmd_prepare() {
         printf 'CREATED_EPOCH=%q\n' "$(date +%s)"
     } >"$state_file"
 
+    trap 'scancel "$slurm_id" >/dev/null 2>&1 || true; trash_path "$hb_file" ignore || true; trash_path "$state_file" ignore || true; exit 143' TERM INT
+
     if ! wait_pool_running "$slurm_id"; then
+        trap - TERM INT
         scancel "$slurm_id" >/dev/null 2>&1 || true
+        trash_path "$hb_file" ignore || true
+        trash_path "$state_file" ignore || true
         exit "${SYSTEM_FAILURE_EXIT_CODE:-2}"
     fi
+    trap - TERM INT
 }
 
 cmd_run() {

@@ -156,5 +156,50 @@ check "print-config emits custom executor and --jacamar templates" \
     bash -c '"$1" print-config | grep -q "cleanup_exec" && "$1" print-config --jacamar | grep -q "CI_JOB_JWT_V2"' \
     -- "$EXEC_BIN"
 
+# 8. Prepare waits across PENDING -> RUNNING and derives wait budget from CI_JOB_TIMEOUT.
+cat >"$MOCK_BIN/squeue" <<EOF
+#!/usr/bin/env bash
+cnt_file="$BOX/squeue.count"
+n=0
+[ -f "\$cnt_file" ] && n="\$(cat "\$cnt_file")"
+n=\$((n + 1))
+printf '%d\n' "\$n" >"\$cnt_file"
+if [ "\$n" -lt 2 ]; then
+    printf 'PD\n'
+else
+    printf 'R\n'
+fi
+EOF
+chmod +x "$MOCK_BIN/squeue"
+
+export CUSTOM_ENV_CI_JOB_ID="7773"
+check "prepare waits across PENDING -> RUNNING with CI_JOB_TIMEOUT-derived wait budget" \
+    bash -c '
+        rm_count="$2/squeue.count"
+        [ ! -e "$rm_count" ] || rtrash put --plain --in-use=ignore -- "$rm_count" >/dev/null
+        CUSTOM_ENV_CI_JOB_TIMEOUT=10800 "$1" prepare
+        [ "$(cat "$rm_count")" -ge 2 ]
+        [ -r "$3/job-7773.env" ]
+    ' -- "$EXEC_BIN" "$BOX" "$POOL_DIR"
+
+# 9. Prepare timeout cancels its pending Slurm job and cleans up state files.
+cat >"$MOCK_BIN/squeue" <<'EOF'
+#!/usr/bin/env bash
+printf 'PD\n'
+EOF
+chmod +x "$MOCK_BIN/squeue"
+
+export CUSTOM_ENV_CI_JOB_ID="7774"
+check "prepare timeout cancels pending Slurm job and cleans state via rtrash" \
+    bash -c '
+        : >"$2/scancel.log"
+        if RG_GL_POOL_START_WAIT_SECS=1 "$1" prepare; then
+            exit 1
+        fi
+        grep -q "424242" "$2/scancel.log"
+        [ ! -e "$3/job-7774.env" ]
+        [ ! -e "$3/job-7774.hb" ]
+    ' -- "$EXEC_BIN" "$BOX" "$POOL_DIR"
+
 printf '\nSUMMARY: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
