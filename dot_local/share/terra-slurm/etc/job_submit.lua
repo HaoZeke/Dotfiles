@@ -199,6 +199,21 @@ local function is_heavy_request(job_desc)
   return cpus >= 4 or mem_mb >= 4096
 end
 
+local function valid_job_id_list(ids)
+  if type(ids) ~= "string" or ids == "" then
+    return false
+  end
+  if ids:sub(1, 1) == ":" or ids:sub(-1, -1) == ":" or ids:find("::", 1, true) then
+    return false
+  end
+  for tok in ids:gmatch("[^:]+") do
+    if not (tok:match("^%d+$") or tok:match("^%d+_%d+$")) then
+      return false
+    end
+  end
+  return true
+end
+
 local function read_active_projects(path, now_ts)
   local fh = io.open(path, "r")
   if not fh then
@@ -217,7 +232,7 @@ local function read_active_projects(path, now_ts)
   local active = {}
   for line in fh:lines() do
     local slug, ids = line:match("^([A-Za-z0-9._-]+)\t([0-9_:]+)$")
-    if slug and ids and ids:match("^[0-9]+(_[0-9]+)?(:[0-9]+(_[0-9]+)?)*$") then
+    if slug and valid_job_id_list(ids) then
       active[slug:lower()] = ids
     end
   end
