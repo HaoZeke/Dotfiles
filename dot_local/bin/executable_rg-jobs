@@ -25,10 +25,12 @@ import math
 import os
 import re
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -279,7 +281,29 @@ def watch():
     last_active = 0.0
     last_statsd = 0.0
     last_kache = 0.0
-    kache_cache = {}
+    kache_lock = threading.Lock()
+    kache_state = {"metrics": {}, "busy": False}
+
+    def refresh_kache_async():
+        with kache_lock:
+            if kache_state["busy"]:
+                return
+            kache_state["busy"] = True
+
+        def _worker():
+            try:
+                res = read_kache_metrics()
+                if res:
+                    with kache_lock:
+                        kache_state["metrics"] = res
+            except Exception:
+                pass
+            finally:
+                with kache_lock:
+                    kache_state["busy"] = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     while not stopping:
         now, outside = groups(), builds()
         for name, path in now.items():
@@ -296,12 +320,14 @@ def watch():
                 pass
             last_active = mono
         if STATSD_EVERY > 0 and STATSD_ADDR and STATSD_ADDR.lower() not in ("off", "none", "0"):
+            if KACHE_EVERY > 0 and (last_kache == 0.0 or mono - last_kache >= KACHE_EVERY):
+                refresh_kache_async()
+                last_kache = mono
             if mono - last_statsd >= STATSD_EVERY:
                 try:
-                    if KACHE_EVERY > 0 and (mono - last_kache >= KACHE_EVERY or not kache_cache):
-                        kache_cache = read_kache_metrics()
-                        last_kache = mono
-                    metrics = collect_metrics(running_jobs=jobs, kache_metrics=kache_cache)
+                    with kache_lock:
+                        kache_snap = dict(kache_state["metrics"])
+                    metrics = collect_metrics(running_jobs=jobs, kache_metrics=kache_snap)
                     send_statsd(metrics)
                 except Exception:
                     pass
@@ -744,11 +770,18 @@ def write_active_projects(path=None, now_ts=None):
     return by_slug
 
 
-def read_kache_metrics():
+def read_kache_metrics(timeout=15.0):
     """Collect kache stats from `kache --json stats`."""
-    kache_bin = os.environ.get("RG_JOBS_KACHE_BIN") or "kache"
+    kache_bin = os.environ.get("RG_JOBS_KACHE_BIN")
+    if not kache_bin:
+        found = shutil.which("kache")
+        if found:
+            kache_bin = found
+        else:
+            local_kache = Path.home() / ".local/bin/kache"
+            kache_bin = str(local_kache) if local_kache.is_file() else "kache"
     try:
-        out = subprocess.run([kache_bin, "--json", "stats"], capture_output=True, text=True, timeout=4.0, check=False)
+        out = subprocess.run([kache_bin, "--json", "stats"], capture_output=True, text=True, timeout=timeout, check=False)
     except (OSError, subprocess.SubprocessError):
         return {}
     if out.returncode != 0 or not out.stdout.strip():
