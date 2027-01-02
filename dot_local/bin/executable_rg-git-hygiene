@@ -383,6 +383,10 @@ def process_repo(
                 safe_to_remove = True
 
         if safe_to_remove:
+            if (wt_path_obj / ".gitmodules").exists():
+                if wt_br:
+                    kept_branches.add(wt_br)
+                continue
             report.clean_merged_worktrees.append(wt_path)
             if prune and not dry_run:
                 res = run_git(repo, ["worktree", "remove", wt_path])
@@ -392,6 +396,9 @@ def process_repo(
                         removed_wt_branches.add(wt_br)
                     if wt_cleanup_roots:
                         cleanup_empty_wt_parents(wt_path_obj, wt_cleanup_roots)
+                elif "containing submodules" in res.stderr:
+                    if wt_br:
+                        kept_branches.add(wt_br)
                 else:
                     report.errors.append(f"worktree remove {wt_path}: {res.stderr.strip()}")
                     if wt_br:
