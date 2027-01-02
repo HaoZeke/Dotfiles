@@ -1,0 +1,193 @@
+#!/usr/bin/env bash
+# Fake-root idempotency, safety, and host-distinction selftest for
+# terra-laptop-audit-root-setup.sh.
+
+set -euo pipefail
+
+repo="${1:-$HOME/.local/share/chezmoi}"
+script="$repo/dot_local/share/terra-slurm/bin/executable_terra-laptop-audit-root-setup.sh"
+
+fail() {
+    printf 'FAIL: %s\n' "$*" >&2
+    exit 1
+}
+
+test -x "$script" || fail "missing executable $script"
+bash -n "$script" || fail "syntax error in $script"
+
+tmpdir="$(mktemp -d)"
+cleanup() {
+    if command -v rtrash >/dev/null 2>&1; then
+        rtrash put --plain --in-use=ignore -rf -- "$tmpdir" >/dev/null 2>&1 || true
+    fi
+}
+trap cleanup EXIT
+
+# ---------------------------------------------------------------------------
+# 1. rgam5terra fake-root lifecycle: --check (10) -> --dry-run -> --apply -> --check (0)
+# ---------------------------------------------------------------------------
+troot="$tmpdir/terra-root"
+thome="$tmpdir/terra-home"
+mkdir -p \
+    "$troot/sys/module/zswap/parameters" \
+    "$troot/proc/sys/vm" \
+    "$troot/boot/loader/entries" \
+    "$troot/etc/sysctl.d" \
+    "$troot/etc/tmpfiles.d" \
+    "$troot/etc/slurm-llnl" \
+    "$troot/etc/slurm" \
+    "$troot/etc/systemd/system" \
+    "$troot/etc/snapper/configs" \
+    "$troot/etc/rg-storage" \
+    "$troot/etc/nix" \
+    "$troot/nix/var/nix/db" \
+    "$troot/usr/local/sbin" \
+    "$troot/home/.snapshots/857" \
+    "$thome/.local/bin" \
+    "$thome/.local/share/rgam5terra"
+
+printf 'Y\n' >"$troot/sys/module/zswap/parameters/enabled"
+printf '3\n' >"$troot/proc/sys/vm/page-cluster"
+printf '15000\n' >"$troot/proc/sys/vm/watermark_boost_factor"
+printf '0\n' >"$troot/proc/sys/vm/dirty_bytes"
+printf '0\n' >"$troot/proc/sys/vm/dirty_background_bytes"
+printf '100\n' >"$troot/proc/sys/vm/swappiness"
+
+cat >"$troot/boot/loader/entries/arch-rg.conf" <<'EOF'
+title   hzLinux (rgam5terra, linux-rg)
+linux   /vmlinuz-linux-rg
+options rd.luks.name=abc=cryptroot root=/dev/mapper/cryptroot rw
+EOF
+cat >"$troot/etc/sysctl.d/99-buildbot-optimal.conf" <<'EOF'
+vm.dirty_ratio = 15
+vm.swappiness = 10
+EOF
+cat >"$troot/etc/slurm-llnl/slurm.conf" <<'EOF'
+ClusterName=terra
+AccountingStorageType=accounting_storage/none
+NodeName=rgam5terra CPUs=32 RealMemory=53248 Gres=gpu:1 State=UNKNOWN
+EOF
+printf 'stale\n' >"$troot/etc/slurm/slurm.conf"
+cat >"$troot/etc/crypttab" <<'EOF'
+cryptroot UUID=dde260f0-ddec-4d11-be77-932b7020164f none tpm2-device=auto,discard
+EOF
+printf '0 100 crypt aes-xts-plain64 ... 1 allow_discards\n' >"$troot/.fake-dm-table-cryptroot"
+cat >"$troot/etc/snapper/configs/home" <<'EOF'
+SUBVOLUME="/home"
+QGROUP=""
+TIMELINE_LIMIT_YEARLY="10"
+EOF
+printf 'old-bin\n' >"$troot/usr/local/sbin/rg-storage"
+chmod 0755 "$troot/usr/local/sbin/rg-storage"
+printf 'new-bin\n' >"$thome/.local/bin/rg-storage"
+chmod 0755 "$thome/.local/bin/rg-storage"
+printf 'auto_optimise_store = true\n' >"$troot/etc/rg-storage/host.toml"
+printf 'auto_optimise_store = false\n' >"$thome/.local/share/rgam5terra/rg-storage-host.toml"
+printf 'auto-optimise-store = true\n' >"$troot/etc/nix/nix.conf"
+printf 'sqlite-data\n' >"$troot/nix/var/nix/db/db.sqlite"
+
+# --check must exit 10 when components need root apply
+rc=0
+"$script" --check --host rgam5terra --user rgoswami --user-home "$thome" --root "$troot" >"$tmpdir/t-check1.out" || rc=$?
+[ "$rc" -eq 10 ] || fail "terra initial --check expected rc=10, got $rc"
+rg -q '\[NEEDS-ROOT-APPLY\] zswap-sysctl' "$tmpdir/t-check1.out" || fail "terra check missed zswap-sysctl"
+rg -q '\[NEEDS-ROOT-APPLY\] slurm-memory' "$tmpdir/t-check1.out" || fail "terra check missed slurm-memory"
+rg -q '\[NEEDS-ROOT-APPLY\] smartd-btrfs' "$tmpdir/t-check1.out" || fail "terra check missed smartd-btrfs"
+rg -q '\[NEEDS-ROOT-APPLY\] dm-crypt' "$tmpdir/t-check1.out" || fail "terra check missed dm-crypt"
+rg -q '\[NEEDS-ROOT-APPLY\] snapper' "$tmpdir/t-check1.out" || fail "terra check missed snapper"
+rg -q '\[NEEDS-ROOT-APPLY\] nix-caps-db' "$tmpdir/t-check1.out" || fail "terra check missed nix-caps-db"
+
+# --dry-run must exit 0 and not mutate files
+"$script" --dry-run --host rgam5terra --user rgoswami --user-home "$thome" --root "$troot" >"$tmpdir/t-dry.out"
+[ -f "$troot/etc/sysctl.d/99-buildbot-optimal.conf" ] || fail "dry-run mutated 99-buildbot-optimal.conf"
+[ -d "$troot/home/.snapshots/857" ] || fail "dry-run mutated snapshot 857"
+
+# --apply under fake root
+RG_HOST_AUDIT_ALLOW_FAKE_ROOT=1 "$script" --apply --host rgam5terra --user rgoswami --user-home "$thome" --root "$troot" >"$tmpdir/t-apply1.out"
+
+[ "$(tr -d '[:space:]' <"$troot/sys/module/zswap/parameters/enabled")" = "N" ] || fail "terra zswap not disabled"
+rg -q 'zswap\.enabled=0' "$troot/boot/loader/entries/arch-rg.conf" || fail "arch-rg.conf missing zswap.enabled=0"
+[ ! -e "$troot/etc/sysctl.d/99-buildbot-optimal.conf" ] || fail "stale 99-buildbot-optimal.conf not retired"
+rg -q '^vm\.dirty_bytes = 268435456$' "$troot/etc/sysctl.d/99-memory.conf" || fail "terra 99-memory.conf missing dirty_bytes"
+rg -q '^vm\.watermark_boost_factor = 0$' "$troot/etc/sysctl.d/99-memory.conf" || fail "terra 99-memory.conf missing watermark_boost_factor"
+rg -q '^NodeName=rgam5terra .*RealMemory=47227 MemSpecLimit=12288 ' "$troot/etc/slurm-llnl/slurm.conf" || fail "slurm.conf RealMemory/MemSpecLimit not updated"
+rg -q '^JobAcctGatherType=jobacct_gather/cgroup$' "$troot/etc/slurm-llnl/slurm.conf" || fail "slurm.conf missing JobAcctGatherType"
+rg -q '^JobAcctGatherParams=no_file_cache$' "$troot/etc/slurm-llnl/slurm.conf" || fail "slurm.conf missing JobAcctGatherParams"
+[ -L "$troot/etc/slurm" ] && [ "$(readlink "$troot/etc/slurm")" = "slurm-llnl" ] || fail "/etc/slurm not symlinked to slurm-llnl"
+rg -q '^OnFailure=terra-notify-failure@%n\.service$' "$troot/etc/systemd/system/hz-btrfs-scrub.service.d/50-notify-and-throttle.conf" || fail "scrub drop-in missing OnFailure"
+rg -q '^IOSchedulingClass=idle$' "$troot/etc/systemd/system/hz-btrfs-balance.service.d/51-throttle.conf" || fail "balance drop-in missing idle IO"
+rg -q 'no-read-workqueue,no-write-workqueue' "$troot/etc/crypttab" || fail "crypttab missing workqueue flags"
+rg -q '^TIMELINE_LIMIT_YEARLY="0"$' "$troot/etc/snapper/configs/home" || fail "snapper home yearly limit not 0"
+[ ! -e "$troot/home/.snapshots/857" ] || fail "orphan 857 not removed"
+cmp -s "$thome/.local/bin/rg-storage" "$troot/usr/local/sbin/rg-storage" || fail "rg-storage sbin not synced"
+rg -q '^auto-optimise-store = false$' "$troot/etc/nix/nix.conf" || fail "nix.conf auto-optimise-store not false"
+[ -f "$troot/nix/var/nix/db/db.sqlite.fake-nocow" ] || fail "nix db not rewritten +C"
+
+# Second --check must exit 0 (idempotency)
+"$script" --check --host rgam5terra --user rgoswami --user-home "$thome" --root "$troot" >"$tmpdir/t-check2.out"
+! rg -q 'NEEDS-ROOT-APPLY' "$tmpdir/t-check2.out" || fail "terra post-apply --check still reported NEEDS-ROOT-APPLY"
+
+# Second --apply must not duplicate tokens
+RG_HOST_AUDIT_ALLOW_FAKE_ROOT=1 "$script" --apply --host rgam5terra --user rgoswami --user-home "$thome" --root "$troot" >"$tmpdir/t-apply2.out"
+[ "$(grep -o 'zswap\.enabled=0' "$troot/boot/loader/entries/arch-rg.conf" | wc -l)" -eq 1 ] || fail "duplicate zswap.enabled=0 token"
+[ "$(grep -o 'no-read-workqueue' "$troot/etc/crypttab" | wc -l)" -eq 1 ] || fail "duplicate no-read-workqueue token"
+
+# ---------------------------------------------------------------------------
+# 2. rgx1gen11 fake-root lifecycle: preserves zswap=Y ahead of disk swapfiles
+# ---------------------------------------------------------------------------
+lroot="$tmpdir/laptop-root"
+lhome="$tmpdir/laptop-home"
+mkdir -p \
+    "$lroot/sys/module/zswap/parameters" \
+    "$lroot/sys/kernel/mm/lru_gen" \
+    "$lroot/sys/fs/btrfs/54f660eb/devinfo/1" \
+    "$lroot/proc/sys/vm" \
+    "$lroot/etc/tmpfiles.d" \
+    "$lroot/etc/sysctl.d" \
+    "$lroot/etc/systemd/system/user-.slice.d" \
+    "$lroot/etc/systemd/oomd.conf.d" \
+    "$lhome/.config/systemd/user"
+
+printf 'Y\n' >"$lroot/sys/module/zswap/parameters/enabled"
+printf 'lz4\n' >"$lroot/sys/module/zswap/parameters/compressor"
+printf '25\n' >"$lroot/sys/module/zswap/parameters/max_pool_percent"
+printf '1000\n' >"$lroot/sys/kernel/mm/lru_gen/min_ttl_ms"
+printf '0\n' >"$lroot/proc/sys/vm/page-cluster"
+printf '15000\n' >"$lroot/proc/sys/vm/watermark_boost_factor"
+printf '0\n' >"$lroot/proc/sys/vm/dirty_bytes"
+printf '0\n' >"$lroot/proc/sys/vm/dirty_background_bytes"
+printf '100\n' >"$lroot/proc/sys/vm/swappiness"
+printf 'corruption_errs 22\n' >"$lroot/sys/fs/btrfs/54f660eb/devinfo/1/error_stats"
+printf '0 100 crypt aes-xts-plain64 ... 1 allow_discards\n' >"$lroot/.fake-dm-table-luks"
+cat >"$lhome/.config/systemd/user/build.slice" <<'EOF'
+[Slice]
+ManagedOOMMemoryPressure=kill
+EOF
+
+rc=0
+"$script" --check --host rgx1gen11 --user rgoswami --user-home "$lhome" --root "$lroot" >"$tmpdir/l-check1.out" || rc=$?
+[ "$rc" -eq 10 ] || fail "laptop initial --check expected rc=10, got $rc"
+rg -q 'corruption_errs=22' "$tmpdir/l-check1.out" || fail "laptop check missed Btrfs corruption_errs=22"
+
+RG_HOST_AUDIT_ALLOW_FAKE_ROOT=1 "$script" --apply --host rgx1gen11 --user rgoswami --user-home "$lhome" --root "$lroot" >"$tmpdir/l-apply1.out"
+
+[ "$(tr -d '[:space:]' <"$lroot/sys/module/zswap/parameters/enabled")" = "Y" ] || fail "laptop must preserve zswap enabled=Y"
+[ "$(tr -d '[:space:]' <"$lroot/sys/module/zswap/parameters/compressor")" = "zstd" ] || fail "laptop zswap compressor not zstd"
+[ "$(tr -d '[:space:]' <"$lroot/sys/module/zswap/parameters/max_pool_percent")" = "10" ] || fail "laptop zswap max_pool_percent not 10"
+rg -q '^vm\.dirty_bytes = 268435456$' "$lroot/etc/sysctl.d/99-memory.conf" || fail "laptop 99-memory.conf missing dirty_bytes"
+rg -q '^vm\.watermark_boost_factor = 0$' "$lroot/etc/sysctl.d/99-memory.conf" || fail "laptop 99-memory.conf missing watermark_boost_factor"
+rg -q '^ManagedOOMMemoryPressure=auto$' "$lroot/etc/systemd/system/user-.slice.d/60-no-autokill.conf" || fail "laptop 60-no-autokill must stay auto"
+rg -qw 'no_read_workqueue' "$lroot/.fake-dm-table-luks" || fail "laptop luks missing no_read_workqueue"
+[ -f "$lroot/.fake-systemctl-enabled/btrfs-scrub@-.timer" ] || fail "laptop btrfs-scrub@-.timer not enabled"
+
+# Clear fake error_stats to simulate post-scrub clean state, then --check must pass
+printf 'corruption_errs 0\n' >"$lroot/sys/fs/btrfs/54f660eb/devinfo/1/error_stats"
+"$script" --check --host rgx1gen11 --user rgoswami --user-home "$lhome" --root "$lroot" >"$tmpdir/l-check2.out"
+! rg -q 'NEEDS-ROOT-APPLY' "$tmpdir/l-check2.out" || fail "laptop post-apply --check still reported NEEDS-ROOT-APPLY"
+
+# --only must select one component and exit 0 cleanly
+"$script" --dry-run --host rgam5terra --user rgoswami --user-home "$thome" --root "$troot" --only snapper >"$tmpdir/t-only.out"
+rg -q '\[PASS[[:space:]]*\] snapper' "$tmpdir/t-only.out" || fail "--only snapper missed snapper"
+! rg -q 'zswap-sysctl' "$tmpdir/t-only.out" || fail "--only snapper ran zswap-sysctl"
+
+printf 'ok\n'

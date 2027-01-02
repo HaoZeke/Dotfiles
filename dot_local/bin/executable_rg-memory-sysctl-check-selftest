@@ -27,11 +27,12 @@ write_live() {
 write_live swappiness 100
 write_live page-cluster 0
 write_live vfs_cache_pressure 100
+write_live watermark_boost_factor 0
 write_live watermark_scale_factor 50
 write_live compaction_proactiveness 0
 write_live min_free_kbytes 262144
-write_live dirty_ratio 10
-write_live dirty_background_ratio 5
+write_live dirty_bytes 268435456
+write_live dirty_background_bytes 67108864
 write_live dirty_expire_centisecs 3000
 write_live dirty_writeback_centisecs 1500
 write_live laptop_mode 5
@@ -41,11 +42,12 @@ cat >"$conf" <<'EOF'
 vm.swappiness = 100
 vm.page-cluster = 0
 vm.vfs_cache_pressure = 100
+vm.watermark_boost_factor = 0
 vm.watermark_scale_factor = 50
 vm.compaction_proactiveness = 0
 vm.min_free_kbytes = 262144
-vm.dirty_ratio = 10
-vm.dirty_background_ratio = 5
+vm.dirty_bytes = 268435456
+vm.dirty_background_bytes = 67108864
 vm.dirty_expire_centisecs = 3000
 vm.dirty_writeback_centisecs = 1500
 vm.laptop_mode = 5
@@ -73,13 +75,13 @@ rg -q 'vm.dirty_writeback_centisecs config=500 expected=1500' "$tmpdir/config.ou
 sed -i 's/vm.dirty_writeback_centisecs = 500/vm.dirty_writeback_centisecs = 1500/' "$conf"
 
 trash="$tmpdir/missing"
-mv "$vm_root/dirty_ratio" "$trash"
+mv "$vm_root/dirty_bytes" "$trash"
 if "$script" --proc-root "$proc_root" --config "$conf" >"$tmpdir/missing.out" 2>&1; then
     fail "missing live sysctl file should fail"
 fi
-rg -q 'missing live sysctl vm.dirty_ratio' "$tmpdir/missing.out" \
-    || fail "missing live file report should name dirty_ratio"
-mv "$trash" "$vm_root/dirty_ratio"
+rg -q 'missing live sysctl vm.dirty_bytes' "$tmpdir/missing.out" \
+    || fail "missing live file report should name dirty_bytes"
+mv "$trash" "$vm_root/dirty_bytes"
 
 "$script" --proc-root "$proc_root" --no-config >/dev/null \
     || fail "--no-config should check live values only"

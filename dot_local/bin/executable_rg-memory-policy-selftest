@@ -32,8 +32,9 @@ rg -q '^w /sys/module/zswap/parameters/max_pool_percent .* 10$' "$x1" \
 rg -q 'swap-priority = 0' "$x1" || fail "zram must stay behind the hibernation swap files"
 rg -q 'zram-size = ram / 2' "$x1" || fail "32 GiB zram size must stay half of RAM"
 rg -q 'vm.swappiness = 100' "$x1" || fail "32 GiB swappiness must stay 100"
-rg -q 'vm.dirty_ratio = 10' "$x1" || fail "32 GiB dirty ratio missing"
-rg -q 'vm.dirty_background_ratio = 5' "$x1" || fail "32 GiB dirty background missing"
+rg -q 'vm.watermark_boost_factor = 0' "$x1" || fail "32 GiB watermark boost factor missing"
+rg -q 'vm.dirty_bytes = 268435456' "$x1" || fail "32 GiB dirty bytes cap missing"
+rg -q 'vm.dirty_background_bytes = 67108864' "$x1" || fail "32 GiB dirty background bytes cap missing"
 rg -q 'vm.watermark_scale_factor = 50' "$x1" || fail "32 GiB watermark scale missing"
 rg -q 'vm.min_free_kbytes = 262144' "$x1" || fail "32 GiB min free missing"
 if rg -q 'vm.swappiness = 200' "$x1" "$terra" "$surf"; then
@@ -48,8 +49,9 @@ fi
 rg -q 'v7.4-23' "$terra" || fail "opt-in must name the kernel that carries the watermark pair"
 rg -q -F 'zram-size = min(ram / 2, 24576)' "$terra" || fail "48 GiB zram cap missing"
 rg -q 'compression-algorithm = zstd' "$terra" || fail "terra zram must use zstd"
-rg -q 'vm.dirty_bytes = 2147483648' "$terra" || fail "48 GiB dirty cap missing"
-rg -q 'vm.dirty_background_bytes = 1073741824' "$terra" || fail "48 GiB background cap missing"
+rg -q 'vm.watermark_boost_factor = 0' "$terra" || fail "48 GiB watermark boost factor missing"
+rg -q 'vm.dirty_bytes = 268435456' "$terra" || fail "48 GiB dirty cap missing"
+rg -q 'vm.dirty_background_bytes = 67108864' "$terra" || fail "48 GiB background cap missing"
 rg -q 'vm.min_free_kbytes = 524288' "$terra" || fail "48 GiB min free missing"
 rg -q 'vm.swappiness = 100' "$terra" || fail "48 GiB swappiness missing"
 if rg -q 'vm.laptop_mode' "$terra"; then
@@ -72,14 +74,18 @@ for key in \
     'vm.watermark_scale_factor = 50' \
     'vm.compaction_proactiveness = 0' \
     'vm.min_free_kbytes = 262144' \
-    'vm.dirty_ratio = 10' \
-    'vm.dirty_background_ratio = 5' \
     'vm.dirty_expire_centisecs = 3000' \
     'vm.dirty_writeback_centisecs = 1500' \
     'vm.laptop_mode = 5'
 do
     rg -q -F "$key" "$surf" || fail "16 GiB policy missing $key"
     rg -q -F "$key" "$x1" || fail "shared laptop policy missing $key"
+done
+for key in \
+    'vm.dirty_ratio = 10' \
+    'vm.dirty_background_ratio = 5'
+do
+    rg -q -F "$key" "$surf" || fail "16 GiB policy missing $key"
 done
 
 # The existing KSM helper stays on the two hosts that already opted in.
@@ -170,6 +176,7 @@ terra_vm = {
     "vm.swappiness",
     "vm.page-cluster",
     "vm.vfs_cache_pressure",
+    "vm.watermark_boost_factor",
     "vm.watermark_scale_factor",
     "vm.compaction_proactiveness",
     "vm.min_free_kbytes",
