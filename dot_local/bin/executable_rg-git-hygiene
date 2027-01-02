@@ -144,6 +144,21 @@ def is_active_worktree(wt_path: Path, active_cwds: set[Path]) -> bool:
     return False
 
 
+def is_under_any_root(path: Path, roots: list[Path]) -> bool:
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return False
+    for root in roots:
+        try:
+            r = root.expanduser().resolve()
+        except OSError:
+            continue
+        if resolved != r and r in resolved.parents:
+            return True
+    return False
+
+
 def cleanup_empty_wt_parents(wt_path: Path, wt_roots: list[Path]) -> None:
     resolved_roots = []
     for root in wt_roots:
@@ -290,6 +305,7 @@ def process_repo(
     worktrees_only: bool = False,
     wt_grace_minutes: float = 0.0,
     wt_roots: list[Path] | None = None,
+    restrict_wt_to_roots: bool = False,
     active_cwds: set[Path] | None = None,
 ) -> RepoReport | None:
     base = detect_base_ref(repo)
@@ -317,9 +333,18 @@ def process_repo(
         is_prunable = bool(wt["prunable"]) or not os.path.exists(wt_path)
 
         if is_prunable:
+            if restrict_wt_to_roots and wt_cleanup_roots and not is_under_any_root(wt_path_obj, wt_cleanup_roots):
+                if wt_br:
+                    kept_branches.add(wt_br)
+                continue
             report.prunable_worktrees.append(wt_path)
             if wt_br:
                 removed_wt_branches.add(wt_br)
+            continue
+
+        if restrict_wt_to_roots and wt_cleanup_roots and not is_under_any_root(wt_path_obj, wt_cleanup_roots):
+            if wt_br:
+                kept_branches.add(wt_br)
             continue
 
         if is_active_worktree(wt_path_obj, cwds):
@@ -511,6 +536,7 @@ def main(argv: list[str]) -> int:
             else DEFAULT_REMOTE_OWNERS
         )
 
+    restrict_wt_to_roots = bool(explicit_wt_roots and not explicit_roots)
     reports: list[RepoReport] = []
     for repo in repos:
         rep = process_repo(
@@ -523,6 +549,7 @@ def main(argv: list[str]) -> int:
             worktrees_only=getattr(args, "worktrees_only", False),
             wt_grace_minutes=args.wt_grace_minutes,
             wt_roots=wt_roots,
+            restrict_wt_to_roots=restrict_wt_to_roots,
             active_cwds=active_cwds,
         )
         if rep is not None:
