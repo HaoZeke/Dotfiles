@@ -35,11 +35,18 @@ fi
 
 dep=
 proj_tag=
+use_sbatch_lock=0
 if [ -z "${SLURM_JOB_ID-}" ]; then
     advise_rc=0
     timeout 2 "${0%/*}/rg-jobs" advise "${args[@]}" </dev/null >&2 2>/dev/null || advise_rc=$?
     if [ "$advise_rc" -ne 124 ] && { [ "$name" = "sbatch" ] || [ "$name" = "srun" ]; }; then
-        meta=$(timeout 2 "${0%/*}/rg-jobs" front-meta "${args[@]}" </dev/null 2>/dev/null) || meta=
+        if [ "$name" = "sbatch" ] && [ "$allow_concurrent" -eq 0 ] && command -v flock >/dev/null 2>&1; then
+            lock_file="${RG_SLURM_SUBMIT_LOCK:-${XDG_RUNTIME_DIR:-/tmp}/rg-slurm-sbatch-${UID:-$(id -u)}.lock}"
+            if exec 9>"$lock_file" 2>/dev/null && flock -w 5 9 2>/dev/null; then
+                use_sbatch_lock=1
+            fi
+        fi
+        meta=$(timeout 2 "${0%/*}/rg-jobs" front-meta "${args[@]}" </dev/null 2>/dev/null 9>&-) || meta=
         while IFS= read -r line; do
             case $line in
             dep=afterany:[0-9]*)
@@ -66,5 +73,9 @@ if [ -n "$dep" ]; then
 fi
 if [ -n "$proj_tag" ]; then
     extra+=("--comment=$proj_tag")
+fi
+if [ "$use_sbatch_lock" -eq 1 ]; then
+    "${RG_SLURM_BIN:-/usr/bin}/$name" "${extra[@]}" "${args[@]}" 9>&-
+    exit $?
 fi
 exec "${RG_SLURM_BIN:-/usr/bin}/$name" "${extra[@]}" "${args[@]}"

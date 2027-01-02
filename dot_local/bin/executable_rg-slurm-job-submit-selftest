@@ -89,7 +89,7 @@ local j1 = submit({
 })
 expect(j1.name == "rcore-test", "job name untouched")
 expect(j1.comment == "project:ridley-core", "work_dir stamped comment, got: " .. tostring(j1.comment))
-expect(j1.dependency == "afterany:92759:92816", "serialized behind active jobs, got: " .. tostring(j1.dependency))
+expect(j1.dependency == "afterany:92759:92816,singleton", "serialized behind active jobs + singleton, got: " .. tostring(j1.dependency))
 expect(#user_logs == 1 and user_logs[1]:find("serializing project:ridley-core", 1, true), "user log emitted")
 
 -- 2. Submission from $HOME with script referencing repo path serializes too.
@@ -101,7 +101,7 @@ local j2 = submit({
   min_mem_per_node = 8192,
 })
 expect(j2.comment == "project:ridley-core", "script path stamped comment")
-expect(j2.dependency == "afterany:92759:92816", "script path serialized")
+expect(j2.dependency == "afterany:92759:92816,singleton", "script path serialized + singleton")
 
 -- 3. srun from $HOME with argv referencing ~/wt/<repo>/<branch> serializes too.
 local j3 = submit({
@@ -112,7 +112,7 @@ local j3 = submit({
   cpus_per_task = 4,
 })
 expect(j3.comment == "project:ttech-zazu", "argv worktree stamped comment, got: " .. tostring(j3.comment))
-expect(j3.dependency == "afterany:93001", "argv worktree serialized")
+expect(j3.dependency == "afterany:93001,singleton", "argv worktree serialized + singleton")
 
 -- 4. Existing comment (e.g. keep) is preserved while appending project:<slug>.
 local j4 = submit({
@@ -121,7 +121,7 @@ local j4 = submit({
   work_dir = "/home/user/Git/Github/ExampleOrg/ttech-zazu",
 })
 expect(j4.comment == "keep project:ttech-zazu", "preserved keep comment, got: " .. tostring(j4.comment))
-expect(j4.dependency == "afterany:93001", "keep job still serialized")
+expect(j4.dependency == "afterany:93001,singleton", "keep job still serialized + singleton")
 
 -- 5. allow-concurrent in comment or env opts out of serialization.
 local j5 = submit({
@@ -146,7 +146,7 @@ local j5c = submit({
   environment = { RG_PROJECT = "ttech-zazu" },
 })
 expect(j5c.comment == "project:ttech-zazu", "RG_PROJECT batch env resolves project, got: " .. tostring(j5c.comment))
-expect(j5c.dependency == "afterany:93001", "RG_PROJECT batch env serializes")
+expect(j5c.dependency == "afterany:93001,singleton", "RG_PROJECT batch env serializes + singleton")
 
 -- 6. Light jobs are never serialized.
 local j6 = submit({
@@ -169,7 +169,7 @@ local j8 = submit({
   work_dir = "/home/user",
 })
 expect(j8.comment == "project:ttr-reader", "ttr/reader family tagged")
-expect(j8.dependency == "afterany:92869", "ttr/reader family serialized")
+expect(j8.dependency == "afterany:92869,singleton", "ttr/reader family serialized + singleton")
 
 -- 9. Heavy untagged job from $HOME gets non-blocking advisory warning (NO_VAL safe).
 local j9 = submit({
@@ -196,20 +196,39 @@ local j11a = submit({
   work_dir = "/home/user/Git/Private/rg-storage/src",
 })
 expect(j11a.comment == "project:rg-storage", "Private 1-level subdir resolved, got: " .. tostring(j11a.comment))
-expect(j11a.dependency == "afterany:93100", "Private 1-level serialized, got: " .. tostring(j11a.dependency))
+expect(j11a.dependency == "afterany:93100,singleton", "Private 1-level serialized + singleton, got: " .. tostring(j11a.dependency))
 local j11b = submit({
   name = "grokos-build",
   work_dir = "/home/user/Git/Gitlab/grokos/crates",
 })
 expect(j11b.comment == "project:grokos", "Gitlab 1-level subdir resolved, got: " .. tostring(j11b.comment))
-expect(j11b.dependency == "afterany:93101", "Gitlab 1-level serialized, got: " .. tostring(j11b.dependency))
+expect(j11b.dependency == "afterany:93101,singleton", "Gitlab 1-level serialized + singleton, got: " .. tostring(j11b.dependency))
 local j11c = submit({
   name = "ljos-test",
   work_dir = "/home/user/Git/Github/ljos/src",
 })
 expect(j11c.comment == "project:ljos", "Github 1-level generic subdir resolved, got: " .. tostring(j11c.comment))
+expect(j11c.dependency == "singleton", "no active project still gets synchronous singleton barrier")
 
--- 12. Stale active-projects.tsv (>15s old) skips dependency injection safely.
+-- 11d. Generic job names (bash/cargo) and job arrays never receive singleton.
+local j11d = submit({
+  name = "bash",
+  work_dir = "/home/user/Git/Github/ljos/src",
+})
+expect(j11d.dependency == nil, "generic name with no active project stays nil, got: " .. tostring(j11d.dependency))
+local j11e = submit({
+  name = "bash",
+  work_dir = "/home/user/Git/Private/rg-storage/src",
+})
+expect(j11e.dependency == "afterany:93100", "generic name gets afterany only without singleton, got: " .. tostring(j11e.dependency))
+local j11f = submit({
+  name = "storage-sweep",
+  array_inx = "0-7",
+  work_dir = "/home/user/Git/Private/rg-storage/src",
+})
+expect(j11f.dependency == "afterany:93100", "job array skips singleton so array tasks run concurrently, got: " .. tostring(j11f.dependency))
+
+-- 12. Stale active-projects.tsv (>15s old) skips afterany but retains singleton for named jobs.
 local fh = assert(io.open(active_path, "w"))
 fh:write("# ts=1799999900\nridley-core\t92759\n")
 fh:close()
@@ -218,7 +237,7 @@ local j12 = submit({
   work_dir = "/home/user/Git/Github/ExampleOrg/ridley-core",
 })
 expect(j12.comment == "project:ridley-core", "stale table still tags project")
-expect(j12.dependency == nil, "stale active-projects table skips dependency")
+expect(j12.dependency == "singleton", "stale active-projects table skips afterany but keeps singleton, got: " .. tostring(j12.dependency))
 
 -- 13. slurm_job_modify exists and returns SUCCESS.
 expect(slurm_job_modify({}, {}, {}, 1000) == slurm.SUCCESS, "job_modify returns SUCCESS")

@@ -33,6 +33,20 @@ local GENERIC_SUBDIRS = {
   bench = true, examples = true, include = true, config = true,
 }
 
+local GENERIC_JOB_NAMES = {
+  bash = true, sh = true, env = true, cargo = true, python = true, python3 = true,
+  uv = true, make = true, ninja = true, cmake = true, wrap = true, timeout = true,
+  time = true, nice = true, podman = true, node = true, npm = true, just = true,
+  pixi = true, ["rg-job-peak"] = true, srun = true, interactive = true, allocation = true,
+}
+
+local function is_specific_job_name(name)
+  if type(name) ~= "string" or name == "" then
+    return false
+  end
+  return not GENERIC_JOB_NAMES[name:lower()]
+end
+
 local PATH_PREFIXES = { "[/~]", "%$HOME/", "%${HOME}/" }
 
 local function safe_field(obj, key)
@@ -326,12 +340,23 @@ function slurm_job_submit(job_desc, part_list, submit_uid)
       local table_path = os.getenv("RG_SLURM_ACTIVE_PROJECTS_FILE") or ACTIVE_PROJECTS_DEFAULT
       local now_ts = tonumber(os.getenv("RG_SLURM_NOW")) or os.time()
       local active = read_active_projects(table_path, now_ts)
-      if active and active[slug] then
-        local ids = active[slug]
-        job_desc.dependency = "afterany:" .. ids
-        if slurm.log_user then
+      local array_inx = safe_field(job_desc, "array_inx")
+      local is_array = type(array_inx) == "string" and array_inx ~= ""
+      local dep_parts = {}
+      local active_ids = active and active[slug] or nil
+      if active_ids then
+        dep_parts[#dep_parts + 1] = "afterany:" .. active_ids
+      end
+      -- Synchronous zero-race barrier inside slurmctld for non-array,
+      -- project-specific job names (independent of active-projects.tsv poll lag).
+      if (not is_array) and is_specific_job_name(name) then
+        dep_parts[#dep_parts + 1] = "singleton"
+      end
+      if #dep_parts > 0 then
+        job_desc.dependency = table.concat(dep_parts, ",")
+        if active_ids and slurm.log_user then
           slurm.log_user(
-            "terra job_submit: serializing project:" .. slug .. " behind active job(s) " .. ids
+            "terra job_submit: serializing project:" .. slug .. " behind active job(s) " .. active_ids
               .. " (pass --comment=allow-concurrent to opt out)"
           )
         end

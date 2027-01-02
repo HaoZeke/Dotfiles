@@ -580,6 +580,39 @@ def test_active_projects_and_metrics():
         same("terra.backup.age_hours" in lines, True, "backup age gauge emitted")
 
 
+def test_epilog_merge_and_short_jobs():
+    ep_dir = Path(os.environ["XDG_STATE_HOME"]) / "rg-jobs" / "epilog"
+    ep_dir.mkdir(parents=True, exist_ok=True)
+    # 1. Polled job merges higher kernel-final peak/kills/cpu from epilog snapshot.
+    (ep_dir / "8801.tsv").write_text(
+        f"8801\tspike-job\t1800000100\t4\t{4096 << 20}\t{3900 << 20}\t2\t19000000\t500000\n",
+        encoding="utf-8",
+    )
+    # 2. Ultra-short (<3s) job missed between polls is still synthesized from epilog.
+    (ep_dir / "8802.tsv").write_text(
+        f"8802\tfast-oom\t1800000101\t2\t{2048 << 20}\t{2048 << 20}\t1\t2000000\t100000\n",
+        encoding="utf-8",
+    )
+    snap = tool.consume_epilog_stats(ep_dir)
+    same(sorted(snap.keys()), ["8801", "8802"], "epilog snapshots consumed")
+    same(list(ep_dir.glob("*.tsv")), [], "epilog dropfiles removed after consume")
+
+    cg = group("ep1", os.getpid(), current=500, peak=1200, max=4096, kills=0, cpu=5_000_000)
+    j = tool.Job(cg)
+    j.id, j.name, j.cpus, j.begin = "8801", "spike-job", "4", 1800000050
+    j.read({})
+    j.merge_epilog(snap["8801"])
+    same(j.peak // tool.MIB, 3900, "epilog raises peak to kernel-final value")
+    same(j.kills, 2, "epilog records final OOM kill count")
+    same(j.cpu // 1_000_000, 19, "epilog raises CPU usage to kernel-final value")
+
+    short_row = tool.row_from_epilog(snap["8802"])
+    same(short_row is not None and short_row.startswith("fast-oom\tfast-oom\t8802\t"), True, "sub-poll job synthesized")
+    fields = short_row.split("\t")
+    same((fields[7], fields[9], fields[10]), ("2048", "2048", "1"), "sub-poll OOM job keeps asked/peak/kills")
+    shutil.rmtree(TMP / "groups")
+
+
 try:
     for test in (
         test_names,
@@ -592,6 +625,7 @@ try:
         test_watch,
         test_front,
         test_active_projects_and_metrics,
+        test_epilog_merge_and_short_jobs,
     ):
         test()
 finally:

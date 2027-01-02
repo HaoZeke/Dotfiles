@@ -87,6 +87,7 @@ SIGNER_USER="rfc9162-signer"
 SIGNER_GROUP="rfc9162-signer"
 SIGNER_KEY_DIR="/etc/rg-rfc9162-signer"
 SIGNER_KEY="$SIGNER_KEY_DIR/host.pem"
+SIGNER_CRED="$SIGNER_KEY_DIR/host.pem.cred"
 SIGNER_PUB="$SIGNER_KEY_DIR/host.pub"
 SIGNER_UNIT="/etc/systemd/system/rg-rfc9162-signer.service"
 
@@ -217,7 +218,12 @@ handle_rfc9162_signer() {
         "$TARGET_HOME/.cache/reframe-cicb"
     )
 
-    local active=0 acl_ok=0
+    local has_tpm2=0
+    if command -v systemd-creds >/dev/null 2>&1 && systemd-analyze has-tpm2 >/dev/null 2>&1; then
+        has_tpm2=1
+    fi
+
+    local active=0 acl_ok=0 tpm_ok=1
     if systemctl is-active --quiet rg-rfc9162-signer.service 2>/dev/null \
        && [ -S /run/rg-rfc9162-signer/signer.sock ] \
        && id "$SIGNER_USER" >/dev/null 2>&1; then
@@ -255,18 +261,34 @@ handle_rfc9162_signer() {
         if [ "$acl_ok" -eq 1 ] && [ -x "$src_signerd" ] && [ -x /usr/local/bin/rg-rfc9162-signerd ]; then
             cmp -s "$src_signerd" /usr/local/bin/rg-rfc9162-signerd || acl_ok=0
         fi
+        if [ "$has_tpm2" -eq 1 ]; then
+            if [ ! -f "$SIGNER_CRED" ] \
+               || [ -e "$SIGNER_KEY" ] \
+               || ! grep -Fq "LoadCredentialEncrypted=signing-key:${SIGNER_CRED}" "$SIGNER_UNIT" 2>/dev/null; then
+                tpm_ok=0
+            fi
+        fi
     fi
 
-    if [ "$active" -eq 1 ] && [ "$acl_ok" -eq 1 ]; then
-        report "PASS" "rfc9162-signer" "separate-UID rg-rfc9162-signer.service active at /run/rg-rfc9162-signer/signer.sock"
+    if [ "$active" -eq 1 ] && [ "$acl_ok" -eq 1 ] && [ "$tpm_ok" -eq 1 ]; then
+        if [ "$has_tpm2" -eq 1 ]; then
+            report "PASS" "rfc9162-signer" "separate-UID rg-rfc9162-signer.service active at /run/rg-rfc9162-signer/signer.sock (TPM2 PCR 7 sealed)"
+        else
+            report "PASS" "rfc9162-signer" "separate-UID rg-rfc9162-signer.service active at /run/rg-rfc9162-signer/signer.sock"
+        fi
+        if [ -f "$src_key" ]; then
+            report "WARN" "rfc9162-user-key" "plaintext $src_key still present in $TARGET_USER home; back up to pass and retire it so UID $TARGET_UID cannot read the key"
+        fi
         return 0
     fi
 
     if [ "$MODE" = "check" ]; then
-        if [ "$active" -eq 1 ]; then
+        if [ "$active" -eq 1 ] && [ "$acl_ok" -eq 1 ] && [ "$tpm_ok" -eq 0 ]; then
+            report "NEEDS-ROOT-APPLY" "rfc9162-signer" "seal signer key to TPM2 PCR 7 (systemd-creds), switch rg-rfc9162-signer.service to LoadCredentialEncrypted, and retire plaintext $SIGNER_KEY"
+        elif [ "$active" -eq 1 ]; then
             report "NEEDS-ROOT-APPLY" "rfc9162-signer" "sync signerd binary, grant dual-UID ledger ACLs and socket ACL for $TARGET_USER on /run/rg-rfc9162-signer"
         else
-            report "NEEDS-ROOT-APPLY" "rfc9162-signer" "provision system user $SIGNER_USER, mode-0400 $SIGNER_KEY, and enable rg-rfc9162-signer.service"
+            report "NEEDS-ROOT-APPLY" "rfc9162-signer" "provision system user $SIGNER_USER, mode-0400 $SIGNER_KEY (TPM2-sealed when available), and enable rg-rfc9162-signer.service"
         fi
         return 0
     fi
@@ -274,11 +296,16 @@ handle_rfc9162_signer() {
     [ -x "$src_signerd" ] || die "missing $src_signerd"
     [ -x "$src_sidecar" ] || die "missing $src_sidecar"
 
-    report "PLAN" "rfc9162-signer" "provision separate-UID SLSA L3 signer daemon and ledger ACLs for user $TARGET_USER (uid=$TARGET_UID)"
+    report "PLAN" "rfc9162-signer" "provision separate-UID SLSA L3 signer daemon (tpm2=$has_tpm2) and ledger ACLs for user $TARGET_USER (uid=$TARGET_UID)"
     if [ "$MODE" = "dry-run" ]; then
         printf '  DRY-RUN: groupadd/useradd --system %s; usermod -aG %s %s\n' "$SIGNER_USER" "$SIGNER_GROUP" "$TARGET_USER"
         printf '  DRY-RUN: install /usr/local/bin/{rg-rfc9162-signerd,rfc9162-sidecar}\n'
-        printf '  DRY-RUN: install -m 0400 -o %s -g %s %s %s\n' "$SIGNER_USER" "$SIGNER_GROUP" "$src_key" "$SIGNER_KEY"
+        if [ "$has_tpm2" -eq 1 ]; then
+            printf '  DRY-RUN: systemd-creds encrypt --name=signing-key --with-key=host+tpm2 --tpm2-pcrs=7 -> %s (0400 root:root)\n' "$SIGNER_CRED"
+            printf '  DRY-RUN: verify decrypt round-trip + daemon health/pubkey, then retire plaintext %s\n' "$SIGNER_KEY"
+        else
+            printf '  DRY-RUN: install -m 0400 -o %s -g %s %s %s\n' "$SIGNER_USER" "$SIGNER_GROUP" "$src_key" "$SIGNER_KEY"
+        fi
         printf '  DRY-RUN: setfacl u:%s:--x on %s parents and rwX+default on allowed roots\n' "$SIGNER_USER" "$TARGET_HOME"
         printf '  DRY-RUN: write %s && systemctl daemon-reload && systemctl enable --now rg-rfc9162-signer.service\n' "$SIGNER_UNIT"
         return 0
@@ -292,16 +319,52 @@ handle_rfc9162_signer() {
     install -m 0755 -o root -g root "$src_sidecar" /usr/local/bin/rfc9162-sidecar
 
     install -d -m 0750 -o "$SIGNER_USER" -g "$SIGNER_GROUP" "$SIGNER_KEY_DIR"
-    if [ ! -e "$SIGNER_KEY" ] && [ -r "$src_key" ]; then
-        install -m 0400 -o "$SIGNER_USER" -g "$SIGNER_GROUP" "$src_key" "$SIGNER_KEY"
-    elif [ -e "$SIGNER_KEY" ]; then
-        chown "$SIGNER_USER:$SIGNER_GROUP" "$SIGNER_KEY"
-        chmod 0400 "$SIGNER_KEY"
-    else
-        die "signing key absent at both $SIGNER_KEY and $src_key (generate via rg-job-log keygen first)"
-    fi
     if [ -r "$src_pub" ]; then
         install -m 0644 -o root -g root "$src_pub" "$SIGNER_PUB"
+    fi
+
+    local signer_origin="auto"
+    if [ -r "$SIGNER_PUB" ]; then
+        local pub_origin=""
+        pub_origin="$(head -n 1 "$SIGNER_PUB" | cut -d+ -f1 | tr -d '\r\n')"
+        [ -n "$pub_origin" ] && signer_origin="$pub_origin"
+    fi
+
+    local cred_line="" key_arg="$SIGNER_KEY"
+    if [ "$has_tpm2" -eq 1 ]; then
+        if [ ! -f "$SIGNER_CRED" ]; then
+            local seal_src=""
+            if [ -r "$SIGNER_KEY" ]; then
+                seal_src="$SIGNER_KEY"
+            elif [ -r "$src_key" ]; then
+                seal_src="$src_key"
+            else
+                die "signing key absent at $SIGNER_CRED, $SIGNER_KEY, and $src_key (generate via rg-job-log keygen first)"
+            fi
+            local tmp_cred="${SIGNER_CRED}.tmp.$$"
+            systemd-creds setup >/dev/null 2>&1 || true
+            systemd-creds encrypt --name=signing-key --with-key=host+tpm2 --tpm2-pcrs=7 "$seal_src" "$tmp_cred"
+            if ! systemd-creds decrypt --name=signing-key "$tmp_cred" - | cmp -s - "$seal_src"; then
+                unlink "$tmp_cred" 2>/dev/null || true
+                die "TPM2 credential round-trip verification failed for $SIGNER_CRED"
+            fi
+            install -m 0400 -o root -g root "$tmp_cred" "$SIGNER_CRED"
+            unlink "$tmp_cred"
+        else
+            chown root:root "$SIGNER_CRED"
+            chmod 0400 "$SIGNER_CRED"
+        fi
+        cred_line="LoadCredentialEncrypted=signing-key:${SIGNER_CRED}"
+        key_arg="%d/signing-key"
+    else
+        if [ ! -e "$SIGNER_KEY" ] && [ -r "$src_key" ]; then
+            install -m 0400 -o "$SIGNER_USER" -g "$SIGNER_GROUP" "$src_key" "$SIGNER_KEY"
+        elif [ -e "$SIGNER_KEY" ]; then
+            chown "$SIGNER_USER:$SIGNER_GROUP" "$SIGNER_KEY"
+            chmod 0400 "$SIGNER_KEY"
+        else
+            die "signing key absent at both $SIGNER_KEY and $src_key (generate via rg-job-log keygen first)"
+        fi
     fi
 
     if command -v setfacl >/dev/null 2>&1; then
@@ -342,11 +405,12 @@ User=${SIGNER_USER}
 Group=${SIGNER_GROUP}
 RuntimeDirectory=rg-rfc9162-signer
 RuntimeDirectoryMode=0750
+${cred_line}
 ExecStart=/usr/local/bin/rg-rfc9162-signerd serve \\
   --socket /run/rg-rfc9162-signer/signer.sock \\
   --socket-mode 0660 \\
-  --key ${SIGNER_KEY} \\
-  --origin auto \\
+  --key ${key_arg} \\
+  --origin ${signer_origin} \\
   --allow-uid ${TARGET_UID} \\
   --allow-uid 0 \\
   ${root_flags}
@@ -371,9 +435,34 @@ EOF
     systemctl daemon-reload
     systemctl enable rg-rfc9162-signer.service
     systemctl restart rg-rfc9162-signer.service
-    sleep 1
-    /usr/local/bin/rg-rfc9162-signerd request --socket /run/rg-rfc9162-signer/signer.sock --op health >/dev/null
-    report "APPLIED" "rfc9162-signer" "active at /run/rg-rfc9162-signer/signer.sock with dual-UID ledger and socket ACLs for $TARGET_USER"
+    local tries=0 health_out=""
+    while [ "$tries" -lt 40 ]; do
+        if [ -S /run/rg-rfc9162-signer/signer.sock ] \
+           && health_out="$(/usr/local/bin/rg-rfc9162-signerd request --socket /run/rg-rfc9162-signer/signer.sock --op health 2>/dev/null)"; then
+            break
+        fi
+        tries=$((tries + 1))
+        sleep 0.1
+    done
+    [ -n "$health_out" ] || die "rg-rfc9162-signer.service health check failed after restart"
+    if [ -r "$SIGNER_PUB" ]; then
+        local expected_pub=""
+        expected_pub="$(head -n 1 "$SIGNER_PUB" | tr -d '\r\n')"
+        if [ -n "$expected_pub" ] && ! grep -Fq "$expected_pub" <<<"$health_out"; then
+            die "signer health verifier did not match $SIGNER_PUB; keeping existing key material intact"
+        fi
+    fi
+    if [ "$has_tpm2" -eq 1 ] && [ -f "$SIGNER_CRED" ] && [ -e "$SIGNER_KEY" ]; then
+        unlink "$SIGNER_KEY"
+    fi
+    if [ "$has_tpm2" -eq 1 ]; then
+        report "APPLIED" "rfc9162-signer" "active at /run/rg-rfc9162-signer/signer.sock with TPM2 PCR 7 sealed key (plaintext $SIGNER_KEY retired)"
+    else
+        report "APPLIED" "rfc9162-signer" "active at /run/rg-rfc9162-signer/signer.sock with dual-UID ledger and socket ACLs for $TARGET_USER"
+    fi
+    if [ -f "$src_key" ]; then
+        report "WARN" "rfc9162-user-key" "plaintext $src_key still present in $TARGET_USER home; back up to pass and retire it so UID $TARGET_UID cannot read the key"
+    fi
 }
 
 # ---------------------------------------------------------------------------

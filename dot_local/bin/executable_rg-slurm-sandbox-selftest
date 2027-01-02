@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# Selftest for rg-slurm-sandbox (path guards, dry-run flags, real bwrap isolation,
+# --net none offline enforcement, --clearenv stripping, seccomp-BPF syscall denial,
+# and Slurm cgroup v2 inheritance).
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+SANDBOX="${RG_SLURM_SANDBOX_BIN:-$SCRIPT_DIR/rg-slurm-sandbox}"
+[ -x "$SANDBOX" ] || { printf 'FAIL: missing %s\n' "$SANDBOX" >&2; exit 1; }
+
+PASS=0
+FAIL=0
+pass() { PASS=$((PASS + 1)); printf '  [PASS] %s\n' "$1"; }
+fail() { FAIL=$((FAIL + 1)); printf '  [FAIL] %s\n' "$1" >&2; }
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/rg-slurm-sandbox-selftest.XXXXXX")"
+cleanup() { rm -rf -- "$TMP"; }
+trap cleanup EXIT
+
+mkdir -p "$TMP/work" "$TMP/sibling" "$TMP/extra-ro" "$TMP/extra-rw"
+printf 'sibling-secret\n' >"$TMP/sibling/secret.txt"
+printf 'ro-data\n' >"$TMP/extra-ro/data.txt"
+printf 'init\n' >"$TMP/work/hello.txt"
+
+# 1. Protected-path refusals (dry-run).
+for bad in "$HOME" "/" "$HOME/.ssh" "$HOME/.gnupg" "$HOME/.password-store" \
+           "$HOME/.local/share/chezmoi" "$HOME/Git" "$HOME/Git/Private" "$HOME/.config"; do
+    [ -e "$bad" ] || continue
+    if "$SANDBOX" --dry-run --workdir "$bad" -- /bin/true >/dev/null 2>&1; then
+        fail "protected workdir was NOT refused: $bad"
+    else
+        pass "refused protected workdir: $bad"
+    fi
+done
+
+# 2. Specific project under ~/Git/Private is allowed if one exists (or simulated via dry-run).
+priv_repo=""
+if [ -d "$HOME/Git/Private" ]; then
+    priv_repo="$(find "$HOME/Git/Private" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | head -n 1 || true)"
+fi
+if [ -n "$priv_repo" ]; then
+    if "$SANDBOX" --dry-run --workdir "$priv_repo" -- /bin/true >/dev/null 2>&1; then
+        pass "allowed single project under ~/Git/Private: $(basename "$priv_repo")"
+    else
+        fail "wrongly refused single project under ~/Git/Private: $priv_repo"
+    fi
+fi
+
+# 3. Dry-run verifies --unshare-all, --disable-userns, --cap-drop ALL, --seccomp (on x86_64), and no --share-net by default.
+dry_out="$("$SANDBOX" --dry-run --workdir "$TMP/work" -- /bin/true)"
+if grep -Fq -- '--unshare-all' <<<"$dry_out" \
+   && grep -Fq -- '--disable-userns' <<<"$dry_out" \
+   && grep -Fq -- '--cap-drop ALL' <<<"$dry_out" \
+   && ! grep -Fq -- '--share-net' <<<"$dry_out"; then
+    pass "dry-run defaults enforce offline userns-disabled cap-dropped bwrap"
+else
+    fail "dry-run default flags unexpected: $dry_out"
+fi
+if [ "$(uname -m)" = "x86_64" ]; then
+    if grep -Fq -- '--seccomp 4' <<<"$dry_out"; then
+        pass "dry-run enables seccomp-BPF by default on x86_64"
+    else
+        fail "dry-run missing --seccomp 4 on x86_64"
+    fi
+fi
+dry_net="$("$SANDBOX" --dry-run --net share --no-seccomp --workdir "$TMP/work" -- /bin/true)"
+if grep -Fq -- '--share-net' <<<"$dry_net" && ! grep -Fq -- '--seccomp' <<<"$dry_net"; then
+    pass "dry-run honors --net share and --no-seccomp"
+else
+    fail "dry-run failed to honor --net share / --no-seccomp"
+fi
+
+# 4. Real bwrap execution: workspace rw, sibling & host home secrets absent, --ro enforced.
+out="$(FAKE_SECRET_TOKEN=topsecret_xyz CARGO_REGISTRY_TOKEN=tok_abc SLURM_JOB_ID="${SLURM_JOB_ID:-99999}" \
+    "$SANDBOX" --workdir "$TMP/work" --ro "$TMP/extra-ro" --allow "$TMP/extra-rw" -- \
+    bash -c '
+        set -euo pipefail
+        [ "${RG_SLURM_SANDBOX:-}" = "1" ]
+        [ -z "${FAKE_SECRET_TOKEN:-}" ]
+        [ -z "${CARGO_REGISTRY_TOKEN:-}" ]
+        [ -n "${SLURM_JOB_ID:-}" ]
+        [ ! -e "$HOME/.ssh" ]
+        [ ! -e "$HOME/.gnupg" ]
+        [ ! -e "$HOME/.password-store" ]
+        [ ! -e "$HOME/.config/rfc9162" ]
+        [ ! -e /run/rg-rfc9162-signer/signer.sock ]
+        [ ! -e "'"$TMP"'/sibling/secret.txt" ]
+        [ "$(cat "'"$TMP"'/extra-ro/data.txt")" = "ro-data" ]
+        ! (echo nope > "'"$TMP"'/extra-ro/write-attempt" 2>/dev/null)
+        echo ok > "'"$TMP"'/work/written.txt"
+        echo ok > "'"$TMP"'/extra-rw/written.txt"
+        printf "SANDBOX_CORE_OK\n"
+    ')"
+if [ "$out" = "SANDBOX_CORE_OK" ] \
+   && [ "$(cat "$TMP/work/written.txt")" = "ok" ] \
+   && [ "$(cat "$TMP/extra-rw/written.txt")" = "ok" ]; then
+    pass "live bwrap isolates home/secrets/siblings, enforces --ro, strips tokens, preserves SLURM_JOB_ID"
+else
+    fail "live bwrap core isolation test failed: $out"
+fi
+
+# 5. --workdir-ro prevents writing inside workspace.
+if "$SANDBOX" --workdir "$TMP/work" --workdir-ro -- bash -c 'echo x > "$PWD/ro-test" 2>/dev/null'; then
+    fail "--workdir-ro allowed write inside workspace"
+else
+    pass "--workdir-ro blocks writes inside workspace"
+fi
+
+# 6. Default --net none blocks outbound TCP connections.
+net_res="$("$SANDBOX" --workdir "$TMP/work" -- python3 -c '
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(1.0)
+try:
+    s.connect(("1.1.1.1", 443))
+    print("UNEXPECTED_CONNECT")
+except OSError as exc:
+    print(f"NET_BLOCKED:{exc.errno}")
+')"
+if [[ "$net_res" == NET_BLOCKED:* ]]; then
+    pass "default --net none blocks outbound TCP ($net_res)"
+else
+    fail "default --net none failed to block network: $net_res"
+fi
+
+# 7. Seccomp-BPF blocks disallowed syscalls (unshare + ptrace return EPERM on x86_64).
+if [ "$(uname -m)" = "x86_64" ]; then
+    sec_res="$("$SANDBOX" --workdir "$TMP/work" -- python3 -c '
+import ctypes, errno
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+r1 = libc.unshare(0x10000000) # CLONE_NEWUSER
+e1 = ctypes.get_errno()
+r2 = libc.ptrace(0, 0, 0, 0) # PTRACE_TRACEME
+e2 = ctypes.get_errno()
+print(f"{r1}:{e1}:{r2}:{e2}")
+')"
+    if [ "$sec_res" = "-1:1:-1:1" ]; then
+        pass "seccomp-BPF denies unshare(2) and ptrace(2) with EPERM"
+    else
+        fail "seccomp-BPF syscall denial unexpected: $sec_res"
+    fi
+fi
+
+# 8. Slurm cgroup v2 inheritance check when running inside a Slurm job.
+if [ -n "${SLURM_JOB_ID:-}" ] && [ -r /proc/self/cgroup ]; then
+    host_cg="$(cat /proc/self/cgroup)"
+    if [[ "$host_cg" == *slurmstepd.scope* ]]; then
+        pass "running inside Slurm cgroup v2 ($host_cg) with live bwrap + seccomp"
+    fi
+fi
+
+# 9. --env passes explicitly named variable across --clearenv.
+env_res="$(CUSTOM_BUILD_FLAG=enabled42 "$SANDBOX" --workdir "$TMP/work" --env CUSTOM_BUILD_FLAG -- bash -c 'printf "%s" "${CUSTOM_BUILD_FLAG:-}"')"
+if [ "$env_res" = "enabled42" ]; then
+    pass "--env forwards explicitly named variable"
+else
+    fail "--env did not forward CUSTOM_BUILD_FLAG: $env_res"
+fi
+
+printf 'rg-slurm-sandbox-selftest: %d passed, %d failed\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]

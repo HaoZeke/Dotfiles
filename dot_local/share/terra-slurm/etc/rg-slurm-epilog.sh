@@ -24,6 +24,58 @@ run_as_user() {
     fi
 }
 
+# Capture kernel-final cgroup v2 peak/OOM/CPU counters before slurmd tears down
+# the job cgroup so rg-jobs records sub-3s jobs and final spikes without slurmdbd.
+ep_sluid="${SLURM_JOB_SLUID:-}"
+ep_name="${SLURM_JOB_NAME:-}"
+ep_cpus="${SLURM_JOB_CPUS_PER_NODE:-${SLURM_CPUS_ON_NODE:-}}"
+if { [ -z "$ep_sluid" ] || [ -z "$ep_name" ] || [ -z "$ep_cpus" ]; } && command -v squeue >/dev/null 2>&1; then
+    IFS=$'\t' read -r sq_sluid sq_cpus sq_name < <(
+        squeue -h -j "$job_id" -O 'Sluid:64,NumCPUs:16,Name:256' 2>/dev/null \
+            | awk 'NR==1{sl=$1; cp=$2; sub(/^[^ \t]+[ \t]+[^ \t]+[ \t]+/,""); sub(/[ \t]+$/,""); printf "%s\t%s\t%s\n", sl, cp, $0}' \
+            || true
+    )
+    [ -n "$ep_sluid" ] || ep_sluid="${sq_sluid:-}"
+    [ -n "$ep_name" ] || ep_name="${sq_name:-}"
+    [ -n "$ep_cpus" ] || ep_cpus="${sq_cpus:-}"
+fi
+epilog_cg=""
+for cg_cand in \
+    "${ep_sluid:+/sys/fs/cgroup/system.slice/slurmstepd.scope/$ep_sluid}" \
+    "/sys/fs/cgroup/system.slice/slurmstepd.scope/job_${job_id}"; do
+    if [ -n "$cg_cand" ] && [ -d "$cg_cand" ] && [ -r "$cg_cand/memory.peak" ]; then
+        epilog_cg="$cg_cand"
+        break
+    fi
+done
+if [ -n "$epilog_cg" ]; then
+    ep_peak="$(cat "$epilog_cg/memory.peak" 2>/dev/null || printf '0')"
+    ep_max="$(cat "$epilog_cg/memory.max" 2>/dev/null || printf '0')"
+    case "$ep_max" in ''|*[!0-9]*) ep_max=0 ;; esac
+    case "$ep_peak" in ''|*[!0-9]*) ep_peak=0 ;; esac
+    ep_kills="$(awk '$1=="oom_kill"{print $2; exit}' "$epilog_cg/memory.events" 2>/dev/null || printf '0')"
+    case "$ep_kills" in ''|*[!0-9]*) ep_kills=0 ;; esac
+    ep_cpu="$(awk '$1=="usage_usec"{print $2; exit}' "$epilog_cg/cpu.stat" 2>/dev/null || printf '0')"
+    case "$ep_cpu" in ''|*[!0-9]*) ep_cpu=0 ;; esac
+    ep_late="$(awk '$1=="some"{for(i=2;i<=NF;i++) if($i~/^total=/){sub(/^total=/,"",$i); print $i; exit}}' "$epilog_cg/cpu.pressure" 2>/dev/null || printf '0')"
+    case "$ep_late" in ''|*[!0-9]*) ep_late=0 ;; esac
+    ep_name="$(printf '%s' "${ep_name:-}" | tr '\t\r\n' '   ')"
+    case "$ep_cpus" in ''|*[!0-9]*) ep_cpus="?" ;; esac
+    ep_end="$(date +%s)"
+    ep_cg_name="$(basename "$epilog_cg")"
+    run_as_user bash -euo pipefail -c '
+        dir="${XDG_STATE_HOME:-$HOME/.local/state}/rg-jobs/epilog"
+        [ ! -L "$dir" ] || exit 0
+        mkdir -p "$dir"
+        tmp="$dir/.${1}.tmp.$$"
+        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
+            "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10}" >"$tmp"
+        chmod 0644 "$tmp"
+        mv -f "$tmp" "$dir/${1}.tsv"
+    ' -- "$job_id" "$ep_name" "$ep_end" "$ep_cpus" "$ep_max" "$ep_peak" "$ep_kills" "$ep_cpu" "$ep_late" "$ep_cg_name" \
+        2>&1 | logger -t rg-slurm-epilog || true
+fi
+
 run_as_user bash -euo pipefail -c '
     export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
     job_id="$1"

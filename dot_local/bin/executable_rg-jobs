@@ -42,8 +42,9 @@ PROC = Path(os.environ.get("RG_JOBS_PROC", "/proc"))
 PAGE, TICK = os.sysconf("SC_PAGE_SIZE"), 1_000_000 // os.sysconf("SC_CLK_TCK")
 STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "rg-jobs"
 RECORD = STATE / "jobs.tsv"
+EPILOG_DIR = STATE / "epilog"
 ACTIVE_PROJECTS_FILE = Path(os.environ.get("RG_JOBS_ACTIVE_PROJECTS_FILE", "/tmp/rg-jobs-active-projects.tsv"))
-ACTIVE_EVERY = float(os.environ.get("RG_JOBS_ACTIVE_EVERY", "5"))
+ACTIVE_EVERY = float(os.environ.get("RG_JOBS_ACTIVE_EVERY", "2"))
 STATSD_ADDR = os.environ.get("RG_JOBS_STATSD_ADDR", "127.0.0.1:8125")
 STATSD_EVERY = float(os.environ.get("RG_JOBS_STATSD_EVERY", "15"))
 KACHE_EVERY = float(os.environ.get("RG_JOBS_KACHE_EVERY", "60"))
@@ -177,7 +178,7 @@ class Job:
 
     def __init__(self, group):
         self.group, self.name, self.id = group, None, "?"
-        self.asked = self.now = self.held = self.peak = self.kills = self.cpu = self.own = 0
+        self.asked = self.now = self.held = self.peak = self.cgroup_peak = self.kills = self.cpu = self.own = 0
         self.outside = {}  # microseconds of processor of each nix worker
         self.levels = {}  # seconds with so many tenths of a processor in use
         self.late = 0  # microseconds in which a program was ready and got no processor
@@ -218,7 +219,9 @@ class Job:
         beside = sum(held for held, _ in outside.values())
         self.now = own + beside
         self.held = max(self.held, self.now)
-        self.peak = max(self.peak, number(self.group / "memory.peak") + beside)
+        cg_peak = number(self.group / "memory.peak")
+        self.cgroup_peak = max(self.cgroup_peak, cg_peak)
+        self.peak = max(self.peak, cg_peak + beside)
         self.asked = number(self.group / "memory.max") or self.asked
         self.kills = table(self.group / "memory.events").get("oom_kill", self.kills)
         self.own = table(self.group / "cpu.stat").get("usage_usec", self.own)
@@ -242,6 +245,28 @@ class Job:
                 break
         return few
 
+    def merge_epilog(self, ep):
+        """Fold kernel-final cgroup v2 counters captured by rg-slurm-epilog.sh."""
+        if not ep:
+            return
+        if self.id == "?" and ep.get("id"):
+            self.id = ep["id"]
+        if not self.name and ep.get("name"):
+            self.name = ep["name"]
+        if self.cpus == "?" and ep.get("cpus") and ep["cpus"] != "?":
+            self.cpus = ep["cpus"]
+        if ep.get("asked", 0) > 0 and self.asked == 0:
+            self.asked = ep["asked"]
+        beside_peak = max(0, self.peak - self.cgroup_peak)
+        self.cgroup_peak = max(self.cgroup_peak, ep.get("peak", 0))
+        self.peak = max(self.peak, ep.get("peak", 0) + beside_peak)
+        self.kills = max(self.kills, ep.get("kills", 0))
+        self.own = max(self.own, ep.get("cpu_usec", 0))
+        self.cpu = max(self.cpu, self.own + sum(self.outside.values()))
+        self.late = max(self.late, ep.get("late", 0))
+        if ep.get("end", 0) > self.seen:
+            self.seen = float(ep["end"])
+
     def row(self):
         wall = max(0, self.seen - self.begin)
         return "\t".join(
@@ -252,6 +277,64 @@ class Job:
                 self.need(), int(self.late / 10_000 / max(wall, 1)),
             )
         )  # fmt: skip
+
+
+def consume_epilog_stats(epilog_dir=None):
+    """Consume kernel-final cgroup v2 snapshots written by rg-slurm-epilog.sh."""
+    folder = Path(epilog_dir) if epilog_dir is not None else EPILOG_DIR
+    found = {}
+    if not folder.is_dir():
+        return found
+    for entry in sorted(folder.glob("*.tsv")):
+        if entry.is_symlink() or not entry.is_file():
+            continue
+        try:
+            line = entry.read_text(encoding="utf-8", errors="replace").splitlines()[0]
+        except (OSError, IndexError):
+            continue
+        finally:
+            try:
+                entry.unlink()
+            except OSError:
+                pass
+        parts = line.split("\t")
+        if len(parts) < 9:
+            continue
+        jid = parts[0].strip()
+        if not jid:
+            continue
+        try:
+            found[jid] = {
+                "id": jid,
+                "name": parts[1].strip(),
+                "end": int(parts[2]),
+                "cpus": parts[3].strip() or "?",
+                "asked": int(parts[4]),
+                "peak": int(parts[5]),
+                "kills": int(parts[6]),
+                "cpu_usec": int(parts[7]),
+                "late": int(parts[8]),
+                "cg": parts[9].strip() if len(parts) >= 10 else "",
+                "age": 0,
+            }
+        except ValueError:
+            continue
+    return found
+
+
+def row_from_epilog(ep):
+    """Build a jobs.tsv row for a sub-poll job captured solely by rg-slurm-epilog.sh."""
+    name = ep.get("name") or ""
+    if not name:
+        return None
+    return "\t".join(
+        str(v)
+        for v in (
+            kind_of(name), name.replace("\t", " "), ep["id"], ep["end"], 1, ep["cpus"],
+            ep["cpu_usec"] // 1_000_000, ep["asked"] // MIB, 0, ep["peak"] // MIB, ep["kills"],
+            0, 0,
+        )
+    )
 
 
 def write(rows):
@@ -275,6 +358,8 @@ def groups():
 
 def watch():
     jobs = {}
+    epilog_pending = {}
+    prev_group_names = set()
     stopping = []
     for name in (signal.SIGTERM, signal.SIGINT):
         signal.signal(name, lambda *_: stopping.append(1))
@@ -306,14 +391,39 @@ def watch():
 
     while not stopping:
         now, outside = groups(), builds()
+        group_names = set(now)
+        groups_changed = group_names != prev_group_names
+        prev_group_names = group_names
         for name, path in now.items():
             jobs.setdefault(name, Job(path)).read(outside.get(name, {}))
+        epilog_pending.update(consume_epilog_stats())
         ended = [jobs.pop(name) for name in list(jobs) if name not in now]
-        rows = [job.row() for job in ended if job.name]
+        rows = []
+        for job in ended:
+            ep = epilog_pending.pop(job.id, None)
+            if ep is None and job.id == "?":
+                cg_name = job.group.name
+                match_id = next((k for k, v in epilog_pending.items() if v.get("cg") == cg_name), None)
+                if match_id is not None:
+                    ep = epilog_pending.pop(match_id, None)
+            job.merge_epilog(ep)
+            if job.name:
+                rows.append(job.row())
+        live_ids = {j.id for j in jobs.values()}
+        for jid in list(epilog_pending):
+            if jid in live_ids:
+                continue
+            ep = epilog_pending[jid]
+            ep["age"] = ep.get("age", 0) + 1
+            if ep["age"] >= 2:
+                epilog_pending.pop(jid, None)
+                ep_row = row_from_epilog(ep)
+                if ep_row:
+                    rows.append(ep_row)
         if rows:
             write(rows)
         mono = time.monotonic()
-        if ACTIVE_EVERY > 0 and (mono - last_active >= ACTIVE_EVERY):
+        if ACTIVE_EVERY > 0 and (groups_changed or (mono - last_active >= ACTIVE_EVERY)):
             try:
                 write_active_projects()
             except Exception:

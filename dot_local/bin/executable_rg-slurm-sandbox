@@ -1,0 +1,582 @@
+#!/usr/bin/env bash
+# Managed by chezmoi (dot_local/bin/executable_rg-slurm-sandbox).
+#
+# Run an untrusted or third-party build/test command inside an unprivileged
+# bubblewrap + seccomp-BPF sandbox while keeping Slurm's cgroup v2 CPU/RAM
+# limits and job accounting intact.
+#
+#   rg-slurm-sandbox [--workdir DIR] [--workdir-ro]
+#                    [--allow PATH]... [--ro PATH]... [--env NAME]...
+#                    [--net none|share]
+#                    [--allow-cargo] [--allow-ccache] [--allow-kache]
+#                    [--allow-nix] [--allow-local-bin] [--gpu]
+#                    [--no-seccomp] [--dry-run]
+#                    -- COMMAND [ARGS...]
+#
+# Defaults:
+#   - Network namespace isolated (--net none, completely offline).
+#   - User, PID, IPC, UTS, cgroup, and mount namespaces unshared; nested user
+#     namespaces disabled (--disable-userns); all capabilities dropped.
+#   - Empty tmpfs for $HOME, /tmp, and $XDG_RUNTIME_DIR (no host keys,
+#     password store, mail, sibling repos, or user/signer sockets).
+#   - Working directory bound rw (or ro with --workdir-ro) at its host path.
+#   - Read-only /usr, TLS CA roots, dynamic linker config, and synthetic
+#     /etc/{hosts,resolv.conf,nsswitch.conf,passwd,group}.
+#   - Default read-only toolchains when present: ~/.rustup, ~/.cargo/bin,
+#     ~/.local/share/uv.
+#   - Clean allowlisted build/Slurm/locale environment (--clearenv).
+#   - x86_64 classic seccomp-BPF syscall filter blocking ptrace, mount, bpf,
+#     io_uring, keyctl, kexec, kernel modules, unshare/setns, TIOCSTI, and
+#     non-{UNIX,INET,INET6,NETLINK} sockets.
+
+set -euo pipefail
+
+die() {
+    printf 'rg-slurm-sandbox: %s\n' "$*" >&2
+    exit 2
+}
+
+usage() {
+    awk 'NR > 1 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "$0"
+}
+
+[ "$(uname -s)" = "Linux" ] || die "bubblewrap sandbox requires Linux"
+command -v bwrap >/dev/null 2>&1 || die "bubblewrap (bwrap) is not installed"
+
+home="${HOME:?HOME must be set}"
+home="$(readlink -f -- "$home")"
+runtime="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+
+workdir="$PWD"
+workdir_ro=0
+net_mode="none"
+allow_paths=()
+ro_paths=()
+extra_env=()
+allow_cargo=0
+allow_ccache=0
+allow_kache=0
+allow_nix=0
+allow_local_bin=0
+allow_gpu=0
+use_seccomp=1
+dry_run="${RG_SLURM_SANDBOX_DRY_RUN:-0}"
+
+if [ "${RG_SLURM_SANDBOX_NO_SECCOMP:-0}" = "1" ]; then
+    use_seccomp=0
+fi
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --workdir)
+            [ $# -ge 2 ] || die "--workdir needs a directory"
+            workdir="$2"
+            shift 2
+            ;;
+        --workdir-ro)
+            workdir_ro=1
+            shift
+            ;;
+        --allow)
+            [ $# -ge 2 ] || die "--allow needs a path"
+            allow_paths+=("$2")
+            shift 2
+            ;;
+        --ro)
+            [ $# -ge 2 ] || die "--ro needs a path"
+            ro_paths+=("$2")
+            shift 2
+            ;;
+        --env)
+            [ $# -ge 2 ] || die "--env needs a variable name"
+            [[ "$2" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "--env takes a valid variable name, not $2"
+            extra_env+=("$2")
+            shift 2
+            ;;
+        --net)
+            [ $# -ge 2 ] || die "--net needs none or share"
+            case "$2" in
+                none | share) net_mode="$2" ;;
+                *) die "--net takes none or share, not $2" ;;
+            esac
+            shift 2
+            ;;
+        --allow-cargo)
+            allow_cargo=1
+            shift
+            ;;
+        --allow-ccache)
+            allow_ccache=1
+            shift
+            ;;
+        --allow-kache)
+            allow_kache=1
+            shift
+            ;;
+        --allow-nix)
+            allow_nix=1
+            shift
+            ;;
+        --allow-local-bin)
+            allow_local_bin=1
+            shift
+            ;;
+        --gpu)
+            allow_gpu=1
+            shift
+            ;;
+        --no-seccomp)
+            use_seccomp=0
+            shift
+            ;;
+        --dry-run)
+            dry_run=1
+            shift
+            ;;
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        --)
+            shift
+            break
+            ;;
+        *)
+            die "unknown argument: $1"
+            ;;
+    esac
+done
+
+[ $# -gt 0 ] || die "no command given (use -- COMMAND ...)"
+
+# Always-protected paths: refused if target equals, sits inside, or contains one.
+protected_trees=(
+    "$home/.ssh"
+    "$home/.gnupg"
+    "$home/.password-store"
+    "$home/.local/share/chezmoi"
+    "$home/Mail"
+    "$home/.mail"
+    "$home/.local/share/keyrings"
+    "$home/.mozilla"
+    "$home/.config/rfc9162"
+    "$home/.config/terra-observability"
+    "/etc/rg-rfc9162-signer"
+    "/run/rg-rfc9162-signer"
+)
+
+# Parent directories refused directly so sibling repositories or broad config
+# trees are never exposed; a specific project subdirectory beneath them is ok.
+refused_parents=(
+    "/"
+    "$home"
+    "$home/Git"
+    "$home/Git/Private"
+    "$home/Git/Github"
+    "$home/Git/Gitlab"
+    "$home/wt"
+    "$home/.config"
+    "$home/.local"
+    "$home/.local/share"
+    "$home/.cache"
+)
+
+checked_path() {
+    local what=$1 raw=$2 path p
+    [ -e "$raw" ] || die "$what does not exist: $raw"
+    path="$(readlink -f -- "$raw")"
+    for p in "${refused_parents[@]}"; do
+        [ "$path" != "$p" ] || die "$what $raw resolves to $path; bind a single project, not a parent container"
+    done
+    case "$home/" in
+        "$path"/*) die "$what $raw ($path) contains the home directory" ;;
+    esac
+    case "$path/" in
+        "$runtime"/*) die "$what $raw ($path) is under $runtime, which the sandbox replaces" ;;
+    esac
+    for p in "${protected_trees[@]}"; do
+        case "$path/" in
+            "$p"/*) die "$what $raw ($path) is inside protected path $p" ;;
+        esac
+        case "$p/" in
+            "$path"/*) die "$what $raw ($path) contains protected path $p" ;;
+        esac
+    done
+    printf '%s' "$path"
+}
+
+[ -d "$workdir" ] || die "working directory does not exist: $workdir"
+workdir="$(checked_path "working directory" "$workdir")"
+
+resolved_allow=()
+for extra in ${allow_paths+"${allow_paths[@]}"}; do
+    resolved_allow+=("$(checked_path "--allow path" "$extra")")
+done
+resolved_ro=()
+for extra in ${ro_paths+"${ro_paths[@]}"}; do
+    resolved_ro+=("$(checked_path "--ro path" "$extra")")
+done
+
+_sbx_is_tmpfs() {
+    local p="$1" fstype=""
+    [ -e "$p" ] || return 1
+    fstype="$(stat -f -c '%T' -- "$p" 2>/dev/null || true)"
+    [ "$fstype" = "tmpfs" ]
+}
+
+_sbx_tmp_base() {
+    if [ -d "$runtime" ] && [ ! -L "$runtime" ] && [ -w "$runtime" ] && _sbx_is_tmpfs "$runtime"; then
+        printf '%s' "$runtime"
+    elif [ -d /dev/shm ] && [ ! -L /dev/shm ] && [ -w /dev/shm ] && _sbx_is_tmpfs /dev/shm; then
+        printf '%s' "/dev/shm"
+    else
+        printf '%s' "${TMPDIR:-/tmp}"
+    fi
+}
+
+_sbx_write_seccomp_bpf() {
+    local out_path="$1"
+    python3 -I - "$out_path" <<'PY'
+import struct, sys
+
+# x86_64 classic BPF seccomp filter:
+# - require AUDIT_ARCH_X86_64 and block x32 ABI (nr >= 0x40000000)
+# - deny ptrace, mount, bpf, io_uring, keyctl, kexec, kernel modules, unshare/setns
+# - deny TIOCSTI / TIOCLINUX terminal injection ioctls
+# - default-deny socket() families except AF_UNIX, AF_INET, AF_INET6, AF_NETLINK
+AUDIT_ARCH_X86_64 = 0xc000003e
+X32_SYSCALL_BIT = 0x40000000
+SECCOMP_RET_ALLOW = 0x7fff0000
+SECCOMP_RET_ERRNO_EPERM = 0x00050001
+BPF_LD, BPF_W, BPF_ABS = 0x00, 0x00, 0x20
+BPF_JMP, BPF_JEQ, BPF_JGE, BPF_K = 0x05, 0x10, 0x30, 0x00
+BPF_RET = 0x06
+
+DENY_NR = (
+    101, # ptrace
+    103, # syslog
+    154, # modify_ldt
+    155, # pivot_root
+    159, # adjtimex
+    161, # chroot
+    163, # acct
+    164, # settimeofday
+    165, # mount
+    166, # umount2
+    167, # swapon
+    168, # swapoff
+    169, # reboot
+    170, # sethostname
+    171, # setdomainname
+    172, # iopl
+    173, # ioperm
+    175, # init_module
+    176, # delete_module
+    179, # quotactl
+    212, # lookup_dcookie
+    227, # clock_settime
+    246, # kexec_load
+    248, # add_key
+    249, # request_key
+    250, # keyctl
+    272, # unshare
+    298, # perf_event_open
+    303, # name_to_handle_at
+    304, # open_by_handle_at
+    305, # clock_adjtime
+    308, # setns
+    310, # process_vm_readv
+    311, # process_vm_writev
+    312, # kcmp
+    313, # finit_module
+    320, # kexec_file_load
+    321, # bpf
+    323, # userfaultfd
+    425, # io_uring_setup
+    426, # io_uring_enter
+    427, # io_uring_register
+    428, # open_tree
+    429, # move_mount
+    430, # fsopen
+    431, # fsconfig
+    432, # fsmount
+    433, # fspick
+    442, # mount_setattr
+)
+DENY_IOCTL = (0x5412, 0x541c) # TIOCSTI, TIOCLINUX
+ALLOW_AF = (1, 2, 10, 16)     # AF_UNIX, AF_INET, AF_INET6, AF_NETLINK
+
+insns = [
+    (BPF_LD | BPF_W | BPF_ABS, 0, 0, 4),
+    (BPF_JMP | BPF_JEQ | BPF_K, 1, 0, AUDIT_ARCH_X86_64),
+    (BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO_EPERM),
+    (BPF_LD | BPF_W | BPF_ABS, 0, 0, 0),
+]
+x32_idx = len(insns)
+deny_base = x32_idx + 1
+ioctl_idx = deny_base + len(DENY_NR)
+sock_idx = ioctl_idx + 2 + len(DENY_IOCTL) + 1
+allow_idx = sock_idx + 2 + len(ALLOW_AF) + 1
+deny_idx = allow_idx + 1
+
+insns.append((BPF_JMP | BPF_JGE | BPF_K, deny_idx - (x32_idx + 1), 0, X32_SYSCALL_BIT))
+for i, nr in enumerate(DENY_NR):
+    cur = deny_base + i
+    insns.append((BPF_JMP | BPF_JEQ | BPF_K, deny_idx - (cur + 1), 0, nr))
+
+insns.append((BPF_JMP | BPF_JEQ | BPF_K, 0, sock_idx - (ioctl_idx + 1), 16))
+insns.append((BPF_LD | BPF_W | BPF_ABS, 0, 0, 24))
+for j, cmd in enumerate(DENY_IOCTL):
+    cur = ioctl_idx + 2 + j
+    insns.append((BPF_JMP | BPF_JEQ | BPF_K, deny_idx - (cur + 1), 0, cmd))
+insns.append((BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW))
+
+insns.append((BPF_JMP | BPF_JEQ | BPF_K, 0, allow_idx - (sock_idx + 1), 41))
+insns.append((BPF_LD | BPF_W | BPF_ABS, 0, 0, 16))
+for k, af in enumerate(ALLOW_AF):
+    cur = sock_idx + 2 + k
+    insns.append((BPF_JMP | BPF_JEQ | BPF_K, allow_idx - (cur + 1), 0, af))
+insns.append((BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO_EPERM))
+
+insns.append((BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW))
+insns.append((BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO_EPERM))
+
+assert len(insns) == deny_idx + 1
+assert all(0 <= jt <= 255 and 0 <= jf <= 255 for _, jt, jf, _ in insns)
+
+bpf = b"".join(struct.pack("HBBI", *x) for x in insns)
+with open(sys.argv[1], "wb") as fh:
+    fh.write(bpf)
+PY
+}
+
+want_seccomp=0
+if [ "$use_seccomp" -eq 1 ] && [ "$(uname -m)" = "x86_64" ]; then
+    want_seccomp=1
+fi
+
+syn_dir=""
+seccomp_file=""
+_sbx_cleanup() {
+    if [ -n "${syn_dir:-}" ] && [ -d "$syn_dir" ]; then
+        chmod -R u+w "$syn_dir" 2>/dev/null || true
+        rm -rf -- "$syn_dir"
+    fi
+}
+
+if [ "$dry_run" = "1" ]; then
+    syn_dir="/tmp/rg-slurm-sbx-dry"
+    [ "$want_seccomp" -eq 1 ] && seccomp_file="$syn_dir/seccomp.bpf"
+else
+    syn_dir="$(mktemp -d "$(_sbx_tmp_base)/rg-slurm-sbx.XXXXXX")"
+    chmod 700 "$syn_dir"
+    trap _sbx_cleanup EXIT
+    (
+        umask 077
+        printf '127.0.0.1 localhost\n::1 localhost\n' >"$syn_dir/hosts"
+        printf '# Offline build sandbox: networking disabled.\n' >"$syn_dir/resolv.conf"
+        cat >"$syn_dir/nsswitch.conf" <<'EOF'
+passwd: files
+group: files
+hosts: files dns
+networks: files
+protocols: files
+services: files
+EOF
+        _uid="$(id -u)"
+        _gid="$(id -g)"
+        _uname="$(id -un)"
+        _gname="$(id -gn)"
+        {
+            printf 'root:x:0:0:root:/root:/usr/bin/nologin\n'
+            if [ "$_uid" -ne 0 ]; then
+                printf '%s:x:%s:%s::%s:/usr/bin/bash\n' "$_uname" "$_uid" "$_gid" "$home"
+            fi
+            printf 'nobody:x:65534:65534:nobody:/nonexistent:/usr/bin/nologin\n'
+        } >"$syn_dir/passwd"
+        {
+            printf 'root:x:0:\n'
+            if [ "$_gid" -ne 0 ]; then
+                printf '%s:x:%s:\n' "$_gname" "$_gid"
+            fi
+            printf 'nobody:x:65534:\n'
+        } >"$syn_dir/group"
+        chmod 444 "$syn_dir/hosts" "$syn_dir/resolv.conf" "$syn_dir/nsswitch.conf" "$syn_dir/passwd" "$syn_dir/group"
+        if [ "$want_seccomp" -eq 1 ]; then
+            _sbx_write_seccomp_bpf "$syn_dir/seccomp.bpf"
+            chmod 400 "$syn_dir/seccomp.bpf"
+        fi
+    )
+    [ "$want_seccomp" -eq 1 ] && seccomp_file="$syn_dir/seccomp.bpf"
+fi
+
+args=(
+    --unshare-all
+    --unshare-user
+    --disable-userns
+    --cap-drop ALL
+    --die-with-parent
+    --new-session
+    --clearenv
+    --ro-bind /usr /usr
+    --symlink usr/lib /lib
+    --symlink usr/lib64 /lib64
+    --symlink usr/bin /bin
+    --symlink usr/sbin /sbin
+    --proc /proc
+    --dev /dev
+)
+
+ro_if_present() {
+    [ -e "$1" ] && args+=(--ro-bind "$1" "$1")
+    return 0
+}
+
+rw_if_present() {
+    [ -e "$1" ] && args+=(--bind "$1" "$1")
+    return 0
+}
+
+for p in /etc/ssl /etc/ca-certificates /etc/ld.so.cache /etc/ld.so.conf \
+    /etc/ld.so.conf.d /etc/localtime /etc/alternatives; do
+    ro_if_present "$p"
+done
+
+args+=(
+    --ro-bind "$syn_dir/hosts" /etc/hosts
+    --ro-bind "$syn_dir/nsswitch.conf" /etc/nsswitch.conf
+    --ro-bind "$syn_dir/passwd" /etc/passwd
+    --ro-bind "$syn_dir/group" /etc/group
+)
+
+if [ "$net_mode" = "share" ]; then
+    args+=(--share-net)
+    ro_if_present /etc/resolv.conf
+else
+    args+=(--ro-bind "$syn_dir/resolv.conf" /etc/resolv.conf)
+fi
+
+if [ "$allow_gpu" -eq 1 ]; then
+    for devp in /dev/dri /dev/kfd /dev/nvidia*; do
+        [ -e "$devp" ] && args+=(--dev-bind "$devp" "$devp")
+    done
+fi
+
+# Empty tmpfs for /tmp, $HOME, and $XDG_RUNTIME_DIR before binding workdir and toolchains.
+args+=(
+    --tmpfs /tmp
+    --tmpfs "$home"
+    --setenv HOME "$home"
+    --setenv TMPDIR /tmp
+    --setenv RG_SLURM_SANDBOX 1
+)
+if [ -d "$runtime" ]; then
+    args+=(--tmpfs "$runtime" --setenv XDG_RUNTIME_DIR "$runtime")
+fi
+
+# Default read-only toolchains when present.
+for p in "$home/.rustup" "$home/.cargo/bin" "$home/.local/share/uv"; do
+    ro_if_present "$p"
+done
+
+# Explicit cache and tool opt-ins (never binds cargo credentials).
+if [ "$allow_cargo" -eq 1 ]; then
+    rw_if_present "$home/.cargo/registry"
+    rw_if_present "$home/.cargo/git"
+    ro_if_present "$home/.cargo/config.toml"
+    ro_if_present "$home/.cargo/config"
+fi
+if [ "$allow_ccache" -eq 1 ]; then
+    rw_if_present "${CCACHE_DIR:-$home/.cache/ccache}"
+fi
+if [ "$allow_kache" -eq 1 ]; then
+    rw_if_present "${KACHE_DIR:-$home/.cache/kache}"
+    ro_if_present "$home/.local/bin/kache"
+fi
+if [ "$allow_nix" -eq 1 ]; then
+    ro_if_present /nix/store
+    ro_if_present /etc/nix
+fi
+if [ "$allow_local_bin" -eq 1 ]; then
+    ro_if_present "$home/.local/bin"
+fi
+
+# Bind the workspace and any explicitly allowed extra paths.
+if [ "$workdir_ro" -eq 1 ]; then
+    args+=(--ro-bind "$workdir" "$workdir")
+else
+    args+=(--bind "$workdir" "$workdir")
+fi
+for extra in ${resolved_allow+"${resolved_allow[@]}"}; do
+    args+=(--bind "$extra" "$extra")
+done
+for extra in ${resolved_ro+"${resolved_ro[@]}"}; do
+    args+=(--ro-bind "$extra" "$extra")
+done
+
+_sbx_user="$(id -un)"
+_sbx_path="$home/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
+if [ "$allow_local_bin" -eq 1 ] || [ "$allow_kache" -eq 1 ]; then
+    _sbx_path="$home/.local/bin:$_sbx_path"
+fi
+args+=(
+    --setenv USER "$_sbx_user"
+    --setenv LOGNAME "$_sbx_user"
+    --setenv SHELL /usr/bin/bash
+    --setenv PATH "$_sbx_path"
+)
+
+pass_env() {
+    local name=$1
+    [ -n "${!name+x}" ] && args+=(--setenv "$name" "${!name}")
+    return 0
+}
+
+for name in TERM COLORTERM LANG LANGUAGE TZ NO_COLOR \
+    CC CXX FC F77 F90 AR LD RANLIB \
+    CFLAGS CXXFLAGS FFLAGS FCFLAGS CPPFLAGS LDFLAGS \
+    MAKEFLAGS NINJA_STATUS \
+    PYTHONDONTWRITEBYTECODE PYTHONUNBUFFERED \
+    RUST_BACKTRACE RUST_LOG RUSTFLAGS RUSTDOCFLAGS RUSTC_WRAPPER \
+    RUSTUP_HOME CARGO_HOME CARGO_INCREMENTAL CARGO_BUILD_JOBS CARGO_TARGET_DIR \
+    CARGO_NET_OFFLINE UV_OFFLINE PIP_NO_INDEX \
+    CCACHE_DIR KACHE_DIR KACHE_SOCKET; do
+    pass_env "$name"
+done
+
+_env_re='^(LC_[A-Z_]+|SLURM_[A-Z0-9_]+|CMAKE_[A-Z0-9_]+|CARGO_TARGET_[A-Z0-9_]+|KACHE_[A-Z0-9_]+|OMP_[A-Z0-9_]+|OPENBLAS_[A-Z0-9_]+|MKL_[A-Z0-9_]+|RAYON_[A-Z0-9_]+)$'
+while IFS= read -r name; do
+    pass_env "$name"
+done < <(compgen -e | grep -E "$_env_re" || true)
+
+for name in ${extra_env+"${extra_env[@]}"}; do
+    pass_env "$name"
+done
+
+if [ "$dry_run" = "1" ]; then
+    if [ -n "$seccomp_file" ]; then
+        printf '%q ' bwrap "${args[@]}" --seccomp 4 --chdir "$workdir" -- "$@"
+    else
+        printf '%q ' bwrap "${args[@]}" --chdir "$workdir" -- "$@"
+    fi
+    printf '\n'
+    exit 0
+fi
+
+status=0
+(
+    for fd in /proc/self/fd/*; do
+        fd="${fd##*/}"
+        [ "$fd" -gt 2 ] || continue
+        flags="$(sed -n 's/^flags:[[:space:]]*//p' "/proc/$BASHPID/fdinfo/$fd" 2>/dev/null || true)"
+        [ -n "$flags" ] || continue
+        [ $((flags & 02000000)) -ne 0 ] || exec {fd}>&-
+    done
+    exec 3< <(printf '%s\0' "${args[@]}")
+    if [ -n "${seccomp_file:-}" ]; then
+        exec 4<"$seccomp_file"
+        exec -c bwrap --args 3 --seccomp 4 --chdir "$workdir" -- "$@"
+    fi
+    exec -c bwrap --args 3 --chdir "$workdir" -- "$@"
+) || status=$?
+exit "$status"
