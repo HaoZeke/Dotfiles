@@ -34,6 +34,14 @@ MiB = float(1024**2)
 CPU_WARM_C = 82.0
 CPU_CRIT_C = 90.0
 NVME_WARN_C = 72.0
+NVME_CRIT_C = 80.0
+BTRFS_ERROR_STAT_KEYS = (
+    "write_errs",
+    "read_errs",
+    "flush_errs",
+    "corruption_errs",
+    "generation_errs",
+)
 FAN_HIGH_RPM = 4500
 FAN_CRIT_RPM = 5100
 LOAD_ELEVATED = 8.0
@@ -147,6 +155,80 @@ def read_nvme_temp_c() -> float | None:
         except ValueError:
             continue
     return round(best, 1) if best is not None else None
+
+
+def read_nvme_health(nvme_root: Path = Path("/sys/class/nvme")) -> list[dict[str, Any]]:
+    """Inspect NVMe controllers for link state, hardware thermal alarms, and temperatures."""
+    if not nvme_root.is_dir():
+        return []
+    devices: list[dict[str, Any]] = []
+    try:
+        entries = sorted(nvme_root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+    for dev in entries:
+        if not re.fullmatch(r"nvme\d+", dev.name):
+            continue
+        state = read_text(dev / "state") or "unknown"
+        model = (read_text(dev / "model") or "").strip()
+        temp_c: float | None = None
+        temp_crit_c: float | None = None
+        temp_alarm = False
+        try:
+            hwmons = sorted(dev.glob("hwmon*"), key=lambda p: p.name)
+        except OSError:
+            hwmons = []
+        for hw in hwmons:
+            raw_temp = read_text(hw / "temp1_input")
+            if raw_temp is not None:
+                try:
+                    c = round(int(raw_temp) / 1000.0, 1)
+                    temp_c = c if temp_c is None else max(temp_c, c)
+                except ValueError:
+                    pass
+            raw_crit = read_text(hw / "temp1_crit")
+            if raw_crit is not None:
+                try:
+                    mc = int(raw_crit)
+                    if 30_000 <= mc <= 150_000:
+                        crit_c = round(mc / 1000.0, 1)
+                        temp_crit_c = crit_c if temp_crit_c is None else min(temp_crit_c, crit_c)
+                except ValueError:
+                    pass
+            try:
+                alarm_files = sorted(hw.glob("temp*_alarm"), key=lambda p: p.name)
+            except OSError:
+                alarm_files = []
+            for alarm_path in alarm_files:
+                if read_text(alarm_path) == "1":
+                    temp_alarm = True
+        alert: str | None = None
+        if (
+            state != "live"
+            or temp_alarm
+            or (
+                temp_c is not None
+                and (
+                    temp_c >= NVME_CRIT_C
+                    or (temp_crit_c is not None and temp_c >= temp_crit_c)
+                )
+            )
+        ):
+            alert = "critical"
+        elif temp_c is not None and temp_c >= NVME_WARN_C:
+            alert = "normal"
+        devices.append(
+            {
+                "name": dev.name,
+                "state": state,
+                "model": model,
+                "temp_c": temp_c,
+                "temp_crit_c": temp_crit_c,
+                "temp_alarm": temp_alarm,
+                "alert": alert,
+            }
+        )
+    return devices
 
 
 def read_fans_rpm() -> list[int]:
@@ -286,6 +368,33 @@ def read_load_and_psi() -> dict[str, Any]:
     }
 
 
+def read_btrfs_devinfo_errors(fs_root: Path) -> dict[str, dict[str, int]]:
+    """Read per-device Btrfs error_stats counters from sysfs devinfo."""
+    devinfo_dir = fs_root / "devinfo"
+    if not devinfo_dir.is_dir():
+        return {}
+    per_dev: dict[str, dict[str, int]] = {}
+    try:
+        entries = sorted(devinfo_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return {}
+    for entry in entries:
+        stats_path = entry / "error_stats"
+        if not stats_path.is_file():
+            continue
+        raw = read_text(stats_path)
+        if not raw:
+            continue
+        parsed: dict[str, int] = {}
+        for line in raw.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[1].isdecimal():
+                parsed[parts[0]] = int(parts[1])
+        if parsed:
+            per_dev[entry.name] = parsed
+    return per_dev
+
+
 def read_btrfs_root() -> dict[str, Any] | None:
     """Separate headroom inside metadata chunks from space for new chunks."""
     def probe(*argv: str) -> str:
@@ -335,13 +444,28 @@ def read_btrfs_root() -> dict[str, Any] | None:
             unallocated_alert = "critical"
         elif unallocated < BTRFS_UNALLOCATED_WARN_BYTES:
             unallocated_alert = "normal"
+    dev_errors = read_btrfs_devinfo_errors(base.parents[1])
+    error_totals: dict[str, int] = {}
+    if dev_errors:
+        for key in BTRFS_ERROR_STAT_KEYS:
+            error_totals[key] = sum(stats.get(key, 0) for stats in dev_errors.values())
+        for stats in dev_errors.values():
+            for key, val in stats.items():
+                if key not in error_totals:
+                    error_totals[key] = error_totals.get(key, 0) + val
+    error_total = sum(error_totals.values())
+    error_alert = "critical" if error_total > 0 else None
     return {
         "metadata": counters,
         "metadata_headroom_bytes": headroom,
         "device_unallocated_bytes": unallocated,
         "exclusive_operation": read_text(base.parents[1] / "exclusive_operation"),
+        "device_errors": dev_errors,
+        "error_totals": error_totals,
+        "error_total": error_total,
         "alert": alert,
         "unallocated_alert": unallocated_alert,
+        "error_alert": error_alert,
     }
 
 
@@ -350,11 +474,16 @@ def describe_btrfs(info: dict[str, Any]) -> str:
         return info["error"]
     spare = info["device_unallocated_bytes"]
     device = f"{spare / MiB:.1f} MiB" if spare is not None else "unknown"
-    return (
+    desc = (
         f"metadata headroom {info['metadata_headroom_bytes'] / MiB:.1f} MiB "
         f"of {info['metadata']['total_bytes'] / MiB:.1f} MiB, device unallocated {device}, "
         f"exclusive operation {info['exclusive_operation'] or 'unknown'}"
     )
+    if info.get("error_total", 0) > 0:
+        totals = info.get("error_totals") or {}
+        nonzero = ", ".join(f"{k}={v}" for k, v in sorted(totals.items()) if v > 0)
+        desc += f", dev errors: {nonzero or info['error_total']}"
+    return desc
 
 
 def scratch_size_alert(
@@ -623,6 +752,7 @@ def read_storage(prev_state: dict[str, Any], now: float, *, defer_walks: bool = 
     return {
         "root_total_gib": round(root_u.total / GiB, 2),
         "btrfs": read_btrfs_root(),
+        "nvme": read_nvme_health(),
         "root_used_gib": round(root_u.used / GiB, 2),
         "root_free_gib": round(free_gib, 2),
         "root_used_pct": round(used_pct, 1),
@@ -1011,6 +1141,7 @@ def read_backups(now: float) -> dict[str, Any]:
     receipt = home / ".local/state/ttech-backup/.workstation/last-verified.json"
 
     enabled = True
+    role = ""
     max_age_hours = BACKUP_DEFAULT_MAX_AGE_HOURS
     has_profile = profile.is_file()
     if has_profile:
@@ -1018,17 +1149,22 @@ def read_backups(now: float) -> dict[str, Any]:
             cfg = tomllib.loads(profile.read_text(encoding="utf-8", errors="replace"))
             if isinstance(cfg.get("enabled"), bool):
                 enabled = cfg["enabled"]
+            if isinstance(cfg.get("role"), str):
+                role = cfg["role"].strip().lower()
             raw_max = cfg.get("max_age_hours")
             if type(raw_max) is int and 1 <= raw_max <= 168:
                 max_age_hours = float(raw_max)
         except (OSError, ValueError):
             pass
 
-    if (not has_profile or not enabled) and not receipt.exists():
-        terra_stamp = home / ".local/state/rg-terra-backup.last"
-        terra_repo = home / "Backups/borg-terra"
-        terra_timer_unit = home / ".config/systemd/user/rg-terra-backup.timer"
-        if terra_stamp.exists() or terra_repo.is_dir() or terra_timer_unit.is_file():
+    terra_stamp = home / ".local/state/rg-terra-backup.last"
+    terra_repo = home / "Backups/borg-terra"
+    terra_timer_unit = home / ".config/systemd/user/rg-terra-backup.timer"
+    has_terra_borg = terra_stamp.exists() or terra_repo.is_dir() or terra_timer_unit.is_file()
+    compute_host = (role == "compute") or (not is_laptop() and has_terra_borg)
+
+    if (not has_profile or not enabled) and (not receipt.exists() or compute_host):
+        if has_terra_borg:
             timer_state = unit_active("rg-terra-backup.timer", user=True)
             stamp_age = file_age_hours(terra_stamp, now, allow_empty=True)
             repo_ok = terra_repo.is_dir()
@@ -1059,16 +1195,45 @@ def read_backups(now: float) -> dict[str, Any]:
             return {"configured": False}
 
     last_verified_age_hours = file_age_hours(receipt, now)
-    manifest_age_hours = file_age_hours(
-        home / ".local/state/rg-recovery-manifest/MANIFEST.sha256",
-        now,
-    )
-
-    timers: dict[str, str] = {
-        "rg-recovery-manifest.timer": unit_active("rg-recovery-manifest.timer", user=True),
-        "ttech-workstation-archive.timer": unit_active("ttech-workstation-archive.timer", user=True),
-        "btrbk.timer": unit_active("btrbk.timer", user=False),
-    }
+    if compute_host:
+        manifest_unit_present = (
+            (home / ".config/systemd/user/rg-recovery-manifest.timer").is_file()
+            or unit_enabled("rg-recovery-manifest.timer", user=True)
+        )
+        manifest_required = manifest_unit_present
+        manifest_age_hours = (
+            file_age_hours(
+                home / ".local/state/rg-recovery-manifest/MANIFEST.sha256",
+                now,
+            )
+            if manifest_required
+            else None
+        )
+        timers: dict[str, str] = {}
+        if manifest_unit_present:
+            timers["rg-recovery-manifest.timer"] = unit_active(
+                "rg-recovery-manifest.timer", user=True
+            )
+        if (
+            (home / ".config/systemd/user/ttech-workstation-archive.timer").is_file()
+            or unit_enabled("ttech-workstation-archive.timer", user=True)
+        ):
+            timers["ttech-workstation-archive.timer"] = unit_active(
+                "ttech-workstation-archive.timer", user=True
+            )
+        if unit_enabled("btrbk.timer", user=False):
+            timers["btrbk.timer"] = unit_active("btrbk.timer", user=False)
+    else:
+        manifest_required = True
+        manifest_age_hours = file_age_hours(
+            home / ".local/state/rg-recovery-manifest/MANIFEST.sha256",
+            now,
+        )
+        timers = {
+            "rg-recovery-manifest.timer": unit_active("rg-recovery-manifest.timer", user=True),
+            "ttech-workstation-archive.timer": unit_active("ttech-workstation-archive.timer", user=True),
+            "btrbk.timer": unit_active("btrbk.timer", user=False),
+        }
     if Path("/etc/systemd/system/ttech-host-archive.timer").is_file() or unit_enabled(
         "ttech-host-archive.timer", user=False
     ):
@@ -1125,6 +1290,7 @@ def read_backups(now: float) -> dict[str, Any]:
         "handoffs": handoffs,
         "last_verified_age_hours": last_verified_age_hours,
         "manifest_age_hours": manifest_age_hours,
+        "manifest_required": manifest_required,
         "timers": timers,
         "detail": detail,
     }
@@ -1167,6 +1333,12 @@ def telegram_alert_family(key: str) -> str:
         return "btrfs-metadata"
     if key.startswith("btrfs-unallocated-"):
         return "btrfs-unallocated"
+    if key.startswith("btrfs-errors-"):
+        return "btrfs-errors"
+    if key in ("nvme-temp-warn", "nvme-temp-crit"):
+        return "nvme-temp"
+    if key.startswith("nvme-health-"):
+        return "nvme-health"
     if key in ("storage-warn", "storage-crit"):
         return "storage"
     if key in ("boot-warn", "boot-crit"):
@@ -1506,8 +1678,64 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
     elif is_hot_or_loud:
         warnings.append(f"elevated thermal/fan: CPU {cpu_c}C, fan {max_fan} RPM, load1 {load1}")
 
-    if nvme_c is not None and nvme_c >= NVME_WARN_C:
+    nvme_devs = snap["storage"].get("nvme") or []
+    unhealthy_nvme: list[str] = []
+    nvme_dev_crit = False
+    for dev in nvme_devs:
+        if not isinstance(dev, dict):
+            continue
+        state = str(dev.get("state") or "unknown")
+        alarm = bool(dev.get("temp_alarm"))
+        if state != "live" or alarm:
+            unhealthy_nvme.append(
+                f"{dev.get('name', 'nvme')}(state={state}, alarm={int(alarm)})"
+            )
+        d_temp = dev.get("temp_c")
+        d_crit = dev.get("temp_crit_c")
+        if (
+            isinstance(d_temp, (int, float))
+            and isinstance(d_crit, (int, float))
+            and d_temp >= d_crit
+        ):
+            nvme_dev_crit = True
+
+    if unhealthy_nvme:
+        summary = ", ".join(unhealthy_nvme)
+        warnings.append(f"CRITICAL NVMe unhealthy: {summary}")
+        if mutate:
+            emit_alert(
+                "nvme-health-crit",
+                "critical",
+                "NVMe device unhealthy",
+                summary,
+            )
+
+    if (nvme_c is not None and nvme_c >= NVME_CRIT_C) or nvme_dev_crit:
+        eff_nvme = nvme_c
+        if eff_nvme is None:
+            temps = [
+                float(d["temp_c"])
+                for d in nvme_devs
+                if isinstance(d, dict) and isinstance(d.get("temp_c"), (int, float))
+            ]
+            eff_nvme = max(temps) if temps else NVME_CRIT_C
+        warnings.append(f"CRITICAL NVMe temp {eff_nvme}C >= {NVME_CRIT_C}C")
+        if mutate:
+            emit_alert(
+                "nvme-temp-crit",
+                "critical",
+                f"NVMe critical temp {eff_nvme}C",
+                f"Threshold {NVME_CRIT_C}C",
+            )
+    elif nvme_c is not None and nvme_c >= NVME_WARN_C:
         warnings.append(f"NVMe temp {nvme_c}C >= {NVME_WARN_C}C")
+        if mutate:
+            emit_alert(
+                "nvme-temp-warn",
+                "normal",
+                f"NVMe temperature elevated ({nvme_c}C)",
+                f"Threshold {NVME_WARN_C}C",
+            )
 
     boost_stuck = rg_prof in ("build-heavy", "focus") or hwp_boost == 1
     if mutate and boost_stuck and not has_active_build_lease():
@@ -1788,6 +2016,26 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
                 emit_alert(key, unalloc_level, "Btrfs device unallocated low", detail)
             elif has_graphical_session() and shutil.which("notify-send"):
                 desktop_owned.add(family)
+    if btrfs and btrfs.get("error_alert"):
+        err_totals = btrfs.get("error_totals") or {}
+        err_nonzero = ", ".join(
+            f"{k}={v}" for k, v in sorted(err_totals.items()) if v > 0
+        )
+        err_summary = err_nonzero or f"total={btrfs.get('error_total', 0)}"
+        warnings.append(f"CRITICAL Btrfs device errors: {err_summary}")
+        if mutate:
+            key = "btrfs-errors-" + str(btrfs["error_alert"])
+            family = telegram_alert_family(key)
+            body = f"{err_summary} ({describe_btrfs(btrfs)})"
+            active_alerts[family] = (
+                btrfs["error_alert"],
+                "Btrfs device errors detected",
+                body,
+            )
+            if now - alerts_sent.get(key, 0) >= ALERT_COOLDOWN_S:
+                emit_alert(key, btrfs["error_alert"], "Btrfs device errors detected", body)
+            elif has_graphical_session() and shutil.which("notify-send"):
+                desktop_owned.add(family)
     if drop_10m >= STORAGE_DROP_ALERT_GIB:
         top = sorted(
             snap["storage"]["hotspots_gib"].items(), key=lambda kv: kv[1], reverse=True
@@ -1929,6 +2177,12 @@ def format_human(snap: dict[str, Any], warnings: list[str], actions: list[str]) 
     svc = snap["services"]
     cpu_s = f"{t['cpu_c']}C" if t["cpu_c"] is not None else "n/a"
     nvme_s = f"{t['nvme_c']}C" if t["nvme_c"] is not None else "n/a"
+    nvme_devs = s.get("nvme") or []
+    if any(
+        isinstance(d, dict) and (d.get("state") != "live" or d.get("temp_alarm"))
+        for d in nvme_devs
+    ):
+        nvme_s += " (UNHEALTHY)"
     watts_s = f"{t['pkg_watts']}W" if t["pkg_watts"] is not None else "n/a"
     fans_s = "/".join(str(r) for r in t["fans_rpm"]) + " RPM" if t["fans_rpm"] else "0 RPM"
     max_mhz_s = f"{p['scaling_max_mhz']}MHz" if p["scaling_max_mhz"] is not None else "n/a"

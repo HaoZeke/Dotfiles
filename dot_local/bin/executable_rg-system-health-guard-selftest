@@ -119,7 +119,7 @@ del values["bytes_reserved"]
 assert "error" in sample()
 
 # No real mitigation or desktop notifications are allowed in a synthetic run.
-data["storage"].update(btrfs=pressure, root_free_gib=521, boot_free_mib=128.0, drop_10m_gib=0, _dir_sizes_at=0)
+data["storage"].update(btrfs=pressure, nvme=[], root_free_gib=521, boot_free_mib=128.0, drop_10m_gib=0, _dir_sizes_at=0)
 data["thermal"].update(cpu_c=51, nvme_c=35, max_fan_rpm=1500, _rapl_uj=0)
 data["load"].update(load1=1, mem_avail_gib=12, zswpin_per_s=None, _zswpin=0)
 data["power"].update(rg_profile="default", hwp_dynamic_boost=0, pl1_watts=None)
@@ -1060,6 +1060,134 @@ with tempfile.TemporaryDirectory() as stmp:
         ws_b, as_b, _ = evaluate(srv_snap, {}, True)
         assert not ws_b and not as_b, (ws_b, as_b)
         run.assert_not_called()
+
+    # Compute-host gating: enabled=false with stray last-verified.json still picks terra-borg,
+    # and enabled=true with role="compute" omits laptop-only manifest and btrbk checks.
+    stray_receipt = shome / ".local/state/ttech-backup/.workstation/last-verified.json"
+    stray_receipt.parent.mkdir(parents=True)
+    stray_receipt.write_text("{}\n", encoding="utf-8")
+    os.utime(stray_receipt, (now_s - 200 * 3600, now_s - 200 * 3600))
+    (shome / ".config/ttech-backup/workstation.toml").write_text(
+        'version = 1\nenabled = false\nrole = "compute"\nmax_age_hours = 36\n',
+        encoding="utf-8",
+    )
+    with patch.dict(os.environ, {"HOME": str(shome)}), \
+         patch.dict(
+             read_bk.__globals__,
+             is_laptop=lambda: False,
+             unit_active=lambda u, user=False: "active",
+         ):
+        tb3 = read_bk(now_s)
+    assert tb3["mode"] == "terra-borg" and tb3["verified"] is True, tb3
+    assert tb3["manifest_required"] is False and list(tb3["timers"].keys()) == ["rg-terra-backup.timer"], tb3
+
+    (shome / ".config/ttech-backup/workstation.toml").write_text(
+        'version = 1\nenabled = true\nrole = "compute"\nmax_age_hours = 36\n',
+        encoding="utf-8",
+    )
+    os.utime(stray_receipt, (now_s - 3600, now_s - 3600))
+    ok_compute_status = json.dumps({"handoffs": 0, "policy": "abc", "sources": 2, "verified": True})
+    with patch.dict(os.environ, {"HOME": str(shome)}), \
+         patch.dict(
+             read_bk.__globals__,
+             is_laptop=lambda: False,
+             ttech_backup_binary=lambda: "/usr/bin/ttech-backup",
+             unit_active=lambda u, user=False: "inactive",
+             unit_enabled=lambda u, user=False: False,
+         ), \
+         patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, ok_compute_status, "")):
+        cb = read_bk(now_s)
+    assert cb["manifest_required"] is False and cb["timers"] == {} and cb["verified"] is True, cb
+    compute_snap = deepcopy(srv_snap)
+    compute_snap["backups"] = cb
+    with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+         patch("subprocess.run") as run, patch("shutil.which", return_value=None):
+        wc_b, ac_b, _ = evaluate(compute_snap, {}, True)
+        assert not wc_b and not ac_b, (wc_b, ac_b)
+        run.assert_not_called()
+
+# Btrfs sysfs devinfo/*/error_stats reading and non-shadowed critical alerting.
+with tempfile.TemporaryDirectory() as berr_tmp:
+    fs_root = Path(berr_tmp)
+    (fs_root / "devinfo/1").mkdir(parents=True)
+    (fs_root / "devinfo/1/error_stats").write_text(
+        "write_errs 0\nread_errs 0\nflush_errs 0\ncorruption_errs 22\ngeneration_errs 0\n",
+        encoding="utf-8",
+    )
+    parsed_errs = guard["read_btrfs_devinfo_errors"](fs_root)
+    assert parsed_errs == {
+        "1": {
+            "write_errs": 0,
+            "read_errs": 0,
+            "flush_errs": 0,
+            "corruption_errs": 22,
+            "generation_errs": 0,
+        }
+    }, parsed_errs
+
+    err_btrfs = deepcopy(low_unalloc_warn)
+    err_btrfs.update(
+        device_errors=parsed_errs,
+        error_totals=parsed_errs["1"],
+        error_total=22,
+        error_alert="critical",
+    )
+    assert "dev errors: corruption_errs=22" in guard["describe_btrfs"](err_btrfs)
+    berr_snap = deepcopy(data)
+    berr_snap["storage"]["btrfs"] = err_btrfs
+    berr_snap["storage"]["nvme"] = []
+    with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+         patch("subprocess.run") as run, patch("shutil.which", return_value=None):
+        wb_err, ab_err, sb_err = evaluate(berr_snap, {}, True)
+        assert not ab_err
+        assert any("Btrfs low device unallocated:" in w for w in wb_err), wb_err
+        assert any("CRITICAL Btrfs device errors: corruption_errs=22" in w for w in wb_err), wb_err
+        assert run.call_count == 2  # both unallocated AND error alerts fire independently
+        assert any("btrfs-errors-critical" in str(c) for c in run.call_args_list), run.call_args_list
+        evaluate(berr_snap, sb_err, True)
+        assert run.call_count == 2  # cooldown suppresses repeat alerts
+
+# NVMe sysfs health inspection and alerting (temp warn/crit, hw alarm, non-live state).
+with tempfile.TemporaryDirectory() as ntmp:
+    nroot = Path(ntmp)
+    (nroot / "nvme0/hwmon0").mkdir(parents=True)
+    (nroot / "nvme0/state").write_text("live\n", encoding="utf-8")
+    (nroot / "nvme0/model").write_text("NVME_TEST_DRIVE\n", encoding="utf-8")
+    (nroot / "nvme0/hwmon0/temp1_input").write_text("55000\n", encoding="utf-8")
+    (nroot / "nvme0/hwmon0/temp1_crit").write_text("85000\n", encoding="utf-8")
+    (nroot / "nvme0/hwmon0/temp1_alarm").write_text("0\n", encoding="utf-8")
+    ok_devs = guard["read_nvme_health"](nroot)
+    assert len(ok_devs) == 1 and ok_devs[0]["state"] == "live" and ok_devs[0]["alert"] is None, ok_devs
+
+    (nroot / "nvme0/hwmon0/temp1_input").write_text("74500\n", encoding="utf-8")
+    warn_devs = guard["read_nvme_health"](nroot)
+    assert warn_devs[0]["alert"] == "normal" and warn_devs[0]["temp_c"] == 74.5, warn_devs
+
+    (nroot / "nvme0/state").write_text("resetting\n", encoding="utf-8")
+    (nroot / "nvme0/hwmon0/temp1_alarm").write_text("1\n", encoding="utf-8")
+    bad_devs = guard["read_nvme_health"](nroot)
+    assert bad_devs[0]["alert"] == "critical" and bad_devs[0]["temp_alarm"] is True, bad_devs
+
+    nvme_snap = deepcopy(data)
+    nvme_snap["storage"]["btrfs"] = None
+    nvme_snap["storage"]["nvme"] = ok_devs
+    nvme_snap["thermal"]["nvme_c"] = 74.5
+    with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+         patch("subprocess.run") as run, patch("shutil.which", return_value=None):
+        wn1, _, _ = evaluate(nvme_snap, {}, True)
+        assert any("NVMe temp 74.5C >= 72.0C" in w for w in wn1), wn1
+        assert any("nvme-temp-warn" in str(c) for c in run.call_args_list), run.call_args_list
+
+    nvme_snap["storage"]["nvme"] = bad_devs
+    nvme_snap["thermal"]["nvme_c"] = 82.0
+    assert "(UNHEALTHY)" in guard["format_human"](nvme_snap, [], [])
+    with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+         patch("subprocess.run") as run, patch("shutil.which", return_value=None):
+        wn2, _, _ = evaluate(nvme_snap, {}, True)
+        assert any("CRITICAL NVMe unhealthy:" in w and "state=resetting" in w for w in wn2), wn2
+        assert any("CRITICAL NVMe temp 82.0C >= 80.0C" in w for w in wn2), wn2
+        assert any("nvme-health-crit" in str(c) for c in run.call_args_list), run.call_args_list
+        assert any("nvme-temp-crit" in str(c) for c in run.call_args_list), run.call_args_list
 PY
 
 printf 'ok\n'
