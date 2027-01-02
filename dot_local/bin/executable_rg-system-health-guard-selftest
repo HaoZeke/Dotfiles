@@ -1013,6 +1013,44 @@ with tempfile.TemporaryDirectory() as tgtmp:
         _, _, sd2 = evaluate(data, sd1, True)
         assert len(tg_msgs) == 0, tg_msgs
     data["storage"]["boot_free_mib"] = 128.0
+
+# Server-mode formatting (non-laptop) and Terra Borg 0-byte stamp backup detection.
+with tempfile.TemporaryDirectory() as stmp:
+    shome = Path(stmp)
+    (shome / ".local/state").mkdir(parents=True)
+    (shome / "Backups/borg-terra").mkdir(parents=True)
+    stamp = shome / ".local/state/rg-terra-backup.last"
+    stamp.touch()  # 0-byte stamp file as written by rg-terra-backup
+    now_s = 1_850_000_000.0
+    os.utime(stamp, (now_s - 7200, now_s - 7200))
+    read_bk = guard["read_backups"]
+    with patch.dict(os.environ, {"HOME": str(shome)}), \
+         patch.dict(read_bk.__globals__, unit_active=lambda u, user=False: "active"):
+        tb = read_bk(now_s)
+    assert tb["configured"] is True and tb["mode"] == "terra-borg" and tb["verified"] is True, tb
+    assert tb["last_verified_age_hours"] == 2.0 and tb["manifest_required"] is False, tb
+    srv_snap = deepcopy(data)
+    srv_snap["power"].update(
+        rg_profile="unknown",
+        platform_profile="unknown",
+        hwp_dynamic_boost=None,
+        pl1_watts=None,
+        governor="powersave",
+        epp="balance_performance",
+    )
+    srv_snap["services"].update(oomd="inactive", systemd_oomd="active", tlp="inactive", mesh="inactive")
+    srv_snap["backups"] = tb
+    with patch.dict(guard["format_human"].__globals__, is_laptop=lambda: False):
+        srv_txt = guard["format_human"](srv_snap, [], [])
+    assert "rg_profile=unknown" not in srv_txt and "hwp_boost=None" not in srv_txt, srv_txt
+    assert "tlp=inactive" not in srv_txt and "oomd=inactive" not in srv_txt, srv_txt
+    assert "governor=powersave" in srv_txt and "systemd-oomd=active" in srv_txt, srv_txt
+    assert "backup  : verified=ok (2.0h ago, max 36h)" in srv_txt, srv_txt
+    with patch.dict(evaluate.__globals__, unit_enabled=lambda name: False), \
+         patch("subprocess.run") as run, patch("shutil.which", return_value=None):
+        ws_b, as_b, _ = evaluate(srv_snap, {}, True)
+        assert not ws_b and not as_b, (ws_b, as_b)
+        run.assert_not_called()
 PY
 
 printf 'ok\n'

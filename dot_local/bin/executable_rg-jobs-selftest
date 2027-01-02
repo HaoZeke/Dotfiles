@@ -30,6 +30,9 @@ os.environ["RG_JOBS_GROUPS"] = str(TMP / "groups")
 os.environ["RG_JOBS_NIX"] = str(TMP / "nix")
 os.environ["RG_JOBS_PROC"] = str(TMP / "proc")
 os.environ["RG_JOBS_EVERY"] = "0.05"
+os.environ["RG_JOBS_ACTIVE_PROJECTS_FILE"] = str(TMP / "active-projects.tsv")
+os.environ["RG_JOBS_STATSD_ADDR"] = "off"
+os.environ["RG_JOBS_ACTIVE_EVERY"] = "0"
 for name in [n for n in os.environ if n.startswith("SLURM_")]:
     del os.environ[name]
 
@@ -468,6 +471,114 @@ def test_front():
     g_ttr = run_sbatch(["-J", "reader-check", "--wrap", "true"], TMP)
     same(g_ttr.stdout.startswith("sbatch<-d>sbatch<afterany:104>"), True, "ttr/reader family fallback generalizes one.sh")
 
+    # srun also serializes same-repo builds and strips --allow-concurrent.
+    def run_srun(argv, cwd, **env):
+        return subprocess.run(
+            [str(bin_ / "srun"), *argv],
+            input="",
+            capture_output=True,
+            text=True,
+            timeout=20,
+            cwd=str(cwd),
+            env={**os.environ, "RG_SLURM_BIN": str(real), **env},
+        )
+
+    sr = run_srun(["-J", "repo-a-srun", "cargo", "test"], repo_a)
+    same(sr.stdout, "srun<-d>srun<afterany:101>srun<-J>srun<repo-a-srun>srun<cargo>srun<test>", "srun same-repo serialize")
+    sr_opt = run_srun(["--allow-concurrent", "-J", "repo-a-srun", "cargo", "test"], repo_a)
+    same(sr_opt.stdout, "srun<-J>srun<repo-a-srun>srun<cargo>srun<test>", "srun --allow-concurrent stripped")
+
+    # $HOME submission referencing ~/Git/... or ~/wt/... in script/argv gets tagged and serialized via %k comment.
+    squeue_file.write_text(
+        f"101|repo-a-build|{repo_a}|\n"
+        f"201|rcore-build|{TMP}|project:ridley-core\n"
+        f"202|storage-build|{TMP}|project:rg-storage\n"
+        f"203|grokos-lint|{TMP}|project:grokos\n"
+    )
+    g_home = run_srun(["-J", "rcore-check", "bash", "-c", "cd ~/Git/Github/ExampleOrg/ridley-core && cargo test"], TMP)
+    same(
+        g_home.stdout.startswith("srun<-d>srun<afterany:201>srun<--comment=project:ridley-core>"),
+        True,
+        f"$HOME srun argv tagged & serialized via %k comment, got {g_home.stdout!r}",
+    )
+    home_script = TMP / "home-job.sh"
+    home_script.write_text("#!/bin/bash\ncd ~/Git/Private/rg-storage/src && zig build test\n")
+    g_script = run_sbatch([str(home_script)], TMP)
+    same(
+        g_script.stdout.startswith("sbatch<-d>sbatch<afterany:202>sbatch<--comment=project:rg-storage>"),
+        True,
+        f"$HOME sbatch script tagged & serialized for 1-level Private repo, got {g_script.stdout!r}",
+    )
+    same(tool.extract_repo_from_text("/home/u/Git/Gitlab/grokos/crates"), "grokos", "Gitlab 1-level slug")
+    same(tool.extract_repo_from_text("/home/u/Git/Github/ljos/src"), "ljos", "Github 1-level generic subdir slug")
+    same(tool.extract_repo_from_text("/home/u/wt/ttech-zazu/feat-x"), "ttech-zazu", "wt slug")
+
+
+def test_active_projects_and_metrics():
+    fake_bin = TMP / "metrics-bin"
+    fake_bin.mkdir(exist_ok=True)
+    (fake_bin / "squeue").write_text(
+        "#!/bin/bash\n"
+        'if [[ "$*" == *"%t|%r"* ]]; then\n'
+        '  printf "10|R|None|zazu-build|/home/u/Git/Github/Org/ttech-zazu|project:ttech-zazu\\n"\n'
+        '  printf "11|PD|Dependency|zazu-test|/home/u|project:ttech-zazu\\n"\n'
+        '  printf "12|PD|Resources|other-build|/home/u/Git/Private/rg-storage|\\n"\n'
+        '  printf "13|PD|JobHeldUser|held-one|/home/u|\\n"\n'
+        '  printf "14|R|None|zazu-lint|/home/u/Git/Github/Org/ttech-zazu|project:ttech-zazu\\n"\n'
+        "else\n"
+        '  printf "10|zazu-build|/home/u/Git/Github/Org/ttech-zazu|project:ttech-zazu\\n"\n'
+        '  printf "11|zazu-test|/home/u|project:ttech-zazu\\n"\n'
+        '  printf "12|other-build|/home/u/Git/Private/rg-storage|\\n"\n'
+        '  printf "14|zazu-lint|/home/u/Git/Github/Org/ttech-zazu|project:ttech-zazu\\n"\n'
+        "fi\n"
+    )
+    (fake_bin / "squeue").chmod(0o755)
+    (fake_bin / "scontrol").write_text(
+        "#!/bin/bash\n"
+        'echo "NodeName=rgam5terra CPUAlloc=12 CPUTot=32 RealMemory=53248 AllocMem=16384 State=MIXED"\n'
+    )
+    (fake_bin / "scontrol").chmod(0o755)
+    (fake_bin / "kache").write_text(
+        "#!/bin/bash\n"
+        'cat <<"EOF"\n'
+        '{"hit_rate_pct":65.25,"weighted_hit_rate_pct":35.5,"entries":1234,'
+        '"disk":{"store_bytes":53687091200,"store_limit_bytes":107374182400},'
+        '"incremental_seed_bytes":4294967296,'
+        '"longest_scheduler_wait":{"permit_wait_ms":420}}\n'
+        "EOF\n"
+    )
+    (fake_bin / "kache").chmod(0o755)
+    stamp = Path(os.environ["XDG_STATE_HOME"]) / "rg-terra-backup.last"
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    stamp.touch()
+
+    out_tsv = TMP / "written-active.tsv"
+    with mock.patch.dict(os.environ, {"RG_SLURM_BIN": str(fake_bin), "RG_JOBS_KACHE_BIN": str(fake_bin / "kache")}):
+        by_slug = tool.write_active_projects(path=out_tsv, now_ts=1800000000)
+        same(by_slug, {"rg-storage": ["12"], "ttech-zazu": ["10", "11"]}, "active projects grouped without light jobs")
+        text = out_tsv.read_text(encoding="utf-8")
+        same(text, "# ts=1800000000\nrg-storage\t12\nttech-zazu\t10:11\n", "active-projects.tsv wire format")
+        same(oct(out_tsv.stat().st_mode & 0o777), "0o644", "active-projects.tsv world-readable for slurmctld")
+
+        code, dry_out = said("metrics-once", "--dry-run")
+        same(code, 0, "metrics-once --dry-run exits 0")
+        lines = dict(line.split(":", 1) for line in dry_out.splitlines() if ":" in line)
+        same(lines.get("terra.slurm.jobs_running"), "2|g", "running jobs metric")
+        same(lines.get("terra.slurm.jobs_pending"), "3|g", "pending jobs metric")
+        same(lines.get("terra.slurm.jobs_pending_dep"), "1|g", "pending dep metric")
+        same(lines.get("terra.slurm.jobs_pending_held"), "1|g", "pending held metric")
+        same(lines.get("terra.slurm.jobs_pending_resources"), "1|g", "pending resources metric")
+        same(lines.get("terra.slurm.projects_active"), "2|g", "active projects metric")
+        same(lines.get("terra.slurm.mem_total_mib"), "53248|g", "mem total metric")
+        same(lines.get("terra.slurm.mem_alloc_mib"), "16384|g", "mem alloc metric")
+        same(lines.get("terra.slurm.cpus_alloc"), "12|g", "cpus alloc metric")
+        same(lines.get("terra.slurm.node_drained"), "0|g", "node drained metric")
+        same(lines.get("terra.kache.hit_rate_pct"), "65.25|g", "kache hit rate")
+        same(lines.get("terra.kache.store_gib"), "50.0|g", "kache store GiB")
+        same(lines.get("terra.kache.seed_gib"), "4.0|g", "kache seed GiB")
+        same(lines.get("terra.kache.longest_wait_ms"), "420.0|g", "kache longest wait ms")
+        same("terra.backup.age_hours" in lines, True, "backup age gauge emitted")
+
 
 try:
     for test in (
@@ -480,6 +591,7 @@ try:
         test_processors,
         test_watch,
         test_front,
+        test_active_projects_and_metrics,
     ):
         test()
 finally:

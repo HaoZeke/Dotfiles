@@ -5,8 +5,10 @@ usage: rg-jobs                 the running jobs, then every kind of job on recor
        rg-jobs NAME            the last runs of one kind of job
        rg-jobs advise ARG...   advice for a new job with these srun or sbatch
                                arguments; nothing when the request fits the record
-       rg-jobs serialize ARG.. Slurm afterany dependency for same-repo sbatch jobs
-       rg-jobs watch           keep the record; rg-jobs.service runs this
+       rg-jobs serialize ARG.. Slurm afterany dependency for same-repo sbatch/srun jobs
+       rg-jobs project-tag A.. project:<slug> comment tag for same-repo jobs from $HOME
+       rg-jobs metrics-once    collect and emit Terra StatsD metrics (--dry-run prints)
+       rg-jobs watch           keep the record, active-projects table, and StatsD metrics
 
 Slurm without accounting forgets a job when it ends, so the record is taken from
 the control groups of the running jobs every three seconds. "held" is what the
@@ -18,23 +20,31 @@ numbers in a name are left out, so that `pages-1234567` and `pages-1234568` coun
 one kind of job.
 """
 
+import json
 import math
 import os
 import re
 import shlex
 import signal
+import socket
 import subprocess
 import sys
 import time
 from pathlib import Path
 
 MIB = 1 << 20
+GIB = 1 << 30
 GROUPS = Path(os.environ.get("RG_JOBS_GROUPS", "/sys/fs/cgroup/system.slice/slurmstepd.scope"))
 NIX = Path(os.environ.get("RG_JOBS_NIX", "/sys/fs/cgroup/system.slice/nix-daemon.service"))
 PROC = Path(os.environ.get("RG_JOBS_PROC", "/proc"))
 PAGE, TICK = os.sysconf("SC_PAGE_SIZE"), 1_000_000 // os.sysconf("SC_CLK_TCK")
 STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "rg-jobs"
 RECORD = STATE / "jobs.tsv"
+ACTIVE_PROJECTS_FILE = Path(os.environ.get("RG_JOBS_ACTIVE_PROJECTS_FILE", "/tmp/rg-jobs-active-projects.tsv"))
+ACTIVE_EVERY = float(os.environ.get("RG_JOBS_ACTIVE_EVERY", "5"))
+STATSD_ADDR = os.environ.get("RG_JOBS_STATSD_ADDR", "127.0.0.1:8125")
+STATSD_EVERY = float(os.environ.get("RG_JOBS_STATSD_EVERY", "15"))
+KACHE_EVERY = float(os.environ.get("RG_JOBS_KACHE_EVERY", "60"))
 # The record is cut to its newest rows, so that reading it stays cheap.
 CAP, KEEP = 4 * MIB, 3 * MIB
 EVERY = float(os.environ.get("RG_JOBS_EVERY", "3"))
@@ -47,6 +57,19 @@ LIGHT_JOB_RE = re.compile(
     r"(?:^|-)(?:prose|commits|light|look|live|signal|probe|shots|publish|lint|fmt|docs)(?:$|-)",
     re.IGNORECASE,
 )
+GENERIC_SUBDIRS = frozenset({
+    "src", "crates", "tests", "test", "docs", "doc", "scripts", "build", "target",
+    "bin", "lib", "pkg", "cmd", "app", "apps", "packages", "recipes", "bench",
+    "examples", "include", "config",
+})
+_PATH_PREFIX = r"(?:[/~]|\$HOME/|\$\{HOME\}/)"
+_PRIV_RE = re.compile(_PATH_PREFIX + r"Git/Private/([A-Za-z0-9._-]+)", re.IGNORECASE)
+_GL_CAT_RE = re.compile(_PATH_PREFIX + r"Git/Gitlab/(?:SURF|Mine)/([A-Za-z0-9._-]+)", re.IGNORECASE)
+_GL_RE = re.compile(_PATH_PREFIX + r"Git/Gitlab/([A-Za-z0-9._-]+)", re.IGNORECASE)
+_GH_TWO_RE = re.compile(_PATH_PREFIX + r"Git/Github/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)", re.IGNORECASE)
+_GH_ONE_RE = re.compile(_PATH_PREFIX + r"Git/Github/([A-Za-z0-9._-]+)", re.IGNORECASE)
+_WT_RE = re.compile(_PATH_PREFIX + r"wt/([A-Za-z0-9._-]+)")
+_COMMENT_PROJ_RE = re.compile(r"\bproject:([A-Za-z0-9._-]+)", re.IGNORECASE)
 # A job without a name is called after its program. These say nothing about the work.
 GENERIC = {"bash", "sh", "env", "cargo", "python", "python3", "uv", "make", "ninja", "cmake", "wrap", "timeout",
            "time", "nice", "podman", "node", "npm", "just", "pixi", "rg-job-peak"}  # fmt: skip
@@ -253,6 +276,10 @@ def watch():
     stopping = []
     for name in (signal.SIGTERM, signal.SIGINT):
         signal.signal(name, lambda *_: stopping.append(1))
+    last_active = 0.0
+    last_statsd = 0.0
+    last_kache = 0.0
+    kache_cache = {}
     while not stopping:
         now, outside = groups(), builds()
         for name, path in now.items():
@@ -261,6 +288,24 @@ def watch():
         rows = [job.row() for job in ended if job.name]
         if rows:
             write(rows)
+        mono = time.monotonic()
+        if ACTIVE_EVERY > 0 and (mono - last_active >= ACTIVE_EVERY):
+            try:
+                write_active_projects()
+            except Exception:
+                pass
+            last_active = mono
+        if STATSD_EVERY > 0 and STATSD_ADDR and STATSD_ADDR.lower() not in ("off", "none", "0"):
+            if mono - last_statsd >= STATSD_EVERY:
+                try:
+                    if KACHE_EVERY > 0 and (mono - last_kache >= KACHE_EVERY or not kache_cache):
+                        kache_cache = read_kache_metrics()
+                        last_kache = mono
+                    metrics = collect_metrics(running_jobs=jobs, kache_metrics=kache_cache)
+                    send_statsd(metrics)
+                except Exception:
+                    pass
+                last_statsd = mono
         time.sleep(EVERY)
 
 
@@ -433,6 +478,58 @@ def advise(args):
         )
 
 
+def normalize_slug(raw):
+    if not raw or not isinstance(raw, str):
+        return None
+    s = re.sub(r"\.git$", "", raw.strip(), flags=re.IGNORECASE)
+    s = re.sub(r"[^A-Za-z0-9._-]+$", "", s).lower()
+    if not s or s in (".", ".."):
+        return None
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]*", s):
+        return None
+    return s
+
+
+def repo_slug_from_git_common(common_dir):
+    if not common_dir:
+        return None
+    p = Path(common_dir)
+    cand = p.parent.name if p.name == ".git" else p.name
+    return normalize_slug(cand)
+
+
+def extract_project_comment(comment):
+    if not comment:
+        return None
+    m = _COMMENT_PROJ_RE.search(comment)
+    return normalize_slug(m.group(1)) if m else None
+
+
+def extract_repo_from_text(text):
+    if not text or not isinstance(text, str):
+        return None
+    chunk = text[:8192]
+    for rx in (_PRIV_RE, _GL_CAT_RE, _GL_RE):
+        m = rx.search(chunk)
+        if m:
+            slug = normalize_slug(m.group(1))
+            if slug:
+                return slug
+    m = _GH_TWO_RE.search(chunk)
+    if m:
+        pick = m.group(1) if m.group(2).lower() in GENERIC_SUBDIRS else m.group(2)
+        slug = normalize_slug(pick)
+        if slug:
+            return slug
+    for rx in (_GH_ONE_RE, _WT_RE):
+        m = rx.search(chunk)
+        if m:
+            slug = normalize_slug(m.group(1))
+            if slug:
+                return slug
+    return None
+
+
 def git_common_dir(path, cache):
     key = str(path)
     if key in cache:
@@ -453,23 +550,35 @@ def git_common_dir(path, cache):
     return res
 
 
-def serialize(args):
-    """Return `afterany:ID...` when another active sbatch job builds the same repository."""
+def resolve_request_context(args, cache):
     found, command = options(args)
-    if any(k in found for k in ("h", "help", "V", "version", "usage", "test-only", "d", "dependency")):
-        return ""
+    skip_help = any(k in found for k in ("h", "help", "V", "version", "usage", "test-only"))
+    has_dep = any(k in found for k in ("d", "dependency"))
     program = "wrap" if "wrap" in found else command[0] if command else ""
+    script_text = ""
     if program and os.path.exists(program) and not os.path.isfile(program):
-        return ""
+        return {
+            "skip_help": True, "has_dep": True, "opt_out": True, "light": True,
+            "comment": "", "target_repo": None, "workdir_has_repo": False,
+            "project_slug": None, "ttr_family": False,
+        }
     if program and os.path.isfile(program):
         found = {**script_options(program), **found}
-        if any(k in found for k in ("d", "dependency", "test-only")):
-            return ""
+        if any(k in found for k in ("d", "dependency")):
+            has_dep = True
+        if "test-only" in found:
+            skip_help = True
+        try:
+            with open(program, encoding="utf-8", errors="replace") as handle:
+                script_text = handle.read(8192)
+        except OSError:
+            script_text = ""
     job_name = found.get("job-name") or (os.path.basename(program) if program else "")
-    if job_name and LIGHT_JOB_RE.search(job_name):
-        return ""
+    comment = found.get("comment") or ""
+    opt_out = "allow-concurrent" in comment.lower() or os.environ.get("RG_SLURM_ALLOW_CONCURRENT") == "1"
+    light = bool(job_name and LIGHT_JOB_RE.search(job_name))
+    ttr_family = bool(job_name and re.match(r"^(?:ttr|reader)-", job_name, re.IGNORECASE))
 
-    cache = {}
     candidates = []
     chdir = found.get("D") or found.get("chdir")
     if chdir:
@@ -484,43 +593,361 @@ def serialize(args):
         if target_repo:
             break
 
-    ttr_family = bool(job_name and re.match(r"^(?:ttr|reader)-", job_name))
-    if not target_repo and not ttr_family:
-        return ""
+    workdir_slug = repo_slug_from_git_common(target_repo)
+    if not workdir_slug:
+        for cand in candidates:
+            workdir_slug = extract_repo_from_text(str(cand))
+            if workdir_slug:
+                break
+    workdir_has_repo = bool(target_repo or workdir_slug)
 
+    slug = extract_project_comment(comment)
+    if not slug:
+        slug = normalize_slug(os.environ.get("RG_PROJECT") or "")
+    if not slug:
+        slug = workdir_slug
+    if not slug and script_text:
+        slug = extract_repo_from_text(script_text)
+    if not slug:
+        argv_blob = " ".join(x for x in (found.get("wrap", ""), *command) if x)
+        slug = extract_repo_from_text(argv_blob)
+    if not slug and ttr_family:
+        slug = "ttr-reader"
+
+    return {
+        "skip_help": skip_help,
+        "has_dep": has_dep,
+        "opt_out": opt_out,
+        "light": light,
+        "comment": comment,
+        "target_repo": target_repo,
+        "workdir_has_repo": workdir_has_repo,
+        "project_slug": slug,
+        "ttr_family": ttr_family,
+    }
+
+
+def project_tag(args):
+    """Return `project:<slug>` when a repo was resolved outside WorkDir and no comment was set."""
+    ctx = resolve_request_context(args, {})
+    if ctx["skip_help"] or ctx["comment"] or ctx["workdir_has_repo"] or ctx["ttr_family"]:
+        return ""
+    slug = ctx["project_slug"]
+    return f"project:{slug}" if slug else ""
+
+
+def _squeue_active_jobs():
     squeue_bin = os.path.join(os.environ.get("RG_SLURM_BIN", "/usr/bin"), "squeue")
     user = os.environ.get("USER") or ""
-    cmd = [squeue_bin, "-h", "-t", "PENDING,RUNNING,CONFIGURING,COMPLETING", "-o", "%i|%j|%Z"]
+    cmd = [squeue_bin, "-h", "-t", "PENDING,RUNNING,CONFIGURING,COMPLETING", "-o", "%i|%j|%Z|%k"]
     if user:
         cmd[2:2] = ["-u", user]
     try:
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=2.0, check=False)
     except (OSError, subprocess.SubprocessError):
-        return ""
+        return []
     if out.returncode != 0:
+        return []
+    rows_out = []
+    for line in out.stdout.splitlines():
+        parts = line.split("|", 3)
+        if len(parts) < 3:
+            continue
+        jid = parts[0].strip()
+        jname = parts[1].strip()
+        workdir = parts[2].strip()
+        jcomment = parts[3].strip() if len(parts) == 4 else ""
+        if not re.fullmatch(r"\d+(?:_\d+)?", jid):
+            continue
+        rows_out.append((jid, jname, workdir, jcomment))
+    return rows_out
+
+
+def _active_job_slug(jname, workdir, jcomment, cache):
+    slug = extract_project_comment(jcomment)
+    if slug:
+        return slug
+    if workdir:
+        common = git_common_dir(workdir, cache)
+        slug = repo_slug_from_git_common(common)
+        if slug:
+            return slug
+        slug = extract_repo_from_text(workdir)
+        if slug:
+            return slug
+    if jname and re.match(r"^(?:ttr|reader)-", jname, re.IGNORECASE):
+        return "ttr-reader"
+    return None
+
+
+def serialize(args):
+    """Return `afterany:ID...` when another active Slurm job builds the same repository."""
+    cache = {}
+    ctx = resolve_request_context(args, cache)
+    if ctx["skip_help"] or ctx["has_dep"] or ctx["opt_out"] or ctx["light"]:
+        return ""
+    target_repo = ctx["target_repo"]
+    project_slug = ctx["project_slug"]
+    ttr_family = ctx["ttr_family"]
+    if not target_repo and not project_slug and not ttr_family:
         return ""
 
     ids = []
     seen = set()
-    for line in out.stdout.splitlines():
-        parts = line.split("|", 2)
-        if len(parts) != 3:
-            continue
-        jid, jname, workdir = parts[0].strip(), parts[1].strip(), parts[2].strip()
-        if not re.fullmatch(r"\d+(?:_\d+)?", jid) or jid in seen:
+    for jid, jname, workdir, jcomment in _squeue_active_jobs():
+        if jid in seen:
             continue
         if jname and LIGHT_JOB_RE.search(jname):
             continue
         matched = False
-        if target_repo:
-            if workdir and git_common_dir(workdir, cache) == target_repo:
+        if target_repo and workdir and git_common_dir(workdir, cache) == target_repo:
+            matched = True
+        elif project_slug:
+            active_slug = _active_job_slug(jname, workdir, jcomment, cache)
+            if active_slug == project_slug:
                 matched = True
-        elif ttr_family and re.match(r"^(?:ttr|reader)-", jname):
+        elif ttr_family and re.match(r"^(?:ttr|reader)-", jname, re.IGNORECASE):
             matched = True
         if matched:
             seen.add(jid)
             ids.append(jid)
     return "afterany:" + ":".join(ids) if ids else ""
+
+
+def write_active_projects(path=None, now_ts=None):
+    """Atomically write `/tmp/rg-jobs-active-projects.tsv` for server-side job_submit.lua."""
+    target = Path(path) if path is not None else ACTIVE_PROJECTS_FILE
+    ts = int(now_ts if now_ts is not None else time.time())
+    cache = {}
+    by_slug = {}
+    for jid, jname, workdir, jcomment in _squeue_active_jobs():
+        if jname and LIGHT_JOB_RE.search(jname):
+            continue
+        slug = _active_job_slug(jname, workdir, jcomment, cache)
+        if not slug:
+            continue
+        bucket = by_slug.setdefault(slug, [])
+        if jid not in bucket:
+            bucket.append(jid)
+    lines = [f"# ts={ts}"]
+    for slug in sorted(by_slug):
+        lines.append(f"{slug}\t{':'.join(by_slug[slug])}")
+    body = "\n".join(lines) + "\n"
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+        tmp.write_text(body, encoding="utf-8")
+        os.chmod(tmp, 0o644)
+        tmp.replace(target)
+    except OSError:
+        pass
+    return by_slug
+
+
+def read_kache_metrics():
+    """Collect kache stats from `kache --json stats`."""
+    kache_bin = os.environ.get("RG_JOBS_KACHE_BIN") or "kache"
+    try:
+        out = subprocess.run([kache_bin, "--json", "stats"], capture_output=True, text=True, timeout=4.0, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if out.returncode != 0 or not out.stdout.strip():
+        return {}
+    try:
+        data = json.loads(out.stdout)
+    except ValueError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    metrics = {}
+    for src, dst in (
+        ("hit_rate_pct", "terra.kache.hit_rate_pct"),
+        ("weighted_hit_rate_pct", "terra.kache.weighted_hit_rate_pct"),
+        ("entries", "terra.kache.entries"),
+    ):
+        val = data.get(src)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            metrics[dst] = round(float(val), 2)
+    disk = data.get("disk") if isinstance(data.get("disk"), dict) else {}
+    for src, dst in (
+        ("store_bytes", "terra.kache.store_gib"),
+        ("store_limit_bytes", "terra.kache.store_limit_gib"),
+    ):
+        val = disk.get(src)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            metrics[dst] = round(float(val) / GIB, 2)
+    seed = data.get("incremental_seed_bytes")
+    if isinstance(seed, (int, float)) and not isinstance(seed, bool):
+        metrics["terra.kache.seed_gib"] = round(float(seed) / GIB, 2)
+    longest = data.get("longest_scheduler_wait")
+    if isinstance(longest, dict):
+        wait_ms = longest.get("permit_wait_ms")
+        if isinstance(wait_ms, (int, float)) and not isinstance(wait_ms, bool):
+            metrics["terra.kache.longest_wait_ms"] = round(float(wait_ms), 1)
+    else:
+        metrics["terra.kache.longest_wait_ms"] = 0
+    return metrics
+
+
+def collect_metrics(running_jobs=None, kache_metrics=None, include_kache=True):
+    """Collect Terra Slurm, kache, Nix, systemd, and backup gauges for Netdata StatsD."""
+    metrics = {}
+    slurm_bin = os.environ.get("RG_SLURM_BIN", "/usr/bin")
+
+    # 1. Slurm queue breakdown + active projects
+    try:
+        sq = subprocess.run(
+            [os.path.join(slurm_bin, "squeue"), "-h", "-o", "%i|%t|%r|%j|%Z|%k"],
+            capture_output=True, text=True, timeout=2.5, check=False,
+        )
+        if sq.returncode == 0:
+            running = pending = p_dep = p_held = p_res = 0
+            cache = {}
+            projects = set()
+            for line in sq.stdout.splitlines():
+                parts = line.split("|", 5)
+                if len(parts) < 5:
+                    continue
+                _, st, reason, jname, workdir = (p.strip() for p in parts[:5])
+                jcomment = parts[5].strip() if len(parts) == 6 else ""
+                if st in ("R", "CG"):
+                    running += 1
+                elif st == "PD":
+                    pending += 1
+                    rlow = reason.lower()
+                    if rlow.startswith("dependency"):
+                        p_dep += 1
+                    elif "held" in rlow:
+                        p_held += 1
+                    elif rlow in ("resources", "priority"):
+                        p_res += 1
+                if st in ("R", "CG", "PD", "CF") and not (jname and LIGHT_JOB_RE.search(jname)):
+                    slug = _active_job_slug(jname, workdir, jcomment, cache)
+                    if slug:
+                        projects.add(slug)
+            metrics["terra.slurm.jobs_running"] = running
+            metrics["terra.slurm.jobs_pending"] = pending
+            metrics["terra.slurm.jobs_pending_dep"] = p_dep
+            metrics["terra.slurm.jobs_pending_held"] = p_held
+            metrics["terra.slurm.jobs_pending_resources"] = p_res
+            metrics["terra.slurm.projects_active"] = len(projects)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    # 2. Slurm node allocation + drain flag
+    try:
+        sc = subprocess.run(
+            [os.path.join(slurm_bin, "scontrol"), "-o", "show", "node"],
+            capture_output=True, text=True, timeout=2.5, check=False,
+        )
+        if sc.returncode == 0 and sc.stdout.strip():
+            line = sc.stdout.splitlines()[0]
+            kv = dict(re.findall(r"([A-Za-z]+)=([^\s]+)", line))
+            for src, dst in (
+                ("RealMemory", "terra.slurm.mem_total_mib"),
+                ("AllocMem", "terra.slurm.mem_alloc_mib"),
+                ("CPUTot", "terra.slurm.cpus_total"),
+                ("CPUAlloc", "terra.slurm.cpus_alloc"),
+            ):
+                if kv.get(src, "").isdigit():
+                    metrics[dst] = int(kv[src])
+            metrics["terra.slurm.node_drained"] = 1 if "DRAIN" in kv.get("State", "").upper() else 0
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    # 3. Live cgroup held memory (without file cache)
+    if running_jobs is not None:
+        held_mib = sum(j.now for j in running_jobs.values()) // MIB
+    else:
+        outside = builds()
+        live = [Job(path) for path in groups().values()]
+        for job in live:
+            job.read(outside.get(job.group.name, {}))
+        held_mib = sum(j.now for j in live) // MIB
+    metrics["terra.slurm.held_mem_mib"] = held_mib
+
+    # 4. Nix daemon workers & non-cache memory
+    try:
+        pids = (NIX / "cgroup.procs").read_text(encoding="utf-8", errors="replace").split()
+        metrics["terra.nix.workers_active"] = max(0, len(pids) - 1)
+    except OSError:
+        metrics["terra.nix.workers_active"] = 0
+    nix_mem = in_memory(NIX)
+    if nix_mem is not None:
+        metrics["terra.nix.mem_mib"] = nix_mem // MIB
+
+    # 5. Failed systemd user units
+    try:
+        su = subprocess.run(
+            ["systemctl", "--user", "--failed", "--no-legend", "--plain", "--no-pager"],
+            capture_output=True, text=True, timeout=2.5, check=False,
+        )
+        if su.returncode == 0:
+            metrics["terra.systemd.failed_user"] = sum(1 for ln in su.stdout.splitlines() if ln.strip())
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    # 6. Terra Borg backup stamp age
+    stamp = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "rg-terra-backup.last"
+    try:
+        st = stamp.stat()
+        age_h = max(0.0, (time.time() - st.st_mtime) / 3600.0)
+        metrics["terra.backup.age_hours"] = round(age_h, 2)
+    except OSError:
+        pass
+
+    # 7. kache stats
+    if kache_metrics is not None:
+        metrics.update(kache_metrics)
+    elif include_kache:
+        metrics.update(read_kache_metrics())
+
+    return metrics
+
+
+def format_statsd_lines(metrics):
+    return [f"{k}:{v}|g" for k, v in sorted(metrics.items())]
+
+
+def send_statsd(metrics, addr=None):
+    target = STATSD_ADDR if addr is None else addr
+    if not target or target.lower() in ("off", "none", "0") or not metrics:
+        return 0
+    host, _, port_s = target.rpartition(":")
+    if not host or not port_s.isdigit():
+        return 0
+    port = int(port_s)
+    lines = format_statsd_lines(metrics)
+    sent = 0
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            buf = ""
+            for line in lines:
+                chunk = line + "\n"
+                if buf and len(buf) + len(chunk) > 1400:
+                    sock.sendto(buf.encode("ascii"), (host, port))
+                    buf = ""
+                buf += chunk
+                sent += 1
+            if buf:
+                sock.sendto(buf.encode("ascii"), (host, port))
+    except OSError:
+        return 0
+    return sent
+
+
+def metrics_once(args):
+    dry = "--dry-run" in args
+    if not dry:
+        write_active_projects()
+    metrics = collect_metrics(include_kache=True)
+    if dry:
+        for line in format_statsd_lines(metrics):
+            print(line)
+        return 0
+    sent = send_statsd(metrics)
+    print(f"rg-jobs: sent {sent} StatsD gauge(s) to {STATSD_ADDR}")
+    return 0
 
 
 # --- what a person reads ----------------------------------------------------------
@@ -614,6 +1041,21 @@ def main(argv):
         if dep:
             print(dep)
         return 0
+    if argv[0] == "project-tag":
+        tag = project_tag(argv[1:])
+        if tag:
+            print(tag)
+        return 0
+    if argv[0] == "front-meta":
+        tag = project_tag(argv[1:])
+        if tag:
+            print(f"tag={tag}")
+        dep = serialize(argv[1:])
+        if dep:
+            print(f"dep={dep}")
+        return 0
+    if argv[0] == "metrics-once":
+        return metrics_once(argv[1:])
     if len(argv) == 1 and not argv[0].startswith("-"):
         return show_one(argv[0])
     print(__doc__.strip(), file=sys.stderr)

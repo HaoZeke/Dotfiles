@@ -27,6 +27,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 SRC_DIR="$SCRIPT_DIR"
 USER_SLICE_CONF="${SCRIPT_DIR}/../../terra-slurm/etc/user-slice-memory.conf"
 NETDATA_DIR="/etc/netdata/health.d"
+STATSD_DIR="/etc/netdata/statsd.d"
 SYSTEMD_DIR="/etc/systemd/system/user.slice.d"
 NOTIFY_CONF="/etc/netdata/health_alarm_notify.conf"
 ENV_FILE="$(resolve_default_env_file)"
@@ -46,6 +47,10 @@ while [[ $# -gt 0 ]]; do
       NETDATA_DIR="$2"
       shift 2
       ;;
+    --statsd-dir)
+      STATSD_DIR="$2"
+      shift 2
+      ;;
     --systemd-dir)
       SYSTEMD_DIR="$2"
       shift 2
@@ -63,7 +68,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      printf 'usage: %s [--src-dir DIR] [--user-slice-conf FILE] [--netdata-dir DIR] [--systemd-dir DIR] [--notify-conf FILE] [--env-file FILE] [--no-reload]\n' "$0"
+      printf 'usage: %s [--src-dir DIR] [--user-slice-conf FILE] [--netdata-dir DIR] [--statsd-dir DIR] [--systemd-dir DIR] [--notify-conf FILE] [--env-file FILE] [--no-reload]\n' "$0"
       exit 0
       ;;
     *)
@@ -95,14 +100,19 @@ for name in "${HEALTH_FILES[@]}"; do
     exit 1
   }
 done
+[[ -r "${SRC_DIR}/statsd-terra.conf" ]] || {
+  printf 'missing source statsd config: %s\n' "${SRC_DIR}/statsd-terra.conf" >&2
+  exit 1
+}
 [[ -r "$USER_SLICE_CONF" ]] || {
   printf 'missing user-slice config: %s\n' "$USER_SLICE_CONF" >&2
   exit 1
 }
 
-install -d -m 0755 "$NETDATA_DIR" "$SYSTEMD_DIR"
+install -d -m 0755 "$NETDATA_DIR" "$STATSD_DIR" "$SYSTEMD_DIR"
 
 changed=0
+statsd_changed=0
 install_if_diff() {
   local src=$1 dst=$2
   if [[ -f "$dst" ]] && cmp -s "$src" "$dst"; then
@@ -117,6 +127,11 @@ install_if_diff() {
 for name in "${HEALTH_FILES[@]}"; do
   install_if_diff "${SRC_DIR}/${name}" "${NETDATA_DIR}/${name}"
 done
+before_statsd=$changed
+install_if_diff "${SRC_DIR}/statsd-terra.conf" "${STATSD_DIR}/statsd-terra.conf"
+if [[ $changed -gt $before_statsd ]]; then
+  statsd_changed=1
+fi
 install_if_diff "$USER_SLICE_CONF" "${SYSTEMD_DIR}/50-terra-memory.conf"
 
 # Render CRITICAL-only Telegram health_alarm_notify.conf from runtime env file
@@ -167,7 +182,9 @@ fi
 
 systemctl daemon-reload
 systemctl reset-failed hz-disk-emergency.timer 2>/dev/null || true
-if command -v netdatacli >/dev/null 2>&1; then
+if [[ $statsd_changed -eq 1 ]]; then
+  systemctl restart netdata
+elif command -v netdatacli >/dev/null 2>&1; then
   netdatacli reload-health
 else
   systemctl reload netdata

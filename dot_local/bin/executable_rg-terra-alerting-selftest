@@ -39,7 +39,8 @@ for f in \
   btrfs.conf \
   swap.conf \
   systemdunits.conf \
-  terra-real-faults.conf; do
+  terra-real-faults.conf \
+  statsd-terra.conf; do
   [[ -r "${NETDATA_DIR}/${f}" ]] || fail "missing ${f}"
 done
 
@@ -158,10 +159,14 @@ rg -q '^ManagedOOMMemoryPressure=kill$' "$USER_SLICE" \
   || fail "user-slice-memory.conf must set ManagedOOMMemoryPressure=kill"
 [[ -r "$NIX_MEM" ]] || fail "missing nix-daemon-memory.conf"
 rg -q '^MemoryHigh=10G$' "$NIX_MEM" || fail "nix-daemon-memory.conf must set MemoryHigh=10G"
+rg -q '^MemoryMax=14G$' "$NIX_MEM" || fail "nix-daemon-memory.conf must set MemoryMax=14G"
+rg -q '^CPUQuota=1600%$' "$NIX_MEM" || fail "nix-daemon-memory.conf must set CPUQuota=1600%"
 rg -q 'TERRA_HOST_RESERVE_MB:-12288' "$SLURM_APPLY" \
   || fail "apply-terra-slurm.sh must default TERRA_HOST_RESERVE_MB to 12288"
 rg -q 'nix-daemon\.service\.d/50-terra-memory\.conf' "$SLURM_APPLY" \
   || fail "apply-terra-slurm.sh must install nix-daemon memory drop-in"
+rg -q 'job_submit\.lua' "$SLURM_APPLY" \
+  || fail "apply-terra-slurm.sh must install job_submit.lua"
 
 # 3. Verify apply script idempotency and CRITICAL-only Telegram notify rendering.
 tmp_dir="$(mktemp -d)"
@@ -178,11 +183,13 @@ out1="$(bash "$APPLY_SCRIPT" \
   --src-dir "$NETDATA_DIR" \
   --user-slice-conf "$USER_SLICE" \
   --netdata-dir "$tmp_dir/etc/netdata/health.d" \
+  --statsd-dir "$tmp_dir/etc/netdata/statsd.d" \
   --systemd-dir "$tmp_dir/etc/systemd/system/user.slice.d" \
   --notify-conf "$tmp_dir/etc/netdata/health_alarm_notify.conf" \
   --env-file "$dummy_env" \
   --no-reload)"
-rg -q 'changed=10' <<<"$out1" || fail "first apply expected changed=10, got: $out1"
+rg -q 'changed=11' <<<"$out1" || fail "first apply expected changed=11, got: $out1"
+[[ -f "${tmp_dir}/etc/netdata/statsd.d/statsd-terra.conf" ]] || fail "statsd-terra.conf was not installed"
 if rg -q 'fake-test-token' <<<"$out1"; then
   fail "apply script must never echo Telegram bot token"
 fi
@@ -198,6 +205,7 @@ out2="$(bash "$APPLY_SCRIPT" \
   --src-dir "$NETDATA_DIR" \
   --user-slice-conf "$USER_SLICE" \
   --netdata-dir "$tmp_dir/etc/netdata/health.d" \
+  --statsd-dir "$tmp_dir/etc/netdata/statsd.d" \
   --systemd-dir "$tmp_dir/etc/systemd/system/user.slice.d" \
   --notify-conf "$tmp_dir/etc/netdata/health_alarm_notify.conf" \
   --env-file "$dummy_env" \

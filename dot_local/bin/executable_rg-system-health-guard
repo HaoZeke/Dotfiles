@@ -981,12 +981,22 @@ def ttech_backup_binary() -> str | None:
     return shutil.which("ttech-backup")
 
 
-def file_age_hours(path: Path, now: float) -> float | None:
+def is_laptop() -> bool:
+    return (
+        Path("/sys/class/power_supply/BAT0").exists()
+        or Path("/sys/devices/platform/thinkpad_acpi").exists()
+        or (Path.home() / ".config/rg-x1gen11/active-profile").is_file()
+    )
+
+
+def file_age_hours(path: Path, now: float, *, allow_empty: bool = False) -> float | None:
     try:
         st = path.lstat()
     except OSError:
         return None
-    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size == 0:
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+        return None
+    if not allow_empty and st.st_size == 0:
         return None
     if st.st_mtime > now + BACKUP_PROBE_TIMEOUT_S:
         return None
@@ -1000,6 +1010,36 @@ def read_backups(now: float) -> dict[str, Any]:
     profile = home / ".config/ttech-backup/workstation.toml"
     receipt = home / ".local/state/ttech-backup/.workstation/last-verified.json"
     if not profile.is_file() and not receipt.exists():
+        terra_stamp = home / ".local/state/rg-terra-backup.last"
+        terra_repo = home / "Backups/borg-terra"
+        terra_timer_unit = home / ".config/systemd/user/rg-terra-backup.timer"
+        if terra_stamp.exists() or terra_repo.is_dir() or terra_timer_unit.is_file():
+            timer_state = unit_active("rg-terra-backup.timer", user=True)
+            stamp_age = file_age_hours(terra_stamp, now, allow_empty=True)
+            repo_ok = terra_repo.is_dir()
+            verified = bool(repo_ok and stamp_age is not None and timer_state == "active")
+            if not repo_ok:
+                detail = "borg repo missing"
+            elif stamp_age is None:
+                detail = "backup stamp unavailable"
+            elif timer_state != "active":
+                detail = f"timer {timer_state}"
+            else:
+                detail = "borg ok"
+            return {
+                "configured": True,
+                "enabled": True,
+                "mode": "terra-borg",
+                "max_age_hours": BACKUP_DEFAULT_MAX_AGE_HOURS,
+                "verified": verified,
+                "sources": None,
+                "handoffs": None,
+                "last_verified_age_hours": stamp_age,
+                "manifest_age_hours": None,
+                "manifest_required": False,
+                "timers": {"rg-terra-backup.timer": timer_state},
+                "detail": detail,
+            }
         return {"configured": False}
 
     enabled = True
@@ -1663,10 +1703,10 @@ def evaluate_and_act(snap: dict[str, Any], prev: dict[str, Any], mutate: bool) -
         mf_age = backups.get("manifest_age_hours")
         b_verified = backups.get("verified")
         b_detail = backups.get("detail") or "unknown"
-        for key, label, age in (
-            ("backup-receipt-missing", "verified receipt", lv_age),
-            ("backup-manifest-missing", "recovery manifest", mf_age),
-        ):
+        backup_checks = [("backup-receipt-missing", "verified receipt", lv_age)]
+        if backups.get("manifest_required", True):
+            backup_checks.append(("backup-manifest-missing", "recovery manifest", mf_age))
+        for key, label, age in backup_checks:
             if age is None:
                 warnings.append(f"{label} unavailable")
                 if mutate:
@@ -1896,7 +1936,27 @@ def format_human(snap: dict[str, Any], warnings: list[str], actions: list[str]) 
         for k, v in sorted(s["hotspots_gib"].items(), key=lambda kv: kv[1], reverse=True)
         if v >= 0.25
     )
-    daemons_line = f"daemons : oomd={svc['oomd']} systemd-oomd={svc['systemd_oomd']} tlp={svc['tlp']} mesh={svc['mesh']}"
+    server_mode = (
+        not is_laptop()
+        and p.get("rg_profile") == "unknown"
+        and p.get("platform_profile") == "unknown"
+        and p.get("hwp_dynamic_boost") is None
+    )
+    if server_mode:
+        daemon_parts = [f"systemd-oomd={svc['systemd_oomd']}"]
+        if svc["oomd"] != "inactive":
+            daemon_parts.append(f"oomd={svc['oomd']}")
+        if svc["tlp"] != "inactive":
+            daemon_parts.append(f"tlp={svc['tlp']}")
+        if svc["mesh"] != "inactive":
+            daemon_parts.append(f"mesh={svc['mesh']}")
+        daemons_line = "daemons : " + " ".join(daemon_parts)
+        power_line = f"power   : governor={p.get('governor', 'unknown')} | epp={p['epp']} | max={max_mhz_s}"
+        if p.get("pl1_watts") is not None:
+            power_line += f" | pl1={pl1_s}"
+    else:
+        daemons_line = f"daemons : oomd={svc['oomd']} systemd-oomd={svc['systemd_oomd']} tlp={svc['tlp']} mesh={svc['mesh']}"
+        power_line = f"power   : rg_profile={p['rg_profile']} | acpi={p['platform_profile']} | epp={p['epp']} | hwp_boost={p['hwp_dynamic_boost']} | max={max_mhz_s} | pl1={pl1_s}"
     gl = svc.get("grok_leader") or {}
     gl_unit = gl.get("unit", "absent")
     if gl_unit != "absent":
@@ -1912,7 +1972,7 @@ def format_human(snap: dict[str, Any], warnings: list[str], actions: list[str]) 
         daemons_line += f" grok-leader={gl_state}"
     lines = [
         f"thermal : CPU {cpu_s} | NVMe {nvme_s} | fans {fans_s} | pkg {watts_s}",
-        f"power   : rg_profile={p['rg_profile']} | acpi={p['platform_profile']} | epp={p['epp']} | hwp_boost={p['hwp_dynamic_boost']} | max={max_mhz_s} | pl1={pl1_s}",
+        power_line,
         f"load    : {l['load1']} / {l['load5']} / {l['load15']} | MemAvail {l['mem_avail_gib']}/{l['mem_total_gib']} GiB | SwapFree {l['swap_free_gib']}/{l['swap_total_gib']} GiB | zswpin={zswpin_s} | PSI cpu={l['psi']['cpu'].get('some_avg10', 0)}% mem={l['psi']['memory'].get('some_avg10', 0)}% io={l['psi']['io'].get('some_avg10', 0)}%",
         f"storage : / {s['root_free_gib']} GiB free of {s['root_total_gib']} GiB ({s['root_used_pct']}% used, 10m delta -{s['drop_10m_gib']} GiB) | /boot {boot_s}",
         f"hotspots: {hotspots or 'none'}",
