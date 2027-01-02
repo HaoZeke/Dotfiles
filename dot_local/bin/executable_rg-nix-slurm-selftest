@@ -124,5 +124,30 @@ check "run inside SLURM_JOB_ID bounds NIX_CONFIG/NIX_BUILD_CORES and self-cleans
         [ ! -e "$tmp_used" ]
     ' -- "$TOOL"
 
+# 5. Nix 2.36 use-cgroups: empty top-level cgroup.procs with active sub-cgroups defers store GC.
+NIX_CG="$BOX/nix-cg"
+mkdir -p "$NIX_CG/nix-daemon" "$NIX_CG/nix-build@demo-30001"
+: >"$NIX_CG/cgroup.procs"
+printf '100\n101\n' >"$NIX_CG/nix-daemon/cgroup.procs"
+printf '102\n' >"$NIX_CG/nix-build@demo-30001/cgroup.procs"
+check "gc-safe detects active workers in nested Nix 2.36 use-cgroups sub-cgroups" \
+    bash -c '
+        out="$(RG_NIX_SLURM_NIX_CGROUP="$2" "$1" gc-safe --days 7 --roots-dir "$3" --tmp-dir "$4")"
+        printf "%s\n" "$out" | grep -q "deferred-store-gc active_nix_workers=2"
+        out2="$(RG_NIX_SLURM_NIX_CGROUP="$2/cgroup.procs" "$1" gc-safe --days 7 --roots-dir "$3" --tmp-dir "$4")"
+        printf "%s\n" "$out2" | grep -q "deferred-store-gc active_nix_workers=2"
+    ' -- "$TOOL" "$NIX_CG" "$ROOTS_DIR" "$TMP_DIR"
+
+# 6. Audit checks auto-optimise-store=false on Btrfs as PASS (and true on ext4 as PASS).
+FAKE_NIX_CONF="$BOX/nix.conf"
+printf 'auto-optimise-store = false\nmin-free = 1000\n' >"$FAKE_NIX_CONF"
+check "audit reports PASS for auto-optimise-store=false on btrfs and WARN on ext4" \
+    bash -c '
+        out_btrfs="$(RG_NIX_SLURM_NIX_CONF="$2" RG_NIX_SLURM_STORE_FSTYPE=btrfs RG_NIX_SLURM_NIX_CGROUP="$3" "$1" audit || true)"
+        printf "%s\n" "$out_btrfs" | grep -q "PASS nix.conf auto-optimise-store=false (correct on btrfs)"
+        out_ext4="$(RG_NIX_SLURM_NIX_CONF="$2" RG_NIX_SLURM_STORE_FSTYPE=ext4 RG_NIX_SLURM_NIX_CGROUP="$3" "$1" audit || true)"
+        printf "%s\n" "$out_ext4" | grep -q "WARN nix.conf missing auto-optimise-store=true"
+    ' -- "$TOOL" "$FAKE_NIX_CONF" "$NIX_CG"
+
 printf '\nSUMMARY: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

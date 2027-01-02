@@ -128,18 +128,40 @@ def in_memory(group):
 # --- the record -----------------------------------------------------------------
 
 
+def _nix_pids_by_dir():
+    """Return (pids, pid_cg_dir) across nix-daemon.service and Nix 2.36 use-cgroups sub-cgroups."""
+    if not NIX.is_dir():
+        return [], {}
+    try:
+        proc_files = list(NIX.rglob("cgroup.procs"))
+    except OSError:
+        return [], {}
+    pids, cg_dir = [], {}
+    for path in proc_files:
+        try:
+            words = path.read_text(encoding="utf-8", errors="replace").split()
+        except OSError:
+            continue
+        parent_dir = path.parent
+        for pid in words:
+            if pid.isdigit() and pid not in cg_dir:
+                cg_dir[pid] = parent_dir
+                pids.append(pid)
+    return pids, cg_dir
+
+
 def builds():
     """What the nix daemon does for each job: {job: {worker: [bytes held, microseconds of processor]}}.
 
     The daemon starts a worker for every client and writes the client's process
-    number behind the worker's name. The builders are children of the worker.
+    number behind the worker's name. The builders are children of the worker, or
+    siblings inside a Nix 2.36 use-cgroups nix-build@* sub-cgroup.
     """
-    try:
-        pids = (NIX / "cgroup.procs").read_text().split()
-    except OSError:
+    pids, pid_cg_dir = _nix_pids_by_dir()
+    if len(pids) <= 1:
         return {}
     parent, used, client = {}, {}, {}
-    for pid in pids if len(pids) > 1 else ():
+    for pid in pids:
         try:
             stat = (PROC / pid / "stat").read_text(errors="replace").rpartition(")")[2].split()
             size = (PROC / pid / "statm").read_text().split()
@@ -163,14 +185,32 @@ def builds():
         if job:
             found.setdefault(job, {})[worker] = [0, 0]
     owner = {worker: work for workers in found.values() for worker, work in workers.items()}
+    # Resolve owner via PPID chain first, recording which nix-build@* sub-cgroup
+    # belongs to each worker so double-forked builders (PPID=1) stay attributed.
+    resolved, build_cg_owner = {}, {}
+    for pid in used:
+        above = pid
+        seen = set()
+        while above in parent and above not in client and above not in seen:
+            seen.add(above)
+            above = parent[above]
+        if above in owner:
+            resolved[pid] = above
+            cdir = pid_cg_dir.get(pid)
+            if cdir is not None and cdir.name.startswith("nix-build@"):
+                build_cg_owner.setdefault(cdir, above)
+    if build_cg_owner:
+        for pid in used:
+            if pid not in resolved:
+                cdir = pid_cg_dir.get(pid)
+                if cdir in build_cg_owner:
+                    resolved[pid] = build_cg_owner[cdir]
     # Forked processes share memory, which counts in each of them. The control group
     # knows how much it is, and the processes tell how to divide it.
     total, counted = in_memory(NIX) or 0, max(1, sum(held for held, _ in used.values()))
     for pid, (held, cpu) in used.items():
-        above = pid
-        while above in parent and above not in client:
-            above = parent[above]
-        if above in owner:
+        above = resolved.get(pid)
+        if above is not None:
             owner[above][0] += held * total // counted
             owner[above][1] += cpu
     return found
@@ -1012,12 +1052,9 @@ def collect_metrics(running_jobs=None, kache_metrics=None, include_kache=True):
         held_mib = sum(j.now for j in live) // MIB
     metrics["terra.slurm.held_mem_mib"] = held_mib
 
-    # 4. Nix daemon workers & non-cache memory
-    try:
-        pids = (NIX / "cgroup.procs").read_text(encoding="utf-8", errors="replace").split()
-        metrics["terra.nix.workers_active"] = max(0, len(pids) - 1)
-    except OSError:
-        metrics["terra.nix.workers_active"] = 0
+    # 4. Nix daemon workers & non-cache memory (recursive across Nix 2.36 use-cgroups sub-cgroups)
+    nix_pids, _ = _nix_pids_by_dir()
+    metrics["terra.nix.workers_active"] = max(0, len(nix_pids) - 1)
     nix_mem = in_memory(NIX)
     if nix_mem is not None:
         metrics["terra.nix.mem_mib"] = nix_mem // MIB

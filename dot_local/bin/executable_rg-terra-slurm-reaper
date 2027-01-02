@@ -62,16 +62,149 @@ say() {
     command -v notify-send >/dev/null 2>&1 && notify-send -u critical "Slurm reaper" "$line" 2>/dev/null || true
 }
 
-# CPU microseconds a running job has used, from the cgroup of one of its
-# processes; empty when it cannot be read.
-usage_of() {
+# Resolve the Slurm job cgroup path (relative to CG_ROOT) for a running job;
+# empty when it cannot be read.
+job_cgroup_of() {
     local pid cg
     pid=$(scontrol listpids "$1" 2>/dev/null | awk 'NR>1 && $1 ~ /^[0-9]+$/ {print $1; exit}')
     [[ -n "$pid" && -r "$PROC/$pid/cgroup" ]] || return 0
     cg=$(sed -n 's/^0:://p' "$PROC/$pid/cgroup" | head -1)
     cg=${cg%/step_*}
-    [[ -r "$CG_ROOT$cg/cpu.stat" ]] || return 0
-    awk '$1 == "usage_usec" {print $2}' "$CG_ROOT$cg/cpu.stat"
+    [[ -n "$cg" && -r "$CG_ROOT$cg/cpu.stat" ]] || return 0
+    printf '%s\n' "$cg"
+}
+
+# Scan /proc once for nix-daemon workers serving Slurm clients and return a JSON
+# object mapping each Slurm job cgroup path to {"<worker_pid>:<start>": usec}.
+# Covers both Nix <= 2.35 ("nix-daemon <client_pid>") and Nix >= 2.36
+# ("nix-daemon.worker-<client_pid> --stdio ...") as well as double-forked
+# builders inside Nix 2.36 use-cgroups nix-build@* sub-cgroups.
+scan_nix_job_usage() {
+    python3 - "$PROC" <<'PY'
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+proc_root = Path(sys.argv[1])
+clk_tck = int(os.environ.get("REAPER_CLK_TCK") or os.sysconf("SC_CLK_TCK"))
+nix_worker_re = re.compile(r"^(?:.*/)?nix-daemon(?:\.worker-(\d+))?$")
+
+
+def cgroup_path(raw: str) -> str:
+    for line in raw.splitlines():
+        if line.startswith("0::"):
+            return line[3:].strip()
+    return ""
+
+
+procs = {}
+try:
+    entries = list(proc_root.iterdir())
+except OSError:
+    entries = []
+
+for entry in entries:
+    pid = entry.name
+    if not pid.isdigit():
+        continue
+    try:
+        raw_cmd = (entry / "cmdline").read_bytes()
+        if not raw_cmd:
+            continue
+        words = [w.decode("utf-8", "replace") for w in raw_cmd.split(b"\0") if w]
+        if not words:
+            continue
+        cg = cgroup_path((entry / "cgroup").read_text(encoding="utf-8", errors="replace"))
+        stat_tail = (entry / "stat").read_text(encoding="utf-8", errors="replace").rpartition(")")[2].split()
+        if len(stat_tail) < 20:
+            continue
+        ppid = stat_tail[1]
+        ticks = sum(int(x) for x in stat_tail[11:15])
+        starttime = stat_tail[19]
+    except (OSError, ValueError, IndexError):
+        continue
+    procs[pid] = {
+        "ppid": ppid,
+        "words": words,
+        "cg": cg,
+        "ticks": ticks,
+        "start": starttime,
+    }
+
+# Map each nix-daemon worker serving a Slurm client to its Slurm job cgroup.
+worker_to_job = {}
+for pid, info in procs.items():
+    words = info["words"]
+    m = nix_worker_re.match(words[0])
+    if not m:
+        continue
+    client_pid = m.group(1) or (words[1] if len(words) > 1 and words[1].isdigit() else None)
+    if not client_pid:
+        continue
+    client = procs.get(client_pid)
+    client_cg = client["cg"] if client else ""
+    if not client_cg:
+        try:
+            client_cg = cgroup_path((proc_root / client_pid / "cgroup").read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            client_cg = ""
+    if "slurmstepd.scope" not in client_cg:
+        continue
+    job_cg = re.sub(r"/step_.*$", "", client_cg)
+    if job_cg:
+        worker_to_job[pid] = job_cg
+
+if not worker_to_job:
+    print("{}")
+    sys.exit(0)
+
+# Resolve owner worker via PPID chain, and record any nix-build@* sub-cgroups
+# owned by that worker so double-forked builders (PPID=1) stay attributed.
+pid_owner = {}
+build_cg_owner = {}
+
+
+def owner_by_ppid(pid: str):
+    seen = set()
+    cur = pid
+    while cur and cur not in seen:
+        seen.add(cur)
+        if cur in worker_to_job:
+            return cur
+        info = procs.get(cur)
+        if not info:
+            break
+        cur = info["ppid"]
+    return None
+
+
+for pid, info in procs.items():
+    owner = owner_by_ppid(pid)
+    if owner is not None:
+        pid_owner[pid] = owner
+        if "/nix-build@" in info["cg"]:
+            build_cg_owner.setdefault(info["cg"], owner)
+
+if build_cg_owner:
+    for pid, info in procs.items():
+        if pid not in pid_owner and info["cg"] in build_cg_owner:
+            pid_owner[pid] = build_cg_owner[info["cg"]]
+
+# Sum CPU ticks across each worker and all processes owned by it.
+worker_ticks = {w: 0 for w in worker_to_job}
+for pid, owner in pid_owner.items():
+    worker_ticks[owner] += procs[pid]["ticks"]
+
+by_job = {}
+for worker_pid, job_cg in worker_to_job.items():
+    key = f"{worker_pid}:{procs[worker_pid]['start']}"
+    usec = worker_ticks[worker_pid] * 1_000_000 // clk_tck
+    by_job.setdefault(job_cg, {})[key] = usec
+
+print(json.dumps(by_job, separators=(",", ":")))
+PY
 }
 
 # MB in the mem= field of a TRES string such as cpu=4,mem=12G,node=1.
@@ -117,21 +250,70 @@ unblocks() {
 
 JOBS_STATE_FILE="$STATE/jobs-state.json"
 
-read_job_state() {
-    python3 - "$JOBS_STATE_FILE" "$1" <<'PY'
-import json, sys
+NIX_JOB_USAGE_JSON="{}"
+if [[ -n "$running" ]]; then
+    NIX_JOB_USAGE_JSON=$(scan_nix_job_usage 2>/dev/null || echo "{}")
+fi
+
+# Combine the Slurm cgroup's cpu.stat usage_usec with monotonic per-worker
+# high-water CPU microseconds from nix-daemon workers serving this job.
+read_job_usage_and_state() {
+    python3 - "$JOBS_STATE_FILE" "$1" "$2" "$CG_ROOT" "$NIX_JOB_USAGE_JSON" <<'PY'
+import json
+import sys
 from pathlib import Path
-p = Path(sys.argv[1])
+
+state_path = Path(sys.argv[1])
 jid = sys.argv[2]
+job_cg = sys.argv[3]
+cg_root = Path(sys.argv[4])
 try:
-    data = json.loads(p.read_text(encoding="utf-8"))
+    nix_all = json.loads(sys.argv[5])
+except ValueError:
+    nix_all = {}
+
+own_usec = None
+try:
+    for line in (cg_root / job_cg.lstrip("/") / "cpu.stat").read_text(encoding="utf-8", errors="replace").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "usage_usec" and parts[1].isdigit():
+            own_usec = int(parts[1])
+            break
+except OSError:
+    own_usec = None
+
+if own_usec is None:
+    print("|||||")
+    sys.exit(0)
+
+try:
+    data = json.loads(state_path.read_text(encoding="utf-8"))
 except (OSError, ValueError):
     data = {}
 ent = data.get(jid) if isinstance(data, dict) else None
 if not isinstance(ent, dict):
-    print("|||")
-else:
-    print(f"{ent.get('prev_used','')}|{ent.get('prev_t','')}|{ent.get('low_since','')}|{ent.get('warned_at','')}")
+    ent = {}
+
+prev_workers = ent.get("nix_workers")
+merged_workers = {}
+if isinstance(prev_workers, dict):
+    for k, v in prev_workers.items():
+        if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool):
+            merged_workers[k] = max(0, int(v))
+
+cur_workers = nix_all.get(job_cg) if isinstance(nix_all, dict) else None
+if isinstance(cur_workers, dict):
+    for k, v in cur_workers.items():
+        if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool):
+            iv = max(0, int(v))
+            merged_workers[k] = max(merged_workers.get(k, 0), iv)
+
+total_usec = own_usec + sum(merged_workers.values())
+workers_json = json.dumps(merged_workers, sort_keys=True, separators=(",", ":"))
+print(
+    f"{total_usec}|{ent.get('prev_used','')}|{ent.get('prev_t','')}|"
+    f"{ent.get('low_since','')}|{ent.get('warned_at','')}|{workers_json}"
+)
 PY
 }
 
@@ -144,17 +326,18 @@ while IFS='|' read -r id cpus comment gres _cmd; do
     if [[ "$comment" == *keep* || "$gres" == *gpu* ]]; then
         continue
     fi
-    used=$(usage_of "$id")
+    job_cg=$(job_cgroup_of "$id")
+    [[ -n "$job_cg" ]] || continue
+    IFS='|' read -r used prev_used prev_t low_since warned_at nix_workers_json <<<"$(read_job_usage_and_state "$id" "$job_cg")"
     [[ -n "$used" ]] || continue
     pending=$(unblocks "$id" "$cpus")
-    IFS='|' read -r prev_used prev_t low_since warned_at <<<"$(read_job_state "$id")"
     low=0
     util=0
     if [[ -n "$prev_used" && -n "$prev_t" ]] && (( NOW > prev_t )); then
         low=$(awk -v d="$((used - prev_used))" -v t="$((NOW - prev_t))" -v c="$cpus" -v th="$THRESHOLD" \
-            'BEGIN { u = d / (t * 1e6 * c); print (u < th) ? 1 : 0 }')
+            'BEGIN { if (d < 0) d = 0; u = d / (t * 1e6 * c); print (u < th) ? 1 : 0 }')
         util=$(awk -v d="$((used - prev_used))" -v t="$((NOW - prev_t))" -v c="$cpus" \
-            'BEGIN { printf "%.0f", 100 * d / (t * 1e6 * c) }')
+            'BEGIN { if (d < 0) d = 0; printf "%.0f", 100 * d / (t * 1e6 * c) }')
     fi
     if (( pending == 0 )) || (( low == 0 )); then
         low_since='' warned_at=''
@@ -182,7 +365,7 @@ while IFS='|' read -r id cpus comment gres _cmd; do
             fi
         fi
     fi
-    next_state_lines+="${id}|${used}|${NOW}|${low_since}|${warned_at}"$'\n'
+    next_state_lines+="${id}|${used}|${NOW}|${low_since}|${warned_at}|${nix_workers_json:-"{}"}"$'\n'
 done <<<"$running"
 
 python3 - "$JOBS_STATE_FILE" "$next_state_lines" <<'PY'
@@ -192,15 +375,22 @@ dst = Path(sys.argv[1])
 raw = sys.argv[2]
 state = {}
 for line in raw.splitlines():
-    parts = line.split("|")
-    if len(parts) != 5 or not parts[0]:
+    parts = line.split("|", 5)
+    if len(parts) != 6 or not parts[0]:
         continue
-    jid, prev_used, prev_t, low_since, warned_at = parts
+    jid, prev_used, prev_t, low_since, warned_at, workers_raw = parts
+    try:
+        workers = json.loads(workers_raw) if workers_raw else {}
+    except ValueError:
+        workers = {}
+    if not isinstance(workers, dict):
+        workers = {}
     state[jid] = {
         "prev_used": prev_used,
         "prev_t": prev_t,
         "low_since": low_since,
         "warned_at": warned_at,
+        "nix_workers": workers,
     }
 tmp = dst.with_suffix(".tmp")
 tmp.write_text(json.dumps(state, sort_keys=True) + "\n", encoding="utf-8")
@@ -250,8 +440,9 @@ ignore_cgroup_tokens = (
     "cite-search.slice",
 )
 build_re = re.compile(
-    r"^(?:rustc|cargo|cc1|cc1plus|clang(?:\+\+)?|gcc|g\+\+|ld(?:\.lld|\.bfd|\.gold)?|lld|mold|"
-    r"zig|cmake|ninja|make|go|javac|pytest|mypy|node|bun|uv|pip|nix)$"
+    r"^(?:rustc|cargo|cargo-nextest|cc1|cc1plus|clang(?:\+\+)?|gcc|g\+\+|gfortran|flang|"
+    r"nvcc|ptxas|cicc|ld(?:\.lld|\.bfd|\.gold)?|lld|mold|zig|cmake|ninja|make|go|javac|"
+    r"pytest|mypy|node|bun|esbuild|uv|pip|nix|buildah|buildkitd|dagger-engine|apptainer)$"
 )
 
 prev = {}
@@ -332,7 +523,14 @@ for pid, info in procs.items():
         slurm_nix_workers.add(pid)
 
 
-def owned_by_slurm(pid):
+def cgroup_path(raw):
+    for line in raw.splitlines():
+        if line.startswith("0::"):
+            return line[3:].strip()
+    return ""
+
+
+def owned_by_slurm_tree(pid):
     seen = set()
     cur = pid
     while cur and cur not in seen:
@@ -343,6 +541,26 @@ def owned_by_slurm(pid):
         if "slurmstepd.scope" in info["cg"] or cur in slurm_nix_workers:
             return True
         cur = info["ppid"]
+    return False
+
+
+# Any Nix 2.36 use-cgroups nix-build@* sub-cgroup that holds a descendant of a
+# Slurm-owned nix-daemon worker belongs to Slurm, even if a builder double-forks
+# and reparents to PID 1 inside that sub-cgroup.
+slurm_nix_build_cgroups = set()
+for pid, info in procs.items():
+    if owned_by_slurm_tree(pid):
+        cgp = cgroup_path(info["cg"])
+        if "/nix-build@" in cgp:
+            slurm_nix_build_cgroups.add(cgp)
+
+
+def owned_by_slurm(pid):
+    if owned_by_slurm_tree(pid):
+        return True
+    info = procs.get(pid)
+    if info and slurm_nix_build_cgroups:
+        return cgroup_path(info["cg"]) in slurm_nix_build_cgroups
     return False
 
 

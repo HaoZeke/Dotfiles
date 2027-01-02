@@ -59,13 +59,29 @@ active_nix_workers() {
         printf '%s' "$RG_NIX_SLURM_MOCK_ACTIVE_NIX_WORKERS"
         return 0
     fi
-    local cg="${RG_NIX_SLURM_NIX_CGROUP:-/sys/fs/cgroup/system.slice/nix-daemon.service/cgroup.procs}"
-    if [ ! -r "$cg" ]; then
+    local cg="${RG_NIX_SLURM_NIX_CGROUP:-/sys/fs/cgroup/system.slice/nix-daemon.service}"
+    local cg_dir=""
+    if [ -d "$cg" ]; then
+        cg_dir="$cg"
+    elif [ -r "$cg" ] && [ "$(basename -- "$cg")" = "cgroup.procs" ]; then
+        cg_dir="$(dirname -- "$cg")"
+    elif [ -r "$cg" ]; then
+        local pids
+        pids="$(wc -l <"$cg" 2>/dev/null | tr -d '[:space:]')"
+        pids="${pids:-0}"
+        if [ "$pids" -gt 1 ] 2>/dev/null; then
+            printf '%d' $((pids - 1))
+        else
+            printf '0'
+        fi
+        return 0
+    else
         printf '0'
         return 0
     fi
     local pids
-    pids="$(wc -l <"$cg" 2>/dev/null | tr -d '[:space:]')"
+    pids="$({ find "$cg_dir" -type f -name 'cgroup.procs' -exec cat {} + 2>/dev/null || true; } \
+        | awk '/^[0-9]+$/ { seen[$1] = 1 } END { print length(seen) }')"
     pids="${pids:-0}"
     if [ "$pids" -gt 1 ] 2>/dev/null; then
         printf '%d' $((pids - 1))
@@ -102,13 +118,26 @@ cmd_audit() {
         printf 'INFO nsh not installed (remote-cluster SSH offloader; local single-node Slurm builds use rg-nix-slurm run)\n'
     fi
 
-    if [ -r /etc/nix/nix.conf ]; then
-        if grep -Eq '^[[:space:]]*auto-optimise-store[[:space:]]*=[[:space:]]*true' /etc/nix/nix.conf; then
-            printf 'PASS nix.conf auto-optimise-store=true\n'
-        else
-            printf 'WARN nix.conf missing auto-optimise-store=true\n'
+    local nix_conf="${RG_NIX_SLURM_NIX_CONF:-/etc/nix/nix.conf}"
+    if [ -r "$nix_conf" ]; then
+        local store_fs="${RG_NIX_SLURM_STORE_FSTYPE:-}"
+        if [ -z "$store_fs" ] && command -v findmnt >/dev/null 2>&1; then
+            store_fs="$(findmnt -no FSTYPE --target /nix/store 2>/dev/null || findmnt -no FSTYPE --target / 2>/dev/null || true)"
         fi
-        if grep -Eq '^[[:space:]]*min-free[[:space:]]*=' /etc/nix/nix.conf; then
+        if [ "$store_fs" = "btrfs" ]; then
+            if grep -Eq '^[[:space:]]*auto-optimise-store[[:space:]]*=[[:space:]]*false([[:space:]]|$)' "$nix_conf"; then
+                printf 'PASS nix.conf auto-optimise-store=false (correct on btrfs)\n'
+            else
+                printf 'WARN nix.conf on btrfs should set auto-optimise-store=false (hardlink dedup fights Btrfs extents)\n'
+            fi
+        else
+            if grep -Eq '^[[:space:]]*auto-optimise-store[[:space:]]*=[[:space:]]*true([[:space:]]|$)' "$nix_conf"; then
+                printf 'PASS nix.conf auto-optimise-store=true\n'
+            else
+                printf 'WARN nix.conf missing auto-optimise-store=true\n'
+            fi
+        fi
+        if grep -Eq '^[[:space:]]*min-free[[:space:]]*=' "$nix_conf"; then
             printf 'PASS nix.conf min-free configured\n'
         else
             printf 'WARN nix.conf missing min-free floor\n'

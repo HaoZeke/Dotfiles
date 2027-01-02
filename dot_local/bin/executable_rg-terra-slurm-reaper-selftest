@@ -189,4 +189,87 @@ run_reaper 2120
 grep -q 'pid=8003 rustc' "$FAKE_LOG" \
   || { printf 'FAIL: non-Slurm Nix 2.36 worker child did not trigger drain:\n%s\n' "$(cat "$FAKE_LOG")" >&2; exit 1; }
 
+# 8. Slurm Nix job whose job cgroup cpu.stat stays flat while its Nix 2.36 worker
+#    burns >50% of allocated cores MUST NOT warn or scancel (even with ALLOW_CANCEL=1).
+for p in 7001 8001 8002 8003 6100 6101; do
+  rtrash put --plain --in-use=ignore -rf -- "$PROC/$p" >/dev/null 2>&1 || true
+done
+: >"$FAKE_LOG"
+: >"$STATE/reaper.log"
+rtrash put --plain --in-use=ignore -f -- "$STATE/jobs-state.json" >/dev/null 2>&1 || true
+
+# 4 cores * 50% threshold = 2.0 cores needed. Over 60s -> >= 120s CPU = 12000 ticks at CLK_TCK=100.
+printf '6201 (rustc) R 6200 1 1 0 -1 0 0 0 0 0 1000 0 0 0 20 0 1 0 100 0 0\n' >"$PROC/6201/stat"
+run_reaper 3000 REAPER_CLK_TCK=100 REAPER_ALLOW_CANCEL=1
+printf '6201 (rustc) R 6200 1 1 0 -1 0 0 0 0 0 19000 0 0 0 20 0 1 0 100 0 0\n' >"$PROC/6201/stat"
+run_reaper 3060 REAPER_CLK_TCK=100 REAPER_ALLOW_CANCEL=1
+printf '6201 (rustc) R 6200 1 1 0 -1 0 0 0 0 0 37000 0 0 0 20 0 1 0 100 0 0\n' >"$PROC/6201/stat"
+run_reaper 3120 REAPER_CLK_TCK=100 REAPER_ALLOW_CANCEL=1
+printf '6201 (rustc) R 6200 1 1 0 -1 0 0 0 0 0 61000 0 0 0 20 0 1 0 100 0 0\n' >"$PROC/6201/stat"
+run_reaper 3200 REAPER_CLK_TCK=100 REAPER_ALLOW_CANCEL=1
+if grep -q '^scancel ' "$FAKE_LOG"; then
+  printf 'FAIL: active Nix Slurm job was falsely cancelled:\n%s\n' "$(cat "$FAKE_LOG")" >&2
+  exit 1
+fi
+if grep -q 'uses .* of its 4 cores' "$STATE/reaper.log"; then
+  printf 'FAIL: active Nix Slurm job falsely triggered idle warning:\n%s\n' "$(cat "$STATE/reaper.log")" >&2
+  exit 1
+fi
+
+# 9. Worker exit between polls preserves monotonic high-water CPU in jobs-state.json.
+prev_total=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["42"]["prev_used"])' "$STATE/jobs-state.json")
+rtrash put --plain --in-use=ignore -rf -- "$PROC/6200" "$PROC/6201" >/dev/null 2>&1 || true
+run_reaper 3260 REAPER_CLK_TCK=100 REAPER_ALLOW_CANCEL=0
+after_total=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["42"]["prev_used"])' "$STATE/jobs-state.json")
+if (( after_total < prev_total )); then
+  printf 'FAIL: jobs-state prev_used regressed after Nix worker exit (%s < %s)\n' "$after_total" "$prev_total" >&2
+  exit 1
+fi
+
+# 10. Double-forked builder (PPID=1) inside Nix 2.36 nix-build@* sub-cgroup owned by
+#     a Slurm Nix worker MUST NOT drain the node and MUST credit its CPU to the job.
+: >"$FAKE_LOG"
+mkdir -p "$PROC/6250" "$PROC/6251" "$PROC/6252"
+printf 'nix-daemon.worker-5001\0--stdio\0' >"$PROC/6250/cmdline"
+printf 'nix-daemon.work\n' >"$PROC/6250/comm"
+printf '0::/system.slice/nix-daemon.service/nix-daemon\n' >"$PROC/6250/cgroup"
+printf '6250 (nix-daemon.work) S 1 1 1 0 -1 0 0 0 0 0 10 0 0 0 20 0 1 0 200 0 0\n' >"$PROC/6250/stat"
+printf 'VmRSS:\t32768 kB\n' >"$PROC/6250/status"
+
+printf 'bash\0-e\0builder.sh\0' >"$PROC/6251/cmdline"
+printf 'bash\n' >"$PROC/6251/comm"
+printf '0::/system.slice/nix-daemon.service/nix-build@demo-30001\n' >"$PROC/6251/cgroup"
+printf '6251 (bash) S 6250 1 1 0 -1 0 0 0 0 0 20 0 0 0 20 0 1 0 201 0 0\n' >"$PROC/6251/stat"
+printf 'VmRSS:\t16384 kB\n' >"$PROC/6251/status"
+
+printf 'rustc\0--crate-name\0orphan\0' >"$PROC/6252/cmdline"
+printf 'rustc\n' >"$PROC/6252/comm"
+printf '0::/system.slice/nix-daemon.service/nix-build@demo-30001\n' >"$PROC/6252/cgroup"
+printf '6252 (rustc) R 1 1 1 0 -1 0 0 0 0 0 25000 0 0 0 20 0 1 0 202 0 0\n' >"$PROC/6252/stat"
+printf 'VmRSS:\t3145728 kB\n' >"$PROC/6252/status"
+
+run_reaper 3320 REAPER_CLK_TCK=100
+if grep -q '^gate drain ' "$FAKE_LOG"; then
+  printf 'FAIL: double-forked builder in Slurm nix-build@* cgroup falsely drained node:\n%s\n' "$(cat "$FAKE_LOG")" >&2
+  exit 1
+fi
+orphan_total=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["42"]["prev_used"])' "$STATE/jobs-state.json")
+if (( orphan_total < after_total + 250000000 )); then
+  printf 'FAIL: double-forked nix-build@* builder CPU not credited to job (%s vs %s)\n' "$orphan_total" "$after_total" >&2
+  exit 1
+fi
+
+# 11. Uncontained container/GPU build engines (buildkitd, dagger-engine, nvcc) > 1024 MiB outside Slurm MUST drain.
+: >"$FAKE_LOG"
+mkdir -p "$PROC/9001"
+printf 'buildkitd\0--rootless\0' >"$PROC/9001/cmdline"
+printf 'buildkitd\n' >"$PROC/9001/comm"
+printf '0::/user.slice/user-1000.slice/user@1000.service/app.slice/buildkit.scope\n' >"$PROC/9001/cgroup"
+printf '9001 (buildkitd) R 1 1 1 0 -1 0 0 0 0 0 500 0 0 0 20 0 1 0 300 0 0\n' >"$PROC/9001/stat"
+printf 'VmRSS:\t1572864 kB\n' >"$PROC/9001/status"
+
+run_reaper 3380 REAPER_CLK_TCK=100
+grep -q 'pid=9001 buildkitd' "$FAKE_LOG" \
+  || { printf 'FAIL: uncontained buildkitd did not trigger node gate drain:\n%s\n' "$(cat "$FAKE_LOG")" >&2; exit 1; }
+
 printf 'rg-terra-slurm-reaper-selftest: ok\n'
