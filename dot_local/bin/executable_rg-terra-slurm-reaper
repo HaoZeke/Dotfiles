@@ -308,19 +308,27 @@ for entry in entries:
     }
 
 # Nix workers serving a Slurm client belong to that Slurm job.
+# Supports both Nix <= 2.35 ("nix-daemon <client_pid>") and
+# Nix >= 2.36 ("nix-daemon.worker-<client_pid> --stdio ...").
+nix_worker_re = re.compile(r"^(?:.*/)?nix-daemon(?:\.worker-(\d+))?$")
 slurm_nix_workers = set()
 for pid, info in procs.items():
     words = info["words"]
-    if words[0].endswith("nix-daemon") and len(words) > 1 and words[1].isdigit():
-        client = procs.get(words[1])
-        client_cg = client["cg"] if client else ""
-        if not client_cg:
-            try:
-                client_cg = (proc_root / words[1] / "cgroup").read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                client_cg = ""
-        if "slurmstepd.scope" in client_cg:
-            slurm_nix_workers.add(pid)
+    m = nix_worker_re.match(words[0])
+    if not m:
+        continue
+    client_pid = m.group(1) or (words[1] if len(words) > 1 and words[1].isdigit() else None)
+    if not client_pid:
+        continue
+    client = procs.get(client_pid)
+    client_cg = client["cg"] if client else ""
+    if not client_cg:
+        try:
+            client_cg = (proc_root / client_pid / "cgroup").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            client_cg = ""
+    if "slurmstepd.scope" in client_cg:
+        slurm_nix_workers.add(pid)
 
 
 def owned_by_slurm(pid):

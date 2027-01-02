@@ -62,7 +62,13 @@ cat >"$FAKE_BIN/node-gate" <<'EOF'
 echo "gate $*" >>"$FAKE_LOG"
 EOF
 
-chmod 0755 "$FAKE_BIN"/{scontrol,squeue,scancel,node-gate}
+cat >"$FAKE_BIN/sudo" <<'EOF'
+#!/usr/bin/env bash
+while [[ "${1:-}" == -* ]]; do shift; done
+exec "$@"
+EOF
+
+chmod 0755 "$FAKE_BIN"/{scontrol,squeue,scancel,node-gate,sudo}
 FAKE_LOG="$TMP/actions.log"
 : >"$FAKE_LOG"
 
@@ -112,7 +118,41 @@ if grep -q '^gate drain ' "$FAKE_LOG"; then
   exit 1
 fi
 
-# 4. Heavy rustc outside Slurm and outside cite.slice MUST drain the node.
+# 4. Nix <= 2.35 worker serving Slurm client (PID 5001) + heavy child rustc MUST NOT drain.
+mkdir -p "$PROC/6100" "$PROC/6101"
+printf '/nix/store/abc-nix/bin/nix-daemon\05001\0--stdio\0' >"$PROC/6100/cmdline"
+printf 'nix-daemon\n' >"$PROC/6100/comm"
+printf '0::/system.slice/nix-daemon.service\n' >"$PROC/6100/cgroup"
+printf '6100 (nix-daemon) S 1 1 1 0 -1 0 0 0 0 0 10 0 0 0 20 0 1 0 100 0 0\n' >"$PROC/6100/stat"
+printf 'VmRSS:\t65536 kB\n' >"$PROC/6100/status"
+
+printf 'rustc\0--edition=2021\0' >"$PROC/6101/cmdline"
+printf 'rustc\n' >"$PROC/6101/comm"
+printf '0::/system.slice/nix-daemon.service\n' >"$PROC/6101/cgroup"
+printf '6101 (rustc) R 6100 1 1 0 -1 0 0 0 0 0 1000 0 0 0 20 0 1 0 100 0 0\n' >"$PROC/6101/stat"
+printf 'VmRSS:\t2097152 kB\n' >"$PROC/6101/status"
+
+# 5. Nix >= 2.36 worker ("nix-daemon.worker-<client_pid> --stdio ...") serving Slurm client MUST NOT drain.
+mkdir -p "$PROC/6200" "$PROC/6201"
+printf 'nix-daemon.worker-5001\0--stdio\0--force-trusted\0' >"$PROC/6200/cmdline"
+printf 'nix-daemon.work\n' >"$PROC/6200/comm"
+printf '0::/system.slice/nix-daemon.service\n' >"$PROC/6200/cgroup"
+printf '6200 (nix-daemon.work) S 1 1 1 0 -1 0 0 0 0 0 10 0 0 0 20 0 1 0 100 0 0\n' >"$PROC/6200/stat"
+printf 'VmRSS:\t65536 kB\n' >"$PROC/6200/status"
+
+printf 'rustc\0--edition=2021\0' >"$PROC/6201/cmdline"
+printf 'rustc\n' >"$PROC/6201/comm"
+printf '0::/system.slice/nix-daemon.service\n' >"$PROC/6201/cgroup"
+printf '6201 (rustc) R 6200 1 1 0 -1 0 0 0 0 0 1000 0 0 0 20 0 1 0 100 0 0\n' >"$PROC/6201/stat"
+printf 'VmRSS:\t3145728 kB\n' >"$PROC/6201/status"
+
+run_reaper 2030
+if grep -q '^gate drain ' "$FAKE_LOG"; then
+  printf 'FAIL: Slurm-owned nix-daemon worker falsely drained node:\n%s\n' "$(cat "$FAKE_LOG")" >&2
+  exit 1
+fi
+
+# 6. Heavy rustc outside Slurm and outside cite.slice MUST drain the node.
 mkdir -p "$PROC/7001"
 printf 'rustc\0--edition=2021\0' >"$PROC/7001/cmdline"
 printf 'rustc\n' >"$PROC/7001/comm"
@@ -123,5 +163,30 @@ printf 'VmRSS:\t2097152 kB\n' >"$PROC/7001/status"
 run_reaper 2060
 grep -q '^gate drain testnode heavy work outside Slurm: pid=7001 rustc' "$FAKE_LOG" \
   || { printf 'FAIL: non-Slurm rustc did not trigger node gate drain:\n%s\n' "$(cat "$FAKE_LOG")" >&2; exit 1; }
+
+# 7. Nix >= 2.36 worker serving a NON-Slurm client (PID 8001) + heavy child rustc MUST drain.
+: >"$FAKE_LOG"
+mkdir -p "$PROC/8001" "$PROC/8002" "$PROC/8003"
+printf 'nix\0build\0' >"$PROC/8001/cmdline"
+printf 'nix\n' >"$PROC/8001/comm"
+printf '0::/user.slice/user-1000.slice/session-2.scope\n' >"$PROC/8001/cgroup"
+printf '8001 (nix) S 1 1 1 0 -1 0 0 0 0 0 10 0 0 0 20 0 1 0 100 0 0\n' >"$PROC/8001/stat"
+printf 'VmRSS:\t32768 kB\n' >"$PROC/8001/status"
+
+printf 'nix-daemon.worker-8001\0--stdio\0' >"$PROC/8002/cmdline"
+printf 'nix-daemon.work\n' >"$PROC/8002/comm"
+printf '0::/system.slice/nix-daemon.service\n' >"$PROC/8002/cgroup"
+printf '8002 (nix-daemon.work) S 1 1 1 0 -1 0 0 0 0 0 10 0 0 0 20 0 1 0 100 0 0\n' >"$PROC/8002/stat"
+printf 'VmRSS:\t65536 kB\n' >"$PROC/8002/status"
+
+printf 'rustc\0--edition=2021\0' >"$PROC/8003/cmdline"
+printf 'rustc\n' >"$PROC/8003/comm"
+printf '0::/system.slice/nix-daemon.service\n' >"$PROC/8003/cgroup"
+printf '8003 (rustc) R 8002 1 1 0 -1 0 0 0 0 0 1000 0 0 0 20 0 1 0 100 0 0\n' >"$PROC/8003/stat"
+printf 'VmRSS:\t4194304 kB\n' >"$PROC/8003/status"
+
+run_reaper 2120
+grep -q 'pid=8003 rustc' "$FAKE_LOG" \
+  || { printf 'FAIL: non-Slurm Nix 2.36 worker child did not trigger drain:\n%s\n' "$(cat "$FAKE_LOG")" >&2; exit 1; }
 
 printf 'rg-terra-slurm-reaper-selftest: ok\n'
