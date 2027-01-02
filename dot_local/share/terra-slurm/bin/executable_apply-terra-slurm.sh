@@ -59,6 +59,7 @@ sudo install -m 644 -o root -g root "$SHARE/etc/gres.conf" "$ETC/gres.conf"
 sudo install -m 644 -o root -g root "$SHARE/etc/cgroup.conf" "$ETC/cgroup.conf"
 sudo install -m 755 -o root -g root "$SHARE/etc/rg-slurm-prolog.sh" "$ETC/rg-slurm-prolog.sh"
 sudo install -m 755 -o root -g root "$SHARE/etc/rg-slurm-epilog.sh" "$ETC/rg-slurm-epilog.sh"
+sudo install -m 644 -o root -g root "$SHARE/etc/job_submit.lua" "$ETC/job_submit.lua"
 if command -v rtrash >/dev/null 2>&1; then
   rtrash put --plain --in-use=ignore -f -- "$TMP" >/dev/null 2>&1 || true
 fi

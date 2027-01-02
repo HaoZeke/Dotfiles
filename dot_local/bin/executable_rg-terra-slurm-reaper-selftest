@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# Offline selftest for rg-terra-slurm-reaper:
+#  1. Verifies warn-only default (never auto-scancels idle jobs unless REAPER_ALLOW_CANCEL=1).
+#  2. Verifies REAPER_ALLOW_CANCEL=1 still cancels after warn + grace.
+#  3. Verifies cite.slice / cite-daily-fold exemption in outside-Slurm scanner.
+#  4. Verifies heavy non-Slurm rustc outside cite.slice triggers node gate drain.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REAPER="${1:-}"
+if [[ -z "$REAPER" ]]; then
+  REAPER="$SCRIPT_DIR/rg-terra-slurm-reaper"
+  [[ -x "$REAPER" ]] || REAPER="$SCRIPT_DIR/executable_rg-terra-slurm-reaper"
+fi
+[[ -x "$REAPER" ]] || { printf 'FAIL: rg-terra-slurm-reaper not found\n' >&2; exit 1; }
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/rg-reaper-selftest.XXXXXX")"
+cleanup() {
+  if command -v rtrash >/dev/null 2>&1; then
+    rtrash put --plain --in-use=ignore -rf -- "$TMP" >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup EXIT
+
+FAKE_BIN="$TMP/bin"
+STATE="$TMP/state"
+PROC="$TMP/proc"
+CG="$TMP/cg"
+mkdir -p "$FAKE_BIN" "$STATE" "$PROC/5001" "$CG/system.slice/slurmstepd.scope/job_42"
+
+printf '0::/system.slice/slurmstepd.scope/job_42/step_batch\n' >"$PROC/5001/cgroup"
+printf 'usage_usec 1000000\n' >"$CG/system.slice/slurmstepd.scope/job_42/cpu.stat"
+
+cat >"$FAKE_BIN/scontrol" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+  -o) echo "NodeName=testnode CPUTot=32 CPUAlloc=30 RealMemory=53248 AllocMem=16000 State=MIXED" ;;
+  listpids) printf 'PID JOBID STEPID\n5001 42 batch\n' ;;
+  show) echo "JobId=42 StdOut=/dev/null" ;;
+  update) echo "scontrol-update $*" >>"$FAKE_LOG"; exit 1 ;;
+esac
+EOF
+
+cat >"$FAKE_BIN/squeue" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$*" == *"-t PD"* ]]; then
+  echo "Resources cpu=4,mem=4G,node=1"
+elif [[ "$*" == *"-o %i|%C|%k|%b|%o"* ]]; then
+  echo "42|4|||"
+elif [[ "$*" == *"JobID:40"* ]]; then
+  echo "42 cpu=4,mem=4G,node=1"
+fi
+EOF
+
+cat >"$FAKE_BIN/scancel" <<'EOF'
+#!/usr/bin/env bash
+echo "scancel $*" >>"$FAKE_LOG"
+EOF
+
+cat >"$FAKE_BIN/node-gate" <<'EOF'
+#!/usr/bin/env bash
+echo "gate $*" >>"$FAKE_LOG"
+EOF
+
+chmod 0755 "$FAKE_BIN"/{scontrol,squeue,scancel,node-gate}
+FAKE_LOG="$TMP/actions.log"
+: >"$FAKE_LOG"
+
+run_reaper() {
+  local now="$1"; shift
+  env PATH="$FAKE_BIN:/usr/bin:/bin" \
+    FAKE_LOG="$FAKE_LOG" \
+    REAPER_STATE="$STATE" \
+    REAPER_PROC="$PROC" \
+    REAPER_CGROUP_ROOT="$CG" \
+    REAPER_NODE_GATE="$FAKE_BIN/node-gate" \
+    REAPER_NOW="$now" \
+    REAPER_WARN_AFTER=100 \
+    REAPER_GRACE=50 \
+    "$@" \
+    bash "$REAPER"
+}
+
+# 1. Idle job runs past warn + grace under default REAPER_ALLOW_CANCEL=0 -> MUST NOT scancel.
+run_reaper 1000
+run_reaper 1120
+run_reaper 1200
+if grep -q '^scancel ' "$FAKE_LOG"; then
+  printf 'FAIL: default warn-only mode called scancel:\n%s\n' "$(cat "$FAKE_LOG")" >&2
+  exit 1
+fi
+grep -q 'warn-only, not cancelling' "$STATE/reaper.log" \
+  || { printf 'FAIL: expected warn-only message in reaper.log\n' >&2; exit 1; }
+
+# 2. Explicit REAPER_ALLOW_CANCEL=1 cancels after grace.
+run_reaper 1260 REAPER_ALLOW_CANCEL=1
+grep -q '^scancel 42$' "$FAKE_LOG" \
+  || { printf 'FAIL: REAPER_ALLOW_CANCEL=1 did not call scancel 42\n' >&2; exit 1; }
+
+# 3. cite.slice / cite-daily-fold outside Slurm MUST NOT drain the node.
+: >"$FAKE_LOG"
+mkdir -p "$PROC/6001"
+printf 'cite-daily-fold\0--rebuild\0' >"$PROC/6001/cmdline"
+printf 'cite-daily-fold\n' >"$PROC/6001/comm"
+printf '0::/user.slice/user-1000.slice/user@1000.service/cite.slice/cite-corpus.slice/cite-overlay-maintenance.service\n' >"$PROC/6001/cgroup"
+printf '6001 (cite-daily-fold) R 1 1 1 0 -1 0 0 0 0 0 1000 0 0 0 20 0 1 0 100 0 0\n' >"$PROC/6001/stat"
+printf 'VmRSS:\t5242880 kB\n' >"$PROC/6001/status"
+
+run_reaper 2000
+if grep -q '^gate drain ' "$FAKE_LOG"; then
+  printf 'FAIL: cite.slice process falsely drained node:\n%s\n' "$(cat "$FAKE_LOG")" >&2
+  exit 1
+fi
+
+# 4. Heavy rustc outside Slurm and outside cite.slice MUST drain the node.
+mkdir -p "$PROC/7001"
+printf 'rustc\0--edition=2021\0' >"$PROC/7001/cmdline"
+printf 'rustc\n' >"$PROC/7001/comm"
+printf '0::/user.slice/user-1000.slice/session-1.scope\n' >"$PROC/7001/cgroup"
+printf '7001 (rustc) R 1 1 1 0 -1 0 0 0 0 0 1000 0 0 0 20 0 1 0 100 0 0\n' >"$PROC/7001/stat"
+printf 'VmRSS:\t2097152 kB\n' >"$PROC/7001/status"
+
+run_reaper 2060
+grep -q '^gate drain testnode heavy work outside Slurm: pid=7001 rustc' "$FAKE_LOG" \
+  || { printf 'FAIL: non-Slurm rustc did not trigger node gate drain:\n%s\n' "$(cat "$FAKE_LOG")" >&2; exit 1; }
+
+printf 'rg-terra-slurm-reaper-selftest: ok\n'

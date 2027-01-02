@@ -76,8 +76,12 @@ TARGET_UID="$(getent passwd "$TARGET_USER" | cut -d: -f3 || true)"
 SLURM_CONF="/etc/slurm-llnl/slurm.conf"
 PROLOG_SRC="$SHARE_DIR/etc/rg-slurm-prolog.sh"
 EPILOG_SRC="$SHARE_DIR/etc/rg-slurm-epilog.sh"
+JOB_SUBMIT_SRC="$SHARE_DIR/etc/job_submit.lua"
 PROLOG_DST="/etc/slurm-llnl/rg-slurm-prolog.sh"
 EPILOG_DST="/etc/slurm-llnl/rg-slurm-epilog.sh"
+JOB_SUBMIT_DST="/etc/slurm-llnl/job_submit.lua"
+NIX_MEM_SRC="$SHARE_DIR/etc/nix-daemon-memory.conf"
+NIX_MEM_DST="/etc/systemd/system/nix-daemon.service.d/50-terra-memory.conf"
 
 SIGNER_USER="rfc9162-signer"
 SIGNER_GROUP="rfc9162-signer"
@@ -117,34 +121,38 @@ handle_slurm_hooks() {
     [ -f "$SLURM_CONF" ] || { report "SKIP" "slurm-hooks" "$SLURM_CONF absent on this host"; return 0; }
     [ -f "$PROLOG_SRC" ] || die "missing template $PROLOG_SRC"
     [ -f "$EPILOG_SRC" ] || die "missing template $EPILOG_SRC"
+    [ -f "$JOB_SUBMIT_SRC" ] || die "missing template $JOB_SUBMIT_SRC"
 
-    local prolog_ok=0 epilog_ok=0 conf_ok=0
+    local prolog_ok=0 epilog_ok=0 submit_ok=0 conf_ok=0
     [ -x "$PROLOG_DST" ] && cmp -s "$PROLOG_SRC" "$PROLOG_DST" && prolog_ok=1
     [ -x "$EPILOG_DST" ] && cmp -s "$EPILOG_SRC" "$EPILOG_DST" && epilog_ok=1
+    [ -f "$JOB_SUBMIT_DST" ] && cmp -s "$JOB_SUBMIT_SRC" "$JOB_SUBMIT_DST" && submit_ok=1
     if grep -Eq "^[[:space:]]*Prolog=${PROLOG_DST}[[:space:]]*$" "$SLURM_CONF" \
-       && grep -Eq "^[[:space:]]*Epilog=${EPILOG_DST}[[:space:]]*$" "$SLURM_CONF"; then
+       && grep -Eq "^[[:space:]]*Epilog=${EPILOG_DST}[[:space:]]*$" "$SLURM_CONF" \
+       && grep -Eq "^[[:space:]]*JobSubmitPlugins=lua[[:space:]]*$" "$SLURM_CONF"; then
         conf_ok=1
     fi
 
-    if [ "$prolog_ok" -eq 1 ] && [ "$epilog_ok" -eq 1 ] && [ "$conf_ok" -eq 1 ]; then
-        report "PASS" "slurm-hooks" "Prolog/Epilog scripts installed and wired in $SLURM_CONF"
+    if [ "$prolog_ok" -eq 1 ] && [ "$epilog_ok" -eq 1 ] && [ "$submit_ok" -eq 1 ] && [ "$conf_ok" -eq 1 ]; then
+        report "PASS" "slurm-hooks" "Prolog/Epilog/job_submit.lua installed and wired in $SLURM_CONF"
         return 0
     fi
 
     if [ "$MODE" = "check" ]; then
-        report "NEEDS-ROOT-APPLY" "slurm-hooks" "install $PROLOG_DST & $EPILOG_DST and wire into $SLURM_CONF (preserving live tuning)"
+        report "NEEDS-ROOT-APPLY" "slurm-hooks" "install $PROLOG_DST, $EPILOG_DST, $JOB_SUBMIT_DST and wire Prolog/Epilog/JobSubmitPlugins=lua into $SLURM_CONF (preserving live tuning)"
         return 0
     fi
 
-    report "PLAN" "slurm-hooks" "install Prolog/Epilog and update $SLURM_CONF without modifying RealMemory/OverSubscribe"
+    report "PLAN" "slurm-hooks" "install Prolog/Epilog/job_submit.lua and update $SLURM_CONF without modifying RealMemory/OverSubscribe"
     run_cmd install -m 0755 -o root -g root "$PROLOG_SRC" "$PROLOG_DST"
     run_cmd install -m 0755 -o root -g root "$EPILOG_SRC" "$EPILOG_DST"
+    run_cmd install -m 0644 -o root -g root "$JOB_SUBMIT_SRC" "$JOB_SUBMIT_DST"
 
     if [ "$conf_ok" -eq 0 ]; then
         local bak="${SLURM_CONF}.bak.$(date -u +%Y%m%dT%H%M%SZ)"
         if [ "$MODE" = "dry-run" ]; then
             printf '  DRY-RUN: cp -a %s %s\n' "$SLURM_CONF" "$bak"
-            printf '  DRY-RUN: set Prolog=%s and Epilog=%s in %s\n' "$PROLOG_DST" "$EPILOG_DST" "$SLURM_CONF"
+            printf '  DRY-RUN: set Prolog=%s, Epilog=%s, JobSubmitPlugins=lua in %s\n' "$PROLOG_DST" "$EPILOG_DST" "$SLURM_CONF"
             printf '  DRY-RUN: scontrol reconfigure\n'
         else
             cp -a "$SLURM_CONF" "$bak"
@@ -159,6 +167,7 @@ lines = conf_path.read_text(encoding="utf-8").splitlines()
 out = []
 saw_p = False
 saw_e = False
+saw_s = False
 for line in lines:
     if re.match(r"^\s*Prolog\s*=", line):
         out.append(f"Prolog={prolog}")
@@ -166,12 +175,17 @@ for line in lines:
     elif re.match(r"^\s*Epilog\s*=", line):
         out.append(f"Epilog={epilog}")
         saw_e = True
+    elif re.match(r"^\s*JobSubmitPlugins\s*=", line):
+        out.append("JobSubmitPlugins=lua")
+        saw_s = True
     else:
         out.append(line)
 if not saw_p:
     out.append(f"Prolog={prolog}")
 if not saw_e:
     out.append(f"Epilog={epilog}")
+if not saw_s:
+    out.append("JobSubmitPlugins=lua")
 tmp = conf_path.with_suffix(".conf.tmp")
 tmp.write_text("\n".join(out) + "\n", encoding="utf-8")
 tmp.chmod(0o644)
@@ -179,8 +193,10 @@ tmp.replace(conf_path)
 PY
             scontrol reconfigure
         fi
+    elif [ "$submit_ok" -eq 0 ] && [ "$MODE" = "apply" ]; then
+        scontrol reconfigure
     fi
-    report "APPLIED" "slurm-hooks" "Prolog/Epilog installed and Slurm reconfigured"
+    report "APPLIED" "slurm-hooks" "Prolog/Epilog/job_submit.lua installed and Slurm reconfigured"
 }
 
 # ---------------------------------------------------------------------------
@@ -464,13 +480,16 @@ handle_nix_hook() {
         return 0
     fi
 
-    local toml_ok=0 caps_ok=0 gc_masked=0 sbin_ok=1
+    local toml_ok=0 caps_ok=0 gc_masked=0 sbin_ok=1 nix_mem_ok=1
     if [ -f "$host_toml_dst" ] && cmp -s "$host_toml_src" "$host_toml_dst"; then
         toml_ok=1
     fi
     if [ -x /usr/local/sbin/rg-storage ] && [ -x "$TARGET_HOME/.local/bin/rg-storage" ] \
        && ! cmp -s "$TARGET_HOME/.local/bin/rg-storage" /usr/local/sbin/rg-storage; then
         sbin_ok=0
+    fi
+    if [ -f "$NIX_MEM_SRC" ] && { [ ! -f "$NIX_MEM_DST" ] || ! cmp -s "$NIX_MEM_SRC" "$NIX_MEM_DST"; }; then
+        nix_mem_ok=0
     fi
     if [ "$toml_ok" -eq 1 ] && "$rg_storage" caps check --config "$host_toml_dst" >/dev/null 2>&1; then
         caps_ok=1
@@ -480,26 +499,30 @@ handle_nix_hook() {
         *) gc_masked=1 ;;
     esac
 
-    if [ "$toml_ok" -eq 1 ] && [ "$caps_ok" -eq 1 ] && [ "$gc_masked" -eq 1 ] && [ "$sbin_ok" -eq 1 ]; then
-        report "PASS" "nix-hook" "/etc/rg-storage/host.toml in sync, nix.conf managed single-writer, bare nix-gc.timer masked (rg-nix-gc-safe.timer owns GC)"
+    if [ "$toml_ok" -eq 1 ] && [ "$caps_ok" -eq 1 ] && [ "$gc_masked" -eq 1 ] && [ "$sbin_ok" -eq 1 ] && [ "$nix_mem_ok" -eq 1 ]; then
+        report "PASS" "nix-hook" "/etc/rg-storage/host.toml and nix-daemon limits in sync, nix.conf managed single-writer, bare nix-gc.timer masked"
         return 0
     fi
 
     if [ "$MODE" = "check" ]; then
-        report "NEEDS-ROOT-APPLY" "nix-hook" "sync /etc/rg-storage/host.toml + /usr/local/sbin/rg-storage and run rg-storage caps apply (retire bare nix-gc.timer in favor of rg-nix-gc-safe.timer)"
+        report "NEEDS-ROOT-APPLY" "nix-hook" "sync /etc/rg-storage/host.toml, $NIX_MEM_DST, /usr/local/sbin/rg-storage and run rg-storage caps apply"
         return 0
     fi
 
-    report "PLAN" "nix-hook" "sync /usr/local/sbin/rg-storage and /etc/rg-storage/host.toml, then apply rg-storage caps"
+    report "PLAN" "nix-hook" "sync /usr/local/sbin/rg-storage, /etc/rg-storage/host.toml, and $NIX_MEM_DST, then apply rg-storage caps"
     if [ "$sbin_ok" -eq 0 ] && [ -x "$TARGET_HOME/.local/bin/rg-storage" ]; then
         run_cmd install -m 0755 -o root -g root "$TARGET_HOME/.local/bin/rg-storage" /usr/local/sbin/rg-storage
         rg_storage="/usr/local/sbin/rg-storage"
     fi
     run_cmd install -D -m 0644 -o root -g root "$host_toml_src" "$host_toml_dst"
+    if [ "$nix_mem_ok" -eq 0 ] && [ -f "$NIX_MEM_SRC" ]; then
+        run_cmd install -D -m 0644 -o root -g root "$NIX_MEM_SRC" "$NIX_MEM_DST"
+        run_cmd systemctl daemon-reload
+    fi
     run_cmd "$rg_storage" caps apply --config "$host_toml_dst"
     if [ "$MODE" = "apply" ]; then
         "$rg_storage" caps check --config "$host_toml_dst"
-        report "APPLIED" "nix-hook" "reconciled /etc/rg-storage/host.toml, /etc/nix/nix.conf, and masked bare nix-gc.timer"
+        report "APPLIED" "nix-hook" "reconciled /etc/rg-storage/host.toml, /etc/nix/nix.conf, $NIX_MEM_DST, and masked bare nix-gc.timer"
     fi
 }
 

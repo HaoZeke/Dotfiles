@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
 # srun and sbatch, with advice from the record of past jobs and per-repo
-# serialization for concurrent sbatch builds.
+# serialization for concurrent sbatch and srun builds.
 #
 # ~/.local/bin/srun and ~/.local/bin/sbatch are links to this file. Whatever
 # happens to the advice or serialization lookup, the real program runs with its
 # own input and exit status. Pass --allow-concurrent (or set
-# RG_SLURM_ALLOW_CONCURRENT=1) on sbatch to bypass same-repo serialization.
-# Inside a job there is nothing to advise or serialize.
+# RG_SLURM_ALLOW_CONCURRENT=1) on sbatch or srun to bypass same-repo
+# serialization. Inside a job there is nothing to advise or serialize.
 name=${0##*/}
 allow_concurrent=0
 if [ "${RG_SLURM_ALLOW_CONCURRENT:-0}" = "1" ]; then
     allow_concurrent=1
 fi
 args=()
-if [ "$name" = "sbatch" ]; then
+if [ "$name" = "sbatch" ] || [ "$name" = "srun" ]; then
     seen_dd=0
     for a in "$@"; do
         if [ "$seen_dd" -eq 0 ] && [ "$a" = "--" ]; then
@@ -29,24 +29,42 @@ else
     args=("$@")
 fi
 
+if [ "$allow_concurrent" -eq 1 ]; then
+    export RG_SLURM_ALLOW_CONCURRENT=1
+fi
+
 dep=
+proj_tag=
 if [ -z "${SLURM_JOB_ID-}" ]; then
-    timeout 2 "${0%/*}/rg-jobs" advise "${args[@]}" </dev/null >&2 2>/dev/null || :
-    if [ "$name" = "sbatch" ] && [ "$allow_concurrent" -eq 0 ]; then
-        cand=$(timeout 3 "${0%/*}/rg-jobs" serialize "${args[@]}" </dev/null 2>/dev/null) && {
-            case $cand in
-            afterany:[0-9]*)
-                if [[ $cand =~ ^afterany:[0-9]+(_[0-9]+)?(:[0-9]+(_[0-9]+)?)*$ ]]; then
+    advise_rc=0
+    timeout 2 "${0%/*}/rg-jobs" advise "${args[@]}" </dev/null >&2 2>/dev/null || advise_rc=$?
+    if [ "$advise_rc" -ne 124 ] && { [ "$name" = "sbatch" ] || [ "$name" = "srun" ]; }; then
+        meta=$(timeout 2 "${0%/*}/rg-jobs" front-meta "${args[@]}" </dev/null 2>/dev/null) || meta=
+        while IFS= read -r line; do
+            case $line in
+            dep=afterany:[0-9]*)
+                cand=${line#dep=}
+                if [ "$allow_concurrent" -eq 0 ] && [[ $cand =~ ^afterany:[0-9]+(_[0-9]+)?(:[0-9]+(_[0-9]+)?)*$ ]]; then
                     dep=$cand
                 fi
                 ;;
+            tag=project:*)
+                cand_tag=${line#tag=}
+                if [[ $cand_tag =~ ^project:[A-Za-z0-9._-]+$ ]]; then
+                    proj_tag=$cand_tag
+                fi
+                ;;
             esac
-        } || :
+        done <<<"$meta"
     fi
 fi
 
+extra=()
 if [ -n "$dep" ]; then
     printf 'rg-slurm-front: serializing behind same-repo Slurm job(s) %s (pass --allow-concurrent to opt out)\n' "${dep#afterany:}" >&2
-    exec "${RG_SLURM_BIN:-/usr/bin}/$name" -d "$dep" "${args[@]}"
+    extra+=(-d "$dep")
 fi
-exec "${RG_SLURM_BIN:-/usr/bin}/$name" "${args[@]}"
+if [ -n "$proj_tag" ]; then
+    extra+=("--comment=$proj_tag")
+fi
+exec "${RG_SLURM_BIN:-/usr/bin}/$name" "${extra[@]}" "${args[@]}"

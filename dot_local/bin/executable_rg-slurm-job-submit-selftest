@@ -1,0 +1,217 @@
+#!/usr/bin/env bash
+# Offline unit test suite for dot_local/share/terra-slurm/etc/job_submit.lua.
+# Runs under Lua 5.5 (matching /usr/lib/slurm/job_submit_lua.so on Terra).
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+PLUGIN="${1:-}"
+if [[ -z "$PLUGIN" ]]; then
+  for cand in \
+    "${SCRIPT_DIR}/../share/terra-slurm/etc/job_submit.lua" \
+    "${SCRIPT_DIR}/../../dot_local/share/terra-slurm/etc/job_submit.lua" \
+    "/etc/slurm-llnl/job_submit.lua"; do
+    if [[ -r "$cand" ]]; then
+      PLUGIN="$cand"
+      break
+    fi
+  done
+fi
+[[ -r "$PLUGIN" ]] || { printf 'FAIL: job_submit.lua not found\n' >&2; exit 1; }
+
+LUA_BIN=""
+for cand in lua5.5 lua lua5.4; do
+  if command -v "$cand" >/dev/null 2>&1; then
+    LUA_BIN="$cand"
+    break
+  fi
+done
+[[ -n "$LUA_BIN" ]] || { printf 'FAIL: lua interpreter not found\n' >&2; exit 1; }
+
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rg-slurm-job-submit-selftest.XXXXXX")"
+cleanup() {
+  if command -v rtrash >/dev/null 2>&1; then
+    rtrash put --plain --in-use=ignore -rf -- "$TMP_DIR" >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup EXIT
+
+ACTIVE_FILE="${TMP_DIR}/active-projects.tsv"
+cat >"$ACTIVE_FILE" <<'EOF'
+# ts=1800000000
+ridley-core	92759:92816
+rg-storage	93100
+grokos	93101
+ttech-zazu	93001
+ttr-reader	92869
+EOF
+
+RG_SLURM_ACTIVE_PROJECTS_FILE="$ACTIVE_FILE" RG_SLURM_NOW="1800000005" \
+  "$LUA_BIN" - "$PLUGIN" "$ACTIVE_FILE" <<'LUA'
+local plugin_path = arg[1]
+local active_path = arg[2]
+
+local user_logs = {}
+local err_logs = {}
+slurm = {
+  SUCCESS = 0,
+  ERROR = -1,
+  NO_VAL = 4294967294,
+  NO_VAL64 = 18446744073709551614,
+  log_user = function(msg) user_logs[#user_logs + 1] = msg end,
+  log_error = function(fmt, ...) err_logs[#err_logs + 1] = string.format(fmt, ...) end,
+}
+
+assert(dofile(plugin_path) == slurm.SUCCESS, "plugin load failed")
+
+local checks = 0
+local function expect(cond, msg)
+  checks = checks + 1
+  if not cond then
+    error("FAIL: " .. msg, 2)
+  end
+end
+
+local function submit(desc)
+  user_logs = {}
+  err_logs = {}
+  local rc = slurm_job_submit(desc, {}, 1000)
+  expect(rc == slurm.SUCCESS, "submit returned SUCCESS")
+  expect(#err_logs == 0, "no lua errors: " .. table.concat(err_logs, "; "))
+  return desc
+end
+
+-- 1. work_dir inside ~/Git/Github/<org>/<repo> stamps project and serializes.
+local j1 = submit({
+  name = "rcore-test",
+  work_dir = "/home/user/Git/Github/ExampleOrg/ridley-core",
+  cpus_per_task = 4,
+  min_mem_per_node = 8192,
+})
+expect(j1.name == "rcore-test", "job name untouched")
+expect(j1.comment == "project:ridley-core", "work_dir stamped comment, got: " .. tostring(j1.comment))
+expect(j1.dependency == "afterany:92759:92816", "serialized behind active jobs, got: " .. tostring(j1.dependency))
+expect(#user_logs == 1 and user_logs[1]:find("serializing project:ridley-core", 1, true), "user log emitted")
+
+-- 2. Submission from $HOME with script referencing repo path serializes too.
+local j2 = submit({
+  name = "rcore-sbatch",
+  work_dir = "/home/user",
+  script = "#!/bin/bash\ncd ~/Git/Github/ExampleOrg/ridley-core && cargo test\n",
+  cpus_per_task = 4,
+  min_mem_per_node = 8192,
+})
+expect(j2.comment == "project:ridley-core", "script path stamped comment")
+expect(j2.dependency == "afterany:92759:92816", "script path serialized")
+
+-- 3. srun from $HOME with argv referencing ~/wt/<repo>/<branch> serializes too.
+local j3 = submit({
+  name = "zazu-check",
+  work_dir = "/home/user",
+  argc = 3,
+  argv = { [0] = "bash", [1] = "-c", [2] = "cd ~/wt/ttech-zazu/feat-x && cargo test" },
+  cpus_per_task = 4,
+})
+expect(j3.comment == "project:ttech-zazu", "argv worktree stamped comment, got: " .. tostring(j3.comment))
+expect(j3.dependency == "afterany:93001", "argv worktree serialized")
+
+-- 4. Existing comment (e.g. keep) is preserved while appending project:<slug>.
+local j4 = submit({
+  name = "zazu-keep",
+  comment = "keep",
+  work_dir = "/home/user/Git/Github/ExampleOrg/ttech-zazu",
+})
+expect(j4.comment == "keep project:ttech-zazu", "preserved keep comment, got: " .. tostring(j4.comment))
+expect(j4.dependency == "afterany:93001", "keep job still serialized")
+
+-- 5. allow-concurrent in comment or env opts out of serialization.
+local j5 = submit({
+  name = "rcore-optout",
+  comment = "allow-concurrent",
+  work_dir = "/home/user/Git/Github/ExampleOrg/ridley-core",
+})
+expect(j5.dependency == nil, "allow-concurrent comment skips dependency")
+
+local j5b = submit({
+  name = "rcore-env-optout",
+  work_dir = "/home/user/Git/Github/ExampleOrg/ridley-core",
+  environment = { RG_SLURM_ALLOW_CONCURRENT = "1" },
+})
+expect(j5b.dependency == nil, "RG_SLURM_ALLOW_CONCURRENT env skips dependency")
+
+-- 6. Light jobs are never serialized.
+local j6 = submit({
+  name = "ridley-lint",
+  work_dir = "/home/user/Git/Github/ExampleOrg/ridley-core",
+})
+expect(j6.dependency == nil, "light job skips dependency")
+
+-- 7. Explicit caller dependency is preserved untouched.
+local j7 = submit({
+  name = "rcore-chained",
+  work_dir = "/home/user/Git/Github/ExampleOrg/ridley-core",
+  dependency = "afterok:12345",
+})
+expect(j7.dependency == "afterok:12345", "explicit dependency preserved")
+
+-- 8. ttr-/reader- family fallback serializes behind ttr-reader.
+local j8 = submit({
+  name = "reader-smoke",
+  work_dir = "/home/user",
+})
+expect(j8.comment == "project:ttr-reader", "ttr/reader family tagged")
+expect(j8.dependency == "afterany:92869", "ttr/reader family serialized")
+
+-- 9. Heavy untagged job from $HOME gets non-blocking advisory warning (NO_VAL safe).
+local j9 = submit({
+  name = "mystery-heavy",
+  work_dir = "/home/user",
+  cpus_per_task = 6,
+  min_mem_per_node = slurm.NO_VAL64,
+})
+expect(j9.dependency == nil, "unidentified job not blocked")
+expect(#user_logs == 1 and user_logs[1]:find("without identifiable repo", 1, true), "heavy $HOME advisory emitted")
+
+-- 10. Small untagged job from $HOME with NO_VAL mem does NOT trigger false advisory.
+local j10 = submit({
+  name = "tiny-probe",
+  work_dir = "/home/user",
+  cpus_per_task = 1,
+  min_mem_per_node = slurm.NO_VAL,
+})
+expect(#user_logs == 0, "small $HOME job stays quiet")
+
+-- 11. 1-level Private/Gitlab and Github/<repo>/src paths resolve & serialize cleanly.
+local j11a = submit({
+  name = "storage-test",
+  work_dir = "/home/user/Git/Private/rg-storage/src",
+})
+expect(j11a.comment == "project:rg-storage", "Private 1-level subdir resolved, got: " .. tostring(j11a.comment))
+expect(j11a.dependency == "afterany:93100", "Private 1-level serialized, got: " .. tostring(j11a.dependency))
+local j11b = submit({
+  name = "grokos-build",
+  work_dir = "/home/user/Git/Gitlab/grokos/crates",
+})
+expect(j11b.comment == "project:grokos", "Gitlab 1-level subdir resolved, got: " .. tostring(j11b.comment))
+expect(j11b.dependency == "afterany:93101", "Gitlab 1-level serialized, got: " .. tostring(j11b.dependency))
+local j11c = submit({
+  name = "ljos-test",
+  work_dir = "/home/user/Git/Github/ljos/src",
+})
+expect(j11c.comment == "project:ljos", "Github 1-level generic subdir resolved, got: " .. tostring(j11c.comment))
+
+-- 12. Stale active-projects.tsv (>15s old) skips dependency injection safely.
+local fh = assert(io.open(active_path, "w"))
+fh:write("# ts=1799999900\nridley-core\t92759\n")
+fh:close()
+local j12 = submit({
+  name = "rcore-stale",
+  work_dir = "/home/user/Git/Github/ExampleOrg/ridley-core",
+})
+expect(j12.comment == "project:ridley-core", "stale table still tags project")
+expect(j12.dependency == nil, "stale active-projects table skips dependency")
+
+-- 13. slurm_job_modify exists and returns SUCCESS.
+expect(slurm_job_modify({}, {}, {}, 1000) == slurm.SUCCESS, "job_modify returns SUCCESS")
+
+print(string.format("rg-slurm-job-submit-selftest: %d checks passed", checks))
+LUA
