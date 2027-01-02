@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # GitLab Runner Custom Executor over Slurm with KIT-style pooled allocation
-# reuse (default 100s idle self-termination), SLSA L3 deferred `rg-job-log`
+# reuse (default 180s idle self-termination + live step heartbeat), SLSA L3 deferred `rg-job-log`
 # (`bless` + `rfc9162-sidecar`) wrapping, `kache` CoW reflink caching, and
 # automatic `rtrash`-backed workspace & pool-state self-cleanup (zero bare rm).
 #
@@ -26,7 +26,8 @@ BUILDS_ROOT="${RG_GL_BUILDS_ROOT:-/var/lib/builds/gitlab-runner}"
 TMP_ROOT="${RG_GL_TMP_ROOT:-/var/lib/builds/tmp}"
 POOL_STATE_DIR="${RG_GL_POOL_STATE_DIR:-${XDG_RUNTIME_DIR:-/tmp}/gitlab-runner-slurm-pool}"
 JOB_LOG_ROOT="${RG_GL_JOB_LOG_ROOT:-${XDG_STATE_HOME:-$HOME/.local/state}/rg-job-log/gitlab-runner}"
-POOL_IDLE_SECS="${CUSTOM_ENV_SLURM_POOL_IDLE_SECS:-100}"
+POOL_IDLE_SECS="${CUSTOM_ENV_SLURM_POOL_IDLE_SECS:-180}"
+POOL_HB_INTERVAL_SECS="${RG_GL_POOL_HB_INTERVAL_SECS:-15}"
 POOL_MODE="${CUSTOM_ENV_SLURM_POOL_MODE:-auto}"
 WORKSPACE_MAX_AGE_HOURS="${RG_GL_WORKSPACE_MAX_AGE_HOURS:-24}"
 
@@ -61,7 +62,7 @@ compute_resources() {
             case "$ci_job" in
                 validate)
                     cpus="${CUSTOM_ENV_SLURM_CPUS:-4}"
-                    mem="${CUSTOM_ENV_SLURM_MEM:-8G}"
+                    mem="${CUSTOM_ENV_SLURM_MEM:-4G}"
                     time_limit="${CUSTOM_ENV_SLURM_TIME:-01:00:00}"
                     ;;
                 *)
@@ -90,6 +91,14 @@ configure_build_env() {
     export CARGO_TRIM_PATHS="${CARGO_TRIM_PATHS:-all}"
     export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1704067200}"
     mkdir -p "$TMPDIR" "$PIXI_CACHE_DIR"
+
+    # CI jobs authenticate via CI_JOB_TOKEN; clear any global glab helper so
+    # gitguard does not emit missing-glab errors during get_sources.
+    local gc_idx="${GIT_CONFIG_COUNT:-0}"
+    if ! [[ "$gc_idx" =~ ^[0-9]+$ ]]; then gc_idx=0; fi
+    export "GIT_CONFIG_KEY_${gc_idx}=credential.https://gitlab.com.helper"
+    export "GIT_CONFIG_VALUE_${gc_idx}="
+    export "GIT_CONFIG_COUNT=$((gc_idx + 1))"
 
     if [ "${CUSTOM_ENV_USE_KACHE:-1}" != "0" ] && command -v kache >/dev/null 2>&1; then
         export RUSTC_WRAPPER="kache"
@@ -196,8 +205,11 @@ cmd_prepare() {
                 while true; do
                     sleep 5
                     [ -f \"\$hb\" ] || exit 0
-                    last=\$(cat \"\$hb\" 2>/dev/null || echo 0)
+                    last=\$(stat -c %Y \"\$hb\" 2>/dev/null || echo '')
                     now=\$(date +%s)
+                    case \"\$last\" in
+                        ''|*[!0-9]*) last=\$now ;;
+                    esac
                     if (( now - last >= idle )); then
                         exit 0
                     fi
@@ -217,7 +229,7 @@ cmd_prepare() {
         printf 'CREATED_EPOCH=%q\n' "$(date +%s)"
     } >"$state_file"
 
-    trap 'scancel "$slurm_id" >/dev/null 2>&1 || true; trash_path "$hb_file" ignore || true; trash_path "$state_file" ignore || true; exit 143' TERM INT
+    trap 'scancel "$slurm_id" >/dev/null 2>&1 || true; trash_path "$hb_file" ignore || true; trash_path "$state_file" ignore || true; exit "${SYSTEM_FAILURE_EXIT_CODE:-2}"' TERM INT
 
     if ! wait_pool_running "$slurm_id"; then
         trap - TERM INT
@@ -280,8 +292,10 @@ cmd_run() {
     esac
 
     local srun_cmd=(srun)
+    local using_pool=0
     if [ "$POOL_ENABLED" = "1" ] && [ -n "$POOL_JOB_ID" ] && pool_job_alive "$POOL_JOB_ID"; then
-        [ -n "$POOL_HB_FILE" ] && date +%s >"$POOL_HB_FILE"
+        using_pool=1
+        [ -n "$POOL_HB_FILE" ] && touch "$POOL_HB_FILE" 2>/dev/null || true
         srun_cmd+=(
             --jobid="$POOL_JOB_ID"
             --overlap
@@ -301,17 +315,37 @@ cmd_run() {
         )
     fi
 
+    # Keep the pool watchdog heartbeat fresh throughout long-running stages.
+    local hb_pid=""
+    if [ "$using_pool" -eq 1 ] && [ -n "$POOL_HB_FILE" ]; then
+        local hb_interval="$POOL_HB_INTERVAL_SECS"
+        if ! [[ "$hb_interval" =~ ^[0-9]+$ ]] || (( hb_interval < 1 )); then hb_interval=15; fi
+        (
+            while [ -f "$POOL_HB_FILE" ]; do
+                touch "$POOL_HB_FILE" 2>/dev/null || exit 0
+                sleep "$hb_interval"
+            done
+        ) </dev/null >/dev/null 2>&1 &
+        hb_pid=$!
+    fi
+
     "${srun_cmd[@]}" </dev/null &
     local child=$!
 
-    trap 'kill -TERM "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; exit 143' TERM INT
+    trap '[ -n "$hb_pid" ] && kill "$hb_pid" 2>/dev/null || true; kill -TERM "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; [ -n "$hb_pid" ] && wait "$hb_pid" 2>/dev/null || true; exit "${SYSTEM_FAILURE_EXIT_CODE:-2}"' TERM INT
 
     set +e
     wait "$child"
     local rc=$?
     set -e
+    trap - TERM INT
 
-    [ -n "$POOL_HB_FILE" ] && [ -f "$POOL_HB_FILE" ] && date +%s >"$POOL_HB_FILE"
+    if [ -n "$hb_pid" ]; then
+        kill "$hb_pid" 2>/dev/null || true
+        wait "$hb_pid" 2>/dev/null || true
+    fi
+
+    [ -n "$POOL_HB_FILE" ] && [ -f "$POOL_HB_FILE" ] && touch "$POOL_HB_FILE" 2>/dev/null || true
 
     if (( rc != 0 )); then
         case "$stage" in

@@ -201,5 +201,35 @@ check "prepare timeout cancels pending Slurm job and cleans state via rtrash" \
         [ ! -e "$3/job-7774.hb" ]
     ' -- "$EXEC_BIN" "$BOX" "$POOL_DIR"
 
+# 10. Long-running step keeps pool heartbeat fresh via stat mtime and clears global glab credential helper.
+cat >"$MOCK_BIN/squeue" <<'EOF'
+#!/usr/bin/env bash
+printf 'R\n'
+EOF
+chmod +x "$MOCK_BIN/squeue"
+
+LONG_STAGE="$BOX/long-stage.sh"
+cat >"$LONG_STAGE" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+hb="$POOL_DIR/job-7775.hb"
+t0=\$(stat -c %Y "\$hb")
+sleep 3
+t1=\$(stat -c %Y "\$hb")
+printf 'hb_before=%s hb_after=%s git_cfg_count=%s\n' "\$t0" "\$t1" "\${GIT_CONFIG_COUNT:-0}"
+[ "\$t1" -gt "\$t0" ]
+EOF
+chmod +x "$LONG_STAGE"
+
+export CUSTOM_ENV_CI_JOB_ID="7775"
+check "long-running step refreshes pool heartbeat mtime and clears glab credential helper" \
+    bash -c '
+        CUSTOM_ENV_SLURM_POOL_IDLE_SECS=180 "$1" prepare
+        out="$(RG_GL_POOL_HB_INTERVAL_SECS=1 "$1" run "$2" step_script)"
+        printf "%s\n" "$out" | grep -q "git_cfg_count=1"
+        grep -q "stat -c %Y" "$3/sbatch.log"
+        "$1" cleanup
+    ' -- "$EXEC_BIN" "$LONG_STAGE" "$BOX"
+
 printf '\nSUMMARY: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
