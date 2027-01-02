@@ -294,6 +294,16 @@ def test_builds():
             {"s1": first, "s2": {"40": [second, 60 * tick]}},
             "each job gets its own workers with all their builders, and no job what others build",
         )
+    # Nix >= 2.36 uses nix-daemon.worker-<client_pid> --stdio instead of nix-daemon <client_pid>.
+    imitate(80, 10, ["nix-daemon.worker-500", "--stdio", "--force-trusted"], mib=12, ticks=200)
+    imitate(81, 80, ["rustc", "--crate-name", "demo"], mib=88, ticks=300)
+    imitate(82, 10, ["/nix/store/x/bin/nix-daemon.worker-600", "--stdio"], mib=20, ticks=50)
+    daemon(10, 80, 81, 82, mib=125)
+    same(
+        tool.builds(),
+        {"s1": {"80": [100 * mib, 620 * tick]}, "s2": {"82": [20 * mib, 110 * tick]}},
+        "Nix 2.36 nix-daemon.worker-<pid> workers attribute child memory and CPU to their Slurm job",
+    )
     job = tool.Job(group("s1", 500))
     job.name = "image"
     for outside, want, what in (
