@@ -15,7 +15,9 @@ window rather than being skipped silently.
 """
 
 import base64
+import calendar
 import datetime as dt
+import itertools
 import os
 import pathlib
 import re
@@ -53,7 +55,7 @@ def unfold(text):
 
 
 def parse_dt(value, params):
-    if "VALUE=DATE" in params:
+    if "VALUE=DATE" in params or len(value) == 8:
         d = dt.datetime.strptime(value, "%Y%m%d")
         return d.replace(tzinfo=None), True
     if value.endswith("Z"):
@@ -71,26 +73,144 @@ def parse_duration(text):
     return sign * dt.timedelta(weeks=weeks, days=days, hours=hours, minutes=mins, seconds=secs)
 
 
-def events(ics):
-    """Yield (uid, summary, start, all_day, [alarm_trigger_text]) per VEVENT."""
+WEEKDAYS = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"]
+RULE_PARTS = {"FREQ", "INTERVAL", "COUNT", "UNTIL", "BYDAY", "BYMONTHDAY", "BYMONTH", "WKST"}
+
+
+def parse_rule(text):
+    """Return the parts of an RRULE, or None when it asks for more than this expands."""
+    rule = dict(part.split("=", 1) for part in text.upper().split(";") if "=" in part)
+    freq = rule.get("FREQ")
+    if set(rule) - RULE_PARTS or freq not in ("DAILY", "WEEKLY", "MONTHLY", "YEARLY"):
+        return None
+    days = [re.fullmatch(r"([+-]?\d)?(MO|TU|WE|TH|FR|SA|SU)", d) for d in rule.get("BYDAY", "").split(",") if d]
+    if not all(days):
+        return None
+    rule["BYDAY"] = [(int(d.group(1) or 0), WEEKDAYS.index(d.group(2))) for d in days]
+    rule["BYMONTHDAY"] = [int(n) for n in rule.get("BYMONTHDAY", "").split(",") if n]
+    rule["BYMONTH"] = [int(n) for n in rule.get("BYMONTH", "").split(",") if n]
+    if freq in ("DAILY", "WEEKLY") and (rule["BYMONTHDAY"] or any(n for n, _ in rule["BYDAY"])):
+        return None
+    if freq in ("MONTHLY", "YEARLY") and rule["BYDAY"] and rule["BYMONTHDAY"]:
+        return None
+    if freq == "YEARLY" and not rule["BYMONTH"] and (rule["BYDAY"] or rule["BYMONTHDAY"]):
+        return None
+    return rule
+
+
+def month_days(year, month, rule, start):
+    """Days of one month that a monthly or yearly rule names."""
+    length = calendar.monthrange(year, month)[1]
+    if rule["BYMONTHDAY"]:
+        days = [n if n > 0 else length + 1 + n for n in rule["BYMONTHDAY"]]
+    elif rule["BYDAY"]:
+        days = []
+        for nth, weekday in rule["BYDAY"]:
+            same = [d for d in range(1, length + 1) if calendar.weekday(year, month, d) == weekday]
+            if nth == 0:
+                days += same
+            elif -len(same) <= nth <= len(same):
+                days.append(same[nth - 1 if nth > 0 else nth])
+    else:
+        days = [start.day]
+    return sorted({d for d in days if 1 <= d <= length})
+
+
+def period_dates(rule, start, index):
+    """Dates that fall in the index-th period of a rule."""
+    step = max(1, int(rule.get("INTERVAL", 1))) * index
+    freq = rule["FREQ"]
+    weekdays = [w for _, w in rule["BYDAY"]]
+    if freq == "DAILY":
+        day = start + dt.timedelta(days=step)
+        dates = [day] if not weekdays or day.weekday() in weekdays else []
+    elif freq == "WEEKLY":
+        first = WEEKDAYS.index(rule.get("WKST", "MO"))
+        week = start - dt.timedelta(days=(start.weekday() - first) % 7) + dt.timedelta(weeks=step)
+        dates = [week + dt.timedelta(days=i) for i in range(7)]
+        dates = [d for d in dates if d.weekday() in (weekdays or [start.weekday()])]
+    else:
+        if freq == "MONTHLY":
+            year, month = divmod(start.year * 12 + start.month - 1 + step, 12)
+            months = [(year, month + 1)]
+        else:
+            months = [(start.year + step, m) for m in sorted(rule["BYMONTH"] or [start.month])]
+        dates = [dt.date(y, m, d) for y, m in months for d in month_days(y, m, rule, start)]
+    return [d for d in dates if not rule["BYMONTH"] or d.month in rule["BYMONTH"]]
+
+
+def occurrences(start, rule, until, horizon):
+    """Start times of a recurring event up to the horizon, the first one included."""
+    count = int(rule.get("COUNT", 0))
+    last = min(until, horizon) if until else horizon
+    made = 0
+    for index in itertools.count():
+        for day in period_dates(rule, start.date(), index):
+            when = dt.datetime.combine(day, start.time())
+            if when < start:
+                continue
+            if when > last or (count and made >= count):
+                return
+            made += 1
+            yield when
+        if index > 40000:
+            return
+
+
+def parse_until(text, all_day):
+    if len(text) == 8:
+        return dt.datetime.strptime(text, "%Y%m%d") + (dt.timedelta() if all_day else dt.timedelta(days=1, seconds=-1))
+    return parse_dt(text, "")[0]
+
+
+def events(ics, horizon=None):
+    """Yield (uid, summary, start, all_day, [alarm_trigger_text]) per occurrence of each VEVENT."""
+    horizon = horizon or dt.datetime.now() + dt.timedelta(days=400)
+    blocks = []
     for block in re.findall(r"BEGIN:VEVENT(.*?)END:VEVENT", unfold(ics), re.S):
-        uid = summary = start = None
-        all_day = False
-        triggers = []
+        ev = {"uid": None, "summary": None, "start": None, "all_day": False, "triggers": [],
+              "rule": None, "skip": set(), "moved": None, "cancelled": False}
         for line in block.splitlines():
             name, _, rest = line.partition(":")
             key, *params = name.split(";")
             key = key.upper()
+            rest = rest.strip()
             if key == "UID":
-                uid = rest.strip()
+                ev["uid"] = rest
             elif key == "SUMMARY":
-                summary = rest.strip()
+                ev["summary"] = rest
             elif key == "DTSTART":
-                start, all_day = parse_dt(rest.strip(), ";".join(params))
+                ev["start"], ev["all_day"] = parse_dt(rest, ";".join(params))
             elif key == "TRIGGER":
-                triggers.append(rest.strip())
-        if uid and start:
-            yield uid, summary or "(no summary)", start, all_day, triggers
+                ev["triggers"].append(rest)
+            elif key == "RRULE":
+                ev["rule"] = rest
+            elif key == "EXDATE":
+                ev["skip"].update(parse_dt(v, ";".join(params))[0] for v in rest.split(","))
+            elif key == "RECURRENCE-ID":
+                ev["moved"] = parse_dt(rest, ";".join(params))[0]
+            elif key == "STATUS" and rest.upper() == "CANCELLED":
+                ev["cancelled"] = True
+        if ev["uid"] and ev["start"]:
+            blocks.append(ev)
+    moved = {(ev["uid"], ev["moved"]) for ev in blocks if ev["moved"]}
+    for ev in blocks:
+        if ev["cancelled"]:
+            continue
+        starts = [ev["start"]]
+        if ev["rule"] and not ev["moved"]:
+            try:
+                rule = parse_rule(ev["rule"])
+                if rule:
+                    until = parse_until(rule["UNTIL"], ev["all_day"]) if "UNTIL" in rule else None
+                    starts = list(occurrences(ev["start"], rule, until, horizon))
+                else:
+                    print(f"only the first date of {ev['uid']}: unsupported rule {ev['rule']}", file=sys.stderr)
+            except (ValueError, OverflowError) as exc:
+                print(f"only the first date of {ev['uid']}: {exc}", file=sys.stderr)
+            starts = [s for s in starts if s not in ev["skip"] and (ev["uid"], s) not in moved]
+        for start in starts:
+            yield ev["uid"], ev["summary"] or "(no summary)", start, ev["all_day"], ev["triggers"]
 
 
 def main():
@@ -108,7 +228,7 @@ def main():
         except Exception as exc:  # a single unreadable object must not stop the rest
             print(f"skip {href}: {exc}", file=sys.stderr)
             continue
-        for uid, summary, start, all_day, triggers in events(ics):
+        for uid, summary, start, all_day, triggers in events(ics, now + dt.timedelta(days=400)):
             for trigger in triggers or []:
                 delta = parse_duration(trigger)
                 if delta is None:
