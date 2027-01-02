@@ -42,8 +42,13 @@ if [ -z "${SLURM_JOB_ID-}" ]; then
     if [ "$advise_rc" -ne 124 ] && { [ "$name" = "sbatch" ] || [ "$name" = "srun" ]; }; then
         if [ "$name" = "sbatch" ] && [ "$allow_concurrent" -eq 0 ] && command -v flock >/dev/null 2>&1; then
             lock_file="${RG_SLURM_SUBMIT_LOCK:-${XDG_RUNTIME_DIR:-/tmp}/rg-slurm-sbatch-${UID:-$(id -u)}.lock}"
-            if exec 9>"$lock_file" 2>/dev/null && flock -w 5 9 2>/dev/null; then
-                use_sbatch_lock=1
+            if ( : >>"$lock_file" ) 2>/dev/null; then
+                exec 9>"$lock_file"
+                if flock -w 5 9 2>/dev/null; then
+                    use_sbatch_lock=1
+                else
+                    exec 9>&-
+                fi
             fi
         fi
         meta=$(timeout 2 "${0%/*}/rg-jobs" front-meta "${args[@]}" </dev/null 2>/dev/null 9>&-) || meta=
