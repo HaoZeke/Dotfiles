@@ -21,12 +21,14 @@
 #                    rg-storage (/var/lib/systemd/coredump +C 2GiB, /tmp +C 32GiB,
 #                    /var/cache/ccache CoW no-+C 56GiB), sync /usr/local/sbin/{rg-storage,rtrash},
 #                    then audit.
-#   nix-hook         If nix-scheduler-hook (nsh) is installed, safely add
-#                    build-hook = <nsh> to /etc/nix/nix.conf (without altering
-#                    existing settings or tokens) and write /etc/nix/nsh.toml.
+#   nix-hook         Reconcile /etc/rg-storage/host.toml and apply rg-storage
+#                    caps so /etc/nix/nix.conf stays single-writer and bare
+#                    system nix-gc.timer is masked in favor of rg-nix-gc-safe.timer.
 #   slurm-node-gate  Install /usr/local/sbin/rg-terra-node-gate and a narrow
 #                    sudoers rule allowing rg-terra-slurm-reaper to DRAIN and
 #                    RESUME the node ONLY with reason "heavy work outside Slurm:".
+#   slurm-brake      Persist /etc/systemd/system/slurmstepd.scope.d/50-share-processors.conf
+#                    (MemoryHigh=36864M) when RealMemory=53248 overcommit is enabled.
 #
 # Workstation component (--laptop-journald):
 #   laptop-journald  Install /etc/systemd/journald.conf.d/95-rg-size-cap.conf
@@ -42,7 +44,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 SHARE_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 
 usage() {
-    sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {
@@ -439,52 +441,66 @@ handle_btrfs_subvols() {
 }
 
 # ---------------------------------------------------------------------------
-# Component 4: Nix build-hook (nix-scheduler-hook / nsh)
+# Component 4: Nix caps reconciliation (single-writer nix.conf + mask nix-gc)
 # ---------------------------------------------------------------------------
 handle_nix_hook() {
     [ -f /etc/nix/nix.conf ] || { report "SKIP" "nix-hook" "/etc/nix/nix.conf absent"; return 0; }
-    local nsh_bin=""
-    for cand in /usr/local/bin/nix-scheduler-hook /usr/bin/nix-scheduler-hook "$TARGET_HOME/.local/bin/nix-scheduler-hook" "$TARGET_HOME/.nix-profile/bin/nix-scheduler-hook"; do
+    local host_toml_src="$TARGET_HOME/.local/share/rgam5terra/rg-storage-host.toml"
+    local host_toml_dst="/etc/rg-storage/host.toml"
+    local rg_storage=""
+    for cand in "$TARGET_HOME/.local/bin/rg-storage" /usr/local/sbin/rg-storage /usr/local/bin/rg-storage; do
         if [ -x "$cand" ]; then
-            nsh_bin="$cand"
+            rg_storage="$cand"
             break
         fi
     done
 
-    if grep -Eq '^[[:space:]]*build-hook[[:space:]]*=' /etc/nix/nix.conf; then
-        report "PASS" "nix-hook" "build-hook already configured in /etc/nix/nix.conf"
+    if [ ! -f "$host_toml_src" ]; then
+        report "SKIP" "nix-hook" "$host_toml_src absent on this host"
+        return 0
+    fi
+    if [ -z "$rg_storage" ]; then
+        report "NEEDS-ROOT-APPLY" "nix-hook" "rg-storage binary not found; cannot reconcile /etc/rg-storage/host.toml"
         return 0
     fi
 
-    if [ -z "$nsh_bin" ]; then
-        report "INFO" "nix-hook" "nix-scheduler-hook binary not installed yet (use rg-nix-slurm run, or install nsh then re-run --only nix-hook)"
+    local toml_ok=0 caps_ok=0 gc_masked=0 sbin_ok=1
+    if [ -f "$host_toml_dst" ] && cmp -s "$host_toml_src" "$host_toml_dst"; then
+        toml_ok=1
+    fi
+    if [ -x /usr/local/sbin/rg-storage ] && [ -x "$TARGET_HOME/.local/bin/rg-storage" ] \
+       && ! cmp -s "$TARGET_HOME/.local/bin/rg-storage" /usr/local/sbin/rg-storage; then
+        sbin_ok=0
+    fi
+    if [ "$toml_ok" -eq 1 ] && "$rg_storage" caps check --config "$host_toml_dst" >/dev/null 2>&1; then
+        caps_ok=1
+    fi
+    case "$(systemctl is-enabled nix-gc.timer 2>/dev/null || true)" in
+        enabled|enabled-runtime) gc_masked=0 ;;
+        *) gc_masked=1 ;;
+    esac
+
+    if [ "$toml_ok" -eq 1 ] && [ "$caps_ok" -eq 1 ] && [ "$gc_masked" -eq 1 ] && [ "$sbin_ok" -eq 1 ]; then
+        report "PASS" "nix-hook" "/etc/rg-storage/host.toml in sync, nix.conf managed single-writer, bare nix-gc.timer masked (rg-nix-gc-safe.timer owns GC)"
         return 0
     fi
 
     if [ "$MODE" = "check" ]; then
-        report "NEEDS-ROOT-APPLY" "nix-hook" "append build-hook = $nsh_bin to /etc/nix/nix.conf and write /etc/nix/nsh.toml"
+        report "NEEDS-ROOT-APPLY" "nix-hook" "sync /etc/rg-storage/host.toml + /usr/local/sbin/rg-storage and run rg-storage caps apply (retire bare nix-gc.timer in favor of rg-nix-gc-safe.timer)"
         return 0
     fi
 
-    report "PLAN" "nix-hook" "wire build-hook = $nsh_bin into /etc/nix/nix.conf preserving all existing entries"
-    if [ "$MODE" = "dry-run" ]; then
-        printf '  DRY-RUN: backup /etc/nix/nix.conf, append build-hook = %s, write /etc/nix/nsh.toml, restart nix-daemon\n' "$nsh_bin"
-        return 0
+    report "PLAN" "nix-hook" "sync /usr/local/sbin/rg-storage and /etc/rg-storage/host.toml, then apply rg-storage caps"
+    if [ "$sbin_ok" -eq 0 ] && [ -x "$TARGET_HOME/.local/bin/rg-storage" ]; then
+        run_cmd install -m 0755 -o root -g root "$TARGET_HOME/.local/bin/rg-storage" /usr/local/sbin/rg-storage
+        rg_storage="/usr/local/sbin/rg-storage"
     fi
-    cp -a /etc/nix/nix.conf "/etc/nix/nix.conf.bak.$(date -u +%Y%m%dT%H%M%SZ)"
-    printf '\n# Slurm-scheduled Nix derivation hook (added by terra-5layer-root-setup)\nbuild-hook = %s\n' "$nsh_bin" >> /etc/nix/nix.conf
-    if [ ! -f /etc/nix/nsh.toml ]; then
-        cat >/etc/nix/nsh.toml <<'EOF'
-[slurm]
-partition = "cpu"
-default_cpus = 4
-default_memory = "8G"
-job_name_prefix = "nix-drv"
-EOF
-        chmod 0644 /etc/nix/nsh.toml
+    run_cmd install -D -m 0644 -o root -g root "$host_toml_src" "$host_toml_dst"
+    run_cmd "$rg_storage" caps apply --config "$host_toml_dst"
+    if [ "$MODE" = "apply" ]; then
+        "$rg_storage" caps check --config "$host_toml_dst"
     fi
-    systemctl restart nix-daemon.service
-    report "APPLIED" "nix-hook" "configured build-hook = $nsh_bin and restarted nix-daemon"
+    report "APPLIED" "nix-hook" "reconciled /etc/rg-storage/host.toml, /etc/nix/nix.conf, and masked bare nix-gc.timer"
 }
 
 # ---------------------------------------------------------------------------
@@ -573,7 +589,44 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
-# Component 6: Laptop systemd-journald size cap (--laptop-journald)
+# Component 6: Persist slurmstepd.scope MemoryHigh brake across reboots
+# ---------------------------------------------------------------------------
+handle_slurm_brake() {
+    [ -f "$SLURM_CONF" ] || { report "SKIP" "slurm-brake" "$SLURM_CONF absent on this host"; return 0; }
+    if ! grep -Eq '^NodeName=.*RealMemory=53248( |$)' "$SLURM_CONF"; then
+        report "SKIP" "slurm-brake" "RealMemory=53248 overcommit not configured in $SLURM_CONF"
+        return 0
+    fi
+
+    local brake_dropin="/etc/systemd/system/slurmstepd.scope.d/50-share-processors.conf"
+    local desired="[Scope]
+MemoryHigh=36864M
+"
+    if [ -f "$brake_dropin" ] && [ "$(cat "$brake_dropin")" = "${desired%$'\n'}" ]; then
+        report "PASS" "slurm-brake" "$brake_dropin persisted (MemoryHigh=36864M)"
+        return 0
+    fi
+
+    if [ "$MODE" = "check" ]; then
+        report "NEEDS-ROOT-APPLY" "slurm-brake" "persist $brake_dropin (MemoryHigh=36864M) so 52 GiB Slurm overcommit keeps its memory brake after reboot"
+        return 0
+    fi
+
+    report "PLAN" "slurm-brake" "install $brake_dropin (MemoryHigh=36864M) and reload systemd"
+    if [ "$MODE" = "dry-run" ]; then
+        printf '  DRY-RUN: write %s (MemoryHigh=36864M) && systemctl daemon-reload\n' "$brake_dropin"
+        return 0
+    fi
+    install -d -m 0755 -o root -g root /etc/systemd/system/slurmstepd.scope.d
+    printf '%s' "$desired" > "$brake_dropin"
+    chown root:root "$brake_dropin"
+    chmod 0644 "$brake_dropin"
+    systemctl daemon-reload
+    report "APPLIED" "slurm-brake" "persisted $brake_dropin and reloaded systemd"
+}
+
+# ---------------------------------------------------------------------------
+# Component 7: Laptop systemd-journald size cap (--laptop-journald)
 # ---------------------------------------------------------------------------
 handle_laptop_journald() {
     local desired="[Journal]
@@ -614,6 +667,7 @@ else
     should_run "btrfs-subvols" && handle_btrfs_subvols
     should_run "nix-hook" && handle_nix_hook
     should_run "slurm-node-gate" && handle_slurm_node_gate
+    should_run "slurm-brake" && handle_slurm_brake
 fi
 
 if [ "$MODE" = "check" ] && [ "$NEEDS_APPLY" -gt 0 ]; then

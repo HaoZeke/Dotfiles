@@ -61,8 +61,14 @@ check "gc-safe defers store GC when Slurm active and trashes only aged roots/tmp
     ' -- "$TOOL" "$ROOTS_DIR" "$TMP_DIR" "$TRASH_DIR"
 
 # 3. Config emitters work for nsh, harmonia, attic, and nixbot.
-check "build-hook-config emits nsh build-hook stanza" \
-    bash -c '"$1" build-hook-config | grep -q "build-hook ="' -- "$TOOL"
+check "build-hook-config emits accurate nsh.conf key=value template (no fake TOML)" \
+    bash -c '
+        out="$("$1" build-hook-config)"
+        printf "%s\n" "$out" | grep -q "build-hook ="
+        printf "%s\n" "$out" | grep -q "job-scheduler = slurm-native"
+        printf "%s\n" "$out" | grep -q "mandatory-system-features = nsh"
+        ! printf "%s\n" "$out" | grep -q "^# \[slurm\]"
+    ' -- "$TOOL"
 
 check "cache-config emits harmonia, attic, and nixbot configs" \
     bash -c '
@@ -71,12 +77,14 @@ check "cache-config emits harmonia, attic, and nixbot configs" \
         "$1" cache-config --backend nixbot | grep -q "tree hash"
     ' -- "$TOOL"
 
-# 4. In-allocation `run` executes command with isolated TMPDIR and cleans TMPDIR via rtrash.
-check "run inside SLURM_JOB_ID executes with isolated TMPDIR and self-cleans via rtrash" \
+# 4. In-allocation `run` bounds NIX_BUILD_CORES + NIX_CONFIG and cleans TMPDIR via rtrash.
+check "run inside SLURM_JOB_ID bounds NIX_CONFIG/NIX_BUILD_CORES and self-cleans TMPDIR via rtrash" \
     bash -c '
-        out="$(SLURM_JOB_ID=9999 "$1" run --cpus 2 -- bash -c "printf \"%s:%s\" \"\$NIX_BUILD_CORES\" \"\$TMPDIR\" && touch \"\$TMPDIR/probe\"")"
-        printf "%s\n" "$out" | grep -q "^2:"
-        tmp_used="${out#2:}"
+        out="$(SLURM_JOB_ID=9999 "$1" run --cpus 2 -- bash -c "printf \"%s|%s|%s\" \"\$NIX_BUILD_CORES\" \"\$TMPDIR\" \"\$NIX_CONFIG\" && touch \"\$TMPDIR/probe\"")"
+        printf "%s\n" "$out" | grep -q "^2|"
+        printf "%s\n" "$out" | grep -q "max-jobs = 1"
+        printf "%s\n" "$out" | grep -q "cores = 2"
+        tmp_used="$(printf "%s" "$out" | cut -d"|" -f2)"
         [ ! -e "$tmp_used" ]
     ' -- "$TOOL"
 

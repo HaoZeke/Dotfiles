@@ -77,9 +77,9 @@ cmd_audit() {
     fi
 
     if command -v nsh >/dev/null 2>&1 || command -v nix-scheduler-hook >/dev/null 2>&1; then
-        printf 'PASS nix-scheduler-hook=installed\n'
+        printf 'PASS nsh=installed (remote-cluster SSH build-hook)\n'
     else
-        printf 'INFO nix-scheduler-hook not yet on PATH (use rg-nix-slurm run or install nixpkgs#nix-scheduler-hook)\n'
+        printf 'INFO nsh not installed (remote-cluster SSH offloader; local single-node Slurm builds use rg-nix-slurm run)\n'
     fi
 
     if [ -r /etc/nix/nix.conf ]; then
@@ -92,6 +92,38 @@ cmd_audit() {
             printf 'PASS nix.conf min-free configured\n'
         else
             printf 'WARN nix.conf missing min-free floor\n'
+        fi
+    fi
+
+    if command -v systemctl >/dev/null 2>&1; then
+        local sys_gc_state
+        sys_gc_state="$(systemctl is-enabled nix-gc.timer 2>/dev/null || true)"
+        case "$sys_gc_state" in
+            enabled|enabled-runtime)
+                printf 'WARN nix-gc.timer=%s (bare nix-collect-garbage conflicts with rg-nix-gc-safe.timer; mask via rg-storage caps)\n' "$sys_gc_state"
+                ;;
+            "")
+                printf 'PASS nix-gc.timer=absent\n'
+                ;;
+            *)
+                printf 'PASS nix-gc.timer=%s\n' "$sys_gc_state"
+                ;;
+        esac
+
+        local safe_gc_state
+        safe_gc_state="$(systemctl --user is-enabled rg-nix-gc-safe.timer 2>/dev/null || true)"
+        if [ "$safe_gc_state" = "enabled" ]; then
+            printf 'PASS rg-nix-gc-safe.timer=enabled\n'
+        else
+            printf 'WARN rg-nix-gc-safe.timer=%s\n' "${safe_gc_state:-disabled}"
+        fi
+    fi
+
+    if [ -r /etc/slurm-llnl/slurm.conf ] && grep -Eq '^NodeName=.*RealMemory=53248( |$)' /etc/slurm-llnl/slurm.conf; then
+        if [ -f /etc/systemd/system/slurmstepd.scope.d/50-share-processors.conf ]; then
+            printf 'PASS slurmstepd.scope MemoryHigh brake persisted\n'
+        else
+            printf 'WARN /etc/systemd/system/slurmstepd.scope.d/50-share-processors.conf missing (52 GiB overcommit brake would vanish on reboot)\n'
         fi
     fi
 
@@ -130,9 +162,13 @@ cmd_run() {
     }
     trap cleanup_run EXIT INT TERM
 
+    # Bound nix-daemon client requests to the Slurm allocation's CPU budget.
+    local nix_cfg
+    nix_cfg="$(printf '%s\nmax-jobs = 1\ncores = %s\n' "${NIX_CONFIG:-}" "$cpus" | sed '/^[[:space:]]*$/d')"
+
     if [ -n "${SLURM_JOB_ID:-}" ]; then
-        # Already inside a Slurm cgroup allocation: bound Nix cores directly.
-        TMPDIR="$_RG_NIX_RUN_TMP" NIX_BUILD_CORES="$cpus" "$@"
+        # Already inside a Slurm cgroup allocation: bound Nix daemon & local cores.
+        TMPDIR="$_RG_NIX_RUN_TMP" NIX_BUILD_CORES="$cpus" NIX_CONFIG="$nix_cfg" "$@"
     else
         command -v srun >/dev/null 2>&1 || die "srun not found on PATH"
         TMPDIR="$_RG_NIX_RUN_TMP" srun \
@@ -141,7 +177,7 @@ cmd_run() {
             --cpus-per-task="$cpus" \
             --mem="$mem" \
             --time="$time_limit" \
-            -- env TMPDIR="$_RG_NIX_RUN_TMP" NIX_BUILD_CORES="$cpus" "$@"
+            -- env TMPDIR="$_RG_NIX_RUN_TMP" NIX_BUILD_CORES="$cpus" NIX_CONFIG="$nix_cfg" "$@"
     fi
 }
 
@@ -253,39 +289,52 @@ cmd_gc_safe() {
 }
 
 cmd_build_hook_config() {
-    local nsh_bin="$HOME/.local/bin/nix-scheduler-hook"
-    local partition="cpu"
-    local cpus="4"
-    local mem="8G"
+    local nsh_bin="$HOME/.nix-profile/bin/nsh"
+    local scheduler="slurm-native"
+    local state_dir="$HOME/.cache/nsh-state"
+    local remote_store="/var/lib/builds/nsh-store"
 
     while [ "$#" -gt 0 ]; do
         case "$1" in
             --nsh-bin) nsh_bin="$2"; shift 2 ;;
-            --partition) partition="$2"; shift 2 ;;
-            --cpus) cpus="$2"; shift 2 ;;
-            --mem) mem="$2"; shift 2 ;;
+            --scheduler) scheduler="$2"; shift 2 ;;
+            --state-dir) state_dir="$2"; shift 2 ;;
+            --remote-store) remote_store="$2"; shift 2 ;;
             -h|--help) usage; exit 0 ;;
             *) shift ;;
         esac
     done
 
     cat <<EOF
-# /etc/nix/nix.conf drop-in for Slurm-scheduled Nix builds via nix-scheduler-hook (nsh).
-# Routes Nix derivations through Slurm cgroups (native libslurm or slurmrestd JWT)
-# so CPU/RAM accounting is visible to the Slurm scheduler and reaper without
-# hiding builds inside nix-daemon.service.
+# Remote-cluster nix-scheduler-hook (nsh) configuration template.
+#
+# NOTE: Upstream nsh (https://codeberg.org/lisanna/nix-scheduler-hook) is a
+# remote-cluster SSH offloader: it submits a Slurm job, connects over
+# ssh-ng://<batch_host>, copies inputs to remote-store, builds there, and
+# copies outputs back. Do NOT wire it globally on a single-node Slurm host
+# whose sshd sets PermitRootLogin=no and whose Slurm jobs already invoke nix
+# (which causes nested-Slurm deadlocks and local daemon recursion).
+#
+# Use this template for client/login-node -> multi-node Slurm cluster offload
+# (e.g. workstation -> build host, or login node -> HPC cluster). On hosts
+# managed by rg-storage caps, place build-hook under [nix].extra_lines in
+# /etc/rg-storage/host.toml rather than editing /etc/nix/nix.conf directly.
+#
+# nix.conf (or [nix].extra_lines):
 build-hook = ${nsh_bin}
 extra-experimental-features = nix-command flakes
 auto-optimise-store = true
 min-free = 85899345920
 max-free = 161061273600
 
-# /etc/nix/nsh.toml (or ~/.config/nix-scheduler-hook/config.toml):
-# [slurm]
-# partition = "${partition}"
-# default_cpus = ${cpus}
-# default_memory = "${mem}"
-# job_name_prefix = "nix-drv"
+# /etc/nix/nsh.conf (or ~/.config/nix/nsh.conf; Nix key = value syntax):
+# job-scheduler = ${scheduler}
+# systems = x86_64-linux
+# system-features = nsh
+# mandatory-system-features = nsh
+# slurm-state-dir = ${state_dir}
+# remote-store = ${remote_store}
+# collect-garbage = true
 EOF
 }
 
