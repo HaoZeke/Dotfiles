@@ -48,6 +48,16 @@ write_if_diff() {
     return 1
 }
 
+install_file_if_diff() {
+    local dst="$1" src="$2" mode="${3:-0644}"
+    if ! as_root test -f "$dst" || ! as_root cmp -s "$src" "$dst"; then
+        echo "chezmoi: updating $dst"
+        as_root install -D -m "$mode" -o root -g root "$src" "$dst"
+        return 0
+    fi
+    return 1
+}
+
 resolve_power_baseline() {
     local c
     # The chezmoi source comes first: this script runs ahead of the
@@ -150,7 +160,7 @@ if grep -qE 'START_CHARGE_THRESH|PLATFORM_PROFILE_ON_AC=cool' -- "$power_src" \
     exit 1
 fi
 
-write_if_diff /etc/rg-terra/power-00-base.conf "$(cat -- "$power_src")" 0644 || true
+install_file_if_diff /etc/rg-terra/power-00-base.conf "$power_src" 0644 || true
 write_if_diff /etc/udev/rules.d/60-ioschedulers.rules "$IOSCHED_CONTENT" 0644 && UDEV_CHANGED=1 || UDEV_CHANGED=0
 write_if_diff /usr/local/sbin/rg-terra-power-apply "$APPLY_ROOT_CONTENT" 0755 || true
 write_if_diff /etc/systemd/system/rg-terra-power.service "$SERVICE_CONTENT" 0644 || true

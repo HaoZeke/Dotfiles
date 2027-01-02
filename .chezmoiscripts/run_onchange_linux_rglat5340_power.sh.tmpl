@@ -50,6 +50,16 @@ write_if_diff() {
     return 1
 }
 
+install_file_if_diff() {
+    local dst="$1" src="$2" mode="${3:-0644}"
+    if ! as_root test -f "$dst" || ! as_root cmp -s "$src" "$dst"; then
+        echo "chezmoi: updating $dst"
+        as_root install -D -m "$mode" -o root -g root "$src" "$dst"
+        return 0
+    fi
+    return 1
+}
+
 retire_conflicting_dropin() {
     local path=$1 reason=$2
     if as_root test -e "$path"; then
@@ -179,7 +189,7 @@ retire_conflicting_dropin /etc/tlp.d/01-touchpad-no-suspend.conf \
     "clobbers managed RUNTIME_PM_DENYLIST in 00-base.conf" && TLP_CHANGED=1 || true
 
 if tlp_src=$(resolve_tlp_baseline); then
-    write_if_diff /etc/tlp.d/00-base.conf "$(cat -- "$tlp_src")" && TLP_CHANGED=1 || true
+    install_file_if_diff /etc/tlp.d/00-base.conf "$tlp_src" 0644 && TLP_CHANGED=1 || true
 else
     echo "chezmoi: ERROR missing shared TLP baseline (dot_local/share/rglat5340/tlp-00-base.conf)" >&2
     exit 1
