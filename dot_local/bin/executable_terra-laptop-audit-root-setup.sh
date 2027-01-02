@@ -761,6 +761,13 @@ handle_terra_dm_crypt() {
         report "SKIP" "dm-crypt" "$crypttab absent"
         return 0
     fi
+    if [ ! -r "$crypttab" ]; then
+        if [ "$MODE" = "check" ]; then
+            report "NEEDS-ROOT-APPLY" "dm-crypt" "requires root to inspect $crypttab and live dmsetup cryptroot"
+            return 0
+        fi
+        die "cannot read $crypttab (run with sudo)"
+    fi
 
     local issues=()
     local crypttab_line=""
@@ -827,10 +834,11 @@ handle_terra_dm_crypt() {
     fi
 
     python3 - "$crypttab" <<'PY'
-import sys
+import stat, sys
 from pathlib import Path
 
 path = Path(sys.argv[1])
+orig_mode = stat.S_IMODE(path.stat().st_mode)
 lines = path.read_text(encoding="utf-8").splitlines()
 out = []
 for line in lines:
@@ -852,7 +860,7 @@ for line in lines:
         out.append(line)
 tmp = path.with_suffix(".tmp")
 tmp.write_text("\n".join(out) + "\n", encoding="utf-8")
-tmp.chmod(0o600)
+tmp.chmod(orig_mode)
 tmp.replace(path)
 PY
 
@@ -883,6 +891,13 @@ handle_terra_snapper() {
         report "SKIP" "snapper" "$home_cfg absent"
         return 0
     fi
+    if [ ! -r "$home_cfg" ]; then
+        if [ "$MODE" = "check" ]; then
+            report "NEEDS-ROOT-APPLY" "snapper" "requires root to inspect $home_cfg"
+            return 0
+        fi
+        die "cannot read $home_cfg (run with sudo)"
+    fi
 
     local issues=()
     if ! grep -Eq '^TIMELINE_LIMIT_YEARLY="0"$' "$home_cfg"; then
@@ -911,10 +926,11 @@ handle_terra_snapper() {
             printf '  DRY-RUN: set TIMELINE_LIMIT_YEARLY="0" in %s\n' "$home_cfg"
         else
             python3 - "$home_cfg" <<'PY'
-import re, sys
+import re, stat, sys
 from pathlib import Path
 
 path = Path(sys.argv[1])
+orig_mode = stat.S_IMODE(path.stat().st_mode)
 lines = path.read_text(encoding="utf-8").splitlines()
 out = []
 saw = False
@@ -928,7 +944,7 @@ if not saw:
     out.append('TIMELINE_LIMIT_YEARLY="0"')
 tmp = path.with_suffix(".tmp")
 tmp.write_text("\n".join(out) + "\n", encoding="utf-8")
-tmp.chmod(0o640)
+tmp.chmod(orig_mode)
 tmp.replace(path)
 PY
         fi
