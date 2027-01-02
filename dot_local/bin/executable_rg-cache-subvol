@@ -46,7 +46,8 @@ EOF
 done
 
 # Regenerable, high-churn, reflink-capable paths that MUST stay CoW (no +C) and
-# outside @home snapshots.
+# outside @home snapshots. Keep ~/.local/share/Trash on the parent @home
+# subvolume so rtrash renames files inside $HOME in O(1) without EXDEV copies.
 CACHES=(
   "${HOME}/.cache"
   "${HOME}/.cargo/registry"
@@ -54,7 +55,6 @@ CACHES=(
   "${HOME}/.local/share/uv"
   "${HOME}/.bun/install/cache"
   "${HOME}/wt"
-  "${HOME}/.local/share/Trash"
 )
 
 log() { printf 'rg-cache-subvol: %s\n' "$*"; }
@@ -119,7 +119,7 @@ EOF
 }
 
 busy() {
-  local target=$1 pid fd link
+  local target=$1 pid fd link mapped
   [ -n "$target" ] || return 1
   if command -v python3 >/dev/null 2>&1; then
     python3 -I - "$target" <<'PY'
@@ -127,14 +127,29 @@ import os, sys
 
 target = sys.argv[1].rstrip("/")
 prefix = target + "/"
+
+def matches(path: str) -> bool:
+    clean = path.removesuffix(" (deleted)")
+    return clean == target or clean.startswith(prefix)
+
 for name in os.listdir("/proc"):
     if not name.isdigit():
         continue
     base = "/proc/" + name
+    for entry in ("cwd", "exe"):
+        try:
+            if matches(os.readlink(base + "/" + entry)):
+                sys.exit(0)
+        except OSError:
+            pass
     try:
-        link = os.readlink(base + "/cwd").removesuffix(" (deleted)")
-        if link == target or link.startswith(prefix):
-            sys.exit(0)
+        with open(base + "/maps", "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                parts = line.split(None, 5)
+                if len(parts) == 6:
+                    mapped = parts[5].strip()
+                    if mapped.startswith("/") and matches(mapped):
+                        sys.exit(0)
     except OSError:
         pass
     try:
@@ -143,8 +158,7 @@ for name in os.listdir("/proc"):
         continue
     for fd in fds:
         try:
-            link = os.readlink(base + "/fd/" + fd).removesuffix(" (deleted)")
-            if link == target or link.startswith(prefix):
+            if matches(os.readlink(base + "/fd/" + fd)):
                 sys.exit(0)
         except OSError:
             pass
@@ -154,9 +168,16 @@ PY
   fi
   shopt -s nullglob
   for pid in /proc/[0-9]*; do
-    link=$(readlink "$pid/cwd" 2>/dev/null || true)
-    link=${link% (deleted)}
-    case "$link" in "$target"|"$target"/*) shopt -u nullglob; return 0 ;; esac
+    for link in "$(readlink "$pid/cwd" 2>/dev/null || true)" "$(readlink "$pid/exe" 2>/dev/null || true)"; do
+      link=${link% (deleted)}
+      case "$link" in "$target"|"$target"/*) shopt -u nullglob; return 0 ;; esac
+    done
+    if [[ -r "$pid/maps" ]]; then
+      while read -r _ _ _ _ _ mapped; do
+        mapped=${mapped% (deleted)}
+        case "$mapped" in "$target"|"$target"/*) shopt -u nullglob; return 0 ;; esac
+      done < "$pid/maps" 2>/dev/null || true
+    fi
     for fd in "$pid"/fd/*; do
       link=$(readlink "$fd" 2>/dev/null || true)
       link=${link% (deleted)}

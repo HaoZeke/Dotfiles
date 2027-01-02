@@ -189,4 +189,37 @@ fi
 rg -q 'AUDIT FAIL:' "$tmp/audit.out" || fail "cache-subvol --audit did not report failure"
 ok
 
+# rg-cache-subvol leaves ~/.local/share/Trash on the parent home subvolume (no EXDEV on rtrash).
+trash_home=$tmp/trash-only-home
+mkdir -p "$trash_home/.local/share/Trash/files"
+if ! HOME=$trash_home PATH="$audit_bin:/usr/bin:/bin" bash "$BIN/executable_rg-cache-subvol" --audit \
+    >"$tmp/trash-audit.out" 2>"$tmp/trash-audit.err"; then
+    fail "cache-subvol --audit treated ~/.local/share/Trash as a required subvolume"
+fi
+! rg -q '/\.local/share/Trash' "$tmp/trash-audit.out" || fail "cache-subvol --audit listed ~/.local/share/Trash"
+ok
+
+# rg-cache-subvol busy() detects binaries running via /proc/<pid>/exe and /proc/<pid>/maps.
+exec_target=$tmp/exec-busy
+mkdir -p "$exec_target/bin"
+cp "$(command -v sleep)" "$exec_target/bin/sleep"
+chmod 755 "$exec_target/bin/sleep"
+"$exec_target/bin/sleep" 30 &
+busy_pid=$!
+(
+    # shellcheck source=/dev/null
+    . "$BIN/executable_rg-cache-subvol"
+    busy "$exec_target"
+) || { kill "$busy_pid" 2>/dev/null || true; wait "$busy_pid" 2>/dev/null || true; fail "cache-subvol busy() missed running exe under target"; }
+kill "$busy_pid" 2>/dev/null || true
+wait "$busy_pid" 2>/dev/null || true
+if (
+    # shellcheck source=/dev/null
+    . "$BIN/executable_rg-cache-subvol"
+    busy "$exec_target"
+); then
+    fail "cache-subvol busy() still reported busy after process exit"
+fi
+ok
+
 printf 'pass=%s fail=0\n' "$n"
