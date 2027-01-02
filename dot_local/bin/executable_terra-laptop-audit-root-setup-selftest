@@ -101,10 +101,13 @@ rg -q '\[NEEDS-ROOT-APPLY\] dm-crypt' "$tmpdir/t-check1.out" || fail "terra chec
 rg -q '\[NEEDS-ROOT-APPLY\] snapper' "$tmpdir/t-check1.out" || fail "terra check missed snapper"
 rg -q '\[NEEDS-ROOT-APPLY\] nix-caps-db' "$tmpdir/t-check1.out" || fail "terra check missed nix-caps-db"
 
-# --dry-run must exit 0 and not mutate files
+# --dry-run must exit 0, preserve --allow-discards, and not mutate files
 "$script" --dry-run --host rgam5terra --user rgoswami --user-home "$thome" --root "$troot" >"$tmpdir/t-dry.out"
 [ -f "$troot/etc/sysctl.d/99-buildbot-optimal.conf" ] || fail "dry-run mutated 99-buildbot-optimal.conf"
 [ -d "$troot/home/.snapshots/857" ] || fail "dry-run mutated snapshot 857"
+rg -q 'cryptsetup refresh --allow-discards .*--perf-no_read_workqueue --perf-no_write_workqueue --persistent cryptroot' "$tmpdir/t-dry.out" || fail "terra dm-crypt dry-run dropped --allow-discards"
+rg -q 'rtrash put --plain --in-use=ignore -rf --' "$script" || fail "retire_path must pass -rf to rtrash for directory retirement"
+! rg -q 'rtrash put --plain --in-use=ignore -f --' "$script" || fail "retire_path still calls rtrash without -r"
 
 # --apply under fake root
 RG_HOST_AUDIT_ALLOW_FAKE_ROOT=1 "$script" --apply --host rgam5terra --user rgoswami --user-home "$thome" --root "$troot" >"$tmpdir/t-apply1.out"
@@ -180,6 +183,9 @@ rc=0
 "$script" --check --host rgx1gen11 --user rgoswami --user-home "$lhome" --root "$lroot" >"$tmpdir/l-check1.out" || rc=$?
 [ "$rc" -eq 10 ] || fail "laptop initial --check expected rc=10, got $rc"
 rg -q 'corruption_errs=22' "$tmpdir/l-check1.out" || fail "laptop check missed Btrfs corruption_errs=22"
+
+"$script" --dry-run --host rgx1gen11 --user rgoswami --user-home "$lhome" --root "$lroot" >"$tmpdir/l-dry.out"
+rg -q 'cryptsetup refresh --allow-discards .*--perf-no_read_workqueue --perf-no_write_workqueue --persistent luks' "$tmpdir/l-dry.out" || fail "laptop dm-crypt dry-run dropped --allow-discards"
 
 RG_HOST_AUDIT_ALLOW_FAKE_ROOT=1 "$script" --apply --host rgx1gen11 --user rgoswami --user-home "$lhome" --root "$lroot" >"$tmpdir/l-apply1.out"
 

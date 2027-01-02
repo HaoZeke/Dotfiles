@@ -164,9 +164,9 @@ retire_path() {
     fi
     backup_file "$target"
     if [ -z "$ROOT_PREFIX" ] && [ -x /usr/local/sbin/rtrash ]; then
-        /usr/local/sbin/rtrash put --plain --in-use=ignore -f -- "$target"
+        /usr/local/sbin/rtrash put --plain --in-use=ignore -rf -- "$target"
     elif [ -z "$ROOT_PREFIX" ] && command -v rtrash >/dev/null 2>&1; then
-        rtrash put --plain --in-use=ignore -f -- "$target"
+        rtrash put --plain --in-use=ignore -rf -- "$target"
     else
         local rel="${target#${ROOT_PREFIX}}"
         local dst="${BACKUP_DIR}/retired/${rel#/}"
@@ -777,24 +777,39 @@ handle_terra_dm_crypt() {
         issues+=("/etc/crypttab cryptroot missing no-write-workqueue")
     fi
 
+    local table=""
     if [ -z "$ROOT_PREFIX" ] && [ "$(id -u)" -eq 0 ] && command -v dmsetup >/dev/null 2>&1; then
-        local table=""
         table="$(dmsetup table cryptroot 2>/dev/null || true)"
         if [ -n "$table" ]; then
             grep -qw no_read_workqueue <<<"$table" || issues+=("live dmsetup cryptroot missing no_read_workqueue")
             grep -qw no_write_workqueue <<<"$table" || issues+=("live dmsetup cryptroot missing no_write_workqueue")
         fi
     elif [ -n "$ROOT_PREFIX" ] && [ -f "${ROOT_PREFIX}/.fake-dm-table-cryptroot" ]; then
-        local ftable
-        ftable="$(cat "${ROOT_PREFIX}/.fake-dm-table-cryptroot")"
-        grep -qw no_read_workqueue <<<"$ftable" || issues+=("live dmsetup cryptroot missing no_read_workqueue")
-        grep -qw no_write_workqueue <<<"$ftable" || issues+=("live dmsetup cryptroot missing no_write_workqueue")
+        table="$(cat "${ROOT_PREFIX}/.fake-dm-table-cryptroot")"
+        grep -qw no_read_workqueue <<<"$table" || issues+=("live dmsetup cryptroot missing no_read_workqueue")
+        grep -qw no_write_workqueue <<<"$table" || issues+=("live dmsetup cryptroot missing no_write_workqueue")
     fi
 
     if [ "${#issues[@]}" -eq 0 ]; then
         report "PASS" "dm-crypt" "cryptroot has no-read-workqueue,no-write-workqueue configured"
         return 0
     fi
+
+    local refresh_flags=()
+    if grep -qw allow_discards <<<"$table" \
+       || grep -Eq '(^|,)discard(,|$)' <<<"$(awk '{print $4}' <<<"$crypttab_line")"; then
+        refresh_flags+=(--allow-discards)
+    fi
+    if grep -qw same_cpu_crypt <<<"$table"; then
+        refresh_flags+=(--perf-same_cpu_crypt)
+    fi
+    if grep -qw submit_from_crypt_cpus <<<"$table"; then
+        refresh_flags+=(--perf-submit_from_crypt_cpus)
+    fi
+    if grep -qw high_priority <<<"$table"; then
+        refresh_flags+=(--perf-high_priority)
+    fi
+    refresh_flags+=(--perf-no_read_workqueue --perf-no_write_workqueue --persistent)
 
     local summary
     summary="$(IFS='; '; printf '%s' "${issues[*]}")"
@@ -807,7 +822,7 @@ handle_terra_dm_crypt() {
     backup_file "$crypttab"
     if [ "$MODE" = "dry-run" ]; then
         printf '  DRY-RUN: add no-read-workqueue,no-write-workqueue to cryptroot in %s\n' "$crypttab"
-        printf '  DRY-RUN: cryptsetup refresh --perf-no_read_workqueue --perf-no_write_workqueue --persistent cryptroot\n'
+        printf '  DRY-RUN: cryptsetup refresh %s cryptroot\n' "${refresh_flags[*]}"
         return 0
     fi
 
@@ -842,12 +857,17 @@ tmp.replace(path)
 PY
 
     if [ -n "$ROOT_PREFIX" ]; then
-        printf '0 100 crypt aes-xts-plain64 ... 3 allow_discards no_read_workqueue no_write_workqueue\n' \
+        local fake_flags="no_read_workqueue no_write_workqueue"
+        if grep -qw allow_discards <<<"$table" \
+           || grep -Eq '(^|,)discard(,|$)' <<<"$(awk '{print $4}' <<<"$crypttab_line")"; then
+            fake_flags="allow_discards ${fake_flags}"
+        fi
+        printf '0 100 crypt aes-xts-plain64 ... 3 %s\n' "$fake_flags" \
             >"${ROOT_PREFIX}/.fake-dm-table-cryptroot"
     else
-        cryptsetup refresh --perf-no_read_workqueue --perf-no_write_workqueue --persistent cryptroot
+        cryptsetup refresh "${refresh_flags[@]}" cryptroot
     fi
-    report "APPLIED" "dm-crypt" "cryptroot workqueue bypass persisted in LUKS2 header and /etc/crypttab"
+    report "APPLIED" "dm-crypt" "cryptroot workqueue bypass persisted in LUKS2 header and /etc/crypttab (preserving active discard/perf flags)"
 }
 
 # ===========================================================================
@@ -1071,11 +1091,12 @@ handle_terra_nix_caps_db() {
             : >"${nix_db}.fake-nocow"
         else
             local active_workers=0
-            active_workers="$(pgrep -fc 'nix-daemon(\.worker-|.*--daemon)' 2>/dev/null || true)"
-            # More than 1 nix-daemon process means active client worker(s) exist
-            # (covers Nix <= 2.35 "--daemon" forks and Nix >= 2.36 "nix-daemon.worker-<pid>").
-            if [ "${active_workers:-0}" -gt 1 ]; then
-                die "refusing to rewrite $nix_db while active nix-daemon worker(s) are running (count=$active_workers); retry when Nix is idle"
+            # Any nix-daemon process with PPID != 1 is a spawned client worker
+            # (covers both Nix <= 2.35 daemon forks and Nix >= 2.36 nix-daemon.worker-<pid>).
+            active_workers="$(ps -eo ppid=,args= | awk '$1 != 1 && $2 ~ /(^|\/)nix-daemon(\.worker-|$)/ { c++ } END { print c + 0 }')"
+            if [ "${active_workers:-0}" -gt 0 ]; then
+                report "DEFERRED" "nix-caps-db" "synced rg-storage/caps/drop-in; skipped db.sqlite +C rewrite while ${active_workers} active nix-daemon worker(s) run (re-run: sudo $0 --apply --only nix-caps-db when Nix is idle)"
+                return 0
             fi
             restart_nix_daemon() {
                 systemctl start nix-daemon.socket 2>/dev/null || true
@@ -1218,16 +1239,17 @@ handle_laptop_zswap_sysctl() {
 # ===========================================================================
 handle_laptop_dm_crypt() {
     local issues=()
+    local table=""
     if [ -n "$ROOT_PREFIX" ]; then
         local ftable="${ROOT_PREFIX}/.fake-dm-table-luks"
         if [ -f "$ftable" ]; then
-            grep -qw no_read_workqueue "$ftable" || issues+=("live dmsetup luks missing no_read_workqueue")
-            grep -qw no_write_workqueue "$ftable" || issues+=("live dmsetup luks missing no_write_workqueue")
+            table="$(cat "$ftable")"
+            grep -qw no_read_workqueue <<<"$table" || issues+=("live dmsetup luks missing no_read_workqueue")
+            grep -qw no_write_workqueue <<<"$table" || issues+=("live dmsetup luks missing no_write_workqueue")
         else
             issues+=("dmsetup luks table not verified")
         fi
     elif [ "$(id -u)" -eq 0 ] && command -v dmsetup >/dev/null 2>&1; then
-        local table=""
         table="$(dmsetup table luks 2>/dev/null || true)"
         if [ -z "$table" ]; then
             report "SKIP" "dm-crypt" "dm-crypt mapping 'luks' not active"
@@ -1236,13 +1258,28 @@ handle_laptop_dm_crypt() {
         grep -qw no_read_workqueue <<<"$table" || issues+=("live dmsetup luks missing no_read_workqueue")
         grep -qw no_write_workqueue <<<"$table" || issues+=("live dmsetup luks missing no_write_workqueue")
     else
-        issues+=("requires root to inspect/apply cryptsetup refresh --perf-no_read_workqueue --perf-no_write_workqueue --persistent luks")
+        issues+=("requires root to inspect/apply cryptsetup refresh --allow-discards --perf-no_read_workqueue --perf-no_write_workqueue --persistent luks")
     fi
 
     if [ "${#issues[@]}" -eq 0 ]; then
         report "PASS" "dm-crypt" "luks has no_read_workqueue,no_write_workqueue active"
         return 0
     fi
+
+    local refresh_flags=()
+    if grep -qw allow_discards <<<"$table"; then
+        refresh_flags+=(--allow-discards)
+    fi
+    if grep -qw same_cpu_crypt <<<"$table"; then
+        refresh_flags+=(--perf-same_cpu_crypt)
+    fi
+    if grep -qw submit_from_crypt_cpus <<<"$table"; then
+        refresh_flags+=(--perf-submit_from_crypt_cpus)
+    fi
+    if grep -qw high_priority <<<"$table"; then
+        refresh_flags+=(--perf-high_priority)
+    fi
+    refresh_flags+=(--perf-no_read_workqueue --perf-no_write_workqueue --persistent)
 
     local summary
     summary="$(IFS='; '; printf '%s' "${issues[*]}")"
@@ -1253,16 +1290,20 @@ handle_laptop_dm_crypt() {
 
     report "PLAN" "dm-crypt" "$summary"
     if [ "$MODE" = "dry-run" ]; then
-        printf '  DRY-RUN: cryptsetup refresh --perf-no_read_workqueue --perf-no_write_workqueue --persistent luks\n'
+        printf '  DRY-RUN: cryptsetup refresh %s luks\n' "${refresh_flags[*]}"
         return 0
     fi
     if [ -n "$ROOT_PREFIX" ]; then
-        printf '0 100 crypt aes-xts-plain64 ... 3 allow_discards no_read_workqueue no_write_workqueue\n' \
+        local fake_flags="no_read_workqueue no_write_workqueue"
+        if grep -qw allow_discards <<<"$table"; then
+            fake_flags="allow_discards ${fake_flags}"
+        fi
+        printf '0 100 crypt aes-xts-plain64 ... 3 %s\n' "$fake_flags" \
             >"${ROOT_PREFIX}/.fake-dm-table-luks"
     else
-        cryptsetup refresh --perf-no_read_workqueue --perf-no_write_workqueue --persistent luks
+        cryptsetup refresh "${refresh_flags[@]}" luks
     fi
-    report "APPLIED" "dm-crypt" "luks workqueue bypass persisted in LUKS2 header (rEFInd cmdline untouched)"
+    report "APPLIED" "dm-crypt" "luks workqueue bypass persisted in LUKS2 header (preserving active discard/perf flags, rEFInd cmdline untouched)"
 }
 
 # ===========================================================================
