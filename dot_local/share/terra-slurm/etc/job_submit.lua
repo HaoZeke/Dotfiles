@@ -242,13 +242,19 @@ end
 
 local function resolve_project(job_desc)
   local comment = safe_field(job_desc, "comment") or ""
-  local env = safe_field(job_desc, "environment")
+  local script = safe_field(job_desc, "script")
+  -- Slurm's job_submit/lua logs a warning in slurmctld whenever
+  -- job_desc.environment is touched on a non-batch (srun/salloc) request.
+  local env = nil
+  if type(script) == "string" and script ~= "" then
+    env = safe_field(job_desc, "environment")
+  end
   local opt_out = false
 
   if type(comment) == "string" and comment:lower():find("allow-concurrent", 1, true) then
     opt_out = true
   end
-  if read_env_var(env, "RG_SLURM_ALLOW_CONCURRENT") == "1" then
+  if env and read_env_var(env, "RG_SLURM_ALLOW_CONCURRENT") == "1" then
     opt_out = true
   end
 
@@ -260,7 +266,7 @@ local function resolve_project(job_desc)
     end
   end
 
-  if not slug then
+  if not slug and env then
     local env_proj = read_env_var(env, "RG_PROJECT")
     if env_proj then
       slug = normalize_slug(env_proj)
@@ -271,7 +277,7 @@ local function resolve_project(job_desc)
     slug = extract_repo_from_text(safe_field(job_desc, "work_dir"))
   end
   if not slug then
-    slug = extract_repo_from_text(safe_field(job_desc, "script"))
+    slug = extract_repo_from_text(script)
   end
   if not slug then
     slug = extract_repo_from_text(argv_to_text(job_desc))

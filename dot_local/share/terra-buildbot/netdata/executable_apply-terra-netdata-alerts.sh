@@ -192,19 +192,44 @@ fi
 
 # Verify custom real-fault alarms loaded cleanly when Netdata HTTP API is up.
 if command -v curl >/dev/null 2>&1; then
-  sleep 2
-  alarms=$(curl -fsS "http://127.0.0.1:19999/api/v1/alarms?all" 2>/dev/null || true)
-  for expected in \
-    terra_kernel_cpu_thrash \
-    terra_memory_full_pressure \
-    terra_io_full_pressure \
-    terra_non_slab_available_memory \
-    terra_cpu_tctl_temperature \
-    terra_gpu_temperature \
-    terra_nvme_temperature \
-    terra_nvme_available_spare \
-    terra_nvme_media_errors \
-    terra_nvme_smart_failed; do
+  expected_alarms=(
+    terra_kernel_cpu_thrash
+    terra_memory_full_pressure
+    terra_io_full_pressure
+    terra_non_slab_available_memory
+    terra_cpu_tctl_temperature
+    terra_gpu_temperature
+    terra_nvme_temperature
+    terra_nvme_available_spare
+    terra_nvme_media_errors
+    terra_nvme_smart_failed
+  )
+  max_wait=5
+  if [[ $statsd_changed -eq 1 ]]; then
+    max_wait=20
+  fi
+  sleep 1
+  deadline=$((SECONDS + max_wait))
+  alarms=""
+  while :; do
+    alarms=$(curl -fsS "http://127.0.0.1:19999/api/v1/alarms?all" 2>/dev/null || true)
+    missing=0
+    if [[ -z "$alarms" ]]; then
+      missing=1
+    else
+      for expected in "${expected_alarms[@]}"; do
+        if ! grep -q "\"${expected}\"" <<<"$alarms"; then
+          missing=1
+          break
+        fi
+      done
+    fi
+    if [[ $missing -eq 0 || $SECONDS -ge $deadline ]]; then
+      break
+    fi
+    sleep 1
+  done
+  for expected in "${expected_alarms[@]}"; do
     if [[ -n "$alarms" ]] && ! grep -q "\"${expected}\"" <<<"$alarms"; then
       printf 'warning: expected alarm %s not found in Netdata API yet\n' "$expected" >&2
     fi

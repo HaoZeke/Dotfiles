@@ -134,9 +134,19 @@ expect(j5.dependency == nil, "allow-concurrent comment skips dependency")
 local j5b = submit({
   name = "rcore-env-optout",
   work_dir = "/home/user/Git/Github/ExampleOrg/ridley-core",
+  script = "#!/bin/bash\ntrue\n",
   environment = { RG_SLURM_ALLOW_CONCURRENT = "1" },
 })
 expect(j5b.dependency == nil, "RG_SLURM_ALLOW_CONCURRENT env skips dependency")
+
+local j5c = submit({
+  name = "env-proj-batch",
+  work_dir = "/home/user",
+  script = "#!/bin/bash\ntrue\n",
+  environment = { RG_PROJECT = "ttech-zazu" },
+})
+expect(j5c.comment == "project:ttech-zazu", "RG_PROJECT batch env resolves project, got: " .. tostring(j5c.comment))
+expect(j5c.dependency == "afterany:93001", "RG_PROJECT batch env serializes")
 
 -- 6. Light jobs are never serialized.
 local j6 = submit({
@@ -212,6 +222,31 @@ expect(j12.dependency == nil, "stale active-projects table skips dependency")
 
 -- 13. slurm_job_modify exists and returns SUCCESS.
 expect(slurm_job_modify({}, {}, {}, 1000) == slurm.SUCCESS, "job_modify returns SUCCESS")
+
+-- 14. Interactive (non-batch, script == nil) srun requests must never access
+-- job_desc.environment, which triggers slurmctld _job_env_field warnings.
+local env_touched = false
+local srun_raw = {
+  name = "srun-probe",
+  work_dir = "/home/user/Git/Private/rg-storage",
+  argc = 2,
+  argv = { [0] = "bash", [1] = "-lc" },
+}
+local srun_proxy = setmetatable({}, {
+  __index = function(_, k)
+    if k == "environment" then
+      env_touched = true
+      error("non-batch job_desc.environment must not be accessed")
+    end
+    return srun_raw[k]
+  end,
+  __newindex = function(_, k, v)
+    srun_raw[k] = v
+  end,
+})
+submit(srun_proxy)
+expect(not env_touched, "non-batch srun must not read job_desc.environment")
+expect(srun_raw.comment == "project:rg-storage", "non-batch srun still stamps project, got: " .. tostring(srun_raw.comment))
 
 print(string.format("rg-slurm-job-submit-selftest: %d checks passed", checks))
 LUA
