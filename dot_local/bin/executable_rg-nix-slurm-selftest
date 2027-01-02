@@ -42,16 +42,16 @@ trap cleanup EXIT
 check "rg-nix-slurm contains zero bare rm invocations" \
     bash -c '! grep -En "(^|[[:space:];|&])rm[[:space:]]" "$1"' -- "$TOOL"
 
-# 2. Safe GC defers store GC when Slurm jobs are active while sweeping aged roots & tmp via rtrash.
+# 2a. Safe GC defers store GC when nix-daemon workers are active while sweeping aged roots & tmp via rtrash.
 touch -d '10 days ago' "$ROOTS_DIR/old-root"
 touch "$ROOTS_DIR/fresh-root"
 mkdir -p "$TMP_DIR/old-build" "$TMP_DIR/fresh-build"
 touch -d '2 hours ago' "$TMP_DIR/old-build"
 
-check "gc-safe defers store GC when Slurm active and trashes only aged roots/tmp" \
+check "gc-safe defers store GC when nix-daemon workers active and trashes only aged roots/tmp" \
     bash -c '
-        out="$(RG_NIX_SLURM_MOCK_ACTIVE_JOBS=2 "$1" gc-safe --days 7 --roots-dir "$2" --tmp-dir "$3")"
-        printf "%s\n" "$out" | grep -q "deferred-store-gc active_slurm_jobs=2"
+        out="$(RG_NIX_SLURM_MOCK_ACTIVE_NIX_WORKERS=2 "$1" gc-safe --days 7 --roots-dir "$2" --tmp-dir "$3")"
+        printf "%s\n" "$out" | grep -q "deferred-store-gc active_nix_workers=2"
         printf "%s\n" "$out" | grep -q "swept_roots=1 swept_tmp=1"
         [ ! -e "$2/old-root" ]
         [ -e "$2/fresh-root" ]
@@ -59,6 +59,42 @@ check "gc-safe defers store GC when Slurm active and trashes only aged roots/tmp
         [ -e "$3/fresh-build" ]
         [ -n "$(ls -A "$4/files" 2>/dev/null)" ]
     ' -- "$TOOL" "$ROOTS_DIR" "$TMP_DIR" "$TRASH_DIR"
+
+# 2b. --require-slurm-idle still defers when Slurm jobs are active.
+check "gc-safe --require-slurm-idle defers when Slurm active" \
+    bash -c '
+        out="$(RG_NIX_SLURM_MOCK_ACTIVE_NIX_WORKERS=0 RG_NIX_SLURM_MOCK_ACTIVE_JOBS=2 "$1" gc-safe --require-slurm-idle --days 7 --roots-dir "$2" --tmp-dir "$3")"
+        printf "%s\n" "$out" | grep -q "deferred-store-gc active_slurm_jobs=2"
+    ' -- "$TOOL" "$ROOTS_DIR" "$TMP_DIR"
+
+# 2c. Default gc-safe reclaims aged dead store paths when nix-daemon is idle even if unrelated Slurm jobs run.
+FAKE_BIN="$BOX/bin"
+FAKE_STORE="$BOX/store"
+mkdir -p "$FAKE_BIN" "$FAKE_STORE"
+touch -d '10 days ago' "$FAKE_STORE/aged-dead"
+touch "$FAKE_STORE/fresh-dead"
+cat >"$FAKE_BIN/nix-store" <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = "--gc" ] && [ "\${2:-}" = "--print-dead" ]; then
+    printf '%s\n%s\n' "$FAKE_STORE/aged-dead" "$FAKE_STORE/fresh-dead"
+    exit 0
+fi
+if [ "\${1:-}" = "--delete" ]; then
+    shift
+    printf '%s\n' "\$@" >"$BOX/deleted-store.log"
+    exit 0
+fi
+exit 1
+EOF
+chmod 0755 "$FAKE_BIN/nix-store"
+
+check "gc-safe deletes aged dead store paths with 0 nix workers even while Slurm jobs run" \
+    bash -c '
+        out="$(PATH="$2:$PATH" RG_NIX_SLURM_MOCK_ACTIVE_NIX_WORKERS=0 RG_NIX_SLURM_MOCK_ACTIVE_JOBS=5 "$1" gc-safe --days 7 --roots-dir "$3" --tmp-dir "$4")"
+        printf "%s\n" "$out" | grep -q "deleted_store=1"
+        grep -qx "$5/aged-dead" "$6/deleted-store.log"
+        ! grep -qx "$5/fresh-dead" "$6/deleted-store.log"
+    ' -- "$TOOL" "$FAKE_BIN" "$ROOTS_DIR" "$TMP_DIR" "$FAKE_STORE" "$BOX"
 
 # 3. Config emitters work for nsh, harmonia, attic, and nixbot.
 check "build-hook-config emits accurate nsh.conf key=value template (no fake TOML)" \

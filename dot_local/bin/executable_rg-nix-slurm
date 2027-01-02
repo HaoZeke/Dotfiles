@@ -7,7 +7,7 @@
 # Usage:
 #   rg-nix-slurm audit
 #   rg-nix-slurm run [--cpus N] [--mem SIZE] [--time T] [--partition PART] -- <nix-args...>
-#   rg-nix-slurm gc-safe [--days N] [--roots-dir DIR] [--dry-run] [--quiet]
+#   rg-nix-slurm gc-safe [--days N] [--roots-dir DIR] [--require-slurm-idle] [--dry-run] [--quiet]
 #   rg-nix-slurm build-hook-config [--nsh-bin PATH] [--partition PART] [--cpus N] [--mem SIZE]
 #   rg-nix-slurm cache-config [--backend harmonia|attic|nixbot] [--port PORT]
 set -euo pipefail
@@ -52,6 +52,26 @@ active_slurm_count() {
     local count
     count="$(squeue -h -u "${USER:-$(id -un)}" -t R,CG 2>/dev/null | wc -l | tr -d '[:space:]')"
     printf '%s' "${count:-0}"
+}
+
+active_nix_workers() {
+    if [ -n "${RG_NIX_SLURM_MOCK_ACTIVE_NIX_WORKERS:-}" ]; then
+        printf '%s' "$RG_NIX_SLURM_MOCK_ACTIVE_NIX_WORKERS"
+        return 0
+    fi
+    local cg="${RG_NIX_SLURM_NIX_CGROUP:-/sys/fs/cgroup/system.slice/nix-daemon.service/cgroup.procs}"
+    if [ ! -r "$cg" ]; then
+        printf '0'
+        return 0
+    fi
+    local pids
+    pids="$(wc -l <"$cg" 2>/dev/null | tr -d '[:space:]')"
+    pids="${pids:-0}"
+    if [ "$pids" -gt 1 ] 2>/dev/null; then
+        printf '%d' $((pids - 1))
+    else
+        printf '0'
+    fi
 }
 
 cmd_audit() {
@@ -127,9 +147,19 @@ cmd_audit() {
         fi
     fi
 
-    local active
+    if [ -r /etc/systemd/system/nix-daemon.service.d/50-terra-memory.conf ]; then
+        if grep -Eq '^MemoryMax=' /etc/systemd/system/nix-daemon.service.d/50-terra-memory.conf \
+            && grep -Eq '^CPUQuota=' /etc/systemd/system/nix-daemon.service.d/50-terra-memory.conf; then
+            printf 'PASS nix-daemon.service bounded (MemoryMax + CPUQuota)\n'
+        else
+            printf 'WARN nix-daemon.service drop-in missing MemoryMax= or CPUQuota=\n'
+        fi
+    fi
+
+    local active workers
     active="$(active_slurm_count)"
-    printf 'INFO active_slurm_jobs=%s\n' "$active"
+    workers="$(active_nix_workers)"
+    printf 'INFO active_slurm_jobs=%s active_nix_workers=%s\n' "$active" "$workers"
     [ "$failures" -eq 0 ]
 }
 
@@ -188,6 +218,7 @@ cmd_gc_safe() {
     local dry_run=0
     local quiet=0
     local skip_store=0
+    local require_slurm_idle=0
 
     while [ "$#" -gt 0 ]; do
         case "$1" in
@@ -197,6 +228,7 @@ cmd_gc_safe() {
             --dry-run) dry_run=1; shift ;;
             --quiet) quiet=1; shift ;;
             --skip-store) skip_store=1; shift ;;
+            --require-slurm-idle) require_slurm_idle=1; shift ;;
             -h|--help) usage; exit 0 ;;
             *) die "gc-safe: unknown option: $1" ;;
         esac
@@ -243,21 +275,31 @@ cmd_gc_safe() {
         done
     fi
 
-    # 2. Store GC: NEVER run bare `nix-collect-garbage` while Slurm jobs are active.
-    local active
-    active="$(active_slurm_count)"
+    # 2. Store GC: gate aged `nix-store --delete` on active nix-daemon workers
+    #    so unrelated Slurm jobs do not starve Nix store reclamation.
     if [ "$skip_store" -eq 1 ]; then
         [ "$quiet" -eq 1 ] || printf 'gc-safe swept_roots=%d swept_tmp=%d store_skipped=1\n' "$swept_roots" "$swept_tmp"
         return 0
     fi
 
-    if [ "$active" != "0" ]; then
-        [ "$quiet" -eq 1 ] || printf 'gc-safe deferred-store-gc active_slurm_jobs=%s swept_roots=%d swept_tmp=%d (never run bare nix-collect-garbage while Slurm is active)\n' \
-            "$active" "$swept_roots" "$swept_tmp"
+    local workers active
+    workers="$(active_nix_workers)"
+    if [ "$workers" != "0" ]; then
+        [ "$quiet" -eq 1 ] || printf 'gc-safe deferred-store-gc active_nix_workers=%s swept_roots=%d swept_tmp=%d (never delete store paths while nix-daemon workers are active)\n' \
+            "$workers" "$swept_roots" "$swept_tmp"
         return 0
     fi
 
-    # When idle, delete ONLY dead store paths older than --days (nix-old-unused.sh pattern).
+    if [ "$require_slurm_idle" -eq 1 ]; then
+        active="$(active_slurm_count)"
+        if [ "$active" != "0" ]; then
+            [ "$quiet" -eq 1 ] || printf 'gc-safe deferred-store-gc active_slurm_jobs=%s swept_roots=%d swept_tmp=%d (--require-slurm-idle set)\n' \
+                "$active" "$swept_roots" "$swept_tmp"
+            return 0
+        fi
+    fi
+
+    # When nix-daemon is idle, delete ONLY dead store paths older than --days in bounded chunks.
     if command -v nix-store >/dev/null 2>&1; then
         local dead_path
         local aged_paths=()
@@ -277,9 +319,14 @@ cmd_gc_safe() {
                 deleted_store="${#aged_paths[@]}"
                 [ "$quiet" -eq 1 ] || printf 'would-delete-store-paths count=%d days=%d\n' "$deleted_store" "$days"
             else
-                if nix-store --delete "${aged_paths[@]}" >/dev/null 2>&1; then
-                    deleted_store="${#aged_paths[@]}"
-                fi
+                local idx=0 batch_size=200 total="${#aged_paths[@]}"
+                while (( idx < total )); do
+                    local chunk=("${aged_paths[@]:idx:batch_size}")
+                    if nix-store --delete "${chunk[@]}" >/dev/null 2>&1; then
+                        deleted_store=$((deleted_store + ${#chunk[@]}))
+                    fi
+                    idx=$((idx + batch_size))
+                done
             fi
         fi
     fi
