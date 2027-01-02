@@ -105,21 +105,27 @@ check "prepare allocates pooled Slurm job and records state" \
     -- "$EXEC_BIN" "$POOL_DIR"
 
 # 3. Run stage attaches to pooled job via --jobid=424242 --overlap.
+FAKE_PODMAN_CONF="$BOX/containers-slurm.conf"
+printf '[containers]\ncgroups = "disabled"\n' >"$FAKE_PODMAN_CONF"
+export RG_PODMAN_SLURM_CONF="$FAKE_PODMAN_CONF"
 STAGE_SCRIPT="$BOX/stage.sh"
 cat >"$STAGE_SCRIPT" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-printf 'stage-ok CARGO_TRIM_PATHS=%s SOURCE_DATE_EPOCH=%s\n' "${CARGO_TRIM_PATHS:-}" "${SOURCE_DATE_EPOCH:-}"
+printf 'stage-ok CARGO_TRIM_PATHS=%s SOURCE_DATE_EPOCH=%s CONTAINERS_CONF_OVERRIDE=%s DBUS=%s\n' \
+    "${CARGO_TRIM_PATHS:-}" "${SOURCE_DATE_EPOCH:-}" "${CONTAINERS_CONF_OVERRIDE:-}" "${DBUS_SESSION_BUS_ADDRESS:-}"
 EOF
 chmod +x "$STAGE_SCRIPT"
 
-check "run stage executes inside pooled Slurm allocation with deterministic env" \
+check "run stage executes inside pooled Slurm allocation with deterministic env and Podman containment" \
     bash -c '
-        out="$("$1" run "$2" step_script)"
+        out="$(env -u CONTAINERS_CONF_OVERRIDE "$1" run "$2" step_script)"
         printf "%s\n" "$out" | grep -q "CARGO_TRIM_PATHS=all"
+        printf "%s\n" "$out" | grep -q "CONTAINERS_CONF_OVERRIDE=$4"
+        printf "%s\n" "$out" | grep -q "DBUS=unix:path=/nonexistent"
         grep -q -- "--jobid=424242" "$3/srun.log"
         grep -q -- "--overlap" "$3/srun.log"
-    ' -- "$EXEC_BIN" "$STAGE_SCRIPT" "$BOX"
+    ' -- "$EXEC_BIN" "$STAGE_SCRIPT" "$BOX" "$FAKE_PODMAN_CONF"
 
 # 4. Cleanup cancels pooled job, seals deferred log dir out-of-band, and retires .tmp workspace + state via rtrash.
 printf 'scratch\n' >"${PROJ_DIR}.tmp/leftover.txt"

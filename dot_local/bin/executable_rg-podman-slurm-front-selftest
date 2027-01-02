@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Offline selftest for rg-podman-slurm-front and containers-slurm.conf.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO="${1:-$(cd -- "$SCRIPT_DIR/../.." && pwd)}"
+
+FRONT="$SCRIPT_DIR/rg-podman-slurm-front"
+[ -x "$FRONT" ] || FRONT="$REPO/dot_local/bin/executable_rg-podman-slurm-front"
+[ -x "$FRONT" ] || { printf 'FAIL: rg-podman-slurm-front not found\n' >&2; exit 1; }
+
+CONF="${HOME}/.local/share/terra-slurm/etc/containers-slurm.conf"
+[ -r "$CONF" ] || CONF="$REPO/dot_local/share/terra-slurm/etc/containers-slurm.conf"
+[ -r "$CONF" ] || { printf 'FAIL: containers-slurm.conf not found\n' >&2; exit 1; }
+
+fail() {
+    printf 'FAIL: %s\n' "$*" >&2
+    exit 1
+}
+
+# 1. Verify containers-slurm.conf contains the proven Slurm containment keys.
+grep -Eq '^cgroups = "disabled"$' "$CONF" || fail "containers-slurm.conf missing cgroups = disabled"
+grep -Eq '^cgroupns = "host"$' "$CONF" || fail "containers-slurm.conf missing cgroupns = host"
+grep -Eq '^cgroup_manager = "cgroupfs"$' "$CONF" || fail "containers-slurm.conf missing cgroup_manager = cgroupfs"
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/rg-podman-front-selftest.XXXXXX")"
+cleanup() {
+    if command -v rtrash >/dev/null 2>&1; then
+        rtrash put --plain --in-use=ignore -rf -- "$TMP" >/dev/null 2>&1 || true
+    fi
+}
+trap cleanup EXIT
+
+FAKE_PODMAN="$TMP/fake-podman"
+cat >"$FAKE_PODMAN" <<'EOF'
+#!/usr/bin/env bash
+printf 'CONF=%s\nDBUS=%s\nARGS=%s\n' \
+    "${CONTAINERS_CONF_OVERRIDE:-<unset>}" \
+    "${DBUS_SESSION_BUS_ADDRESS:-<unset>}" \
+    "$*"
+exit 17
+EOF
+chmod 0755 "$FAKE_PODMAN"
+
+# 2. Outside Slurm (e.g. Quadlets or interactive shell): pure passthrough.
+rc=0
+out="$(env -u SLURM_JOB_ID -u CONTAINERS_CONF_OVERRIDE \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/1000/bus" \
+    RG_PODMAN_BIN="$FAKE_PODMAN" \
+    RG_PODMAN_SLURM_CONF="$CONF" \
+    bash "$FRONT" ps --all)" || rc=$?
+[ "$rc" -eq 17 ] || fail "outside-Slurm exit code not preserved ($rc)"
+grep -Fxq 'CONF=<unset>' <<<"$out" || fail "outside-Slurm unexpectedly set CONTAINERS_CONF_OVERRIDE: $out"
+grep -Fxq 'DBUS=unix:path=/run/user/1000/bus' <<<"$out" || fail "outside-Slurm modified D-Bus: $out"
+grep -Fxq 'ARGS=ps --all' <<<"$out" || fail "outside-Slurm mangled args: $out"
+
+# 3. Inside Slurm: pins CONTAINERS_CONF_OVERRIDE and blocks session D-Bus fallback.
+rc=0
+out="$(env -u CONTAINERS_CONF_OVERRIDE \
+    SLURM_JOB_ID="93320" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/1000/bus" \
+    RG_PODMAN_BIN="$FAKE_PODMAN" \
+    RG_PODMAN_SLURM_CONF="$CONF" \
+    bash "$FRONT" build --tag demo .)" || rc=$?
+[ "$rc" -eq 17 ] || fail "inside-Slurm exit code not preserved ($rc)"
+grep -Fxq "CONF=${CONF}" <<<"$out" || fail "inside-Slurm did not pin CONTAINERS_CONF_OVERRIDE: $out"
+grep -Fxq 'DBUS=unix:path=/nonexistent' <<<"$out" || fail "inside-Slurm did not block D-Bus: $out"
+grep -Fxq 'ARGS=build --tag demo .' <<<"$out" || fail "inside-Slurm mangled args: $out"
+
+# 4. Inside Slurm with RG_PODMAN_NO_SLURM_CONTAIN=1: pure opt-out passthrough.
+rc=0
+out="$(env -u CONTAINERS_CONF_OVERRIDE \
+    SLURM_JOB_ID="93320" \
+    RG_PODMAN_NO_SLURM_CONTAIN="1" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/1000/bus" \
+    RG_PODMAN_BIN="$FAKE_PODMAN" \
+    RG_PODMAN_SLURM_CONF="$CONF" \
+    bash "$FRONT" run --rm alpine true)" || rc=$?
+[ "$rc" -eq 17 ] || fail "opt-out exit code not preserved ($rc)"
+grep -Fxq 'CONF=<unset>' <<<"$out" || fail "opt-out still set CONTAINERS_CONF_OVERRIDE: $out"
+grep -Fxq 'DBUS=unix:path=/run/user/1000/bus' <<<"$out" || fail "opt-out still modified D-Bus: $out"
+
+# 5. Inside Slurm with pre-set caller CONTAINERS_CONF_OVERRIDE: preserves caller conf, still blocks D-Bus.
+rc=0
+out="$(env \
+    SLURM_JOB_ID="93320" \
+    CONTAINERS_CONF_OVERRIDE="/tmp/custom.conf" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/1000/bus" \
+    RG_PODMAN_BIN="$FAKE_PODMAN" \
+    RG_PODMAN_SLURM_CONF="$CONF" \
+    bash "$FRONT" info)" || rc=$?
+[ "$rc" -eq 17 ] || fail "custom-conf exit code not preserved ($rc)"
+grep -Fxq 'CONF=/tmp/custom.conf' <<<"$out" || fail "custom CONTAINERS_CONF_OVERRIDE was overwritten: $out"
+grep -Fxq 'DBUS=unix:path=/nonexistent' <<<"$out" || fail "custom-conf did not block D-Bus: $out"
+
+printf 'rg-podman-slurm-front-selftest: ok\n'

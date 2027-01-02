@@ -92,6 +92,16 @@ configure_build_env() {
     export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1704067200}"
     mkdir -p "$TMPDIR" "$PIXI_CACHE_DIR"
 
+    # Keep rootless Podman/Buildah inside the Slurm step's cgroup (slurmstepd.scope)
+    # instead of escaping to user@1000.service via session D-Bus / libpod scopes.
+    if [ "${RG_PODMAN_NO_SLURM_CONTAIN:-0}" != "1" ]; then
+        local podman_slurm_conf="${RG_PODMAN_SLURM_CONF:-$HOME/.local/share/terra-slurm/etc/containers-slurm.conf}"
+        if [ -z "${CONTAINERS_CONF_OVERRIDE-}" ] && [ -r "$podman_slurm_conf" ]; then
+            export CONTAINERS_CONF_OVERRIDE="$podman_slurm_conf"
+        fi
+        export DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent"
+    fi
+
     # CI jobs authenticate via CI_JOB_TOKEN; clear any global glab helper so
     # gitguard does not emit missing-glab errors during get_sources.
     local gc_idx="${GIT_CONFIG_COUNT:-0}"

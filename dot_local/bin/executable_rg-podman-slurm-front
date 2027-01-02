@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Slurm-scoped rootless Podman/Buildah containment shim for rgam5terra.
+#
+# ~/.local/bin/podman links to this file on rgam5terra. Outside a Slurm
+# allocation (including systemd user Quadlets) it passes straight through to
+# /usr/bin/podman untouched. Inside a Slurm allocation (SLURM_JOB_ID set,
+# unless RG_PODMAN_NO_SLURM_CONTAIN=1), it pins CONTAINERS_CONF_OVERRIDE to
+# containers-slurm.conf and blocks Podman/Buildah's session D-Bus fallback
+# (godbus falls back to $XDG_RUNTIME_DIR/bus even when DBUS_SESSION_BUS_ADDRESS
+# is unset) so podman run, conmon, and podman build stay inside slurmstepd.scope.
+set -euo pipefail
+
+real_podman="${RG_PODMAN_BIN:-/usr/bin/podman}"
+
+if [ -n "${SLURM_JOB_ID-}" ] && [ "${RG_PODMAN_NO_SLURM_CONTAIN:-0}" != "1" ]; then
+    conf_default="${RG_PODMAN_SLURM_CONF:-${HOME}/.local/share/terra-slurm/etc/containers-slurm.conf}"
+    if [ -z "${CONTAINERS_CONF_OVERRIDE-}" ] && [ -r "$conf_default" ]; then
+        export CONTAINERS_CONF_OVERRIDE="$conf_default"
+    fi
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent"
+fi
+
+exec "$real_podman" "$@"
