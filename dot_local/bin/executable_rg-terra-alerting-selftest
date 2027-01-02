@@ -123,7 +123,7 @@ for alarm in ram_in_use ram_available oom_kill; do
   ' "${NETDATA_DIR}/ram.conf" || fail "ram.conf must silence ${alarm}"
 done
 
-# terra-real-faults.conf must define all ten host-fault alerts, routing only NVMe
+# terra-real-faults.conf must define all eleven host-fault alerts, routing only NVMe
 # hardware/SMART faults to critical_hw while keeping Zazu-owned alarms on sysadmin.
 for alarm in \
   terra_kernel_cpu_thrash \
@@ -132,7 +132,8 @@ for alarm in \
   terra_non_slab_available_memory \
   terra_cpu_tctl_temperature \
   terra_gpu_temperature \
-  terra_nvme_temperature; do
+  terra_nvme_temperature \
+  terra_slurm_node_drained; do
   awk -v target="$alarm" '
     ($1 == "template:" || $1 == "alarm:") && $2 == target { in_blk = 1; next }
     in_blk && /^[[:space:]]*to:[[:space:]]*sysadmin/ { found = 1; exit }
@@ -161,6 +162,7 @@ rg -q '^ManagedOOMMemoryPressure=kill$' "$USER_SLICE" \
 rg -q '^MemoryHigh=10G$' "$NIX_MEM" || fail "nix-daemon-memory.conf must set MemoryHigh=10G"
 rg -q '^MemoryMax=14G$' "$NIX_MEM" || fail "nix-daemon-memory.conf must set MemoryMax=14G"
 rg -q '^CPUQuota=1600%$' "$NIX_MEM" || fail "nix-daemon-memory.conf must set CPUQuota=1600%"
+rg -q '^Delegate=yes$' "$NIX_MEM" || fail "nix-daemon-memory.conf must set Delegate=yes"
 rg -q 'TERRA_HOST_RESERVE_MB:-12288' "$SLURM_APPLY" \
   || fail "apply-terra-slurm.sh must default TERRA_HOST_RESERVE_MB to 12288"
 rg -q 'nix-daemon\.service\.d/50-terra-memory\.conf' "$SLURM_APPLY" \

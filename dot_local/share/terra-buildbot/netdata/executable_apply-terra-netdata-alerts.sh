@@ -203,6 +203,7 @@ if command -v curl >/dev/null 2>&1; then
     terra_nvme_available_spare
     terra_nvme_media_errors
     terra_nvme_smart_failed
+    terra_slurm_node_drained
   )
   max_wait=5
   if [[ $statsd_changed -eq 1 ]]; then

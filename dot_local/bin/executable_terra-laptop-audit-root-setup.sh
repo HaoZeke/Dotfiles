@@ -13,8 +13,9 @@
 #                 install /etc/sysctl.d/99-memory.conf (page-cluster=0,
 #                 watermark_boost_factor=0, dirty_bytes=256MiB / 64MiB).
 #   slurm-memory  Set RealMemory=47227 MemSpecLimit=12288, enable
-#                 JobAcctGatherType=jobacct_gather/cgroup with no_file_cache in
-#                 /etc/slurm-llnl/slurm.conf, retire stale /etc/slurm/ dir -> symlink.
+#                 JobAcctGatherType=jobacct_gather/cgroup with no_file_cache,
+#                 set backfill/multifactor small-job priority parameters in
+#                 /etc/slurm-llnl/slurm.conf, retire stale /etc/slurm/ -> symlink.
 #   smartd-btrfs  Enable smartd.service, install system terra-notify-failure@.service,
 #                 add OnFailure + idle scheduling drop-ins for hz-btrfs-{scrub,balance}.
 #   dm-crypt      Enable no-read-workqueue,no-write-workqueue on cryptroot
@@ -22,10 +23,10 @@
 #   snapper       Set TIMELINE_LIMIT_YEARLY="0" on /etc/snapper/configs/home,
 #                 verify QGROUP stays aligned with rg-storage simple quotas, and
 #                 remove orphaned empty non-subvolume /home/.snapshots/857.
-#   nix-caps-db   Sync /usr/local/sbin/rg-storage and /etc/rg-storage/host.toml
-#                 (auto_optimise_store = false), apply rg-storage caps, and
-#                 rewrite /nix/var/nix/db/db.sqlite with chattr +C while nix-daemon
-#                 is stopped and idle.
+#   nix-caps-db   Sync /usr/local/sbin/rg-storage, /etc/rg-storage/host.toml
+#                 (auto_optimise_store = false), and nix-daemon.service memory +
+#                 Delegate=yes drop-in, apply rg-storage caps, and rewrite
+#                 /nix/var/nix/db/db.sqlite with chattr +C while nix-daemon is idle.
 #
 # rgx1gen11 components (--only):
 #   zswap-sysctl  Preserve zswap in front of disk swapfiles (zram0 is pri 0 reserve),
@@ -497,6 +498,7 @@ handle_terra_slurm_memory() {
         return 0
     fi
 
+    local want_sched_params="bf_job_part_count_reserve=1,bf_min_age_reserve=600,bf_interval=5,bf_continue"
     local issues=()
     if ! grep -Eq '^NodeName=rgam5terra[[:space:]].*RealMemory=47227([[:space:]]|$)' "$slurm_conf"; then
         issues+=("NodeName=rgam5terra RealMemory != 47227")
@@ -510,6 +512,21 @@ handle_terra_slurm_memory() {
     if ! grep -Eq '^[[:space:]]*JobAcctGatherParams=no_file_cache[[:space:]]*$' "$slurm_conf"; then
         issues+=("missing JobAcctGatherParams=no_file_cache")
     fi
+    if ! grep -Eq "^[[:space:]]*SchedulerParameters=${want_sched_params}[[:space:]]*$" "$slurm_conf"; then
+        issues+=("SchedulerParameters != ${want_sched_params}")
+    fi
+    if ! grep -Eq '^[[:space:]]*PriorityType=priority/multifactor[[:space:]]*$' "$slurm_conf"; then
+        issues+=("missing PriorityType=priority/multifactor")
+    fi
+    if ! grep -Eq '^[[:space:]]*PriorityWeightJobSize=1000[[:space:]]*$' "$slurm_conf"; then
+        issues+=("missing PriorityWeightJobSize=1000")
+    fi
+    if ! grep -Eq '^[[:space:]]*PriorityFavorSmall=YES[[:space:]]*$' "$slurm_conf"; then
+        issues+=("missing PriorityFavorSmall=YES")
+    fi
+    if ! grep -Eq '^[[:space:]]*PriorityFlags=SMALL_RELATIVE_TO_TIME[[:space:]]*$' "$slurm_conf"; then
+        issues+=("missing PriorityFlags=SMALL_RELATIVE_TO_TIME")
+    fi
     if [ -d "$stale_etc_slurm" ] && [ ! -L "$stale_etc_slurm" ]; then
         issues+=("stale directory /etc/slurm exists (should symlink -> slurm-llnl)")
     elif [ ! -L "$stale_etc_slurm" ]; then
@@ -517,7 +534,7 @@ handle_terra_slurm_memory() {
     fi
 
     if [ "${#issues[@]}" -eq 0 ]; then
-        report "PASS" "slurm-memory" "RealMemory=47227 MemSpecLimit=12288, jobacct_gather/cgroup+no_file_cache, /etc/slurm -> slurm-llnl"
+        report "PASS" "slurm-memory" "RealMemory=47227 MemSpecLimit=12288, jobacct_gather/cgroup+no_file_cache, backfill/small-job priority, /etc/slurm -> slurm-llnl"
         return 0
     fi
 
@@ -531,18 +548,27 @@ handle_terra_slurm_memory() {
     report "PLAN" "slurm-memory" "$summary"
     backup_file "$slurm_conf"
     if [ "$MODE" = "dry-run" ]; then
-        printf '  DRY-RUN: update %s (RealMemory=47227 MemSpecLimit=12288, JobAcctGatherType=jobacct_gather/cgroup, JobAcctGatherParams=no_file_cache)\n' "$slurm_conf"
+        printf '  DRY-RUN: update %s (RealMemory=47227 MemSpecLimit=12288, JobAcctGatherType=jobacct_gather/cgroup, JobAcctGatherParams=no_file_cache, SchedulerParameters=%s, PriorityType/WeightJobSize/FavorSmall/Flags)\n' "$slurm_conf" "$want_sched_params"
     else
-        python3 - "$slurm_conf" <<'PY'
+        python3 - "$slurm_conf" "$want_sched_params" <<'PY'
 import re, sys
 from pathlib import Path
 
 conf_path = Path(sys.argv[1])
+want_sched_params = sys.argv[2]
 lines = conf_path.read_text(encoding="utf-8").splitlines()
 out = []
 saw_node = False
-saw_gather_type = False
-saw_gather_params = False
+desired_kv = {
+    "JobAcctGatherType": "jobacct_gather/cgroup",
+    "JobAcctGatherParams": "no_file_cache",
+    "SchedulerParameters": want_sched_params,
+    "PriorityType": "priority/multifactor",
+    "PriorityWeightJobSize": "1000",
+    "PriorityFavorSmall": "YES",
+    "PriorityFlags": "SMALL_RELATIVE_TO_TIME",
+}
+seen_kv = set()
 
 for line in lines:
     if re.match(r"^\s*NodeName=rgam5terra(\s|$)", line):
@@ -566,34 +592,56 @@ for line in lines:
             new_tokens.insert(idx, "MemSpecLimit=12288")
         out.append(" ".join(new_tokens))
         saw_node = True
-    elif re.match(r"^\s*JobAcctGatherType\s*=", line):
-        out.append("JobAcctGatherType=jobacct_gather/cgroup")
-        saw_gather_type = True
-    elif re.match(r"^\s*JobAcctGatherParams\s*=", line):
-        out.append("JobAcctGatherParams=no_file_cache")
-        saw_gather_params = True
+        continue
+
+    matched_key = None
+    for key in desired_kv:
+        if re.match(rf"^\s*{re.escape(key)}\s*=", line):
+            matched_key = key
+            break
+    if matched_key is not None:
+        if matched_key not in seen_kv:
+            out.append(f"{matched_key}={desired_kv[matched_key]}")
+            seen_kv.add(matched_key)
     else:
         out.append(line)
 
 if not saw_node:
     raise SystemExit(f"NodeName=rgam5terra not found in {conf_path}")
 
-insert_block = []
-if not saw_gather_type:
-    insert_block.append("JobAcctGatherType=jobacct_gather/cgroup")
-if not saw_gather_params:
-    insert_block.append("JobAcctGatherParams=no_file_cache")
+acct_insert = [
+    f"{k}={desired_kv[k]}"
+    for k in ("JobAcctGatherType", "JobAcctGatherParams")
+    if k not in seen_kv
+]
+sched_insert = [
+    f"{k}={desired_kv[k]}"
+    for k in ("SchedulerParameters", "PriorityType", "PriorityWeightJobSize", "PriorityFavorSmall", "PriorityFlags")
+    if k not in seen_kv
+]
 
-if insert_block:
+if acct_insert:
     final = []
     inserted = False
     for line in out:
         final.append(line)
         if not inserted and re.match(r"^\s*AccountingStorageType\s*=", line):
-            final.extend(insert_block)
+            final.extend(acct_insert)
             inserted = True
     if not inserted:
-        final.extend(insert_block)
+        final.extend(acct_insert)
+    out = final
+
+if sched_insert:
+    final = []
+    inserted = False
+    for line in out:
+        final.append(line)
+        if not inserted and re.match(r"^\s*SchedulerType\s*=", line):
+            final.extend(sched_insert)
+            inserted = True
+    if not inserted:
+        final.extend(sched_insert)
     out = final
 
 tmp = conf_path.with_suffix(".conf.tmp")
@@ -915,10 +963,14 @@ handle_terra_nix_caps_db() {
     local sbin_rg_storage
     sbin_rg_storage="$(hp /usr/local/sbin/rg-storage)"
     local user_rg_storage="${TARGET_HOME}/.local/bin/rg-storage"
+    local nix_mem_src="${TARGET_HOME}/.local/share/terra-slurm/etc/nix-daemon-memory.conf"
+    local nix_mem_dst
+    nix_mem_dst="$(hp /etc/systemd/system/nix-daemon.service.d/50-terra-memory.conf)"
 
     local issues=()
     local need_sbin_sync=0
     local need_toml_sync=0
+    local need_nix_mem_sync=0
     local need_caps_apply=0
     local need_db_nocow=0
 
@@ -932,6 +984,12 @@ handle_terra_nix_caps_db() {
             issues+=("/etc/rg-storage/host.toml out of sync with $host_toml_src")
         fi
     fi
+    if [ -f "$nix_mem_src" ]; then
+        if [ ! -f "$nix_mem_dst" ] || ! cmp -s "$nix_mem_src" "$nix_mem_dst"; then
+            need_nix_mem_sync=1
+            issues+=("/etc/systemd/system/nix-daemon.service.d/50-terra-memory.conf out of sync with $nix_mem_src")
+        fi
+    fi
     if [ -f "$nix_conf" ] && grep -Eq '^[[:space:]]*auto-optimise-store[[:space:]]*=[[:space:]]*true([[:space:]]|$)' "$nix_conf"; then
         need_caps_apply=1
         issues+=("/etc/nix/nix.conf still sets auto-optimise-store = true")
@@ -942,7 +1000,7 @@ handle_terra_nix_caps_db() {
     fi
 
     if [ "${#issues[@]}" -eq 0 ]; then
-        report "PASS" "nix-caps-db" "rg-storage synced, auto-optimise-store=false, /nix/var/nix/db/db.sqlite has +C"
+        report "PASS" "nix-caps-db" "rg-storage + nix-daemon drop-in synced, auto-optimise-store=false, /nix/var/nix/db/db.sqlite has +C"
         return 0
     fi
 
@@ -977,6 +1035,19 @@ handle_terra_nix_caps_db() {
             fi
         fi
         need_caps_apply=1
+    fi
+
+    if [ "$need_nix_mem_sync" -eq 1 ]; then
+        backup_file "$nix_mem_dst"
+        if [ "$MODE" = "dry-run" ]; then
+            printf '  DRY-RUN: install -D -m 0644 %s %s && systemctl daemon-reload\n' "$nix_mem_src" "$nix_mem_dst"
+        else
+            install -D -m 0644 "$nix_mem_src" "$nix_mem_dst"
+            if [ "$(id -u)" -eq 0 ] && [ -z "$ROOT_PREFIX" ]; then
+                chown root:root "$nix_mem_dst"
+            fi
+            systemctl_cmd daemon-reload
+        fi
     fi
 
     if [ "$need_caps_apply" -eq 1 ]; then

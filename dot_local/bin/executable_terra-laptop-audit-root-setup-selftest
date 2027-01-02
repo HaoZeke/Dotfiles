@@ -44,7 +44,8 @@ mkdir -p \
     "$troot/usr/local/sbin" \
     "$troot/home/.snapshots/857" \
     "$thome/.local/bin" \
-    "$thome/.local/share/rgam5terra"
+    "$thome/.local/share/rgam5terra" \
+    "$thome/.local/share/terra-slurm/etc"
 
 printf 'Y\n' >"$troot/sys/module/zswap/parameters/enabled"
 printf '3\n' >"$troot/proc/sys/vm/page-cluster"
@@ -64,6 +65,8 @@ vm.swappiness = 10
 EOF
 cat >"$troot/etc/slurm-llnl/slurm.conf" <<'EOF'
 ClusterName=terra
+SchedulerType=sched/backfill
+SchedulerParameters=bf_job_part_count_reserve=1,bf_interval=5
 AccountingStorageType=accounting_storage/none
 NodeName=rgam5terra CPUs=32 RealMemory=53248 Gres=gpu:1 State=UNKNOWN
 EOF
@@ -83,6 +86,7 @@ printf 'new-bin\n' >"$thome/.local/bin/rg-storage"
 chmod 0755 "$thome/.local/bin/rg-storage"
 printf 'auto_optimise_store = true\n' >"$troot/etc/rg-storage/host.toml"
 printf 'auto_optimise_store = false\n' >"$thome/.local/share/rgam5terra/rg-storage-host.toml"
+printf '[Service]\nMemoryHigh=10G\nMemoryMax=14G\nCPUQuota=1600%%\nDelegate=yes\n' >"$thome/.local/share/terra-slurm/etc/nix-daemon-memory.conf"
 printf 'auto-optimise-store = true\n' >"$troot/etc/nix/nix.conf"
 printf 'sqlite-data\n' >"$troot/nix/var/nix/db/db.sqlite"
 
@@ -113,6 +117,11 @@ rg -q '^vm\.watermark_boost_factor = 0$' "$troot/etc/sysctl.d/99-memory.conf" ||
 rg -q '^NodeName=rgam5terra .*RealMemory=47227 MemSpecLimit=12288 ' "$troot/etc/slurm-llnl/slurm.conf" || fail "slurm.conf RealMemory/MemSpecLimit not updated"
 rg -q '^JobAcctGatherType=jobacct_gather/cgroup$' "$troot/etc/slurm-llnl/slurm.conf" || fail "slurm.conf missing JobAcctGatherType"
 rg -q '^JobAcctGatherParams=no_file_cache$' "$troot/etc/slurm-llnl/slurm.conf" || fail "slurm.conf missing JobAcctGatherParams"
+rg -q '^SchedulerParameters=bf_job_part_count_reserve=1,bf_min_age_reserve=600,bf_interval=5,bf_continue$' "$troot/etc/slurm-llnl/slurm.conf" || fail "slurm.conf missing updated SchedulerParameters"
+rg -q '^PriorityType=priority/multifactor$' "$troot/etc/slurm-llnl/slurm.conf" || fail "slurm.conf missing PriorityType"
+rg -q '^PriorityWeightJobSize=1000$' "$troot/etc/slurm-llnl/slurm.conf" || fail "slurm.conf missing PriorityWeightJobSize"
+rg -q '^PriorityFavorSmall=YES$' "$troot/etc/slurm-llnl/slurm.conf" || fail "slurm.conf missing PriorityFavorSmall"
+rg -q '^PriorityFlags=SMALL_RELATIVE_TO_TIME$' "$troot/etc/slurm-llnl/slurm.conf" || fail "slurm.conf missing PriorityFlags"
 [ -L "$troot/etc/slurm" ] && [ "$(readlink "$troot/etc/slurm")" = "slurm-llnl" ] || fail "/etc/slurm not symlinked to slurm-llnl"
 rg -q '^OnFailure=terra-notify-failure@%n\.service$' "$troot/etc/systemd/system/hz-btrfs-scrub.service.d/50-notify-and-throttle.conf" || fail "scrub drop-in missing OnFailure"
 rg -q '^IOSchedulingClass=idle$' "$troot/etc/systemd/system/hz-btrfs-balance.service.d/51-throttle.conf" || fail "balance drop-in missing idle IO"
@@ -120,6 +129,7 @@ rg -q 'no-read-workqueue,no-write-workqueue' "$troot/etc/crypttab" || fail "cryp
 rg -q '^TIMELINE_LIMIT_YEARLY="0"$' "$troot/etc/snapper/configs/home" || fail "snapper home yearly limit not 0"
 [ ! -e "$troot/home/.snapshots/857" ] || fail "orphan 857 not removed"
 cmp -s "$thome/.local/bin/rg-storage" "$troot/usr/local/sbin/rg-storage" || fail "rg-storage sbin not synced"
+cmp -s "$thome/.local/share/terra-slurm/etc/nix-daemon-memory.conf" "$troot/etc/systemd/system/nix-daemon.service.d/50-terra-memory.conf" || fail "nix-daemon-memory drop-in not synced"
 rg -q '^auto-optimise-store = false$' "$troot/etc/nix/nix.conf" || fail "nix.conf auto-optimise-store not false"
 [ -f "$troot/nix/var/nix/db/db.sqlite.fake-nocow" ] || fail "nix db not rewritten +C"
 
@@ -131,6 +141,8 @@ rg -q '^auto-optimise-store = false$' "$troot/etc/nix/nix.conf" || fail "nix.con
 RG_HOST_AUDIT_ALLOW_FAKE_ROOT=1 "$script" --apply --host rgam5terra --user rgoswami --user-home "$thome" --root "$troot" >"$tmpdir/t-apply2.out"
 [ "$(grep -o 'zswap\.enabled=0' "$troot/boot/loader/entries/arch-rg.conf" | wc -l)" -eq 1 ] || fail "duplicate zswap.enabled=0 token"
 [ "$(grep -o 'no-read-workqueue' "$troot/etc/crypttab" | wc -l)" -eq 1 ] || fail "duplicate no-read-workqueue token"
+[ "$(grep -c '^SchedulerParameters=' "$troot/etc/slurm-llnl/slurm.conf")" -eq 1 ] || fail "duplicate SchedulerParameters line"
+[ "$(grep -c '^PriorityFlags=' "$troot/etc/slurm-llnl/slurm.conf")" -eq 1 ] || fail "duplicate PriorityFlags line"
 
 # ---------------------------------------------------------------------------
 # 2. rgx1gen11 fake-root lifecycle: preserves zswap=Y ahead of disk swapfiles
