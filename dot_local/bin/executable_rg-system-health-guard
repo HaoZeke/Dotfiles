@@ -1009,7 +1009,22 @@ def read_backups(now: float) -> dict[str, Any]:
     home = Path.home()
     profile = home / ".config/ttech-backup/workstation.toml"
     receipt = home / ".local/state/ttech-backup/.workstation/last-verified.json"
-    if not profile.is_file() and not receipt.exists():
+
+    enabled = True
+    max_age_hours = BACKUP_DEFAULT_MAX_AGE_HOURS
+    has_profile = profile.is_file()
+    if has_profile:
+        try:
+            cfg = tomllib.loads(profile.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(cfg.get("enabled"), bool):
+                enabled = cfg["enabled"]
+            raw_max = cfg.get("max_age_hours")
+            if type(raw_max) is int and 1 <= raw_max <= 168:
+                max_age_hours = float(raw_max)
+        except (OSError, ValueError):
+            pass
+
+    if (not has_profile or not enabled) and not receipt.exists():
         terra_stamp = home / ".local/state/rg-terra-backup.last"
         terra_repo = home / "Backups/borg-terra"
         terra_timer_unit = home / ".config/systemd/user/rg-terra-backup.timer"
@@ -1030,7 +1045,7 @@ def read_backups(now: float) -> dict[str, Any]:
                 "configured": True,
                 "enabled": True,
                 "mode": "terra-borg",
-                "max_age_hours": BACKUP_DEFAULT_MAX_AGE_HOURS,
+                "max_age_hours": max_age_hours,
                 "verified": verified,
                 "sources": None,
                 "handoffs": None,
@@ -1040,19 +1055,8 @@ def read_backups(now: float) -> dict[str, Any]:
                 "timers": {"rg-terra-backup.timer": timer_state},
                 "detail": detail,
             }
-        return {"configured": False}
-
-    enabled = True
-    max_age_hours = BACKUP_DEFAULT_MAX_AGE_HOURS
-    try:
-        cfg = tomllib.loads(profile.read_text(encoding="utf-8", errors="replace"))
-        if isinstance(cfg.get("enabled"), bool):
-            enabled = cfg["enabled"]
-        raw_max = cfg.get("max_age_hours")
-        if type(raw_max) is int and 1 <= raw_max <= 168:
-            max_age_hours = float(raw_max)
-    except (OSError, ValueError):
-        pass
+        if not has_profile:
+            return {"configured": False}
 
     last_verified_age_hours = file_age_hours(receipt, now)
     manifest_age_hours = file_age_hours(

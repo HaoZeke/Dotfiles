@@ -1029,6 +1029,15 @@ with tempfile.TemporaryDirectory() as stmp:
         tb = read_bk(now_s)
     assert tb["configured"] is True and tb["mode"] == "terra-borg" and tb["verified"] is True, tb
     assert tb["last_verified_age_hours"] == 2.0 and tb["manifest_required"] is False, tb
+    # Staged disabled workstation.toml must still fall back to active Terra Borg backup.
+    (shome / ".config/ttech-backup").mkdir(parents=True)
+    (shome / ".config/ttech-backup/workstation.toml").write_text(
+        "version = 1\nenabled = false\nmax_age_hours = 48\n", encoding="utf-8"
+    )
+    with patch.dict(os.environ, {"HOME": str(shome)}), \
+         patch.dict(read_bk.__globals__, unit_active=lambda u, user=False: "active"):
+        tb2 = read_bk(now_s)
+    assert tb2["configured"] is True and tb2["mode"] == "terra-borg" and tb2["max_age_hours"] == 48.0, tb2
     srv_snap = deepcopy(data)
     srv_snap["power"].update(
         rg_profile="unknown",
