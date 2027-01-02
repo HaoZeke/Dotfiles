@@ -499,8 +499,8 @@ handle_nix_hook() {
     run_cmd "$rg_storage" caps apply --config "$host_toml_dst"
     if [ "$MODE" = "apply" ]; then
         "$rg_storage" caps check --config "$host_toml_dst"
+        report "APPLIED" "nix-hook" "reconciled /etc/rg-storage/host.toml, /etc/nix/nix.conf, and masked bare nix-gc.timer"
     fi
-    report "APPLIED" "nix-hook" "reconciled /etc/rg-storage/host.toml, /etc/nix/nix.conf, and masked bare nix-gc.timer"
 }
 
 # ---------------------------------------------------------------------------
