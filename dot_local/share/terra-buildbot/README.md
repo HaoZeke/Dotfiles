@@ -11,18 +11,35 @@ Secrets: `~/.config/borgmatic/config.yaml` via **nimvault** (passphrase via `pas
 
 - Builds and tests run in Slurm, with `-c`, `--mem` and `-t`. Nothing limits
   the memory of a login shell.
-- All jobs share about 34 GB, so memory runs out long before the 32 threads
-  do. `srun -c 4 --mem=4G -t 30 rg-job-peak CMD` runs CMD and ends with the
-  memory it held and the `--mem` to ask for next time. `rg-job-peak JOBID`
-  reads a running job. Slurm keeps no accounting here, so `sacct` is empty.
+- All jobs share about 34 GB of safe concurrent memory (Slurm advertises
+  `RealMemory=53248` with a `slurmstepd.scope` `MemoryHigh=36864M` brake), so
+  memory runs out long before the 32 threads do. `srun -c 4 --mem=4G -t 30
+  rg-job-peak CMD` runs CMD and ends with the memory it held and the `--mem`
+  to ask for next time. `rg-job-peak JOBID` reads a running job. Slurm keeps
+  no accounting here, so `sacct` is empty.
 - `rg-jobs.service` keeps the record instead: what every job asked for and
-  what it held. `rg-jobs` shows the running jobs and all kinds of jobs,
-  `rg-jobs NAME` the last runs of one kind. `srun` and `sbatch` in
-  `~/.local/bin` look into it, print one line when a request is far from what
-  the job used before, and then run the real program.
-- A job that calls `nix` only waits: the nix daemon builds outside of it, and
-  no limit of the job holds there. The record adds what the daemon held for
-  the job, so ask for that much to keep the memory free for it.
+  what it held, refreshes `/tmp/rg-jobs-active-projects.tsv` for server-side
+  serialization, and emits `terra.*` StatsD gauges to local Netdata (`:8125`).
+  `zazu-agent` scrapes Netdata plus live Slurm, FireWorks, and tuning state.
+  `rg-jobs` shows the running jobs and all kinds of jobs, `rg-jobs NAME` the
+  last runs of one kind. `srun` and `sbatch` in `~/.local/bin` look into it,
+  print one line when a request is far from what the job used before, and then
+  run the real program.
+- Same-project builds serialize one at a time across both `sbatch` and `srun`:
+  `rg-slurm-front` on the client and `/etc/slurm-llnl/job_submit.lua`
+  (`JobSubmitPlugins=lua`) on `slurmctld` resolve `project:<slug>` from
+  `--comment`, `RG_PROJECT`, `WorkDir`, script text, or argv paths and chain
+  matching non-light jobs with `afterany:`. Pass `--allow-concurrent` (or
+  `RG_SLURM_ALLOW_CONCURRENT=1` / `--comment=allow-concurrent`) to opt out.
+- `rg-terra-slurm-reaper` monitors idle core holders in warn-only mode by
+  default (`REAPER_ALLOW_CANCEL=0`; `scontrol update job=ID comment=keep`
+  exempts a job) and drains the node if heavy builds run outside Slurm.
+- A job that calls `nix` only waits: `nix-daemon` builds outside the job
+  cgroup, bounded by systemd (`MemoryHigh=10G`, `MemoryMax=14G`,
+  `CPUQuota=1600%`). `rg-jobs` attributes daemon memory and CPU back to the
+  calling job, so ask for that much in `--mem`. `rg-nix-slurm gc-safe` gates
+  aged `nix-store --delete` on active `nix-daemon` workers rather than
+  unrelated Slurm jobs.
 - In its plan the queue keeps the whole machine for each waiting job. A later
   job starts early only when it fits beside the running ones and ends before
   the next planned start: small requests and short time limits start soonest.
@@ -64,14 +81,14 @@ Secrets: `~/.config/borgmatic/config.yaml` via **nimvault** (passphrase via `pas
   worktrees.
 - Merge related topic branches onto `develop` and run one combined verification
   job instead of maintaining parallel build trees for each branch.
-- Reuse the host's shared caches (`~/.cargo`, `~/.cache/sccache-shared`,
+- Reuse the host's shared caches (`~/.cargo`, `~/.cache/kache` via `rg-kache`,
   `~/.cache/uv`, `~/.cache/rattler`, `~/.npm`). Do not set `UV_CACHE_DIR`,
   `PIXI_CACHE_DIR`, `RATTLER_CACHE_DIR`, `CARGO_HOME`, or `npm_config_cache`
   inside `~/var/scratch/`.
 - Keep incremental compilation enabled for iterative builds in a canonical
   checkout. Set `CARGO_INCREMENTAL=0` on one-shot Slurm, release, or scratch
-  builds so `target/*/incremental` is skipped and `sccache` caches workspace
-  crates.
+  builds so `target/*/incremental` is skipped and `kache` caches workspace
+  crates cleanly.
 - Remove temporary worktrees and scratch build outputs with `rtrash` once logs
   and artifacts are preserved.
 
@@ -98,8 +115,9 @@ Secrets: `~/.config/borgmatic/config.yaml` via **nimvault** (passphrase via `pas
 
 ## Reclaiming space
 
-The hourly `rg-space-sweep.timer` logs a cleanup preview below 250 GiB free.
-It applies a 14-day age check to project build trees. Inspect its activity with
+The hourly `rg-space-sweep.timer` logs a cleanup preview and sweeps stale build
+trees below 250 GiB free (with a 60 GiB cache floor). It applies a 14-day age
+check to project build trees. Inspect its activity with
 `journalctl --user -u rg-space-sweep.service` and use
 `rg-space-sweep clean --dry-run --min-age-days 14 all` for a candidate list.
 
