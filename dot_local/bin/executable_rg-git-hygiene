@@ -379,11 +379,14 @@ def process_repo(
         run_git(repo, ["worktree", "prune"])
 
     # 2. Local topic branches
-    loc_refs = [
-        b
-        for b in run_git(repo, ["for-each-ref", "--format=%(refname:short)", "refs/heads"]).stdout.splitlines()
-        if b and b not in protected
-    ]
+    if worktrees_only:
+        loc_refs = [b for b in sorted(removed_wt_branches) if b not in protected]
+    else:
+        loc_refs = [
+            b
+            for b in run_git(repo, ["for-each-ref", "--format=%(refname:short)", "refs/heads"]).stdout.splitlines()
+            if b and b not in protected
+        ]
     for br in loc_refs:
         cls, _, _ = classify_ref(repo, br, base, base_sha, now, min_age_hours)
         if cls == "strict":
@@ -405,6 +408,9 @@ def process_repo(
                 report.errors.append(f"branch {flag} {br}: {res.stderr.strip()}")
 
     # 3. Remote topic branches on origin (owner orgs only)
+    if worktrees_only and not include_remote:
+        return report
+
     url = run_git(repo, ["remote", "get-url", "origin"]).stdout.strip()
     owner_match = bool(url) and any(owner in url for owner in remote_owners)
     rem_refs = [
