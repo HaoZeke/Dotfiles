@@ -57,6 +57,7 @@ class RepoReport:
     prunable_worktrees: list[str] = field(default_factory=list)
     clean_merged_worktrees: list[str] = field(default_factory=list)
     dirty_worktrees: list[str] = field(default_factory=list)
+    active_worktrees: list[str] = field(default_factory=list)
     removed_worktrees: list[str] = field(default_factory=list)
     deleted_local: list[str] = field(default_factory=list)
     deleted_remote: list[str] = field(default_factory=list)
@@ -79,7 +80,96 @@ def is_git_repo(path: Path) -> bool:
     return dot_git.is_dir() and (dot_git / "HEAD").is_file()
 
 
-def discover_repos(roots: list[Path]) -> list[Path]:
+def discover_repos_from_wt_roots(wt_roots: list[Path]) -> list[Path]:
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for wt_root in wt_roots:
+        resolved = wt_root.expanduser().resolve()
+        if not resolved.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(resolved):
+            cur = Path(dirpath)
+            if ".git" in filenames or ".git" in dirnames:
+                dirnames[:] = []
+                dot_git = cur / ".git"
+                if not dot_git.is_file():
+                    continue
+                try:
+                    line = dot_git.read_text(encoding="utf-8").strip()
+                except OSError:
+                    continue
+                if not line.startswith("gitdir:"):
+                    continue
+                gitdir = Path(line.split(":", 1)[1].strip())
+                if not gitdir.is_absolute():
+                    gitdir = (cur / gitdir).resolve()
+                else:
+                    gitdir = gitdir.resolve()
+                if gitdir.parent.name != "worktrees" or gitdir.parent.parent.name != ".git":
+                    continue
+                repo_root = gitdir.parent.parent.parent
+                if is_git_repo(repo_root) and repo_root not in seen:
+                    seen.add(repo_root)
+                    found.append(repo_root)
+    return found
+
+
+def active_process_cwds() -> set[Path]:
+    cwds: set[Path] = set()
+    try:
+        cwds.add(Path.cwd().resolve())
+    except OSError:
+        pass
+    proc = Path("/proc")
+    if proc.is_dir():
+        for entry in proc.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                target = Path(os.readlink(entry / "cwd")).resolve()
+            except OSError:
+                continue
+            cwds.add(target)
+    return cwds
+
+
+def is_active_worktree(wt_path: Path, active_cwds: set[Path]) -> bool:
+    try:
+        resolved = wt_path.resolve()
+    except OSError:
+        return False
+    for cwd in active_cwds:
+        if cwd == resolved or resolved in cwd.parents:
+            return True
+    return False
+
+
+def cleanup_empty_wt_parents(wt_path: Path, wt_roots: list[Path]) -> None:
+    resolved_roots = []
+    for root in wt_roots:
+        try:
+            resolved_roots.append(root.expanduser().resolve())
+        except OSError:
+            continue
+    cur = wt_path.parent
+    while True:
+        try:
+            cur_resolved = cur.resolve()
+        except OSError:
+            break
+        inside = any(
+            cur_resolved != root and root in cur_resolved.parents for root in resolved_roots
+        )
+        if not inside:
+            break
+        try:
+            cur_resolved.rmdir()
+        except OSError:
+            break
+        cur = cur.parent
+
+
+def discover_repos(roots: list[Path], wt_roots: list[Path] | None = None) -> list[Path]:
     found: list[Path] = []
     seen: set[Path] = set()
     for root in roots:
@@ -99,7 +189,19 @@ def discover_repos(roots: list[Path]) -> list[Path]:
                 if r not in seen:
                     seen.add(r)
                     found.append(r)
+    for repo in discover_repos_from_wt_roots(wt_roots or []):
+        if repo not in seen:
+            seen.add(repo)
+            found.append(repo)
     return found
+
+
+def default_wt_roots() -> list[Path]:
+    env = os.environ.get("RG_GIT_HYGIENE_WT_ROOTS", "").strip()
+    if env:
+        return [Path(p) for p in env.split(":") if p]
+    wt = Path.home() / "wt"
+    return [wt] if wt.is_dir() else []
 
 
 def default_roots() -> list[Path]:
@@ -185,6 +287,10 @@ def process_repo(
     include_remote: bool,
     remote_owners: tuple[str, ...],
     min_age_hours: float,
+    worktrees_only: bool = False,
+    wt_grace_minutes: float = 0.0,
+    wt_roots: list[Path] | None = None,
+    active_cwds: set[Path] | None = None,
 ) -> RepoReport | None:
     base = detect_base_ref(repo)
     if base is None:
@@ -193,24 +299,48 @@ def process_repo(
     protected = protected_branches_for_repo(repo)
     now = time.time()
     report = RepoReport(repo=str(repo), base=base)
+    cwds = active_cwds if active_cwds is not None else active_process_cwds()
+    wt_cleanup_roots = wt_roots or []
 
     worktrees = parse_worktrees(repo)
     kept_branches: set[str] = set()
+    removed_wt_branches: set[str] = set()
     if worktrees and isinstance(worktrees[0]["branch"], str):
         kept_branches.add(worktrees[0]["branch"])
 
     # 1. Inspect and optionally prune extra worktrees
     for wt in worktrees[1:]:
         wt_path = str(wt["path"])
+        wt_path_obj = Path(wt_path)
         wt_br = wt["branch"] if isinstance(wt["branch"], str) else None
         wt_head = wt["head"] if isinstance(wt["head"], str) else None
         is_prunable = bool(wt["prunable"]) or not os.path.exists(wt_path)
 
         if is_prunable:
             report.prunable_worktrees.append(wt_path)
+            if wt_br:
+                removed_wt_branches.add(wt_br)
             continue
 
-        dirty = bool(run_git(Path(wt_path), ["status", "--short"]).stdout.strip())
+        if is_active_worktree(wt_path_obj, cwds):
+            report.active_worktrees.append(wt_path)
+            if wt_br:
+                kept_branches.add(wt_br)
+            continue
+
+        if wt_grace_minutes > 0.0:
+            dot_git = wt_path_obj / ".git"
+            try:
+                wt_age_min = (now - dot_git.stat().st_mtime) / 60.0
+            except OSError:
+                wt_age_min = 0.0
+            if wt_age_min < wt_grace_minutes:
+                if wt_br:
+                    kept_branches.add(wt_br)
+                continue
+
+        st = run_git(wt_path_obj, ["status", "--porcelain=v1", "--untracked-files=all"])
+        dirty = st.returncode != 0 or bool(st.stdout.strip())
         if dirty:
             report.dirty_worktrees.append(wt_path)
             if wt_br:
@@ -233,6 +363,10 @@ def process_repo(
                 res = run_git(repo, ["worktree", "remove", wt_path])
                 if res.returncode == 0:
                     report.removed_worktrees.append(wt_path)
+                    if wt_br:
+                        removed_wt_branches.add(wt_br)
+                    if wt_cleanup_roots:
+                        cleanup_empty_wt_parents(wt_path_obj, wt_cleanup_roots)
                 else:
                     report.errors.append(f"worktree remove {wt_path}: {res.stderr.strip()}")
                     if wt_br:
@@ -259,7 +393,8 @@ def process_repo(
         elif cls == "unmerged":
             report.unmerged_local.append(br)
 
-        if prune and not dry_run and cls in ("strict", "cherry") and br not in kept_branches:
+        branch_allowed = (not worktrees_only) or (br in removed_wt_branches)
+        if prune and not dry_run and branch_allowed and cls in ("strict", "cherry") and br not in kept_branches:
             flag = "-d" if cls == "strict" else "-D"
             res = run_git(repo, ["branch", flag, br])
             if res.returncode != 0 and cls == "strict":
@@ -315,10 +450,28 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     for name in ("audit", "prune"):
         p = sub.add_parser(name)
         p.add_argument("--root", action="append", default=[], help="Repository or parent directory to scan")
+        p.add_argument(
+            "--wt-root",
+            action="append",
+            default=[],
+            help="Worktree parent directory (e.g. ~/wt) used to discover repos and prune empty parents",
+        )
+        p.add_argument("--no-wt-root", action="store_true", help="Do not auto-discover repos from ~/wt")
         p.add_argument("--min-age-hours", type=float, default=24.0, help="Grace window for fresh branches")
+        p.add_argument(
+            "--wt-grace-minutes",
+            type=float,
+            default=0.0,
+            help="Minimum age in minutes of a worktree's .git file before removal",
+        )
         p.add_argument("--json", action="store_true", help="Emit JSON output")
         if name == "prune":
             p.add_argument("--dry-run", action="store_true", help="Report actions without modifying repos")
+            p.add_argument(
+                "--worktrees-only",
+                action="store_true",
+                help="Prune only clean merged worktrees and their checked-out merged branches",
+            )
             p.add_argument("--include-remote", action="store_true", help="Delete merged remote branches on origin")
             p.add_argument(
                 "--remote-owner",
@@ -331,8 +484,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
-    roots = [Path(r) for r in args.root] if args.root else default_roots()
-    repos = discover_repos(roots)
+    explicit_roots = [Path(r) for r in args.root]
+    explicit_wt_roots = [Path(r) for r in args.wt_root]
+    if explicit_roots or explicit_wt_roots:
+        roots = explicit_roots
+        wt_roots = [] if args.no_wt_root else explicit_wt_roots
+    else:
+        roots = default_roots()
+        wt_roots = [] if args.no_wt_root else default_wt_roots()
+    repos = discover_repos(roots, wt_roots=wt_roots)
+    active_cwds = active_process_cwds()
 
     if args.command == "prune" and args.remote_owner:
         remote_owners = tuple(args.remote_owner)
@@ -353,6 +514,10 @@ def main(argv: list[str]) -> int:
             include_remote=getattr(args, "include_remote", False),
             remote_owners=remote_owners,
             min_age_hours=args.min_age_hours,
+            worktrees_only=getattr(args, "worktrees_only", False),
+            wt_grace_minutes=args.wt_grace_minutes,
+            wt_roots=wt_roots,
+            active_cwds=active_cwds,
         )
         if rep is not None:
             reports.append(rep)
@@ -360,26 +525,29 @@ def main(argv: list[str]) -> int:
     if args.json:
         print(json.dumps([asdict(r) for r in reports], indent=2))
     else:
-        tot_loc = tot_rem = tot_wt = tot_err = 0
+        tot_loc = tot_rem = tot_wt = tot_rm_wt = tot_err = 0
         for r in reports:
             loc_n = len(r.strict_local) + len(r.cherry_local)
             rem_n = len(r.strict_remote) + len(r.cherry_remote)
             wt_n = len(r.prunable_worktrees) + len(r.clean_merged_worktrees)
+            rm_wt_n = len(r.removed_worktrees)
             tot_loc += loc_n
             tot_rem += rem_n
             tot_wt += wt_n
+            tot_rm_wt += rm_wt_n
             tot_err += len(r.errors)
             if loc_n or rem_n or wt_n or r.errors:
                 tag = "PRUNED" if (args.command == "prune" and not args.dry_run) else "STALE "
                 print(
                     f"[{tag}] {r.repo} "
-                    f"(local={loc_n} remote={rem_n} wt={wt_n} dirty_wt={len(r.dirty_worktrees)})"
+                    f"(local={loc_n} remote={rem_n} wt={wt_n} removed_wt={rm_wt_n} "
+                    f"dirty_wt={len(r.dirty_worktrees)} active_wt={len(r.active_worktrees)})"
                 )
                 for err in r.errors:
                     print(f"  ERROR: {err}", file=sys.stderr)
         print(
             f"Summary: repos={len(reports)} stale_local={tot_loc} "
-            f"stale_remote={tot_rem} stale_wt={tot_wt} errors={tot_err}"
+            f"stale_remote={tot_rem} stale_wt={tot_wt} removed_wt={tot_rm_wt} errors={tot_err}"
         )
 
     return 1 if any(r.errors for r in reports) else 0

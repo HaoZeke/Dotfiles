@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+{{- if eq .chezmoi.os "linux" }}
+# Refresh rg-git-hygiene.timer when its unit or schedule changes.
+# service: {{ include "dot_config/systemd/user/rg-git-hygiene.service.tmpl" | sha256sum }}
+# timer: {{ include "dot_config/systemd/user/rg-git-hygiene.timer" | sha256sum }}
+
+set -euo pipefail
+
+if ! command -v systemctl >/dev/null 2>&1; then
+    exit 0
+fi
+
+if ! systemctl --user show-environment >/dev/null 2>&1; then
+    echo "chezmoi: no user systemd manager; skipping rg-git-hygiene.timer refresh." >&2
+    exit 0
+fi
+
+systemctl --user daemon-reload
+if [ -x "$HOME/.local/bin/rg-git-hygiene" ]; then
+    systemctl --user enable --now rg-git-hygiene.timer
+else
+    echo "chezmoi: rg-git-hygiene not installed yet; timer not armed." >&2
+fi
+{{- end }}

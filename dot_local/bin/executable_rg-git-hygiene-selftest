@@ -183,6 +183,41 @@ def main() -> int:
         org_audit = run_tool("audit", "--root", str(org_dir), "--json")
         assert Path(org_audit["repo"]).resolve() == child_repo.resolve(), org_audit
 
+        # --wt-root discovery + --worktrees-only + empty parent cleanup + grace guard
+        wt_root = root / "wt"
+        nested_wt = wt_root / "demo" / "fix" / "merged-nested"
+        nested_wt.parent.mkdir(parents=True)
+        git(repo, "branch", "fix/merged-nested", "main")
+        git(repo, "worktree", "add", str(nested_wt), "fix/merged-nested")
+        git(repo, "branch", "chore/unrelated-merged", "main")
+        # With --wt-grace-minutes 60, freshly created worktree is kept
+        guarded = run_tool(
+            "prune",
+            "--wt-root",
+            str(wt_root),
+            "--worktrees-only",
+            "--wt-grace-minutes",
+            "60",
+            "--json",
+        )
+        assert guarded["removed_worktrees"] == [], guarded
+        assert nested_wt.exists()
+        # With grace 0, --worktrees-only prunes nested_wt and its branch + empty parents,
+        # while keeping unrelated local branch chore/unrelated-merged!
+        wt_pruned = run_tool(
+            "prune",
+            "--wt-root",
+            str(wt_root),
+            "--worktrees-only",
+            "--json",
+        )
+        assert str(nested_wt) in wt_pruned["removed_worktrees"], wt_pruned
+        assert not nested_wt.exists()
+        assert not (wt_root / "demo").exists()
+        assert wt_root.exists()
+        assert "fix/merged-nested" in wt_pruned["deleted_local"], wt_pruned
+        assert "chore/unrelated-merged" not in wt_pruned["deleted_local"], wt_pruned
+
     print("rg-git-hygiene-selftest: PASS")
     return 0
 
