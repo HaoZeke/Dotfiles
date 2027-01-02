@@ -20,7 +20,7 @@ Secrets: `~/.config/borgmatic/config.yaml` via **nimvault** (passphrase via `pas
 - `rg-jobs.service` keeps the record instead: what every job asked for and
   what it held, refreshes `/tmp/rg-jobs-active-projects.tsv` for server-side
   serialization, and emits `terra.*` StatsD gauges to local Netdata (`:8125`).
-  `zazu-agent` scrapes Netdata plus live Slurm, FireWorks, and tuning state.
+  `zazu-agent` scrapes Netdata plus live Slurm and tuning state.
   `rg-jobs` shows the running jobs and all kinds of jobs, `rg-jobs NAME` the
   last runs of one kind. `srun` and `sbatch` in `~/.local/bin` look into it,
   print one line when a request is far from what the job used before, and then
