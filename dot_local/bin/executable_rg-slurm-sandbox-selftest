@@ -17,14 +17,16 @@ TMP="$(mktemp -d "${TMPDIR:-/tmp}/rg-slurm-sandbox-selftest.XXXXXX")"
 cleanup() { rm -rf -- "$TMP"; }
 trap cleanup EXIT
 
-mkdir -p "$TMP/work" "$TMP/sibling" "$TMP/extra-ro" "$TMP/extra-rw"
+mkdir -p "$TMP/work" "$TMP/sibling" "$TMP/extra-ro" "$TMP/extra-rw" \
+    "$TMP/mock-vault/.vault" "$TMP/mock-vault/sub" "$TMP/mock-notes/.obsidian"
 printf 'sibling-secret\n' >"$TMP/sibling/secret.txt"
 printf 'ro-data\n' >"$TMP/extra-ro/data.txt"
 printf 'init\n' >"$TMP/work/hello.txt"
 
-# 1. Protected-path refusals (dry-run).
+# 1. Protected-path and vault-marker refusals (dry-run).
 for bad in "$HOME" "/" "$HOME/.ssh" "$HOME/.gnupg" "$HOME/.password-store" \
-           "$HOME/.local/share/chezmoi" "$HOME/Git" "$HOME/Git/Private" "$HOME/.config"; do
+           "$HOME/.local/share/chezmoi" "$HOME/Git" "$HOME/Git/Private" "$HOME/.config" \
+           "$TMP/mock-vault" "$TMP/mock-vault/sub" "$TMP/mock-notes"; do
     [ -e "$bad" ] || continue
     if "$SANDBOX" --dry-run --workdir "$bad" -- /bin/true >/dev/null 2>&1; then
         fail "protected workdir was NOT refused: $bad"
@@ -33,14 +35,20 @@ for bad in "$HOME" "/" "$HOME/.ssh" "$HOME/.gnupg" "$HOME/.password-store" \
     fi
 done
 
-# 2. Specific project under ~/Git/Private is allowed if one exists (or simulated via dry-run).
+# 2. Specific non-vault project under ~/Git/Private is allowed (dry-run).
 priv_repo=""
 if [ -d "$HOME/Git/Private" ]; then
-    priv_repo="$(find "$HOME/Git/Private" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | head -n 1 || true)"
+    for cand in "$HOME/Git/Private"/*; do
+        [ -d "$cand" ] || continue
+        if [ ! -e "$cand/.vault" ] && [ ! -e "$cand/.obsidian" ]; then
+            priv_repo="$cand"
+            break
+        fi
+    done
 fi
 if [ -n "$priv_repo" ]; then
     if "$SANDBOX" --dry-run --workdir "$priv_repo" -- /bin/true >/dev/null 2>&1; then
-        pass "allowed single project under ~/Git/Private: $(basename "$priv_repo")"
+        pass "allowed single non-vault project under ~/Git/Private: $(basename "$priv_repo")"
     else
         fail "wrongly refused single project under ~/Git/Private: $priv_repo"
     fi
@@ -86,7 +94,7 @@ out="$(FAKE_SECRET_TOKEN=topsecret_xyz CARGO_REGISTRY_TOKEN=tok_abc SLURM_JOB_ID
         [ ! -e /run/rg-rfc9162-signer/signer.sock ]
         [ ! -e "'"$TMP"'/sibling/secret.txt" ]
         [ "$(cat "'"$TMP"'/extra-ro/data.txt")" = "ro-data" ]
-        ! (echo nope > "'"$TMP"'/extra-ro/write-attempt" 2>/dev/null)
+        ! ( { echo nope > "'"$TMP"'/extra-ro/write-attempt"; } 2>/dev/null )
         echo ok > "'"$TMP"'/work/written.txt"
         echo ok > "'"$TMP"'/extra-rw/written.txt"
         printf "SANDBOX_CORE_OK\n"
@@ -100,7 +108,7 @@ else
 fi
 
 # 5. --workdir-ro prevents writing inside workspace.
-if "$SANDBOX" --workdir "$TMP/work" --workdir-ro -- bash -c 'echo x > "$PWD/ro-test" 2>/dev/null'; then
+if "$SANDBOX" --workdir "$TMP/work" --workdir-ro -- bash -c '{ echo x > "$PWD/ro-test"; } 2>/dev/null'; then
     fail "--workdir-ro allowed write inside workspace"
 else
     pass "--workdir-ro blocks writes inside workspace"
